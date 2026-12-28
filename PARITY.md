@@ -74,13 +74,14 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
 | Database | Partial | SQLite only |
-| Query builder | Partial | `sql"..."` and `sql.Table`; no fluent builder |
+| Query builder | Partial | `marrow.query` filters, sorts, limits and aggregates one table, `marrow.upsert`; joins and groups are `sql"..."`; column names are checked at run time |
+| Transactions | Partial | `sql.tx_write` with `sql.InTx`; used by password reset, account changes and seeding, not yet by two-factor; no one-line helper (Blood) |
 | Pagination | Partial | generated lists show 20 a page with previous and next; children are not paged |
 | Migrations | Partial | SQL strings, `migrate`, `migrate:status`, `migrate:rollback` for one created table, index or column at a time |
 | Seeding | Partial | `db:seed` |
 | Schema builder | Partial | `marrow.create_table(..)` for new tables; change tables with SQL |
 | Redis | Blood | `pkg/redis`; needs a Redis server, not tried |
-| Models | Partial | structs with `find`, `update`, `delete` |
+| Models | Partial | structs with `find`, `update`, `delete`; scopes are functions given to `Select.scope`, none applied by themselves |
 | Relationships | Partial | `post:references` gives a cascading foreign key, has-many queries, a list on the parent page and a drop-down of parents in forms (every record, named by its first column that is not a reference); `marrow make:pivot` gives many-to-many; no eager loading or pivot forms |
 | Search | Partial | generated lists search their text columns |
 | Factories | Partial | `Model.fake` and `db:seed` |

@@ -1,0 +1,143 @@
+namespace marrow
+
+@derive(sql.Row)
+pub struct Item {
+    pub id: i64
+    pub name: str
+    pub score: i64
+}
+
+fn items_table() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, score INTEGER NOT NULL)")?
+}
+
+fn add_item(name: str, score: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO items(name, score) VALUES($name, $score)".exec()?
+}
+
+fn high(move q: Select) -> Select { q.filter(sql.gt(sql.ident("score"), 1i64)) }
+
+/// The documented way to run `needs { sql.Db }` functions in a transaction.
+fn add_both(first: str, second: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            add_item(first, 1)?
+            add_item(second, 2)?
+        }
+    })?
+}
+
+/// An inner transaction that fails, caught, between two that work.
+fn around_a_failure() needs { sql.Db } fails { sql.Error } {
+    add_item("a", 1)?
+    try { add_both("b", "a")? } catch { _ => add_item("c", 3)? }
+}
+
+fn then_fail() needs { sql.Db } fails { sql.Error } {
+    add_both("d", "e")?
+    add_item("a", 1)?
+}
+
+test "a transaction keeps every write or none" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        items_table()?
+        add_both("a", "b")?
+        assert query("items").count()? == 2
+        assert (try add_both("c", "a")).is_err()
+        assert query("items").count()? == 2
+    }
+}
+
+test "a failed inner transaction undoes only its own writes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        items_table()?
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } { around_a_failure()? }
+        })?
+        assert query("items").count()? == 2
+        assert !query("items").where_eq("name", "b").exists()?
+
+        // A committed inner transaction goes when the outer one fails.
+        let failed = try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } { then_fail()? }
+            })?
+        }
+        assert failed.is_err()
+        assert query("items").count()? == 2
+    }
+}
+
+test "a query filters, sorts, limits and aggregates" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        items_table()?
+        assert query("items").sum<i64>("score")? is .None
+        add_item("a", 1)?
+        add_item("b", 3)?
+        add_item("c", 2)?
+
+        let sorted = query("items").order_by("score").all<Item>()?
+        assert sorted.len() == 3 && sorted[0].name == "a" && sorted[2].name == "b"
+        let second = query("items").latest().skip(1).take(1).all<Item>()?
+        assert second.len() == 1 && second[0].name == "b"
+        assert query("items").latest().skip(2).all<Item>()?.len() == 1
+        assert query("items").order_by_desc("score").first<Item>()? is .Some(best) && best.name == "b"
+        assert query("items").where_eq("name", "zzz").first<Item>()? is .None
+
+        assert query("items").scope(high).count()? == 2
+        let least: i64 = 3
+        assert query("items").scope({ move q => q.filter(sql.ge(sql.ident("score"), least)) }).count()? == 1
+        assert query("items").where_in("name", ["a", "c"]).count()? == 2
+        let none: Vec<str> = []
+        assert query("items").where_in("name", none).count()? == 0
+
+        assert query("items").sum<i64>("score")? is .Some(total) && total == 6
+        assert query("items").min<i64>("score")? is .Some(low) && low == 1
+        assert query("items").max<str>("name")? is .Some(last) && last == "c"
+        assert query("items").avg("score")? is .Some(mean) && mean == 2.0
+    }
+}
+
+test "names and values given to a query cannot inject SQL" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        items_table()?
+        add_item("a", 1)?
+        assert query("items").where_eq("name", "a' OR '1' = '1").count()? == 0
+        assert (try query("items; DROP TABLE items").count()).is_err()
+        assert (try query("items").order_by("score; DROP TABLE items").all<Item>()).is_err()
+        assert query("items").count()? == 1
+    }
+}
+
+test "an upsert inserts once and updates after that" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        items_table()?
+        assert upsert("items", ["name"], [("name", sql.text("a")), ("score", sql.int(1))])? == 1
+        assert upsert("items", ["name"], [("name", sql.text("a")), ("score", sql.int(5))])? == 1
+        assert query("items").count()? == 1
+        assert query("items").max<i64>("score")? is .Some(score) && score == 5
+
+        // With nothing but the key to write, a second time changes nothing.
+        sql.exec_script("CREATE TABLE tags(name TEXT PRIMARY KEY)")?
+        assert upsert("tags", ["name"], [("name", sql.text("x"))])? == 1
+        assert upsert("tags", ["name"], [("name", sql.text("x"))])? == 0
+    }
+}
+
+test "a password reset that fails part way changes nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let all = auth_migrations(1)
+        all.append_move(role_migrations(3))
+        all.append_move(account_migrations(4))
+        all.append_move(limit_migrations(7))
+        let _ = sql.migrate(all)?
+        let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', 'old')".exec()?
+        let token = create_reset("ada@example.com")? ?? ""
+        // The last of the writes has nowhere to go.
+        sql.exec_script("DROP TABLE login_attempts")?
+        let outcome: Option<bool> = try reset_password("ada@example.com", token, "new password")
+        assert outcome is .None
+        assert query("users").where_eq("password", "old").where_eq("session_version", 0i64).count()? == 1
+        assert query("password_resets").count()? == 1
+    }
+}
