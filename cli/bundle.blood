@@ -48,9 +48,19 @@ Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`
 "## },
         File { path: "app.blood", text: r##"namespace app
 
+/// Where the public pages come from: see routes/web.blood.
+layer App.Pages: marrow.Pages needs { sql.Db } {
+    fn fixed(visit: marrow.Visit) -> Option<marrow.PublicPage> { routes.fixed_pages(visit) }
+
+    fn live(visit: marrow.Visit) -> Option<marrow.PublicPage> fails { sql.Error } { routes.live_pages(visit)? }
+}
+
 /// The application: sessions, CSRF protection and security headers around
 /// sign-in and the web routes.
 pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let pages: marrow.PageCache = marrow.PageCache.new()
+    defer { marrow.PageCache.close(move pages) }
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         routes.web(mut b)?
     }
@@ -63,6 +73,16 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
             std.sys.Stdio.eprintln("${req.method().name()} $requested ${answer.status}")
             return marrow.secure(answer)
         }
+        // The account menu for prebuilt pages: see public/account.js.
+        if requested == "/_account" && req.method() == .Get {
+            let menu = try { marrow.account_fragment(req, config)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("request failed: $e")
+                    marrow.server_error()
+                }
+            }
+            return marrow.secure(menu)
+        }
         if http.unmatched_response(req) is .Some(answer) {
             // Anything no route claims may be a file in public/.
             if answer.status == 404 && req.method() == .Get {
@@ -70,6 +90,20 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
                 let file = http.serve_file(std.path.OsPath.from_str("public"), path, req)
                 if file.status != 404 { return marrow.secure(errors.respond(req, marrow.asset_response(req, file))) }
             }
+            return marrow.secure(marrow.stamped(errors.respond(req, answer)))
+        }
+        let table = routes.table()
+        if table.visit(req) is .Some(visit) {
+            let kind = table.kind(visit.route)
+            let answer = provide { App.Pages } {
+                try { marrow.public_response(req, visit, kind, pages, config)? } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("request failed: $e")
+                        marrow.server_error()
+                    }
+                }
+            }
+            std.sys.Stdio.eprintln("${req.method().name()} $requested ${answer.status}")
             return marrow.secure(marrow.stamped(errors.respond(req, answer)))
         }
         let session = try { marrow.Session.open(req, config)? } catch {
@@ -166,6 +200,13 @@ fn page(status: u16, title: str, message: str) -> http.Response {
         <h1>$title</h1><p>$message</p><p><a href="/">Back to the start</a></p>
         """
     marrow.page(status, title, body)
+}
+"## },
+        File { path: "http/handlers/about.blood", text: r##"namespace about
+
+/// A public page: no session, so it is the same for everybody and can be kept.
+pub fn show() -> marrow.PublicPage {
+    marrow.PublicPage { title: "About", description: "About this app", body: views.about.show() }
 }
 "## },
         File { path: "http/handlers/home.blood", text: r##"namespace home
@@ -344,6 +385,15 @@ body { max-width: 60rem; }
         File { path: "public/robots.txt", text: r##"User-agent: *
 Disallow:
 "## },
+        File { path: "resources/views/about.blood", text: r##"namespace views.about
+
+pub fn show() -> html.Html {
+    html"""
+        <h1>About</h1>
+        <p>Built with Marrow. <a href="/">Home</a></p>
+        """
+}
+"## },
         File { path: "resources/views/home.blood", text: r##"namespace views.home
 
 pub fn index(notice: str, account: html.Html) -> html.Html {
@@ -394,6 +444,7 @@ pub struct Me {
 const HOME: u32 = 0
 const HEALTH: u32 = 1
 pub const API_ME: u32 = 2
+const ABOUT: u32 = 3
 // marrow:ids
 
 /// Every URL the application answers, by name.
@@ -402,6 +453,10 @@ pub fn table() -> marrow.Routes {
     r.get("home", "/", HOME)
     r.get("health", "/up", HEALTH)
     r.get("api.me", "/api/me", API_ME)
+    // Public pages are opt-in. They are served from `fixed_pages` or
+    // `live_pages` below, never from `dispatch`.
+    r.get("about", "/about", ABOUT)
+    r.public_fixed("about")
     // marrow:routes
     r
 }
@@ -423,6 +478,20 @@ pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response
     if req.route_id() == HEALTH { return home.up()? }
     // marrow:dispatch
     fail marrow.Abort { status: 404 }
+}
+
+/// Public pages that depend only on their address. No `needs`: the compiler
+/// stops these from reading the database, the clock or anything else.
+pub fn fixed_pages(visit: marrow.Visit) -> Option<marrow.PublicPage> {
+    if visit.route == ABOUT { return .Some(about.show()) }
+    .None
+}
+
+/// Public pages that also read the database, marked with
+/// `r.public_live("name", ["q"])`. They get no session, so they cannot show
+/// anything that depends on who is asking. Kept until the database changes.
+pub fn live_pages(visit: marrow.Visit) -> Option<marrow.PublicPage> needs { sql.Db } fails { sql.Error } {
+    .None
 }
 "## },
         File { path: "tests/assets_tests.blood", text: r##"namespace app
@@ -504,6 +573,40 @@ test "API clients get errors as JSON" {
         assert rejected.status == 422
         assert marrow.body_text(rejected).contains("\"email\":[\"is not an email address\"]")
         assert http.call(.Post, "/register", marrow.guest_headers(), form).status == 303
+    }
+}
+"## },
+        File { path: "tests/pages_tests.blood", text: r##"namespace app
+
+test "reading pages sets no cookie; only the public one may be kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+        let _ = sql.migrate(database.migrations())?
+        let home = http.call(.Get, "/")
+        assert home.header("Set-Cookie") is .None
+        assert home.header("Cache-Control") is .Some(h) && h == "private, no-store"
+
+        let about = http.call(.Get, "/about")
+        assert about.status == 200
+        assert about.header("Set-Cookie") is .None
+        assert about.header("Cache-Control") is .Some(a) && a == "public, max-age=0, must-revalidate"
+
+        // A form needs a token, so its visitor gets a session.
+        let login = http.call(.Get, "/login")
+        assert login.header("Set-Cookie") is .Some(_)
+        assert login.header("Cache-Control") is .Some(l) && l == "private, no-store"
+        let token = marrow.body_token(marrow.body_text(login))
+        let signed = http.call(.Post, "/register", marrow.headers_after(login), "_token=$token&name=Ada&email=ada%40example.com&password=correct+horse&password_confirmation=correct+horse")
+        assert signed.status == 303
+
+        let mine = http.call(.Get, "/about", marrow.headers_after(signed))
+        assert marrow.body_text(mine).contains("Signed in as Ada.")
+        assert mine.header("Cache-Control") is .Some(m) && m == "private, no-store"
+        assert !marrow.body_text(http.call(.Get, "/about")).contains("Ada")
+
+        let menu = http.call(.Get, "/_account", marrow.headers_after(signed))
+        assert marrow.body_text(menu).contains("Signed in as Ada.")
+        assert menu.header("Cache-Control") is .Some(n) && n == "private, no-store"
+        assert http.call(.Get, "/_account").header("Set-Cookie") is .None
     }
 }
 "## },
@@ -1659,6 +1762,177 @@ fn client_limited(req: http.Request, config: SessionConfig, action: str, max: i6
     too_many("client:$action:$address", max, 60)?
 }
 "## },
+        File { path: "vendor/marrow/cache/pages.blood", text: r##"namespace marrow
+
+/// The most pages kept, the largest one kept, and the most memory all may take.
+const MAX_PAGES: u64 = 200
+const MAX_PAGE_BYTES: u64 = 200_000
+const MAX_CACHE_BYTES: u64 = 8_000_000
+const MAX_KEY_BYTES: u64 = 600
+/// A page built from the database is rebuilt after this long even when nothing
+/// was written, because a query can depend on the time.
+const LIVE_SECONDS: i64 = 60
+
+/// The shared part of one page. It is made only from a `PublicPage`, which has
+/// nowhere to put a name, a token or a message meant for one visitor.
+struct Kept {
+    version: str
+    expires: i64
+    title: str
+    description: str
+    canonical: str
+    body: str
+}
+
+struct Shelf {
+    pages: Map<str, Kept>
+    bytes: u64
+}
+
+/// The server's page cache: bounded, and the least recently used page goes first.
+pub struct PageCache {
+    priv shelf: std.sync.Mutex<Shelf>
+}
+
+pub fn PageCache.new() -> PageCache {
+    PageCache { shelf: std.sync.Mutex.new(Shelf { pages: Map.new(), bytes: 0 }) }
+}
+
+pub fn PageCache.close(move cache: PageCache) {
+    let PageCache { shelf } = move cache
+    let _ = std.sync.Mutex.into_inner(move shelf)
+}
+
+pub fn PageCache.len(cache: PageCache) -> u64 {
+    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| s.pages.len())
+}
+
+pub fn PageCache.bytes(cache: PageCache) -> u64 {
+    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| s.bytes)
+}
+
+fn Kept.size(k: Kept, key: str) -> u64 { key.len() + k.title.len() + k.description.len() + k.canonical.len() + k.body.len() }
+
+/// The page stored under `key`, if it was made at `version` and is not too old.
+priv fn PageCache.get(cache: PageCache, key: str, version: str, now: i64) -> Option<PublicPage> {
+    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| -> Option<PublicPage> {
+        match s.pages.shift_remove(key.clone()) {
+            .Some(kept) => {
+                if kept.version != version || kept.expires <= now {
+                    s.bytes -= kept.size(key)
+                    return .None
+                }
+                let page = PublicPage { title: kept.title.clone(), description: kept.description.clone(), canonical: kept.canonical.clone(), body: html.Html.raw_trusted(kept.body.clone()) }
+                // Put back at the young end.
+                s.pages.insert(key.clone(), kept)
+                .Some(page)
+            }
+            .None => .None
+        }
+    })
+}
+
+/// Keeps a page. One with a CSRF field in it, or too large, is not kept.
+priv fn PageCache.put(cache: PageCache, key: str, version: str, expires: i64, page: PublicPage) {
+    let body = html"${page.body}".into_str()
+    if key.len() > MAX_KEY_BYTES || body.contains("name=\"_token\"") { return }
+    let kept = Kept { version: version.clone(), expires, title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), body }
+    let size = kept.size(key)
+    if size > MAX_PAGE_BYTES { return }
+    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| {
+        if s.pages.shift_remove(key.clone()) is .Some(old) { s.bytes -= old.size(key) }
+        while s.pages.len() >= MAX_PAGES || s.bytes + size > MAX_CACHE_BYTES {
+            let oldest = s.pages.keys_view()[0].clone()
+            if s.pages.shift_remove(oldest.clone()) is .Some(gone) { s.bytes -= gone.size(oldest) }
+        }
+        s.bytes += size
+        s.pages.insert(key.clone(), kept)
+    })
+}
+
+priv fn cache_key(v: Visit) -> str {
+    let key = "${v.route}"
+    for p in v.params {
+        key.push("/")
+        key.push(escape_segment(p))
+    }
+    key.push("?")
+    for f in v.fields {
+        key.push(escape_segment(f.name))
+        key.push("=")
+        key.push(escape_segment(f.value))
+        key.push("&")
+    }
+    key
+}
+
+/// The shared part of a page: from the cache when it is current, else made now.
+///
+/// The only way into the cache: what it keeps was made by the application's
+/// `Pages` service from a `Visit`, so nothing from a session can reach it.
+fn PageCache.fetch(cache: PageCache, visit: Visit, kind: RouteKind) -> Option<PublicPage> needs { Pages, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = cache_key(visit)
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    // With no version (a busy database, say) the page is built and not kept.
+    let version = if kind == .Live { try { data_version()? } catch { _ => "" } } else { "fixed" }
+    if !version.is_empty() && cache.get(key, version, now) is .Some(page) { return .Some(page) }
+    let made = if kind == .Live { Pages.live(visit)? } else { Pages.fixed(visit) }
+    match made {
+        .Some(page) => {
+            // A page that wrote, or raced a write, is shown but not kept.
+            let steady = !version.is_empty() && (kind != .Live || try { data_version()? == version } catch { _ => false })
+            let expires = if kind == .Live { now + LIVE_SECONDS } else { std.i64.MAX }
+            if steady { cache.put(key, version, expires, page) }
+            .Some(page)
+        }
+        .None => .None
+    }
+}
+
+@derive(sql.Row)
+struct TableName {
+    name: str
+}
+
+/// A stamp that changes with every write to the database, so a stored page is
+/// never older than the data.
+///
+/// The count lives in the database and is raised by triggers, so a write by any
+/// thread or process (another server, the queue worker, `db:seed`, the SQLite
+/// shell) is seen by every cache on its next lookup. Each cache keeps its own
+/// pages; none needs to be told. The schema version covers dropped tables.
+///
+/// Triggers are installed when a page is first built from the database, and for
+/// a table that has none. The tables that only record traffic (sign-in attempts,
+/// rate limits, sessions, jobs) are left out, so visitors cannot empty the cache
+/// by knocking.
+pub fn data_version() -> str needs { sql.Db } fails { sql.Error } {
+    if unwatched()? > 0 { watch_tables()? }
+    let count = sql"SELECT version FROM marrow_versions".scalar<i64>()?
+    let schema = sql"PRAGMA schema_version".scalar<i64>()?
+    "$schema:$count"
+}
+
+/// How many tables still lack their three triggers; the version table itself
+/// counts as one while it is missing.
+fn unwatched() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT (SELECT COUNT(*) FROM sqlite_master t WHERE t.type = 'table' AND t.sql NOT LIKE 'CREATE VIRTUAL%' AND t.name NOT LIKE 'sqlite_%' AND t.name NOT IN ('marrow_versions', 'schema_migrations', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs') AND (SELECT COUNT(*) FROM sqlite_master g WHERE g.type = 'trigger' AND g.tbl_name = t.name AND g.name LIKE 'marrow_v_%') < 3) + (SELECT COUNT(*) = 0 FROM sqlite_master WHERE type = 'table' AND name = 'marrow_versions')".scalar<i64>()?
+}
+
+/// Safe to run from several processes at once: every step may be repeated.
+fn watch_tables() needs { sql.Db } fails { sql.Error } {
+    sql.Db.exec_script("CREATE TABLE IF NOT EXISTS marrow_versions(version INTEGER NOT NULL); INSERT INTO marrow_versions(version) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM marrow_versions)")?
+    let tables = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('marrow_versions', 'schema_migrations', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs')".query_as<TableName>()?
+    for table in tables {
+        let quoted = table.name.replace("\"", "\"\"")
+        for event in ["INSERT", "UPDATE", "DELETE"] {
+            sql.Db.exec_script("CREATE TRIGGER IF NOT EXISTS \"marrow_v_${quoted}_$event\" AFTER $event ON \"$quoted\" BEGIN UPDATE marrow_versions SET version = version + 1; END")?
+        }
+    }
+    // Whatever was written before the triggers were there.
+    let _ = sql"UPDATE marrow_versions SET version = version + 1".exec()?
+}
+"## },
         File { path: "vendor/marrow/cache/services.blood", text: r##"namespace marrow
 
 /// The tables the cache and queue need, using versions `first` and `first + 1`.
@@ -2485,6 +2759,168 @@ pub fn Params.text(p: Params, key: str) -> str {
     ""
 }
 "## },
+        File { path: "vendor/marrow/http/public.blood", text: r##"namespace marrow
+
+/// Who may see a route's page. `Fixed` pages depend only on their address;
+/// `Live` pages also read the database. Everything else is `Private`.
+@derive(Copy, Eq, Show)
+pub enum RouteKind {
+    Private
+    Fixed
+    Live
+}
+
+/// All a public page is told about a request: which route, the parts of the
+/// path, and the query values the route declared. No headers, no cookie, no
+/// session, so the page cannot differ by who is asking, and these are the whole
+/// cache key.
+pub struct Visit {
+    pub route: u32
+    pub params: Vec<str>
+    pub fields: Vec<Field>
+}
+
+/// The `i`th `{...}` part of the path, or empty.
+pub fn Visit.param(v: Visit, i: u64) -> str { v.params.get_cloned(i) ?? "" }
+
+/// A declared query value, or empty. Undeclared names are always empty.
+pub fn Visit.query(v: Visit, name: str) -> str {
+    for field in v.fields {
+        if field.name == name { return field.value.clone() }
+    }
+    ""
+}
+
+/// The shared part of a public page: what goes under the account menu.
+pub struct PublicPage {
+    pub title: str
+    pub description: str = ""
+    pub canonical: str = ""
+    pub body: html.Html
+}
+
+/// Where an application's public pages come from. `fixed` has no effects, so
+/// the compiler proves those pages read nothing but their address.
+pub service Pages {
+    fn fixed(visit: Visit) -> Option<PublicPage>;
+    fn live(visit: Visit) -> Option<PublicPage> fails { sql.Error };
+}
+
+/// Marks the GET route `name` public: its page comes from the address alone.
+pub fn Routes.public_fixed(mut r: Routes, name: str) { r.publish(name, .Fixed, []) }
+
+/// Marks the GET route `name` public: its page comes from the address and the
+/// database. `vary` names the query values it reads.
+pub fn Routes.public_live(mut r: Routes, name: str, vary: [str] = []) { r.publish(name, .Live, vary) }
+
+fn Routes.publish(mut r: Routes, name: str, kind: RouteKind, vary: [str]) {
+    for i in 0..r.list.len() {
+        if r.list[i].name != name || r.list[i].method != .Get { continue }
+        r.list[i].kind = kind
+        r.list[i].vary = []
+        for v in vary { r.list[i].vary.push(v.clone()) }
+    }
+}
+
+/// Whether the route with this id is public. One with middleware, or whose id
+/// also answers another method, is private whatever it was marked.
+pub fn Routes.kind(r: Routes, id: u32) -> RouteKind {
+    let found: RouteKind = .Private
+    for route in r.list {
+        if route.id != id { continue }
+        if route.method != .Get || !route.middleware.is_empty() || route.kind == .Private { return .Private }
+        found = route.kind
+    }
+    found
+}
+
+/// The public visit a request makes, or `.None` when it needs the private path.
+pub fn Routes.visit(r: Routes, req: http.Request) -> Option<Visit> {
+    let method = req.method()
+    if method != .Get && method != .Head { return .None }
+    let id = req.route_id()
+    if r.kind(id) == .Private { return .None }
+    for route in r.list {
+        if route.id != id { continue }
+        let params: Vec<str> = []
+        loop (i: u64 = 0) {
+            match req.param(i) {
+                .Some(value) => {
+                    params.push(value)
+                    continue(i + 1)
+                }
+                .None => break
+            }
+        }
+        let fields: Vec<Field> = []
+        for name in route.vary { fields.push(Field { name: name.clone(), value: query_value(req, name) }) }
+        return .Some(Visit { route: id, params, fields })
+    }
+    .None
+}
+
+/// The whole document: the visitor's own parts, then the shared body. They are
+/// joined here rather than by replacing markers, so nothing a user typed can
+/// move or fake a part.
+pub fn public_document(page: PublicPage, account: html.Html, flash: html.Html) -> http.Response {
+    let body = page.body
+    let content = html"""
+        <div data-account>$account</div>$flash$body
+        """
+    page_with(200, Meta { title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone() }, content)
+}
+
+/// Whether a request carries anything that could make the answer its own.
+pub fn has_identity(req: http.Request) -> bool {
+    let header = req.header("cookie") ?? ""
+    http.Cookie.get(header, "marrow_session") is .Some(_) || req.header("authorization") is .Some(_)
+}
+
+/// Whether the browser is fetching ahead, before anyone asked to see the page.
+pub fn is_prefetch(req: http.Request) -> bool {
+    let purpose = req.header("sec-purpose") ?? req.header("purpose") ?? ""
+    purpose.starts_with("prefetch")
+}
+
+/// Answers a public route.
+///
+/// Only the shared part is ever stored. A visitor with no session gets a public
+/// response that caches may keep and revalidate. A visitor with one gets the
+/// same shared part under their own menu and message, `private, no-store`.
+pub fn public_response(req: http.Request, visit: Visit, kind: RouteKind, cache: PageCache, config: SessionConfig) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    let page = match cache.fetch(visit, kind)? {
+        .Some(found) => found
+        .None => return not_found()
+    }
+    if !has_identity(req) {
+        let response = stamped(public_document(page, account_links(.None, ""), html.Html.empty()))
+        let tag = "\"${fingerprint(response.body.as_bytes())}\""
+        let asked = req.header("if-none-match") ?? ""
+        let answer = if asked.contains(tag) { http.Response.empty(304) } else { response }
+        return answer.with_header("Cache-Control", "public, max-age=0, must-revalidate").with_header("ETag", tag).with_header("Vary", "Cookie")
+    }
+    let session = try { Session.open(req, config)? } catch {
+        std.os.Errno { .. } => return server_error()
+    }
+    let user = current_user(session)?
+    // A fetch ahead must not use up the message.
+    let ahead = is_prefetch(req)
+    let flash = if ahead { html.Html.empty() } else { notice(session.take_notice()) }
+    let response = stamped(public_document(page, account_links(user, session.token()), flash)).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie")
+    if ahead { response } else { session.save(response, config) }
+}
+
+/// The account menu on its own, for the script that fills it into prebuilt
+/// files. Never stored.
+pub fn account_fragment(req: http.Request, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let menu = match Session.load(req, config, now) {
+        .Some(session) => account_links(current_user(session)?, session.token())
+        .None => account_links(.None, "")
+    }
+    http.Response.html(200, menu).with_header("Cache-Control", "private, no-store")
+}
+"## },
         File { path: "vendor/marrow/http/responses.blood", text: r##"namespace marrow
 
 /// An HTML page inside the shared layout.
@@ -2588,6 +3024,10 @@ pub struct Route {
     pub middleware: Vec<str>
     /// Allow a request large enough to carry a file.
     pub uploads: bool
+    /// Set with `public_fixed` or `public_live`.
+    pub kind: RouteKind = .Private
+    /// The query values a public page reads.
+    pub vary: Vec<str> = []
 }
 
 /// An application's routes: registered with the router, and used to build URLs.
@@ -2642,7 +3082,7 @@ pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inne
         for m in middleware { chain.push(m.clone()) }
         for m in route.middleware { chain.push(m.clone()) }
         let pattern = if route.pattern == "/" && !path.is_empty() { path.clone() } else { "$path${route.pattern}" }
-        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads })
+        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, kind: route.kind, vary: route.vary.clone() })
     }
 }
 
@@ -2799,6 +3239,8 @@ pub struct SessionData {
 /// but cannot change it, so never put a secret in it.
 pub struct Session {
     priv data: SessionData
+    /// Whether the browser already holds this session in a cookie.
+    priv stored: bool = false
 }
 
 /// What a form remembers from its last rejected submission.
@@ -2827,7 +3269,7 @@ pub fn Session.load(req: http.Request, config: SessionConfig, now: i64) -> Optio
     let payload = http.Cookie.verify(config.key, signed) ?? ""
     let data = try { std.json.decode<SessionData>(payload)? } catch { std.json.Bad { .. } => return .None }
     if data.expires < now { return .None }
-    .Some(Session { data })
+    .Some(Session { data, stored: true })
 }
 
 /// The request's session, or a new one with a fresh random token.
@@ -2857,12 +3299,22 @@ pub fn Session.cookie(s: Session, config: SessionConfig) -> Option<str> {
     http.Cookie.format(COOKIE, signed, http.CookieOptions { secure: config.secure, max_age: .Some(s.lifetime().to_u64()) })
 }
 
-/// Adds the session cookie to a response.
+/// Adds the session cookie to a response, when there is something to keep: a
+/// visitor who only reads gets no cookie.
 pub fn Session.save(s: Session, move response: http.Response, config: SessionConfig) -> http.Response {
+    if !s.worth_keeping(response) { return response }
     match s.cookie(config) {
         .Some(cookie) => response.with_added_header("Set-Cookie", cookie)
         .None => response
     }
+}
+
+fn Session.worth_keeping(s: Session, response: http.Response) -> bool {
+    let d = s.data
+    if s.stored || d.user != 0 || d.pending != 0 || !d.notice.is_empty() || !d.form.is_empty() || !d.sid.is_empty() { return true }
+    // The page shows the token, so the next request must be able to match it.
+    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+    text.contains(d.token)
 }
 
 pub fn Session.token(s: Session) -> str { s.data.token.clone() }
