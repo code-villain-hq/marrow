@@ -49,6 +49,7 @@ Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`
 pub fn handle(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     if http.unmatched_response(req) is .Some(answer) { return marrow.api_error(answer.status, "not found") }
     try { dispatch(req)? } catch {
+        marrow.Abort { status, message, errors } => marrow.abort_response(req, status, message, errors)
         e => {
             std.sys.Stdio.eprintln("database error: $e")
             marrow.api_error(500, "server error")
@@ -56,7 +57,7 @@ pub fn handle(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock,
     }
 }
 
-fn dispatch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn dispatch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, marrow.Abort } {
     let user = match marrow.token_user(req)? {
         .Some(found) => found
         .None => return marrow.api_error(401, "unauthenticated")
@@ -65,7 +66,7 @@ fn dispatch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } 
     if req.route_id() == routes.API_ME {
         return http.Response.json(200, Me { id: user.id, name: user.name.clone(), email: user.email.clone() })
     }
-    marrow.api_error(404, "not found")
+    fail marrow.Abort { status: 404, message: "not found" }
 }
 
 @derive(std.Json)
@@ -97,20 +98,21 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
             if answer.status == 404 && req.method() == .Get {
                 let path = std.text.from_utf8_slice(req.path()) ?? "/"
                 let file = http.serve_file(std.path.OsPath.from_str("public"), path, req)
-                if file.status != 404 { return marrow.secure(errors.render(file)) }
+                if file.status != 404 { return marrow.secure(errors.respond(req, file)) }
             }
-            return marrow.secure(errors.render(answer))
+            return marrow.secure(errors.respond(req, answer))
         }
         let session = try { marrow.Session.open(req, config)? } catch {
             e => {
                 std.sys.Stdio.eprintln("no random bytes for a session: $e")
-                return marrow.secure(errors.render(marrow.server_error()))
+                return marrow.secure(errors.respond(req, marrow.server_error()))
             }
         }
-        if !session.allows(req) { return marrow.secure(errors.render(marrow.forbidden())) }
+        if !session.allows(req) { return marrow.secure(errors.respond(req, marrow.forbidden())) }
         let response = match marrow.auth(req, mut session, config) {
             .Some(answer) => answer
             .None => try { routes.dispatch(req, mut session)? } catch {
+                marrow.Abort { status, message, errors } => marrow.abort_response(req, status, message, errors)
                 e => {
                     std.sys.Stdio.eprintln("request failed: $e")
                     marrow.server_error()
@@ -119,7 +121,7 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
         }
         let route = std.text.from_utf8_slice(req.path()) ?? "?"
         std.sys.Stdio.eprintln("${req.method().name()} $route ${response.status}")
-        marrow.secure(session.save(errors.render(response), config))
+        marrow.secure(session.save(errors.respond(req, response), config))
     }
 }
 "## },
@@ -166,7 +168,14 @@ pub fn seed() needs { sql.Db } fails { sql.Error } {
 "## },
         File { path: "errors.blood", text: r##"namespace errors
 
-/// Your error pages. Every response passes through here on its way out.
+/// Every response passes through here on its way out: API clients get errors as
+/// JSON, browsers the pages below.
+pub fn respond(req: http.Request, move response: http.Response) -> http.Response {
+    if marrow.wants_json(req) { return marrow.json_error(response) }
+    render(response)
+}
+
+/// Your error pages.
 pub fn render(move response: http.Response) -> http.Response {
     if response.status == 403 { return page(403, "Not allowed", "You may not do that.") }
     if response.status == 404 { return page(404, "Not found", "There is nothing at this address.") }
@@ -331,7 +340,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
 /// The application's middleware, by the name routes use. Add your own names
 /// above the last line; it handles "auth" and "guest" and refuses the rest.
 pub fn run(name: str, req: http.Request, mut session: marrow.Session) -> Option<http.Response> needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
-    marrow.middleware(name, mut session)?
+    marrow.route_middleware(req, name, mut session)?
 }
 "## },
         File { path: "package.blood", text: r##"Package {
@@ -392,14 +401,14 @@ pub fn web(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 }
 
 /// Runs the route's middleware, then its handler.
-pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
     for name in table().middleware(req.route_id()) {
         if middleware.run(name, req, mut session)? is .Some(answer) { return answer }
     }
     if req.route_id() == HOME { return home.index(mut session)? }
     if req.route_id() == HEALTH { return home.up()? }
     // marrow:dispatch
-    marrow.not_found()
+    fail marrow.Abort { status: 404 }
 }
 "## },
         File { path: "scheduled.blood", text: r##"namespace scheduled
@@ -448,6 +457,22 @@ test "repeated wrong passwords are throttled" {
         assert http.call(.Post, "/login", marrow.guest_headers(), form).status == 429
     }
 }
+
+test "API clients get errors as JSON" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+        let _ = sql.migrate(database.migrations())?
+        let missing = http.call(.Get, "/nope", "accept: application/json\r\n")
+        assert missing.status == 404
+        assert marrow.body_text(missing) == "{\"message\":\"Not Found\"}"
+        assert marrow.body_text(http.call(.Get, "/nope")).contains("There is nothing at this address.")
+
+        let form = "_token=t&name=&email=nope&password=short&password_confirmation=short"
+        let rejected = http.call(.Post, "/register", "${marrow.guest_headers()}accept: application/json\r\n", form)
+        assert rejected.status == 422
+        assert marrow.body_text(rejected).contains("\"email\":[\"is not an email address\"]")
+        assert http.call(.Post, "/register", marrow.guest_headers(), form).status == 303
+    }
+}
 "## },
         File { path: "workspace.blood", text: r##"Workspace {
     members: [".", "vendor/marrow"]
@@ -467,6 +492,120 @@ test "repeated wrong passwords are throttled" {
 *.exp
 *.o
 *.obj
+"## },
+        File { path: "vendor/marrow/abort.blood", text: r##"namespace marrow
+
+/// Ends a request with an error status, as Laravel's `abort` does. A handler
+/// whose `fails` row has `marrow.Abort` stops with `marrow.abort(403)?`;
+/// `routes.dispatch`'s caller turns it into the response.
+pub struct Abort {
+    pub status: u16
+    pub message: str = ""
+    /// What was wrong with each field, on a 422 from `Errors.check`.
+    pub errors: Vec<FieldError> = []
+}
+
+pub fn abort(status: u16, message: str = "") fails { Abort } {
+    fail Abort { status, message: message.clone() }
+}
+
+pub fn abort_if(condition: bool, status: u16, message: str = "") fails { Abort } {
+    if condition { abort(status, message)? }
+}
+
+pub fn abort_unless(condition: bool, status: u16, message: str = "") fails { Abort } {
+    if !condition { abort(status, message)? }
+}
+
+/// Ends the request with 422 and every field's errors, if there are any.
+pub fn Errors.check(e: Errors) fails { Abort } {
+    if e.is_empty() { return }
+    let list: Vec<FieldError> = []
+    for found in e.list { list.push(FieldError { field: found.field.clone(), message: found.message.clone() }) }
+    fail Abort { status: 422, message: INVALID, errors: list }
+}
+
+const INVALID: str = "The given data was invalid."
+
+/// The response for a caught `Abort`: JSON for API clients, a page otherwise.
+pub fn abort_response(req: http.Request, status: u16, message: str, errors: Vec<FieldError>) -> http.Response {
+    let title = status_name(status)
+    if wants_json(req) {
+        if !errors.is_empty() { return invalid_response(status, errors) }
+        return api_error(status, if message.is_empty() { title } else { message.clone() })
+    }
+    if !errors.is_empty() {
+        let list = error_list(Errors { list: errors.slice(0, errors.len()), custom: [] })
+        return page(status, title, list)
+    }
+    let body = html"""
+        <h1>$title</h1><p>$message</p>
+        """
+    page(status, title, body)
+}
+
+fn status_name(status: u16) -> str {
+    let name = http.reason(status)
+    if name.is_empty() { "Error" } else { name }
+}
+
+/// Whether the client asked for JSON: anything under `/api/`, an `Accept` header
+/// whose first type is JSON, or a script's request that names no type.
+pub fn wants_json(req: http.Request) -> bool {
+    if (std.text.from_utf8_slice(req.path()) ?? "").starts_with("/api/") { return true }
+    let accept = req.header("accept") ?? ""
+    let types = accept.split(",")
+    let first = types.get_cloned(0) ?? ""
+    if first.contains("/json") || first.contains("+json") { return true }
+    (req.header("x-requested-with") ?? "") == "XMLHttpRequest" && (accept.is_empty() || accept.starts_with("*/*"))
+}
+
+/// An error page turned into `{"message": ...}`. Other responses, and errors
+/// already in JSON, pass through.
+pub fn json_error(move response: http.Response) -> http.Response {
+    if response.status < 400 || response.content_type.starts_with("application/json") { return response }
+    let answer = api_error(response.status, status_name(response.status))
+    answer.headers = response.headers.clone()
+    answer
+}
+
+@derive(std.Json)
+pub struct InvalidBody {
+    pub message: str
+    pub errors: Map<str, Vec<str>>
+}
+
+/// A 422 listing each field's errors, shaped like Laravel's:
+/// `{"message": ..., "errors": {"email": ["..."]}}`.
+pub fn invalid(errors: Errors) -> http.Response { invalid_response(422, errors.list) }
+
+fn invalid_response(status: u16, errors: Vec<FieldError>) -> http.Response {
+    let fields: Map<str, Vec<str>> = Map.new()
+    for e in errors {
+        if fields.contains(e.field) { continue }
+        let messages: Vec<str> = []
+        for other in errors {
+            if other.field == e.field { messages.push(other.message.clone()) }
+        }
+        fields.insert(e.field.clone(), messages)
+    }
+    http.Response.json(status, InvalidBody { message: INVALID, errors: fields })
+}
+
+/// `middleware`, but an API client that is refused gets 401 or 403 as JSON
+/// instead of being sent to a page.
+pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    let answer = match middleware(name, mut session)? {
+        .Some(found) => found
+        .None => return .None
+    }
+    if !wants_json(req) { return .Some(answer) }
+    let location = answer.header("Location") ?? ""
+    if location == "/login" { return .Some(api_error(401, "unauthenticated")) }
+    if location == "/verify" { return .Some(api_error(403, "your email address is not verified")) }
+    if answer.status < 400 { return .Some(api_error(403, "Forbidden")) }
+    .Some(json_error(answer))
+}
 "## },
         File { path: "vendor/marrow/account.blood", text: r##"namespace marrow
 
@@ -1089,6 +1228,7 @@ pub fn account_links(user: Option<User>, token: str) -> html.Html {
 
 /// Sends a rejected form back with its errors and the fields worth keeping.
 pub fn back(req: http.Request, mut session: Session, form: str, fields: [str], errors: Errors) -> http.Response {
+    if wants_json(req) { return invalid(errors) }
     if session.remember(form, req, fields, errors) { return redirect(form) }
     page(422, "Invalid", error_list(errors))
 }
@@ -1873,6 +2013,138 @@ pub fn action(req: http.Request, base: u32) -> Option<Action> {
     } else {
         .Some(.Destroy(id))
     }
+}
+"## },
+        File { path: "vendor/marrow/rules.blood", text: r##"namespace marrow
+
+/// Replaces the message of a rule. `key` is `field.rule` for one field, or the
+/// rule alone for every field; a rule is named after its method. `:field` in
+/// `text` becomes the field's name. Call it before the rules.
+pub fn Errors.message(mut e: Errors, key: str, text: str) {
+    e.custom.push((key.clone(), text.clone()))
+}
+
+/// Records that `rule` failed, with the application's message if it gave one.
+pub fn Errors.reject(mut e: Errors, field: str, rule: str, default: str) {
+    let exact = "$field.$rule"
+    let chosen: Option<str> = .None
+    for pair in e.custom {
+        if pair.0 == exact {
+            chosen = .Some(pair.1.clone())
+            break
+        }
+        if pair.0 == rule { chosen = .Some(pair.1.clone()) }
+    }
+    let text = chosen ?? default.clone()
+    e.add(field, text.replace(":field", field))
+}
+
+/// The error as a line of text. A custom message that is a sentence of its own
+/// (it starts with a capital or with the field's name) is not prefixed.
+pub fn FieldError.sentence(e: FieldError) -> str {
+    let capital = !e.message.is_empty() && e.message.byte(0) >= 'A' && e.message.byte(0) <= 'Z'
+    if capital || e.message.starts_with("${e.field} ") { e.message.clone() } else { "${e.field} ${e.message}" }
+}
+
+/// Rejects a value that differs from that of `other`, another field given as
+/// `(name, value)`.
+pub fn Errors.same(mut e: Errors, field: str, value: str, other: (str, str)) {
+    let name = other.0.clone()
+    if value != other.1 { e.reject(field, "same", "must match $name") }
+}
+
+/// Rejects a value equal to that of `other`, another field given as
+/// `(name, value)`.
+pub fn Errors.different(mut e: Errors, field: str, value: str, other: (str, str)) {
+    let name = other.0.clone()
+    if value == other.1 { e.reject(field, "different", "must be different from $name") }
+}
+
+/// A finite decimal number, or `.None`.
+fn number(value: str) -> Option<f64> {
+    let parsed = try { std.num.parse_f64(value)? } catch { std.Malformed { .. } => return .None }
+    if parsed - parsed != 0.0 { return .None }
+    .Some(parsed)
+}
+
+fn shown(n: f64) -> str {
+    let text = "$n"
+    if !text.ends_with(".0") { return text }
+    let whole: view str = text[0..text.len() - 2]
+    whole.to_owned()
+}
+
+/// Rejects text that is not a number.
+pub fn Errors.numeric(mut e: Errors, field: str, value: str) {
+    if number(value) is .None { e.reject(field, "numeric", "must be a number") }
+}
+
+/// Rejects anything but a number of `min` or more.
+pub fn Errors.at_least(mut e: Errors, field: str, value: str, min: f64) {
+    let fits = match number(value) {
+        .Some(n) => n >= min
+        .None => false
+    }
+    if !fits { e.reject(field, "at_least", "must be a number of at least ${shown(min)}") }
+}
+
+/// Rejects anything but a number of `max` or less.
+pub fn Errors.at_most(mut e: Errors, field: str, value: str, max: f64) {
+    let fits = match number(value) {
+        .Some(n) => n <= max
+        .None => false
+    }
+    if !fits { e.reject(field, "at_most", "must be a number of at most ${shown(max)}") }
+}
+
+/// Rejects text not shaped like `123e4567-e89b-12d3-a456-426614174000`.
+pub fn Errors.uuid(mut e: Errors, field: str, value: str) {
+    let fine = value.len() == 36
+    if fine {
+        for i in 0..value.len() {
+            let c = value.byte(i)
+            let dash = i == 8 || i == 13 || i == 18 || i == 23
+            let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+            if (dash && c != '-') || (!dash && !hex) { fine = false }
+        }
+    }
+    if !fine { e.reject(field, "uuid", "must be a UUID") }
+}
+
+/// Requires a value when `condition` holds.
+pub fn Errors.required_if(mut e: Errors, field: str, value: str, condition: bool) {
+    if condition && value.trim().is_empty() { e.reject(field, "required_if", "can't be blank") }
+}
+
+/// Requires a value when another field has one.
+pub fn Errors.required_with(mut e: Errors, field: str, value: str, other_value: str) {
+    if !other_value.trim().is_empty() && value.trim().is_empty() { e.reject(field, "required_with", "can't be blank") }
+}
+
+/// Rejects a value that no row holds. `target` is a table, checked by its `id`,
+/// or `table.column`. It goes into the query, so write it in your own code and
+/// never take it from a request. An `id` is a whole number.
+pub fn Errors.exists(mut e: Errors, field: str, value: str, target: str) needs { sql.Db } fails { sql.Error } {
+    let parts = target.split(".")
+    let table = parts.get_cloned(0) ?? ""
+    let column = parts.get_cloned(1) ?? "id"
+    let query = sql.begin(1, 64)
+    query.lit("SELECT COUNT(*) FROM ")
+    query.push_ident(table)
+    query.lit(" WHERE ")
+    query.push_ident(column)
+    query.lit(" = ")
+    if column == "id" {
+        let id = std.num.parse_i64(value) ?? -1
+        if id < 0 {
+            e.reject(field, "exists", "does not exist")
+            return
+        }
+        query.val(id)
+    } else {
+        query.val(value.clone())
+    }
+    if query.finish().scalar<i64>()? == 0 { e.reject(field, "exists", "does not exist") }
 }
 "## },
         File { path: "vendor/marrow/schedule.blood", text: r##"namespace marrow
@@ -2722,8 +2994,8 @@ fn extension(filename: str) -> str {
 
 /// What is wrong with an upload, if anything.
 pub fn Errors.file(mut e: Errors, field: str, file: Upload) {
-    if extension(file.filename).is_empty() { e.add(field, "must be a png, jpg, gif, webp, pdf or txt file") }
-    if file.bytes.len() > MAX_UPLOAD_BYTES { e.add(field, "is larger than 5 MB") }
+    if extension(file.filename).is_empty() { e.reject(field, "file", "must be a png, jpg, gif, webp, pdf or txt file") }
+    if file.bytes.len() > MAX_UPLOAD_BYTES { e.reject(field, "file", "is larger than 5 MB") }
 }
 
 /// Saves an upload that passed `Errors.file` in `storage/uploads` under a random
@@ -2780,9 +3052,11 @@ pub struct FieldError {
 /// Everything wrong with a submitted record.
 pub struct Errors {
     pub list: Vec<FieldError>
+    /// Messages that replace the rules' own, set with `Errors.message`.
+    priv custom: Vec<(str, str)>
 }
 
-pub fn Errors.new() -> Errors { Errors { list: [] } }
+pub fn Errors.new() -> Errors { Errors { list: [], custom: [] } }
 
 pub fn Errors.is_empty(e: Errors) -> bool { e.list.is_empty() }
 
@@ -2792,17 +3066,17 @@ pub fn Errors.add(mut e: Errors, field: str, message: str) {
 
 /// Rejects a value that is empty or only whitespace.
 pub fn Errors.presence(mut e: Errors, field: str, value: str) {
-    if value.trim().is_empty() { e.add(field, "can't be blank") }
+    if value.trim().is_empty() { e.reject(field, "presence", "can't be blank") }
 }
 
 /// Rejects a value longer than `max` bytes.
 pub fn Errors.max_length(mut e: Errors, field: str, value: str, max: u64) {
-    if value.len() > max { e.add(field, "is too long (at most $max bytes)") }
+    if value.len() > max { e.reject(field, "max_length", "is too long (at most $max bytes)") }
 }
 
 /// Rejects a value shorter than `min` bytes.
 pub fn Errors.min_length(mut e: Errors, field: str, value: str, min: u64) {
-    if value.len() < min { e.add(field, "is too short (at least $min characters)") }
+    if value.len() < min { e.reject(field, "min_length", "is too short (at least $min characters)") }
 }
 
 /// Rejects text that is not shaped like `name@host.tld`. It does not prove the
@@ -2821,12 +3095,12 @@ pub fn Errors.email(mut e: Errors, field: str, value: str) {
         if c == '.' && ats == 1 && i > at + 1 && i + 1 < value.len() { dot = true }
         if c == ' ' { space = true }
     }
-    if ats != 1 || at == 0 || !dot || space { e.add(field, "is not an email address") }
+    if ats != 1 || at == 0 || !dot || space { e.reject(field, "email", "is not an email address") }
 }
 
 /// Rejects a value that was not repeated exactly.
 pub fn Errors.confirmed(mut e: Errors, field: str, value: str, repeated: str) {
-    if value != repeated { e.add(field, "does not match its confirmation") }
+    if value != repeated { e.reject(field, "confirmed", "does not match its confirmation") }
 }
 
 /// Rejects a value that is not one of `allowed`.
@@ -2834,25 +3108,25 @@ pub fn Errors.one_of(mut e: Errors, field: str, value: str, allowed: [str]) {
     for choice in allowed {
         if choice == value { return }
     }
-    e.add(field, "is not an allowed choice")
+    e.reject(field, "one_of", "is not an allowed choice")
 }
 
 /// Rejects text that is not a whole number from `min` to `max`.
 pub fn Errors.integer(mut e: Errors, field: str, value: str, min: i64, max: i64) {
     let number = std.num.parse_i64(value) ?? (min - 1)
-    if number < min || number > max { e.add(field, "must be a whole number from $min to $max") }
+    if number < min || number > max { e.reject(field, "integer", "must be a whole number from $min to $max") }
 }
 
 /// Rejects anything but an `http://` or `https://` address without spaces, so
 /// it is safe to link to.
 pub fn Errors.url(mut e: Errors, field: str, value: str) {
     let rest = value.starts_with("https://") && value.len() > 8 || value.starts_with("http://") && value.len() > 7
-    if !rest || value.contains(" ") || value.contains("\n") { e.add(field, "must be a web address") }
+    if !rest || value.contains(" ") || value.contains("\n") { e.reject(field, "url", "must be a web address") }
 }
 
 /// Rejects text that is not a real calendar date written `YYYY-MM-DD`.
 pub fn Errors.date(mut e: Errors, field: str, value: str) {
-    if !valid_date(value) { e.add(field, "must be a date as YYYY-MM-DD") }
+    if !valid_date(value) { e.reject(field, "date", "must be a date as YYYY-MM-DD") }
 }
 
 fn valid_date(value: str) -> bool {
@@ -2880,12 +3154,12 @@ pub fn Errors.alpha_dash(mut e: Errors, field: str, value: str) {
         let c = value.byte(i)
         if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { fine = false }
     }
-    if !fine { e.add(field, "may hold only letters, numbers, dashes and underscores") }
+    if !fine { e.reject(field, "alpha_dash", "may hold only letters, numbers, dashes and underscores") }
 }
 
 /// Rejects a checkbox that was not ticked.
 pub fn Errors.accepted(mut e: Errors, field: str, value: str) {
-    if value != "on" && value != "1" && value != "true" { e.add(field, "must be accepted") }
+    if value != "on" && value != "1" && value != "true" { e.reject(field, "accepted", "must be accepted") }
 }
 "## },
         File { path: "vendor/marrow/verification.blood", text: r##"namespace marrow
@@ -2987,7 +3261,7 @@ pub fn layout_with(meta: Meta, body: html.Html) -> html.Html {
 /// The list of validation errors shown above a form.
 pub fn error_list(errors: Errors) -> html.Html {
     let items: Vec<html.Html> = []
-    for e in errors.list { items.push(html"<li>${e.field} ${e.message}</li>") }
+    for e in errors.list { items.push(html"<li>${e.sentence()}</li>") }
     if items.is_empty() { html.Html.empty() } else { html"""
         <ul class="errors">$items</ul>
         """ }

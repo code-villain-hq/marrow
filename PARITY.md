@@ -30,13 +30,13 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Handlers | Partial | plain functions; arguments are not injected |
 | Middleware | Partial | per-route and per-group, run before the handler only; CSRF, security headers and log are fixed |
 | Requests | Partial | urlencoded and multipart forms, one or several files per field |
-| Validation | Partial | presence, length, email, url, date, alpha-dash, accepted, confirmed, one of, integer, unique; written as calls |
-| Responses | Partial | pages, redirects, error pages, JSON under `/api/` |
+| Validation | Partial | presence, length, email, url, date, alpha-dash, accepted, confirmed, same, different, one of, integer, numeric bounds, uuid, exists, required if/with, unique (generated); custom messages; written as calls, no nested or array rules |
+| Responses | Partial | pages, redirects, error pages, JSON under `/api/` and for clients that ask |
 | URL generation | Partial | `routes.url(name, args)`; mistakes show up at run time, not compile time |
 | Session | Partial | signed cookie (readable, about 1.8 KB); sign-ins are recorded on the server and can be ended at `/sessions` |
 | Cookies | Blood | `http.Cookie` |
 | CSRF | Done | |
-| Error handling | Partial | your own 403, 404 and 500 pages in `errors.blood`; no custom error types |
+| Error handling | Partial | `marrow.abort` with any status, 422 with per-field errors, JSON errors for API clients, your own 403, 404 and 500 pages in `errors.blood`; no custom error types |
 | Logging | Partial | one line per request on stderr |
 | Tracing | Blood | `pkg/otel` |
 
