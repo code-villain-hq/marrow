@@ -1,0 +1,151 @@
+namespace marrow
+
+/// How old `last_used_at` may get before a request writes it again.
+const LAST_USED_SECONDS: i64 = 60
+/// How long an expired token stays listed before `prune_tokens` removes it.
+const PRUNE_AFTER_SECONDS: i64 = 86400
+/// The scope that stands for every scope.
+const ALL_SCOPES: str = "*"
+
+/// The scopes and dates of API tokens. Uses versions `first` to `first + 2`;
+/// needs `account_migrations` and `limit_migrations`. Tokens made before keep
+/// full access.
+pub fn token_migrations(first: i64) -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: first, name: "add_token_scopes", up: "ALTER TABLE api_tokens ADD COLUMN scopes TEXT NOT NULL DEFAULT '*'" },
+        sql.Migration { version: first + 1, name: "add_token_created_at", up: "ALTER TABLE api_tokens ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0" },
+        sql.Migration { version: first + 2, name: "add_token_last_used_at", up: "ALTER TABLE api_tokens ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0" },
+    ]
+}
+
+/// What is known of a token after it was made. Times are Unix seconds, and 0
+/// means never.
+@derive(sql.Row)
+pub struct ApiToken {
+    pub id: i64
+    pub name: str
+    /// Scopes separated by spaces, or "*" for every scope.
+    pub scopes: str
+    pub created_at: i64
+    pub last_used_at: i64
+    pub expires: i64
+}
+
+/// Whether the space-separated scopes `granted` include `scope`.
+pub fn scopes_allow(granted: str, scope: str) -> bool {
+    if granted == ALL_SCOPES { return true }
+    for one in granted.split(" ") {
+        if !scope.is_empty() && one == scope { return true }
+    }
+    false
+}
+
+/// Scopes as they are stored: each once, and "*" alone when it is among them.
+fn tidy_scopes(scopes: str) -> str {
+    let kept: Vec<str> = []
+    for one in scopes.split(" ") {
+        if one == ALL_SCOPES { return ALL_SCOPES.clone() }
+        if !one.is_empty() && !kept.contains(one) { kept.push(one.clone()) }
+    }
+    std.text.join(kept, " ")
+}
+
+/// A new API token for a user, expiring after `days` (never when 0), limited to
+/// `scopes`, which are separated by spaces. It is shown once: only its digest is
+/// kept. Never call it on behalf of a request that a token signed in: that
+/// token could then give itself more.
+pub fn create_token(user: i64, name: str, days: i64 = 0, scopes: str = "*") -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let token = new_token()?
+    let hash = token_digest(token)
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let expires = if days > 0 { now + days * 86400 } else { 0 }
+    let kept = tidy_scopes(scopes)
+    let _ = sql"INSERT INTO api_tokens(user_id, name, hash, expires, scopes, created_at) VALUES($user, $name, $hash, $expires, $kept, $now)".exec()?
+    token
+}
+
+fn new_token() -> str needs { std.sys.Random } fails { std.os.Errno } { "mt_${random_hex(32)?}" }
+
+/// `create_token` for someone who has just given their password. `.None` when
+/// the account's session counter moved since it was checked, as a password
+/// change in between does: that change removed every token.
+fn issue_token(user: i64, version: i64, name: str, scopes: str) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let token = new_token()?
+    let hash = token_digest(token)
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let kept = tidy_scopes(scopes)
+    let made = sql"INSERT INTO api_tokens(user_id, name, hash, scopes, created_at) SELECT id, $name, $hash, $kept, $now FROM users WHERE id = $user AND session_version = $version".exec()?
+    if made == 1 { .Some(token) } else { .None }
+}
+
+/// The user's tokens, newest first, expired ones included.
+pub fn tokens_of(user: i64) -> Vec<ApiToken> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, scopes, created_at, last_used_at, expires FROM api_tokens WHERE user_id = $user ORDER BY id DESC".query_as<ApiToken>()?
+}
+
+/// Removes one token of this user. False when the user has no such token.
+pub fn revoke_token(user: i64, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM api_tokens WHERE id = $id AND user_id = $user".exec()? == 1
+}
+
+pub fn revoke_tokens(user: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM api_tokens WHERE user_id = $user".exec()?
+}
+
+/// Deletes the tokens that expired more than a day ago, and says how many.
+pub fn prune_tokens() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let before = std.sys.Clock.wall().ns / 1_000_000_000 - PRUNE_AFTER_SECONDS
+    sql"DELETE FROM api_tokens WHERE expires != 0 AND expires <= $before".exec()?
+}
+
+@derive(sql.Row)
+pub struct BearerRow {
+    pub id: i64
+    pub name: str
+    pub email: str
+    pub password: str
+    pub role: str
+    pub session_version: i64
+    pub token_id: i64
+    pub scopes: str
+    pub last_used_at: i64
+}
+
+/// Who a request's `Authorization: Bearer` token signs in.
+struct Bearer {
+    user: User
+    scopes: str
+    token: i64
+    /// Whether `last_used_at` is old enough to write again.
+    stale: bool
+}
+
+fn bearer(req: http.Request) -> Option<Bearer> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let header = req.header("authorization") ?? ""
+    if !header.starts_with("Bearer ") { return .None }
+    let token: view str = header[7..]
+    let hash = token_digest(token.to_owned())
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let row = match sql"SELECT users.id, users.name, users.email, users.password, users.role, users.session_version, api_tokens.id AS token_id, api_tokens.scopes, api_tokens.last_used_at FROM users JOIN api_tokens ON api_tokens.user_id = users.id WHERE api_tokens.hash = $hash AND (api_tokens.expires = 0 OR api_tokens.expires > $now)".query_opt<BearerRow>()? {
+        .Some(found) => found
+        .None => return .None
+    }
+    let user = User { id: row.id, name: row.name.clone(), email: row.email.clone(), role: row.role.clone() }
+    .Some(Bearer { user, scopes: row.scopes.clone(), token: row.token_id, stale: row.last_used_at <= now - LAST_USED_SECONDS })
+}
+
+fn note_use(token: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let _ = sql"UPDATE api_tokens SET last_used_at = $now WHERE id = $token".exec()?
+}
+
+/// The user a request's `Authorization: Bearer` token belongs to, whatever its
+/// scopes. Cookies are never consulted, so API routes need no CSRF token.
+pub fn token_user(req: http.Request) -> Option<User> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let found = match bearer(req)? {
+        .Some(known) => known
+        .None => return .None
+    }
+    if found.stale { note_use(found.token)? }
+    .Some(found.user)
+}

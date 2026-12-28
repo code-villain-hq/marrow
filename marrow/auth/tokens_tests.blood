@@ -1,0 +1,275 @@
+namespace marrow
+
+fn scoped_config() -> SessionConfig {
+    let config = testing_config()
+    config.token_scopes = ["posts.read", "posts.write"]
+    config
+}
+
+/// Sign-in pages, `POST /api/tokens`, one API route any token may use and one
+/// that asks for a scope.
+layer TokenPages: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth_routes(mut b)?
+        b.add(.Get, "/api/me", 1)?
+        b.add(.Post, "/api/write", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = scoped_config()
+        if (std.text.from_utf8_slice(req.path()) ?? "").starts_with("/api/") {
+            if auth_api(req, config) is .Some(answer) { return answer }
+            let session = Session.guest()
+            let names: Vec<str> = ["token"]
+            if req.route_id() == 2 { names.push("scope:posts.write") }
+            let answer = try {
+                for name in names {
+                    if route_middleware(req, name, mut session)? is .Some(refused) { return refused }
+                }
+                created(ApiError { message: signed_in(session)?.name })
+            } catch {
+                Abort { status, message, errors } => return abort_response(req, status, message, errors)
+                e => {
+                    std.sys.Stdio.eprintln("$e")
+                    server_error()
+                }
+            }
+            return answer
+        }
+        let session = try { Session.open(req, config)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("$e")
+                return server_error()
+            }
+        }
+        if !session.allows(req) { return forbidden() }
+        match auth(req, mut session, config) {
+            .Some(answer) => session.save(answer, config)
+            .None => not_found()
+        }
+    }
+}
+
+fn token_setup_migrations() -> Vec<sql.Migration> {
+    let all = auth_migrations(1)
+    all.append_move(service_migrations(3))
+    all.append_move(role_migrations(5))
+    all.append_move(account_migrations(6))
+    all.append_move(verify_migrations(9))
+    all.append_move(limit_migrations(11))
+    all.append_move(two_factor_migrations(15))
+    all.append_move(sign_in_migrations(19))
+    all
+}
+
+/// Two accounts whose password is "long enough pass".
+priv fn token_setup() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let all = token_setup_migrations()
+    all.append_move(token_migrations(20))
+    let _ = sql.migrate(all)?
+    let hashed = hash_password("long enough pass")?
+    let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', $hashed), (2, 'Bob', 'bob@example.com', $hashed)".exec()?
+}
+
+fn bearer_header(token: str) -> str { "authorization: Bearer $token\r\n" }
+
+/// The `token` of a JSON answer.
+fn issued(response: http.Response) -> str fails { std.json.Bad } {
+    std.json.decode<IssuedToken>(body_text(response))?.token.clone()
+}
+
+fn sign_in_body(extra: str = "") -> str {
+    "{\"email\":\"ada@example.com\",\"password\":\"long enough pass\",\"device_name\":\"phone\"$extra}"
+}
+
+/// The token shown on the page after making one.
+fn shown_token(page: str) -> str {
+    let marker = "<code>mt_"
+    match try page.find(marker) {
+        .Ok(at) => {
+            let token: view str = page[at + 6..at + 6 + 67]
+            token.to_owned()
+        }
+        .Err(_) => ""
+    }
+}
+
+test "the token page makes, lists and revokes only the user's own tokens" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, TokenPages } {
+        token_setup()?
+        let password = "current_password=long+enough+pass"
+        assert http.call(.Get, "/tokens").status == 303
+        assert http.call(.Post, "/tokens", guest_headers(), "_token=t&name=x&$password").status == 303
+        // A cross-site or forged post has no token of the session's.
+        assert http.call(.Post, "/tokens", acting_as(1), "_token=wrong&name=x&$password").status == 403
+        assert http.call(.Post, "/tokens", acting_as(1), "_token=t&name=x&current_password=wrong").status == 422
+        assert http.call(.Post, "/tokens", acting_as(1), "_token=t&name=x").status == 422
+        assert http.call(.Post, "/tokens", acting_as(1), "_token=t&name=&$password").status == 422
+        assert tokens_of(1)?.is_empty()
+
+        let made = http.call(.Post, "/tokens", acting_as(1), "_token=t&name=laptop&scope%3Aposts.read=on&scope%3Aadmin=on&$password")
+        assert made.status == 200
+        let token = shown_token(body_text(made))
+        assert token.starts_with("mt_") && token.len() == 67
+        // Only the declared scopes can be picked, and only the digest is kept.
+        assert sql"SELECT scopes FROM api_tokens".scalar<str>()? == "posts.read"
+        assert sql"SELECT COUNT(*) FROM api_tokens WHERE hash = $token".scalar<i64>()? == 0
+        let listed = body_text(http.call(.Get, "/tokens", acting_as(1)))
+        assert listed.contains("laptop") && listed.contains("scopes: posts.read") && listed.contains("last used never")
+        assert !listed.contains(token)
+        assert !body_text(http.call(.Get, "/tokens", acting_as(2))).contains("laptop")
+        // A token does not open the page.
+        assert http.call(.Get, "/tokens", bearer_header(token)).status == 303
+
+        let id = sql"SELECT id FROM api_tokens".scalar<i64>()?
+        let theirs = http.call(.Post, "/tokens/revoke", acting_as(2), "_token=t&id=$id&$password")
+        assert theirs.status == 303 && tokens_of(1)?.len() == 1
+        assert http.call(.Post, "/tokens/revoke", acting_as(1), "_token=t&id=$id&current_password=wrong").status == 422
+        assert tokens_of(1)?.len() == 1
+        assert http.call(.Post, "/tokens/revoke", acting_as(1), "_token=t&id=$id&$password").status == 303
+        assert tokens_of(1)?.is_empty()
+        assert http.call(.Get, "/api/me", bearer_header(token)).status == 401
+
+        // With scopes declared, none ticked is none, not all.
+        assert http.call(.Post, "/tokens", acting_as(1), "_token=t&name=none&$password").status == 200
+        assert sql"SELECT scopes FROM api_tokens".scalar<str>()? == ""
+        assert http.call(.Post, "/tokens", acting_as(1), "_token=t&name=all&full_access=on&$password").status == 200
+        assert sql"SELECT scopes FROM api_tokens ORDER BY id DESC LIMIT 1".scalar<str>()? == "*"
+    }
+}
+
+test "wrong passwords on the token page are limited" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, TokenPages } {
+        token_setup()?
+        for _ in 0i64..5 { assert http.call(.Post, "/tokens", acting_as(1), "_token=t&name=x&current_password=wrong").status == 422 }
+        assert http.call(.Post, "/tokens", acting_as(1), "_token=t&name=x&current_password=long+enough+pass").status == 429
+        assert tokens_of(1)?.is_empty()
+    }
+}
+
+test "a token may act only in its scopes, and cannot get more" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, TokenPages } {
+        token_setup()?
+        let reader = create_token(1, "reader", 0, "posts.read")?
+        let writer = create_token(1, "writer", 0, "posts.write posts.read posts.write")?
+        let full = create_token(1, "full", 0, "posts.read *")?
+        let none = create_token(1, "none", 0, "")?
+        assert http.call(.Get, "/api/me", bearer_header(none)).status == 201
+        assert http.call(.Post, "/api/write", bearer_header(none)).status == 403
+        let refused = http.call(.Post, "/api/write", bearer_header(reader))
+        assert refused.status == 403
+        assert refused.header("WWW-Authenticate") is .Some(why) && why == "Bearer error=\"insufficient_scope\", scope=\"posts.write\""
+        assert http.call(.Post, "/api/write", bearer_header(writer)).status == 201
+        assert http.call(.Post, "/api/write", bearer_header(full)).status == 201
+        assert http.call(.Post, "/api/write").status == 401
+        assert sql"SELECT scopes FROM api_tokens WHERE name = 'writer'".scalar<str>()? == "posts.write posts.read"
+        assert sql"SELECT scopes FROM api_tokens WHERE name = 'full'".scalar<str>()? == "*"
+        // Neither route that makes tokens takes a token for a password.
+        let asked = http.call(.Post, "/api/tokens", bearer_header(reader), "{\"device_name\":\"more\"}")
+        assert asked.status == 422
+        assert http.call(.Post, "/tokens", bearer_header(reader), "name=more&full_access=on").status == 403
+        assert tokens_of(1)?.len() == 4
+        assert !scopes_allow("posts.read", "posts") && !scopes_allow("", "") && !scopes_allow("a b", "")
+    }
+}
+
+test "a session has every scope, a guest none" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let session = Session.guest()
+        assert !session.has_scope("posts.write")
+        session.assume_user(1)
+        assert session.has_scope("posts.write")
+    }
+}
+
+test "last use is noted to the minute, and long expired tokens are pruned" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, TokenPages } {
+        token_setup()?
+        let token = create_token(1, "cli", 1)?
+        assert tokens_of(1)?[0].last_used_at == 0
+        assert http.call(.Get, "/api/me", bearer_header(token)).status == 201
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        assert tokens_of(1)?[0].last_used_at == now
+        let recent = now - 59
+        let _ = sql"UPDATE api_tokens SET last_used_at = $recent".exec()?
+        assert http.call(.Get, "/api/me", bearer_header(token)).status == 201
+        assert tokens_of(1)?[0].last_used_at == recent
+        let _ = sql"UPDATE api_tokens SET last_used_at = $recent - 1".exec()?
+        assert http.call(.Get, "/api/me", bearer_header(token)).status == 201
+        assert tokens_of(1)?[0].last_used_at == now
+
+        let lately = now - 60
+        let _ = sql"UPDATE api_tokens SET expires = $lately".exec()?
+        assert prune_tokens()? == 0 && tokens_of(1)?.len() == 1
+        assert body_text(http.call(.Get, "/tokens", acting_as(1))).contains(", expired")
+        let long_ago = now - 86400
+        let _ = sql"UPDATE api_tokens SET expires = $long_ago".exec()?
+        let _ = create_token(1, "forever")?
+        assert prune_tokens()? == 1 && tokens_of(1)?.len() == 1
+        assert tokens_of(1)?[0].name == "forever"
+    }
+}
+
+test "an app trades a password for a token" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, TokenPages } {
+        token_setup()?
+        assert http.call(.Post, "/api/tokens", "", "not json").status == 400
+        assert http.call(.Post, "/api/tokens", "", "{}").status == 422
+        assert http.call(.Post, "/api/tokens", "", sign_in_body(",\"scopes\":[\"admin\"]")).status == 422
+        assert http.call(.Post, "/api/tokens", "", "{\"email\":\"ada@example.com\",\"password\":\"wrong\",\"device_name\":\"p\"}").status == 422
+        assert http.call(.Post, "/api/tokens", "", "{\"email\":\"eve@example.com\",\"password\":\"wrong\",\"device_name\":\"p\"}").status == 422
+        assert tokens_of(1)?.is_empty()
+        let made = http.call(.Post, "/api/tokens", "", sign_in_body())
+        assert made.status == 201 && body_text(made).contains("\"scopes\":[\"*\"]")
+        assert made.header("Set-Cookie") is .None
+        assert http.call(.Post, "/api/write", bearer_header(issued(made)?)).status == 201
+        let limited = http.call(.Post, "/api/tokens", "", sign_in_body(",\"scopes\":[\"posts.read\"]"))
+        assert limited.status == 201
+        assert http.call(.Post, "/api/write", bearer_header(issued(limited)?)).status == 403
+        assert tokens_of(1)?.len() == 2 && tokens_of(1)?[0].name == "phone"
+    }
+}
+
+test "token sign-in shares the sign-in limit" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, TokenPages } {
+        token_setup()?
+        let wrong = "{\"email\":\"ada@example.com\",\"password\":\"wrong\",\"device_name\":\"p\"}"
+        for _ in 0i64..5 { assert http.call(.Post, "/api/tokens", "", wrong).status == 422 }
+        assert http.call(.Post, "/api/tokens", "", sign_in_body()).status == 429
+        assert http.call(.Post, "/login", guest_headers(), "_token=t&email=ada%40example.com&password=long+enough+pass").status == 429
+        assert tokens_of(1)?.is_empty()
+    }
+}
+
+test "with two-factor on, an app needs a code too" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, TokenPages } {
+        token_setup()?
+        let codes = enable_two_factor(1)?
+        let first = codes[0].clone()
+        let second = codes[1].clone()
+        let missing = http.call(.Post, "/api/tokens", "", sign_in_body())
+        assert missing.status == 422 && body_text(missing).contains("\"code\"")
+        assert http.call(.Post, "/api/tokens", "", sign_in_body(",\"code\":\"000000\"")).status == 422
+        assert tokens_of(1)?.is_empty()
+        assert http.call(.Post, "/api/tokens", "", sign_in_body(",\"code\":\"$first\"")).status == 201
+        // A recovery code works once.
+        assert http.call(.Post, "/api/tokens", "", sign_in_body(",\"code\":\"$first\"")).status == 422
+        for _ in 0i64..2 { assert http.call(.Post, "/api/tokens", "", sign_in_body(",\"code\":\"000000\"")).status == 422 }
+        // Five codes a minute, right ones included.
+        assert http.call(.Post, "/api/tokens", "", sign_in_body(",\"code\":\"$second\"")).status == 429
+        assert tokens_of(1)?.len() == 1
+    }
+}
+
+test "tokens made before scopes keep full access" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, TokenPages } {
+        let _ = sql.migrate(token_setup_migrations())?
+        let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', '')".exec()?
+        let hash = token_digest("mt_old")
+        let _ = sql"INSERT INTO api_tokens(user_id, name, hash) VALUES(1, 'old', $hash)".exec()?
+        let all = token_setup_migrations()
+        all.append_move(token_migrations(20))
+        let _ = migrate(all)?
+        assert http.call(.Post, "/api/write", bearer_header("mt_old")).status == 201
+    }
+}

@@ -1,0 +1,199 @@
+namespace marrow
+
+/// The longest name a token may have.
+const MAX_TOKEN_NAME: u64 = 100
+
+/// `/tokens`: the signed-in user's own API tokens. Making and revoking one asks
+/// for the password, so neither can be done from an unlocked screen.
+fn tokens_route(req: http.Request, mut session: Session, user: User, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let route = req.route_id()
+    if route == AUTH + 23 {
+        let flash = notice(session.take_notice())
+        return tokens_page(200, user.id, session.token(), config, flash, "")?
+    }
+    let id = user.id
+    let key = "tokens:$id"
+    if too_many(key, 5, 60)? { return too_many_attempts() }
+    let form = params(req)
+    let errors = Errors.new()
+    if !password_matches(id, form.text("current_password"))? {
+        errors.add("current_password", "is not right")
+        return tokens_page(422, id, session.token(), config, error_list(errors), form.text("name"))?
+    }
+    // Only wrong passwords count towards the limit.
+    let _ = sql"DELETE FROM rate_hits WHERE key = $key".exec()?
+    if route == AUTH + 25 {
+        let token = std.num.parse_i64(form.text("id")) ?? 0
+        session.flash(if revoke_token(id, token)? { "Token revoked." } else { "There is no such token." })
+        return redirect("/tokens")
+    }
+    let name = form.text("name")
+    errors.presence("name", name)
+    errors.max_length("name", name, MAX_TOKEN_NAME)
+    if !errors.is_empty() { return tokens_page(422, id, session.token(), config, error_list(errors), name)? }
+    // Only scopes the application declares can be picked.
+    let picked: Vec<str> = []
+    for scope in config.token_scopes {
+        if form.text("scope:$scope") == "on" { picked.push(scope.clone()) }
+    }
+    let full = config.token_scopes.is_empty() || form.text("full_access") == "on"
+    let scopes = if full { ALL_SCOPES.clone() } else { std.text.join(picked, " ") }
+    let token = match issue_token(id, session.version(), name, scopes)? {
+        .Some(made) => made
+        .None => return redirect("/tokens")
+    }
+    // Shown in this answer and nowhere else: the session is a cookie the
+    // browser can read, so the token is never kept in it.
+    let shown = html"""
+        <p class="notice">Copy your new token now. It is not shown again.</p><p><code>$token</code></p>
+        """
+    tokens_page(200, id, session.token(), config, shown, "")?
+}
+
+/// The list of tokens and the form for a new one, under `note`.
+fn tokens_page(status: u16, user: i64, csrf_token: str, config: SessionConfig, note: html.Html, name: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let csrf = csrf_field(csrf_token)
+    let password = password_field("current_password", "Current password")
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let items: Vec<html.Html> = []
+    for t in tokens_of(user)? {
+        let id = "${t.id}"
+        let may = if t.scopes == ALL_SCOPES { "full access" } else if t.scopes.is_empty() { "no scopes" } else { "scopes: ${t.scopes}" }
+        let created = moment(t.created_at, "at an unknown time")
+        let used = moment(t.last_used_at, "never")
+        let expires = if t.expires == 0 { "" } else if t.expires <= now { ", expired" } else { ", expires ${moment(t.expires, "")}" }
+        items.push(html"""
+            <li><strong>${t.name}</strong> ($may). Created $created, last used $used$expires.
+            <form method="post" action="/tokens/revoke">$csrf<input type="hidden" name="id" value="$id">$password<button>Revoke</button></form></li>
+            """)
+    }
+    let list = if items.is_empty() { html"<p>You have no API tokens.</p>" } else { html"""
+        <ul>$items</ul>
+        """ }
+    let choices: Vec<html.Html> = []
+    for scope in config.token_scopes {
+        choices.push(check_field("scope:$scope", scope))
+    }
+    if !choices.is_empty() { choices.push(check_field("full_access", "Full access")) }
+    let name_field = text_field("name", "Name", name)
+    let body = html"""
+        $note<h1>API tokens</h1>$list<h2>New token</h2><form method="post" action="/tokens">$csrf$name_field$choices$password<button>Create token</button></form>
+        <p><a href="/">Home</a></p>
+        """
+    page(status, "API tokens", body)
+}
+
+/// A Unix time to the minute, or `never` for 0.
+fn moment(at: i64, never: str) -> str {
+    if at <= 0 { return never.clone() }
+    let date = std.time.format_date(std.time.civil_from_days(at / 86400))
+    let hour = two_digits(at / 3600 % 24)
+    let minute = two_digits(at / 60 % 60)
+    "$date $hour:$minute UTC"
+}
+
+fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// What a mobile app sends to get a token.
+struct TokenRequest {
+    email: str
+    password: str
+    device_name: str
+    /// An authenticator or recovery code, for an account with two-factor on.
+    code: str
+    /// `.None` when not sent, which asks for full access.
+    scopes: Option<Vec<str>>
+}
+
+fn read_token_request(body: [u8]) -> TokenRequest fails { std.json.Bad } {
+    let json = std.json.Cursor.new(body)
+    let scopes: Option<Vec<str>> = .None
+    if json.opt_field("scopes")? is .Some(found) {
+        let list = found
+        let names: Vec<str> = []
+        while list.next_elem()? is .Some(one) { names.push(one.as_str()?) }
+        scopes = .Some(names)
+    }
+    TokenRequest {
+        email: json.str_or("email", "")?,
+        password: json.str_or("password", "")?,
+        device_name: json.str_or("device_name", "")?,
+        code: json.str_or("code", "")?,
+        scopes,
+    }
+}
+
+@derive(std.Json)
+pub struct IssuedToken {
+    /// Sent as `Authorization: Bearer <token>`. Not shown again.
+    pub token: str
+    pub scopes: Vec<str>
+}
+
+/// Answers `POST /api/tokens`, where an app without a browser session trades an
+/// email, password and, if two-factor is on, a code for a token. `.None` when
+/// the request is for something else. Call it for `/api/` requests before your
+/// own handler.
+pub fn auth_api(req: http.Request, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if req.route_id() != AUTH + 26 || req.method() != .Post || (std.text.from_utf8_slice(req.path()) ?? "") != "/api/tokens" { return .None }
+    try { .Some(token_sign_in(req, config)?) } catch {
+        e => {
+            std.sys.Stdio.eprintln("token sign-in failed")
+            .Some(api_error(500, "server error"))
+        }
+    }
+}
+
+fn token_sign_in(req: http.Request, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError } {
+    // Shares the sign-in page's limits, so this is no second place to guess.
+    if client_limited(req, config, "login", CLIENT_LOGINS)? { return api_error(429, "too many attempts") }
+    let input = try { read_token_request(req.body_bytes())? } catch {
+        std.json.Bad { .. } => return api_error(400, "send JSON with email, password and device_name")
+    }
+    let errors = Errors.new()
+    errors.presence("email", input.email)
+    errors.presence("password", input.password)
+    errors.presence("device_name", input.device_name)
+    errors.max_length("device_name", input.device_name, MAX_TOKEN_NAME)
+    let scopes = ALL_SCOPES.clone()
+    if input.scopes is .Some(asked) {
+        for scope in asked {
+            if scope != ALL_SCOPES && !config.token_scopes.contains(scope) {
+                errors.add("scopes", "include one that does not exist")
+                break
+            }
+        }
+        scopes = std.text.join(asked, " ")
+    }
+    if !errors.is_empty() { return invalid(errors) }
+    let account = match check_password(input.email, input.password)? {
+        .Limited => return api_error(429, "too many attempts")
+        .Wrong => {
+            errors.add("email", "and password do not match")
+            return invalid(errors)
+        }
+        .Right(found) => found
+    }
+    let id = account.id
+    if two_factor_enabled(id)? {
+        if input.code.is_empty() {
+            errors.add("code", "is needed: two-factor sign-in is on")
+            return invalid(errors)
+        }
+        // The same count as the second step in a browser.
+        if too_many("2fa:$id", 5, 60)? { return api_error(429, "too many attempts") }
+        if !check_second_factor(id, input.code, config)? {
+            errors.add("code", "is not right")
+            return invalid(errors)
+        }
+    }
+    let token = match issue_token(id, account.session_version, input.device_name, scopes)? {
+        .Some(made) => made
+        .None => return api_error(409, "the account changed, try again")
+    }
+    let granted: Vec<str> = []
+    for one in tidy_scopes(scopes).split(" ") {
+        if !one.is_empty() { granted.push(one.clone()) }
+    }
+    created(IssuedToken { token, scopes: granted })
+}

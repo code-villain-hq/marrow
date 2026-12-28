@@ -226,12 +226,43 @@ api.get("me", "/me", API_ME)
 r.group("/api", "api.", ["token"], api)
 ```
 
-- `token` asks for `Authorization: Bearer <token>` (make one with `blood run -- token:create <email> <name>`), answers 401 with `WWW-Authenticate: Bearer` otherwise, and allows each account 60 requests a minute. Put it before `admin` or `verified`. It works only under `/api/`. A route without it is open to anyone and not rate limited.
+- `token` asks for `Authorization: Bearer <token>` ([tokens](#api-tokens)), answers 401 with `WWW-Authenticate: Bearer` otherwise, and allows each account 60 requests a minute. Put it before `admin` or `verified`. It works only under `/api/`. A route without it is open to anyone and not rate limited.
 - In the handler, `marrow.signed_in(session)?` is the user, or a 401.
 - `marrow.created(value, location)` is a 201 with the value as JSON, `marrow.no_content()` a 204.
 - `errors.check()?` is a 422 listing each field's errors (below), and `marrow.found(record)?` a 404.
 
 The blog's `api.blood` shows all of these.
+
+### API tokens
+
+A token is shown once, when it is made; only its digest is stored. There are three ways to make one:
+
+- Signed-in users make, list and revoke their own at `/tokens`. Making and revoking asks for the current password, and five wrong ones a minute is the limit. The list shows when each was last used, to the minute.
+- A mobile app, which has no browser session, sends `POST /api/tokens` with JSON:
+
+  ```json
+  {"email": "ada@example.com", "password": "..", "device_name": "Ada's phone", "code": "123456", "scopes": ["posts.write"]}
+  ```
+
+  The answer is 201 with `{"token": "mt_..", "scopes": [..]}`. `code` is an authenticator or recovery code and is needed only when two-factor sign-in is on; without `scopes` the token has full access. Wrong input is a 422 and too many tries a 429. It shares the sign-in page's limits, 5 tries a minute for an address (and by client address behind a trusted proxy), and the second step's 5 codes a minute.
+- On the server: `blood run -- token:create <email> <name> [days] [scopes]`.
+
+**Scopes** limit what a token may do. They are names of your choosing: declare them in the `SessionConfig` as `token_scopes: ["posts.read", "posts.write"]`, so `/tokens` can offer them and `/api/tokens` accept them, and ask for one with route middleware:
+
+```blood
+api.protect("posts.store", "scope:posts.write")
+```
+
+A token without it gets 403 with `WWW-Authenticate: Bearer error="insufficient_scope", scope="posts.write"`. Several `scope:` middleware on a route ask for all of them. `scope:` only checks the token; put it after `token`, and keep your [policy](#policies) checks. **A route with no `scope:` is open to every token, even one with no scopes.** In a handler, `session.has_scope("posts.write")` asks the same; someone signed in by a browser session has every scope.
+
+No token can widen its own scopes: a token does not open `/tokens`, `/api/tokens` asks for the password, and nothing changes a token once made. If your own API handler calls `marrow.create_token`, you give that up.
+
+Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting the password removes them all. `blood run -- token:prune`, or `marrow.prune_tokens()` on a schedule (new apps do it daily), deletes those that expired more than a day ago. An app cannot revoke its own token over the API; the user does it at `/tokens`.
+
+**Apps made earlier** need, all as in `starter/`:
+
+- `marrow.token_migrations(n)` in the migration list, after `account_migrations` and `limit_migrations`. Without it every bearer token request fails with a 500. Tokens made before keep full access.
+- For `POST /api/tokens`, the `marrow.auth_api(req, config)` call in the `/api/` branch of `app.blood`. `marrow.auth_routes` now registers `/tokens`, `/tokens/revoke` and `/api/tokens`, so routes of your own at those paths conflict.
 
 **Apps made earlier** (breaking): `marrow.route_middleware` now needs the clock, so add `std.sys.Clock` to the `needs` of `middleware.run` and `routes.dispatch`. Their `api.blood` keeps working as it is. To move to route middleware, copy `dispatch` from `starter/routes/api.blood` and put the `/api/` routes in a `token` group; a route left out of it then has no user.
 

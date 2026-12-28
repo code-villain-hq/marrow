@@ -28,7 +28,7 @@ blood run
 Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep sessions across restarts.
 
 - `routes/web.blood`: named URL patterns and which handler answers each (`/up` is the health check); build paths with `routes.url(name, args)`
-- `routes/api.blood`: the JSON API under `/api/`; a route asks for a bearer token with the `token` middleware (see the `api` group in `routes/web.blood`)
+- `routes/api.blood`: the JSON API under `/api/`; a route asks for a bearer token with the `token` middleware (see the `api` group in `routes/web.blood`), and `scope:<name>` to limit which tokens may; users manage theirs at `/tokens`, and apps get one from `POST /api/tokens`
 - `http/middleware/app.blood`: checks that run before a route
 - `http/errors.blood`: error pages
 - `http/handlers/`: one module per resource
@@ -42,7 +42,7 @@ Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep 
 - `jobs/handle.blood`: queued jobs
 - `console/schedule.blood`, `console/commands.blood`: scheduled work and your own commands
 
-Commands: `blood run -- migrate`, `migrate:status`, `db:seed`, `queue:work`, `queue:drain`, `schedule:run`.
+Commands: `blood run -- migrate`, `migrate:status`, `db:seed`, `queue:work`, `queue:drain`, `schedule:run`, `token:create`, `token:revoke`, `token:prune`.
 
 Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource.
 
@@ -73,7 +73,12 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
         // The API has no session or cookie: it signs in by token alone.
         let requested = std.text.from_utf8_slice(req.path()) ?? "/"
         if requested.starts_with("/api/") {
-            let answer = api.handle(req)
+            // Signing an app in (`POST /api/tokens`) comes first: it has no
+            // token yet.
+            let answer = match marrow.auth_api(req, config) {
+                .Some(found) => found
+                .None => api.handle(req)
+            }
             std.sys.Stdio.eprintln("${req.method().name()} $requested ${answer.status}")
             return marrow.secure(answer)
         }
@@ -161,6 +166,10 @@ pub fn run(name: str) -> bool needs { sql.Db, std.sys.Stdio } fails { sql.Error 
 /// Work to do on a schedule. Have cron run `schedule:run` once a minute.
 pub fn run() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if marrow.due(60) { marrow.dispatch("log", "hourly check", 0)? }
+    // Expired API tokens stay listed for a day, then go.
+    if marrow.daily_at(3, 0) {
+        let _ = marrow.prune_tokens()?
+    }
 }
 "## },
         File { path: "database/migrations.blood", text: r##"namespace database
@@ -178,6 +187,7 @@ pub fn migrations() -> Vec<sql.Migration> {
     all.append_move(marrow.two_factor_migrations(15))
     all.append_move(marrow.sign_in_migrations(19))
     all.append_move(marrow.workflow_migrations(20))
+    all.append_move(marrow.token_migrations(21))
     // marrow:migrations
     all
 }
@@ -261,7 +271,7 @@ pub fn handle(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
 "## },
         File { path: "main.blood", text: r##"namespace app
 
-const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry, db:seed, queue:work, queue:drain, schedule:run, build, user:admin <email>, token:create <email> <name> [days], token:revoke <email>, feature:on <name>, feature:off <name>, and those in console/commands.blood"
+const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry, db:seed, queue:work, queue:drain, schedule:run, build, user:admin <email>, token:create <email> <name> [days] [scopes], token:revoke <email>, token:prune, feature:on <name>, feature:off <name>, and those in console/commands.blood"
 
 /// A destructive command was given without its confirmation flag.
 @derive(Copy, Show)
@@ -331,11 +341,17 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                         } else {
                             let label = std.os.args().get_cloned(2) ?? "token"
                             let days = std.num.parse_i64(std.os.args().get_cloned(3) ?? "0") ?? 0
+                            // Several scopes go in one argument: "posts.read posts.write".
+                            let scopes = std.os.args().get_cloned(4) ?? "*"
                             std.sys.Stdio.eprintln("token, shown only now:")
-                            std.sys.Stdio.write_out("${marrow.create_token(user.id, label, days)?}\n")?
+                            std.sys.Stdio.write_out("${marrow.create_token(user.id, label, days, scopes)?}\n")?
                         }
                     }
                 }
+            } else if command == "token:prune" {
+                let _ = marrow.migrate(database.migrations())?
+                let count = marrow.prune_tokens()?
+                std.sys.Stdio.eprintln("removed $count expired API token(s)")
             } else if command == "db:seed" {
                 let _ = marrow.migrate(database.migrations())?
                 // All of the sample data, or none of it.
@@ -458,7 +474,8 @@ pub fn index() -> html.Html {
 
 /// The JSON API under `/api/`. It has no session cookie and needs no CSRF
 /// token. A route asks for a signed-in user with the "token" middleware, which
-/// reads `Authorization: Bearer <token>`; see routes/web.blood.
+/// reads `Authorization: Bearer <token>`; see routes/web.blood. Add
+/// "scope:<name>" after it for a route that only some tokens may use.
 pub fn handle(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     if http.unmatched_response(req) is .Some(answer) { return marrow.api_error(answer.status, "not found") }
     try { dispatch(req)? } catch {
@@ -955,35 +972,6 @@ pub fn user_by_email(email: str) -> Option<User> needs { sql.Db } fails { sql.Er
     }
 }
 
-/// A new API token for a user, expiring after `days` (never when 0). It is
-/// shown once: only its digest is kept.
-pub fn create_token(user: i64, name: str, days: i64 = 0) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
-    let token = "mt_${random_hex(32)?}"
-    let hash = token_digest(token)
-    let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let expires = if days > 0 { now + days * 86400 } else { 0 }
-    let _ = sql"INSERT INTO api_tokens(user_id, name, hash, expires) VALUES($user, $name, $hash, $expires)".exec()?
-    token
-}
-
-pub fn revoke_tokens(user: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM api_tokens WHERE user_id = $user".exec()?
-}
-
-/// The user a request's `Authorization: Bearer` token belongs to. Cookies are
-/// never consulted, so API routes need no CSRF token.
-pub fn token_user(req: http.Request) -> Option<User> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let header = req.header("authorization") ?? ""
-    if !header.starts_with("Bearer ") { return .None }
-    let token: view str = header[7..]
-    let hash = token_digest(token.to_owned())
-    let now = std.sys.Clock.wall().ns / 1_000_000_000
-    match sql"SELECT users.id, users.name, users.email, users.password, users.role, users.session_version FROM users JOIN api_tokens ON api_tokens.user_id = users.id WHERE api_tokens.hash = $hash AND (api_tokens.expires = 0 OR api_tokens.expires > $now)".query_opt<Account>()? {
-        .Some(a) => .Some(a.user())
-        .None => .None
-    }
-}
-
 @derive(std.Json)
 pub struct ApiError {
     pub message: str
@@ -1075,7 +1063,8 @@ pub fn auth_migrations(first: i64) -> Vec<sql.Migration> {
     ]
 }
 
-/// Registers `/register`, `/login`, `/logout`, `/forgot`, `/reset`, `/verify`, `/notifications` and `/two-factor`.
+/// Registers `/register`, `/login`, `/logout`, `/forgot`, `/reset`, `/verify`, `/notifications`, `/two-factor` and `/tokens`,
+/// and `POST /api/tokens` for `auth_api`.
 pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/register", AUTH)?
     b.add(.Post, "/register", AUTH + 1)?
@@ -1100,6 +1089,10 @@ pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/account", AUTH + 20)?
     b.add(.Post, "/account/profile", AUTH + 21)?
     b.add(.Post, "/account/password", AUTH + 22)?
+    b.add(.Get, "/tokens", AUTH + 23)?
+    b.add(.Post, "/tokens", AUTH + 24)?
+    b.add(.Post, "/tokens/revoke", AUTH + 25)?
+    b.add(.Post, "/api/tokens", AUTH + 26)?
 }
 
 /// Answers a sign-in route, or `.None` when the request is for something else.
@@ -1157,6 +1150,13 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         if too_many("account:$id", 5, 60)? { return .Some(too_many_attempts()) }
         if route == AUTH + 21 { return .Some(update_profile(req, mut session, user, config)?) }
         return .Some(update_password(req, mut session, user)?)
+    }
+    if route >= AUTH + 23 && route <= AUTH + 25 {
+        let user = match current_user(session)? {
+            .Some(found) => found
+            .None => return .Some(to_login(req, mut session))
+        }
+        return .Some(tokens_route(req, mut session, user, config)?)
     }
     if route == AUTH + 9 { return .Some(verify(req, mut session, config)?) }
     if route == AUTH + 10 {
@@ -1259,35 +1259,56 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
 
 fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let form = params(req)
-    let email = normalize_email(form.text("email"))
-    let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let since = now - WINDOW_SECONDS
-    sql"DELETE FROM login_attempts WHERE at < $since".exec()?
-    // Taken before the password is checked: checking is slow, and requests that
-    // arrive meanwhile must already see this one.
-    if !take_login_attempt(email, now)? { return too_many_attempts() }
-    let known = stored_email(form.text("email"))? ?? ""
-    let account = sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $known".query_opt<Account>()?
-    let stored = match account {
-        .Some(found) => found.password.clone()
-        .None => NO_ACCOUNT.clone()
-    }
-    if !verify_password(form.text("password"), stored)? {
-        let errors = Errors.new()
-        errors.add("email", "and password do not match")
-        return back(req, mut session, "/login", ["email"], errors)
-    }
-    match account {
-        .Some(found) => {
-            sql"DELETE FROM login_attempts WHERE email = $email".exec()?
+    match check_password(form.text("email"), form.text("password"))? {
+        .Limited => too_many_attempts()
+        .Wrong => {
+            let errors = Errors.new()
+            errors.add("email", "and password do not match")
+            back(req, mut session, "/login", ["email"], errors)
+        }
+        .Right(found) => {
             if two_factor_enabled(found.id)? {
-                session.challenge(found.id, found.session_version, form.text("remember") == "on", now + CHALLENGE_SECONDS)
+                let until = std.sys.Clock.wall().ns / 1_000_000_000 + CHALLENGE_SECONDS
+                session.challenge(found.id, found.session_version, form.text("remember") == "on", until)
                 return redirect("/two-factor/challenge")
             }
             sign_in(req, mut session, found.id, found.session_version, form.text("remember") == "on")?
             redirect(session.take_intended("/"))
         }
-        .None => redirect("/login")
+    }
+}
+
+/// What trying an email and password found.
+enum Attempt {
+    /// Too many tries at this address in the last minute.
+    Limited
+    Wrong
+    Right { account: Account }
+}
+
+/// Checks a password, for the sign-in page and for API token sign-in alike, so
+/// both count against the same limit.
+fn check_password(typed: str, password: str) -> Attempt needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    let email = normalize_email(typed)
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let since = now - WINDOW_SECONDS
+    sql"DELETE FROM login_attempts WHERE at < $since".exec()?
+    // Taken before the password is checked: checking is slow, and requests that
+    // arrive meanwhile must already see this one.
+    if !take_login_attempt(email, now)? { return .Limited }
+    let known = stored_email(typed)? ?? ""
+    let account = sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $known".query_opt<Account>()?
+    let stored = match account {
+        .Some(found) => found.password.clone()
+        .None => NO_ACCOUNT.clone()
+    }
+    if !verify_password(password, stored)? { return .Wrong }
+    match account {
+        .Some(found) => {
+            sql"DELETE FROM login_attempts WHERE email = $email".exec()?
+            .Right(found)
+        }
+        .None => .Wrong
     }
 }
 
@@ -1470,7 +1491,7 @@ pub fn account_links(user: Option<User>, token: str) -> html.Html {
         .Some(found) => {
             let csrf = csrf_field(token)
             html"""
-                <p>Signed in as ${found.name}. <a href="/account">Account</a> | <a href="/notifications">Notifications</a> | <a href="/two-factor">Security</a> | <a href="/sessions">Sign-ins</a></p>
+                <p>Signed in as ${found.name}. <a href="/account">Account</a> | <a href="/notifications">Notifications</a> | <a href="/two-factor">Security</a> | <a href="/sessions">Sign-ins</a> | <a href="/tokens">API tokens</a></p>
                 <form method="post" action="/logout">$csrf<button>Sign out</button></form>
                 """
         }
@@ -1559,6 +1580,358 @@ fn sign_in_page(session: Session, token: str) -> http.Response needs { sql.Db } 
         <h1>Where you are signed in</h1><ul>$items</ul><form method="post" action="/sessions">$csrf<button>Sign out everywhere else</button></form>
         """
     page(200, "Sign-ins", body)
+}
+"## },
+        File { path: "vendor/marrow/auth/token_routes.blood", text: r##"namespace marrow
+
+/// The longest name a token may have.
+const MAX_TOKEN_NAME: u64 = 100
+
+/// `/tokens`: the signed-in user's own API tokens. Making and revoking one asks
+/// for the password, so neither can be done from an unlocked screen.
+fn tokens_route(req: http.Request, mut session: Session, user: User, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let route = req.route_id()
+    if route == AUTH + 23 {
+        let flash = notice(session.take_notice())
+        return tokens_page(200, user.id, session.token(), config, flash, "")?
+    }
+    let id = user.id
+    let key = "tokens:$id"
+    if too_many(key, 5, 60)? { return too_many_attempts() }
+    let form = params(req)
+    let errors = Errors.new()
+    if !password_matches(id, form.text("current_password"))? {
+        errors.add("current_password", "is not right")
+        return tokens_page(422, id, session.token(), config, error_list(errors), form.text("name"))?
+    }
+    // Only wrong passwords count towards the limit.
+    let _ = sql"DELETE FROM rate_hits WHERE key = $key".exec()?
+    if route == AUTH + 25 {
+        let token = std.num.parse_i64(form.text("id")) ?? 0
+        session.flash(if revoke_token(id, token)? { "Token revoked." } else { "There is no such token." })
+        return redirect("/tokens")
+    }
+    let name = form.text("name")
+    errors.presence("name", name)
+    errors.max_length("name", name, MAX_TOKEN_NAME)
+    if !errors.is_empty() { return tokens_page(422, id, session.token(), config, error_list(errors), name)? }
+    // Only scopes the application declares can be picked.
+    let picked: Vec<str> = []
+    for scope in config.token_scopes {
+        if form.text("scope:$scope") == "on" { picked.push(scope.clone()) }
+    }
+    let full = config.token_scopes.is_empty() || form.text("full_access") == "on"
+    let scopes = if full { ALL_SCOPES.clone() } else { std.text.join(picked, " ") }
+    let token = match issue_token(id, session.version(), name, scopes)? {
+        .Some(made) => made
+        .None => return redirect("/tokens")
+    }
+    // Shown in this answer and nowhere else: the session is a cookie the
+    // browser can read, so the token is never kept in it.
+    let shown = html"""
+        <p class="notice">Copy your new token now. It is not shown again.</p><p><code>$token</code></p>
+        """
+    tokens_page(200, id, session.token(), config, shown, "")?
+}
+
+/// The list of tokens and the form for a new one, under `note`.
+fn tokens_page(status: u16, user: i64, csrf_token: str, config: SessionConfig, note: html.Html, name: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let csrf = csrf_field(csrf_token)
+    let password = password_field("current_password", "Current password")
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let items: Vec<html.Html> = []
+    for t in tokens_of(user)? {
+        let id = "${t.id}"
+        let may = if t.scopes == ALL_SCOPES { "full access" } else if t.scopes.is_empty() { "no scopes" } else { "scopes: ${t.scopes}" }
+        let created = moment(t.created_at, "at an unknown time")
+        let used = moment(t.last_used_at, "never")
+        let expires = if t.expires == 0 { "" } else if t.expires <= now { ", expired" } else { ", expires ${moment(t.expires, "")}" }
+        items.push(html"""
+            <li><strong>${t.name}</strong> ($may). Created $created, last used $used$expires.
+            <form method="post" action="/tokens/revoke">$csrf<input type="hidden" name="id" value="$id">$password<button>Revoke</button></form></li>
+            """)
+    }
+    let list = if items.is_empty() { html"<p>You have no API tokens.</p>" } else { html"""
+        <ul>$items</ul>
+        """ }
+    let choices: Vec<html.Html> = []
+    for scope in config.token_scopes {
+        choices.push(check_field("scope:$scope", scope))
+    }
+    if !choices.is_empty() { choices.push(check_field("full_access", "Full access")) }
+    let name_field = text_field("name", "Name", name)
+    let body = html"""
+        $note<h1>API tokens</h1>$list<h2>New token</h2><form method="post" action="/tokens">$csrf$name_field$choices$password<button>Create token</button></form>
+        <p><a href="/">Home</a></p>
+        """
+    page(status, "API tokens", body)
+}
+
+/// A Unix time to the minute, or `never` for 0.
+fn moment(at: i64, never: str) -> str {
+    if at <= 0 { return never.clone() }
+    let date = std.time.format_date(std.time.civil_from_days(at / 86400))
+    let hour = two_digits(at / 3600 % 24)
+    let minute = two_digits(at / 60 % 60)
+    "$date $hour:$minute UTC"
+}
+
+fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// What a mobile app sends to get a token.
+struct TokenRequest {
+    email: str
+    password: str
+    device_name: str
+    /// An authenticator or recovery code, for an account with two-factor on.
+    code: str
+    /// `.None` when not sent, which asks for full access.
+    scopes: Option<Vec<str>>
+}
+
+fn read_token_request(body: [u8]) -> TokenRequest fails { std.json.Bad } {
+    let json = std.json.Cursor.new(body)
+    let scopes: Option<Vec<str>> = .None
+    if json.opt_field("scopes")? is .Some(found) {
+        let list = found
+        let names: Vec<str> = []
+        while list.next_elem()? is .Some(one) { names.push(one.as_str()?) }
+        scopes = .Some(names)
+    }
+    TokenRequest {
+        email: json.str_or("email", "")?,
+        password: json.str_or("password", "")?,
+        device_name: json.str_or("device_name", "")?,
+        code: json.str_or("code", "")?,
+        scopes,
+    }
+}
+
+@derive(std.Json)
+pub struct IssuedToken {
+    /// Sent as `Authorization: Bearer <token>`. Not shown again.
+    pub token: str
+    pub scopes: Vec<str>
+}
+
+/// Answers `POST /api/tokens`, where an app without a browser session trades an
+/// email, password and, if two-factor is on, a code for a token. `.None` when
+/// the request is for something else. Call it for `/api/` requests before your
+/// own handler.
+pub fn auth_api(req: http.Request, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if req.route_id() != AUTH + 26 || req.method() != .Post || (std.text.from_utf8_slice(req.path()) ?? "") != "/api/tokens" { return .None }
+    try { .Some(token_sign_in(req, config)?) } catch {
+        e => {
+            std.sys.Stdio.eprintln("token sign-in failed")
+            .Some(api_error(500, "server error"))
+        }
+    }
+}
+
+fn token_sign_in(req: http.Request, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError } {
+    // Shares the sign-in page's limits, so this is no second place to guess.
+    if client_limited(req, config, "login", CLIENT_LOGINS)? { return api_error(429, "too many attempts") }
+    let input = try { read_token_request(req.body_bytes())? } catch {
+        std.json.Bad { .. } => return api_error(400, "send JSON with email, password and device_name")
+    }
+    let errors = Errors.new()
+    errors.presence("email", input.email)
+    errors.presence("password", input.password)
+    errors.presence("device_name", input.device_name)
+    errors.max_length("device_name", input.device_name, MAX_TOKEN_NAME)
+    let scopes = ALL_SCOPES.clone()
+    if input.scopes is .Some(asked) {
+        for scope in asked {
+            if scope != ALL_SCOPES && !config.token_scopes.contains(scope) {
+                errors.add("scopes", "include one that does not exist")
+                break
+            }
+        }
+        scopes = std.text.join(asked, " ")
+    }
+    if !errors.is_empty() { return invalid(errors) }
+    let account = match check_password(input.email, input.password)? {
+        .Limited => return api_error(429, "too many attempts")
+        .Wrong => {
+            errors.add("email", "and password do not match")
+            return invalid(errors)
+        }
+        .Right(found) => found
+    }
+    let id = account.id
+    if two_factor_enabled(id)? {
+        if input.code.is_empty() {
+            errors.add("code", "is needed: two-factor sign-in is on")
+            return invalid(errors)
+        }
+        // The same count as the second step in a browser.
+        if too_many("2fa:$id", 5, 60)? { return api_error(429, "too many attempts") }
+        if !check_second_factor(id, input.code, config)? {
+            errors.add("code", "is not right")
+            return invalid(errors)
+        }
+    }
+    let token = match issue_token(id, account.session_version, input.device_name, scopes)? {
+        .Some(made) => made
+        .None => return api_error(409, "the account changed, try again")
+    }
+    let granted: Vec<str> = []
+    for one in tidy_scopes(scopes).split(" ") {
+        if !one.is_empty() { granted.push(one.clone()) }
+    }
+    created(IssuedToken { token, scopes: granted })
+}
+"## },
+        File { path: "vendor/marrow/auth/tokens.blood", text: r##"namespace marrow
+
+/// How old `last_used_at` may get before a request writes it again.
+const LAST_USED_SECONDS: i64 = 60
+/// How long an expired token stays listed before `prune_tokens` removes it.
+const PRUNE_AFTER_SECONDS: i64 = 86400
+/// The scope that stands for every scope.
+const ALL_SCOPES: str = "*"
+
+/// The scopes and dates of API tokens. Uses versions `first` to `first + 2`;
+/// needs `account_migrations` and `limit_migrations`. Tokens made before keep
+/// full access.
+pub fn token_migrations(first: i64) -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: first, name: "add_token_scopes", up: "ALTER TABLE api_tokens ADD COLUMN scopes TEXT NOT NULL DEFAULT '*'" },
+        sql.Migration { version: first + 1, name: "add_token_created_at", up: "ALTER TABLE api_tokens ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0" },
+        sql.Migration { version: first + 2, name: "add_token_last_used_at", up: "ALTER TABLE api_tokens ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0" },
+    ]
+}
+
+/// What is known of a token after it was made. Times are Unix seconds, and 0
+/// means never.
+@derive(sql.Row)
+pub struct ApiToken {
+    pub id: i64
+    pub name: str
+    /// Scopes separated by spaces, or "*" for every scope.
+    pub scopes: str
+    pub created_at: i64
+    pub last_used_at: i64
+    pub expires: i64
+}
+
+/// Whether the space-separated scopes `granted` include `scope`.
+pub fn scopes_allow(granted: str, scope: str) -> bool {
+    if granted == ALL_SCOPES { return true }
+    for one in granted.split(" ") {
+        if !scope.is_empty() && one == scope { return true }
+    }
+    false
+}
+
+/// Scopes as they are stored: each once, and "*" alone when it is among them.
+fn tidy_scopes(scopes: str) -> str {
+    let kept: Vec<str> = []
+    for one in scopes.split(" ") {
+        if one == ALL_SCOPES { return ALL_SCOPES.clone() }
+        if !one.is_empty() && !kept.contains(one) { kept.push(one.clone()) }
+    }
+    std.text.join(kept, " ")
+}
+
+/// A new API token for a user, expiring after `days` (never when 0), limited to
+/// `scopes`, which are separated by spaces. It is shown once: only its digest is
+/// kept. Never call it on behalf of a request that a token signed in: that
+/// token could then give itself more.
+pub fn create_token(user: i64, name: str, days: i64 = 0, scopes: str = "*") -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let token = new_token()?
+    let hash = token_digest(token)
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let expires = if days > 0 { now + days * 86400 } else { 0 }
+    let kept = tidy_scopes(scopes)
+    let _ = sql"INSERT INTO api_tokens(user_id, name, hash, expires, scopes, created_at) VALUES($user, $name, $hash, $expires, $kept, $now)".exec()?
+    token
+}
+
+fn new_token() -> str needs { std.sys.Random } fails { std.os.Errno } { "mt_${random_hex(32)?}" }
+
+/// `create_token` for someone who has just given their password. `.None` when
+/// the account's session counter moved since it was checked, as a password
+/// change in between does: that change removed every token.
+fn issue_token(user: i64, version: i64, name: str, scopes: str) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let token = new_token()?
+    let hash = token_digest(token)
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let kept = tidy_scopes(scopes)
+    let made = sql"INSERT INTO api_tokens(user_id, name, hash, scopes, created_at) SELECT id, $name, $hash, $kept, $now FROM users WHERE id = $user AND session_version = $version".exec()?
+    if made == 1 { .Some(token) } else { .None }
+}
+
+/// The user's tokens, newest first, expired ones included.
+pub fn tokens_of(user: i64) -> Vec<ApiToken> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, scopes, created_at, last_used_at, expires FROM api_tokens WHERE user_id = $user ORDER BY id DESC".query_as<ApiToken>()?
+}
+
+/// Removes one token of this user. False when the user has no such token.
+pub fn revoke_token(user: i64, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM api_tokens WHERE id = $id AND user_id = $user".exec()? == 1
+}
+
+pub fn revoke_tokens(user: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM api_tokens WHERE user_id = $user".exec()?
+}
+
+/// Deletes the tokens that expired more than a day ago, and says how many.
+pub fn prune_tokens() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let before = std.sys.Clock.wall().ns / 1_000_000_000 - PRUNE_AFTER_SECONDS
+    sql"DELETE FROM api_tokens WHERE expires != 0 AND expires <= $before".exec()?
+}
+
+@derive(sql.Row)
+pub struct BearerRow {
+    pub id: i64
+    pub name: str
+    pub email: str
+    pub password: str
+    pub role: str
+    pub session_version: i64
+    pub token_id: i64
+    pub scopes: str
+    pub last_used_at: i64
+}
+
+/// Who a request's `Authorization: Bearer` token signs in.
+struct Bearer {
+    user: User
+    scopes: str
+    token: i64
+    /// Whether `last_used_at` is old enough to write again.
+    stale: bool
+}
+
+fn bearer(req: http.Request) -> Option<Bearer> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let header = req.header("authorization") ?? ""
+    if !header.starts_with("Bearer ") { return .None }
+    let token: view str = header[7..]
+    let hash = token_digest(token.to_owned())
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let row = match sql"SELECT users.id, users.name, users.email, users.password, users.role, users.session_version, api_tokens.id AS token_id, api_tokens.scopes, api_tokens.last_used_at FROM users JOIN api_tokens ON api_tokens.user_id = users.id WHERE api_tokens.hash = $hash AND (api_tokens.expires = 0 OR api_tokens.expires > $now)".query_opt<BearerRow>()? {
+        .Some(found) => found
+        .None => return .None
+    }
+    let user = User { id: row.id, name: row.name.clone(), email: row.email.clone(), role: row.role.clone() }
+    .Some(Bearer { user, scopes: row.scopes.clone(), token: row.token_id, stale: row.last_used_at <= now - LAST_USED_SECONDS })
+}
+
+fn note_use(token: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let _ = sql"UPDATE api_tokens SET last_used_at = $now WHERE id = $token".exec()?
+}
+
+/// The user a request's `Authorization: Bearer` token belongs to, whatever its
+/// scopes. Cookies are never consulted, so API routes need no CSRF token.
+pub fn token_user(req: http.Request) -> Option<User> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let found = match bearer(req)? {
+        .Some(known) => known
+        .None => return .None
+    }
+    if found.stale { note_use(found.token)? }
+    .Some(found.user)
 }
 "## },
         File { path: "vendor/marrow/auth/two_factor.blood", text: r##"namespace marrow
@@ -2050,7 +2423,7 @@ struct TableName {
 ///
 /// Triggers are installed when a page is first built from the database, and for
 /// a table that has none. The tables that only record traffic (sign-in attempts,
-/// rate limits, sessions, jobs) are left out, so visitors cannot empty the cache
+/// rate limits, sessions, jobs, API tokens and their last use) are left out, so visitors cannot empty the cache
 /// by knocking.
 fn PageCache.data_version(cache: PageCache) -> str needs { sql.Db } fails { sql.Error } {
     let schema = sql"PRAGMA schema_version".scalar<i64>()?
@@ -2069,7 +2442,7 @@ fn PageCache.data_version(cache: PageCache) -> str needs { sql.Db } fails { sql.
 /// How many tables still lack their three triggers; the version table itself
 /// counts as one while it is missing.
 fn unwatched() -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"SELECT (SELECT COUNT(*) FROM sqlite_master t WHERE t.type = 'table' AND t.sql NOT LIKE 'CREATE VIRTUAL%' AND t.name NOT LIKE 'sqlite_%' AND t.name NOT IN ('marrow_versions', 'schema_migrations', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs') AND (SELECT COUNT(*) FROM sqlite_master g WHERE g.type = 'trigger' AND g.tbl_name = t.name AND g.name LIKE 'marrow_v_%') < 3) + (SELECT COUNT(*) = 0 FROM sqlite_master WHERE type = 'table' AND name = 'marrow_versions')".scalar<i64>()?
+    sql"SELECT (SELECT COUNT(*) FROM sqlite_master t WHERE t.type = 'table' AND t.sql NOT LIKE 'CREATE VIRTUAL%' AND t.name NOT LIKE 'sqlite_%' AND t.name NOT IN ('marrow_versions', 'schema_migrations', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs', 'api_tokens') AND (SELECT COUNT(*) FROM sqlite_master g WHERE g.type = 'trigger' AND g.tbl_name = t.name AND g.name LIKE 'marrow_v_%') < 3) + (SELECT COUNT(*) = 0 FROM sqlite_master WHERE type = 'table' AND name = 'marrow_versions')".scalar<i64>()?
 }
 
 /// Removes the triggers that count writes; the page caches put them back on
@@ -2092,7 +2465,7 @@ fn watch_tables() needs { sql.Db } fails { sql.Error } {
     // new table of that name from getting its own.
     let stale = sql"SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'marrow^_v^_%' ESCAPE '^' AND name NOT IN ('marrow_v_' || tbl_name || '_INSERT', 'marrow_v_' || tbl_name || '_UPDATE', 'marrow_v_' || tbl_name || '_DELETE')".query_as<TableName>()?
     drop_triggers(stale)?
-    let tables = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('marrow_versions', 'schema_migrations', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs')".query_as<TableName>()?
+    let tables = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('marrow_versions', 'schema_migrations', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs', 'api_tokens')".query_as<TableName>()?
     for table in tables {
         let quoted = table.name.replace("\"", "\"\"")
         for event in ["INSERT", "UPDATE", "DELETE"] {
@@ -3123,11 +3496,24 @@ fn invalid_response(status: u16, errors: Vec<FieldError>) -> http.Response {
     http.Response.json(status, InvalidBody { message: INVALID, errors: fields })
 }
 
-/// `middleware` and the "token" middleware, but an API client that is refused
-/// gets 401 or 403 as JSON instead of being sent to a page.
+/// `middleware`, the "token" middleware and "scope:<name>", which lets through
+/// only a request that has that scope. An API client that is refused gets 401
+/// or 403 as JSON instead of being sent to a page.
 pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if name == TOKEN { return token_middleware(req, mut session)? }
-    let answer = match middleware(name, mut session)? {
+    let gate = name.clone()
+    if name.starts_with(SCOPE) && name.len() > SCOPE.len() {
+        // A guest is refused as by "auth".
+        if current_user(session)? is .None {
+            gate = "auth"
+        } else {
+            let rest: view str = name[SCOPE.len()..]
+            let scope = rest.to_owned()
+            if session.has_scope(scope) { return .None }
+            return .Some(insufficient_scope(req, scope))
+        }
+    }
+    let answer = match middleware(gate, mut session)? {
         .Some(found) => found
         .None => return .None
     }
@@ -3147,6 +3533,8 @@ pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> O
 
 /// The route middleware that signs an API request in by its bearer token.
 const TOKEN: str = "token"
+/// Starts the route middleware that asks for a token scope.
+const SCOPE: str = "scope:"
 /// Requests a minute for each account that signs in with a token.
 const API_PER_MINUTE: i64 = 60
 
@@ -3164,14 +3552,26 @@ fn token_middleware(req: http.Request, mut session: Session) -> Option<http.Resp
         std.sys.Stdio.eprintln("the token middleware only works on routes under /api/")
         return .Some(server_error())
     }
-    let user = match token_user(req)? {
-        .Some(found) => found
+    let found = match bearer(req)? {
+        .Some(known) => known
         .None => return .Some(unauthenticated())
     }
-    if too_many("api:${user.id}", API_PER_MINUTE, 60)? { return .Some(api_error(429, "too many requests")) }
-    let signed = token_session(user)?
-    session.data = signed.data
+    if too_many("api:${found.user.id}", API_PER_MINUTE, 60)? { return .Some(api_error(429, "too many requests")) }
+    if found.stale {
+        // Only a note for the owner: a failed write must not refuse the request.
+        try { note_use(found.token)? } catch {
+            e => std.sys.Stdio.eprintln("could not note a token's use: $e")
+        }
+    }
+    session.adopt(found.user, found.scopes)?
     .None
+}
+
+/// A 403 for a token that was not given the scope a route asks for.
+fn insufficient_scope(req: http.Request, scope: str) -> http.Response {
+    let message = "this token does not have the scope $scope"
+    if !wants_json(req) { return forbidden() }
+    api_error(403, message).with_header("WWW-Authenticate", "Bearer error=\"insufficient_scope\", scope=\"$scope\"")
 }
 
 /// The signed-in user, or a 401. For a handler behind "token" or "auth".
@@ -4234,6 +4634,9 @@ pub struct SessionConfig {
     /// Every request arrives through a proxy of yours that sets
     /// `X-Forwarded-For`: limit sign-in, register and forgot by that address.
     pub trust_proxy: bool = false
+    /// The scopes an API token can be limited to. With none, every token has
+    /// full access.
+    pub token_scopes: Vec<str> = []
 }
 
 /// One submitted field, kept so a form can be filled in again.
@@ -4274,6 +4677,9 @@ pub struct Session {
     priv data: SessionData
     /// Whether the browser already holds this session in a cookie.
     priv stored: bool = false
+    /// The scopes of the API token that signed this request in. `.None` for a
+    /// session that no token made. Never saved.
+    priv scopes: Option<str> = .None
 }
 
 /// What a form remembers from its last rejected submission.
@@ -4300,13 +4706,31 @@ pub fn Session.new(token: str, now: i64) -> Session {
 pub fn Session.guest() -> Session { Session { data: SessionData { token: "", expires: 0 } } }
 
 /// A throwaway session signed in as the account a token belongs to, so route
-/// middleware can run under `/api/`. Do not save it.
-pub fn token_session(user: User) -> Session needs { sql.Db } fails { sql.Error } {
+/// middleware can run under `/api/`. `scopes` are the token's. Do not save it.
+pub fn token_session(user: User, scopes: str = "") -> Session needs { sql.Db } fails { sql.Error } {
     let session = Session.guest()
+    session.scopes = .Some(scopes.clone())
     let id = user.id
     session.data.user = id
     session.data.version = sql"SELECT session_version FROM users WHERE id = $id".scalar<i64>()?
     session
+}
+
+/// Signs this request in as `token`, a `token_session`, holds.
+fn Session.adopt(mut s: Session, user: User, scopes: str) needs { sql.Db } fails { sql.Error } {
+    let signed = token_session(user, scopes)?
+    s.data = signed.data
+    s.scopes = .Some(scopes.clone())
+}
+
+/// Whether this request may act in `scope`. A token may only in the scopes it
+/// was given; someone signed in by a browser session may in every one, and a
+/// guest in none.
+pub fn Session.has_scope(s: Session, scope: str) -> bool {
+    match s.scopes {
+        .Some(granted) => scopes_allow(granted, scope)
+        .None => s.data.user != 0
+    }
 }
 
 /// The request's session, or `.None` when it is missing, altered or expired.

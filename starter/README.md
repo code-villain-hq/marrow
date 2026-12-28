@@ -15,7 +15,7 @@ blood run
 Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep sessions across restarts.
 
 - `routes/web.blood`: named URL patterns and which handler answers each (`/up` is the health check); build paths with `routes.url(name, args)`
-- `routes/api.blood`: the JSON API under `/api/`; a route asks for a bearer token with the `token` middleware (see the `api` group in `routes/web.blood`)
+- `routes/api.blood`: the JSON API under `/api/`; a route asks for a bearer token with the `token` middleware (see the `api` group in `routes/web.blood`), and `scope:<name>` to limit which tokens may; users manage theirs at `/tokens`, and apps get one from `POST /api/tokens`
 - `http/middleware/app.blood`: checks that run before a route
 - `http/errors.blood`: error pages
 - `http/handlers/`: one module per resource
@@ -29,7 +29,7 @@ Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep 
 - `jobs/handle.blood`: queued jobs
 - `console/schedule.blood`, `console/commands.blood`: scheduled work and your own commands
 
-Commands: `blood run -- migrate`, `migrate:status`, `db:seed`, `queue:work`, `queue:drain`, `schedule:run`.
+Commands: `blood run -- migrate`, `migrate:status`, `db:seed`, `queue:work`, `queue:drain`, `schedule:run`, `token:create`, `token:revoke`, `token:prune`.
 
 Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource.
 

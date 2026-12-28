@@ -79,7 +79,8 @@ pub fn auth_migrations(first: i64) -> Vec<sql.Migration> {
     ]
 }
 
-/// Registers `/register`, `/login`, `/logout`, `/forgot`, `/reset`, `/verify`, `/notifications` and `/two-factor`.
+/// Registers `/register`, `/login`, `/logout`, `/forgot`, `/reset`, `/verify`, `/notifications`, `/two-factor` and `/tokens`,
+/// and `POST /api/tokens` for `auth_api`.
 pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/register", AUTH)?
     b.add(.Post, "/register", AUTH + 1)?
@@ -104,6 +105,10 @@ pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/account", AUTH + 20)?
     b.add(.Post, "/account/profile", AUTH + 21)?
     b.add(.Post, "/account/password", AUTH + 22)?
+    b.add(.Get, "/tokens", AUTH + 23)?
+    b.add(.Post, "/tokens", AUTH + 24)?
+    b.add(.Post, "/tokens/revoke", AUTH + 25)?
+    b.add(.Post, "/api/tokens", AUTH + 26)?
 }
 
 /// Answers a sign-in route, or `.None` when the request is for something else.
@@ -161,6 +166,13 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         if too_many("account:$id", 5, 60)? { return .Some(too_many_attempts()) }
         if route == AUTH + 21 { return .Some(update_profile(req, mut session, user, config)?) }
         return .Some(update_password(req, mut session, user)?)
+    }
+    if route >= AUTH + 23 && route <= AUTH + 25 {
+        let user = match current_user(session)? {
+            .Some(found) => found
+            .None => return .Some(to_login(req, mut session))
+        }
+        return .Some(tokens_route(req, mut session, user, config)?)
     }
     if route == AUTH + 9 { return .Some(verify(req, mut session, config)?) }
     if route == AUTH + 10 {
@@ -263,35 +275,56 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
 
 fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let form = params(req)
-    let email = normalize_email(form.text("email"))
-    let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let since = now - WINDOW_SECONDS
-    sql"DELETE FROM login_attempts WHERE at < $since".exec()?
-    // Taken before the password is checked: checking is slow, and requests that
-    // arrive meanwhile must already see this one.
-    if !take_login_attempt(email, now)? { return too_many_attempts() }
-    let known = stored_email(form.text("email"))? ?? ""
-    let account = sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $known".query_opt<Account>()?
-    let stored = match account {
-        .Some(found) => found.password.clone()
-        .None => NO_ACCOUNT.clone()
-    }
-    if !verify_password(form.text("password"), stored)? {
-        let errors = Errors.new()
-        errors.add("email", "and password do not match")
-        return back(req, mut session, "/login", ["email"], errors)
-    }
-    match account {
-        .Some(found) => {
-            sql"DELETE FROM login_attempts WHERE email = $email".exec()?
+    match check_password(form.text("email"), form.text("password"))? {
+        .Limited => too_many_attempts()
+        .Wrong => {
+            let errors = Errors.new()
+            errors.add("email", "and password do not match")
+            back(req, mut session, "/login", ["email"], errors)
+        }
+        .Right(found) => {
             if two_factor_enabled(found.id)? {
-                session.challenge(found.id, found.session_version, form.text("remember") == "on", now + CHALLENGE_SECONDS)
+                let until = std.sys.Clock.wall().ns / 1_000_000_000 + CHALLENGE_SECONDS
+                session.challenge(found.id, found.session_version, form.text("remember") == "on", until)
                 return redirect("/two-factor/challenge")
             }
             sign_in(req, mut session, found.id, found.session_version, form.text("remember") == "on")?
             redirect(session.take_intended("/"))
         }
-        .None => redirect("/login")
+    }
+}
+
+/// What trying an email and password found.
+enum Attempt {
+    /// Too many tries at this address in the last minute.
+    Limited
+    Wrong
+    Right { account: Account }
+}
+
+/// Checks a password, for the sign-in page and for API token sign-in alike, so
+/// both count against the same limit.
+fn check_password(typed: str, password: str) -> Attempt needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    let email = normalize_email(typed)
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let since = now - WINDOW_SECONDS
+    sql"DELETE FROM login_attempts WHERE at < $since".exec()?
+    // Taken before the password is checked: checking is slow, and requests that
+    // arrive meanwhile must already see this one.
+    if !take_login_attempt(email, now)? { return .Limited }
+    let known = stored_email(typed)? ?? ""
+    let account = sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $known".query_opt<Account>()?
+    let stored = match account {
+        .Some(found) => found.password.clone()
+        .None => NO_ACCOUNT.clone()
+    }
+    if !verify_password(password, stored)? { return .Wrong }
+    match account {
+        .Some(found) => {
+            sql"DELETE FROM login_attempts WHERE email = $email".exec()?
+            .Right(found)
+        }
+        .None => .Wrong
     }
 }
 
@@ -474,7 +507,7 @@ pub fn account_links(user: Option<User>, token: str) -> html.Html {
         .Some(found) => {
             let csrf = csrf_field(token)
             html"""
-                <p>Signed in as ${found.name}. <a href="/account">Account</a> | <a href="/notifications">Notifications</a> | <a href="/two-factor">Security</a> | <a href="/sessions">Sign-ins</a></p>
+                <p>Signed in as ${found.name}. <a href="/account">Account</a> | <a href="/notifications">Notifications</a> | <a href="/two-factor">Security</a> | <a href="/sessions">Sign-ins</a> | <a href="/tokens">API tokens</a></p>
                 <form method="post" action="/logout">$csrf<button>Sign out</button></form>
                 """
         }
