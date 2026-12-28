@@ -25,9 +25,9 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 - [x] Column types (boolean, date, timestamps), nullable and default, in schema builder and generator
 - [ ] PostgreSQL through `sql.pg` (`too_many` and `take_login_attempt` need a lock or serializable transaction there)
 - [x] Alter, index and drop in the schema builder; `make:migration`; `migrate:fresh`
-- [ ] `find_or_fail`, parent accessors (belongs-to), has-one
-- [ ] Eager loading and `with_count`
-- [ ] Pivot `sync` and `toggle`, extra pivot columns
+- [x] `find_or_fail`, parent accessors (belongs-to), has-one
+- [x] Eager loading and `with_count`
+- [ ] Pivot `sync` and `toggle` (done), extra pivot columns (not done)
 - [ ] Numbered and cursor pagination, child lists paged
 - [ ] Factories (states, count, parents), named seeders, database assertions for tests
 - [x] Query helpers (where, order, aggregates, upsert), scopes
@@ -97,4 +97,5 @@ Check how laravel/rust-framework does it first (`src/foundation/connections.rs`,
 - [ ] Password hashing and other slow work off the serving threads (`http.WorkerPool`)
 - [ ] Async work inside a request: a small helper over `std.tasks` (scope, all, race, cancellation, `PoolTasks`), deterministic in tests
 - [ ] Connection limit, header and body time limits, clean shutdown
+- [ ] Performance target (set 2026-12-28): match or beat Laravel Rust on the same app and data. Benchmark, profile, fix the biggest cost, repeat; where Blood cannot get there, record why and by how much
 - [ ] Benchmark against Laravel PHP and Laravel Rust (needs a go-ahead for the downloads)
