@@ -21,6 +21,8 @@ pub struct Route {
     pub middleware: Vec<str>
     /// Allow a request large enough to carry a file.
     pub uploads: bool
+    /// Take writes without a CSRF token. Only `without_csrf` sets it.
+    pub csrf_exempt: bool = false
 }
 
 /// An application's routes: registered with the router, and used to build URLs.
@@ -67,6 +69,28 @@ pub fn Routes.protect(mut r: Routes, name: str, middleware: str) {
     }
 }
 
+/// Lets the route with this name take writes that carry no CSRF token, as a
+/// webhook from another server does. Such a request has no session: the cookie
+/// is neither read nor written, so nobody can be signed in on it. Check the
+/// sender yourself, for example by the signature it sends.
+pub fn Routes.without_csrf(mut r: Routes, name: str) {
+    for i in 0..r.list.len() {
+        if r.list[i].name == name { r.list[i].csrf_exempt = true }
+    }
+}
+
+/// Whether the route id opted out of CSRF. Routes that share an id by mistake
+/// must all have opted out, so a clash never removes the check.
+pub fn Routes.csrf_exempt(r: Routes, id: u32) -> bool {
+    let found = false
+    for route in r.list {
+        if route.id != id { continue }
+        if !route.csrf_exempt { return false }
+        found = true
+    }
+    found
+}
+
 /// Adds `inner` under a path prefix and a name prefix, with middleware that
 /// runs before each route's own. Use `""` for no prefix.
 pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inner: Routes) {
@@ -75,7 +99,7 @@ pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inne
         for m in middleware { chain.push(m.clone()) }
         for m in route.middleware { chain.push(m.clone()) }
         let pattern = if route.pattern == "/" && !path.is_empty() { path.clone() } else { "$path${route.pattern}" }
-        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads })
+        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, csrf_exempt: route.csrf_exempt })
     }
 }
 
@@ -153,6 +177,73 @@ pub fn escape_segment(text: str) -> str {
         }
     }
     out
+}
+
+/// Turns a form's POST with a `_method` field of PUT, PATCH or DELETE into
+/// that request, so it reaches that method's route. Call it before anything
+/// reads the method or the route. Other methods cannot be asked for, so this
+/// never turns a write into a read. When no route takes the method at this
+/// path, the request is left unmatched rather than handled as a plain POST.
+pub fn spoof_method(mut req: http.Request, routes: Routes) {
+    if req.method() != .Post { return }
+    let kind = req.header("content-type") ?? ""
+    if !kind.starts_with("application/x-www-form-urlencoded") && !kind.starts_with("multipart/form-data") { return }
+    let asked = std.text.lower(params(req).text("_method"))
+    let method: http.Method = if asked == "put" {
+        .Put
+    } else if asked == "patch" {
+        .Patch
+    } else if asked == "delete" {
+        .Delete
+    } else {
+        return
+    }
+    req.head.method = method
+    req.route_id = http.NO_ROUTE
+    req.match_status = 404
+    req.param_count = 0
+    let b = http.RouterBuilder.new()
+    let router = try {
+        routes.register(mut b)?
+        b.compile()?
+    } catch {
+        // The same table builds the app's router, so none of these can happen;
+        // were one to, the request stays unmatched.
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => return
+    }
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let found = false
+    let id: u32 = 0
+    let count: u8 = 0
+    match router.match_bytes(method, req.path(), mut spans) {
+        .Found { index, param_count } => {
+            found = true
+            id = index.to_u32()
+            count = param_count
+        }
+        .WrongMethod { allow } => req.match_status = 405
+        .NotFound => {}
+    }
+    if !found { return }
+    // Parameters are positions in the received bytes, counted from the path.
+    let from: u64 = if req.head.authority.len == 0 {
+        req.head.target.off.to_u64()
+    } else {
+        req.head.authority.off.to_u64() + req.head.authority.len.to_u64()
+    }
+    req.route_id = id
+    req.match_status = 200
+    req.param_count = count
+    for i in 0u64..count.to_u64() {
+        req.params[i] = std.bytes.Span { off: (from + spans[i].off.to_u64()).to_u32(), len: spans[i].len }
+    }
+}
+
+/// The hidden field that makes a form's POST reach a PUT, PATCH or DELETE route.
+pub fn method_field(method: str) -> html.Html {
+    html"""
+        <input type="hidden" name="_method" value="$method">
+        """
 }
 
 /// The action a request asks of the resource registered at `base`.

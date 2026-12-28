@@ -28,7 +28,7 @@ blood run
 Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep sessions across restarts.
 
 - `routes/web.blood`: named URL patterns and which handler answers each (`/up` is the health check); build paths with `routes.url(name, args)`
-- `routes/api.blood`: the JSON API under `/api/`
+- `routes/api.blood`: the JSON API under `/api/`; route middleware applies to it too
 - `http/middleware/app.blood`: checks that run before a route
 - `http/errors.blood`: error pages
 - `http/handlers/`: one module per resource
@@ -63,6 +63,8 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
             std.sys.Stdio.eprintln("${req.method().name()} $requested ${answer.status}")
             return marrow.secure(answer)
         }
+        // A form may ask for PUT, PATCH or DELETE with a `_method` field.
+        marrow.spoof_method(mut req, routes.table())
         if http.unmatched_response(req) is .Some(answer) {
             // Anything no route claims may be a file in public/.
             if answer.status == 404 && req.method() == .Get {
@@ -72,13 +74,20 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
             }
             return marrow.secure(errors.respond(req, answer))
         }
-        let session = try { marrow.Session.open(req, config)? } catch {
-            e => {
-                std.sys.Stdio.eprintln("no random bytes for a session: $e")
-                return marrow.secure(errors.respond(req, marrow.server_error()))
+        // A route that opted out of CSRF has no session: its cookie is neither
+        // read nor written, so a forged request cannot act for anyone.
+        let exempt = routes.table().csrf_exempt(req.route_id())
+        let session = if exempt {
+            marrow.Session.guest()
+        } else {
+            try { marrow.Session.open(req, config)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("no random bytes for a session: $e")
+                    return marrow.secure(errors.respond(req, marrow.server_error()))
+                }
             }
         }
-        if !session.allows(req) { return marrow.secure(errors.respond(req, marrow.forbidden())) }
+        if !exempt && !session.allows(req) { return marrow.secure(errors.respond(req, marrow.forbidden())) }
         let response = match marrow.auth(req, mut session, config) {
             .Some(answer) => answer
             .None => try { routes.dispatch(req, mut session)? } catch {
@@ -91,6 +100,7 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
         }
         let route = std.text.from_utf8_slice(req.path()) ?? "?"
         std.sys.Stdio.eprintln("${req.method().name()} $route ${response.status}")
+        if exempt { return marrow.secure(errors.respond(req, response)) }
         marrow.secure(session.save(errors.respond(req, response), config))
     }
 }
@@ -382,12 +392,17 @@ pub fn handle(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock,
     }
 }
 
-fn dispatch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, marrow.Abort } {
+fn dispatch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
     let user = match marrow.token_user(req)? {
         .Some(found) => found
         .None => return marrow.api_error(401, "unauthenticated")
     }
     if marrow.too_many("api:${user.id}", 60, 60)? { return marrow.api_error(429, "too many requests") }
+    // The route's middleware, seeing the token's account as signed in.
+    let session = marrow.token_session(user)?
+    for name in routes.table().middleware(req.route_id()) {
+        if middleware.run(name, req, mut session)? is .Some(answer) { return answer }
+    }
     if req.route_id() == routes.API_ME {
         return http.Response.json(200, Me { id: user.id, name: user.name.clone(), email: user.email.clone() })
     }
@@ -887,7 +902,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
     if route == AUTH + 11 || route == AUTH + 12 {
         let user = match current_user(session)? {
             .Some(found) => found
-            .None => return .Some(redirect("/login"))
+            .None => return .Some(to_login(req, mut session))
         }
         if route == AUTH + 12 {
             mark_all_read(user.id)?
@@ -898,7 +913,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
     if route == AUTH + 13 || route == AUTH + 14 || route == AUTH + 15 { return .Some(two_factor_route(req, mut session, config)?) }
     if route == AUTH + 16 || route == AUTH + 17 { return .Some(challenge_route(req, mut session, config)?) }
     if route == AUTH + 18 || route == AUTH + 19 {
-        if current_user(session)? is .None { return .Some(redirect("/login")) }
+        if current_user(session)? is .None { return .Some(to_login(req, mut session)) }
         if route == AUTH + 19 {
             end_other_sign_ins(session)?
             return .Some(redirect("/sessions"))
@@ -908,7 +923,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
     if route >= AUTH + 20 && route <= AUTH + 22 {
         let user = match current_user(session)? {
             .Some(found) => found
-            .None => return .Some(redirect("/login"))
+            .None => return .Some(to_login(req, mut session))
         }
         if route == AUTH + 20 { return .Some(account_page(user, session.token(), notice(session.take_notice()), html"")) }
         // Each attempt may guess the password, so they are limited.
@@ -937,6 +952,12 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         return .Some(redirect("/"))
     }
     .None
+}
+
+/// Sends a guest to sign in, and back here afterwards.
+fn to_login(req: http.Request, mut session: Session) -> http.Response {
+    if req.method() == .Get { session.intend(current_path(req)) }
+    redirect("/login")
 }
 
 fn too_many_attempts() -> http.Response {
@@ -1007,7 +1028,7 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
     sign_in(req, mut session, id, 0)?
     send_verification(User { id, name: name.clone(), email: email.clone(), role: "user" }, config)?
     session.flash("Welcome. Check your email to verify your address.")
-    redirect("/")
+    redirect(session.take_intended("/"))
 }
 
 fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
@@ -1038,7 +1059,7 @@ fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.D
                 return redirect("/two-factor/challenge")
             }
             sign_in(req, mut session, found.id, found.session_version, form.text("remember") == "on")?
-            redirect("/")
+            redirect(session.take_intended("/"))
         }
         .None => redirect("/login")
     }
@@ -1055,7 +1076,7 @@ fn take_login_attempt(email: str, now: i64) -> bool needs { sql.Db } fails { sql
 fn two_factor_route(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError, std.Malformed } {
     let user = match current_user(session)? {
         .Some(found) => found
-        .None => return redirect("/login")
+        .None => return to_login(req, mut session)
     }
     let route = req.route_id()
     let enabled = two_factor_enabled(user.id)?
@@ -1123,7 +1144,7 @@ fn challenge_route(req: http.Request, mut session: Session, config: SessionConfi
         return redirect("/two-factor/challenge")
     }
     sign_in(req, mut session, id, session.version(), session.remembered())?
-    redirect("/")
+    redirect(session.take_intended("/"))
 }
 
 /// Handles a mailed link, or without one shows how to get another.
@@ -2447,8 +2468,12 @@ pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> O
         .Some(found) => found
         .None => return .None
     }
-    if !wants_json(req) { return .Some(answer) }
     let location = answer.header("Location") ?? ""
+    if !wants_json(req) {
+        // Only a page can be returned to: a form's submission cannot be replayed.
+        if location == "/login" && req.method() == .Get { session.intend(current_path(req)) }
+        return .Some(answer)
+    }
     if location == "/login" { return .Some(api_error(401, "unauthenticated")) }
     if location == "/verify" { return .Some(api_error(403, "your email address is not verified")) }
     if answer.status < 400 { return .Some(api_error(403, "Forbidden")) }
@@ -2565,7 +2590,18 @@ pub struct Params {
     priv pairs: Vec<(str, str)>
 }
 
-/// Reads a urlencoded form body. A body that is not UTF-8 reads as an empty form.
+/// Fields whose spaces are kept, as typed.
+fn keeps_spaces(name: str) -> bool {
+    name == "password" || name == "password_confirmation" || name == "current_password"
+}
+
+/// Leading and trailing whitespace is no part of a field, except in a password.
+fn tidy(name: str, value: str) -> str {
+    if keeps_spaces(name) { value.clone() } else { value.trim() }
+}
+
+/// Reads a form body, trimming every field but `password`,
+/// `password_confirmation` and `current_password`. A body that is not UTF-8 reads as an empty form.
 pub fn params(req: http.Request) -> Params {
     let boundary = boundary_of(req.header("content-type") ?? "")
     if !boundary.is_empty() {
@@ -2573,12 +2609,14 @@ pub fn params(req: http.Request) -> Params {
         let pairs: Vec<(str, str)> = []
         for part in parts(raw, boundary) {
             if !part.filename.is_empty() { continue }
-            pairs.push((part.name.clone(), std.text.from_utf8_slice(raw[part.from..part.to]) ?? ""))
+            pairs.push((part.name.clone(), tidy(part.name, std.text.from_utf8_slice(raw[part.from..part.to]) ?? "")))
         }
         return Params { pairs }
     }
     let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
-    Params { pairs: http.Form.parse(body) }
+    let pairs: Vec<(str, str)> = []
+    for pair in http.Form.parse(body) { pairs.push((pair.0.clone(), tidy(pair.0, pair.1))) }
+    Params { pairs }
 }
 
 /// The value of `key`, or empty text when the field was not sent.
@@ -2651,6 +2689,43 @@ pub fn secure(move response: http.Response) -> http.Response {
 pub fn forbidden() -> http.Response {
     page(403, "Forbidden", html"<h1>Forbidden</h1>")
 }
+
+/// The longest address kept or followed for a return trip.
+const MAX_PATH_BYTES: u64 = 512
+
+/// Whether `path` can only lead to this site: it starts with one `/`, and has
+/// no backslash, space or control character, which browsers rewrite.
+pub fn local_path(path: str) -> bool {
+    if !path.starts_with("/") || path.starts_with("//") || path.len() > MAX_PATH_BYTES { return false }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c <= 32 || c >= 127 || c == '\\' { return false }
+    }
+    true
+}
+
+/// The path and query a request asked for.
+pub fn current_path(req: http.Request) -> str {
+    let path = std.text.from_utf8_slice(req.path()) ?? "/"
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    if query.is_empty() { path } else { "$path?$query" }
+}
+
+/// Sends the browser back to the page it came from, when its `Referer` names a
+/// page on this site, and to `fallback` otherwise.
+pub fn redirect_back(req: http.Request, fallback: str) -> http.Response {
+    let from = req.header("referer") ?? ""
+    let host = req.header("host") ?? ""
+    if !host.is_empty() {
+        for origin in ["http://$host", "https://$host"] {
+            if !from.starts_with(origin) { continue }
+            let rest: view str = from[origin.len()..]
+            let path = rest.to_owned()
+            if local_path(path) { return redirect(path) }
+        }
+    }
+    redirect(fallback)
+}
 "## },
         File { path: "vendor/marrow/http/routing.blood", text: r##"namespace marrow
 
@@ -2675,6 +2750,8 @@ pub struct Route {
     pub middleware: Vec<str>
     /// Allow a request large enough to carry a file.
     pub uploads: bool
+    /// Take writes without a CSRF token. Only `without_csrf` sets it.
+    pub csrf_exempt: bool = false
 }
 
 /// An application's routes: registered with the router, and used to build URLs.
@@ -2721,6 +2798,28 @@ pub fn Routes.protect(mut r: Routes, name: str, middleware: str) {
     }
 }
 
+/// Lets the route with this name take writes that carry no CSRF token, as a
+/// webhook from another server does. Such a request has no session: the cookie
+/// is neither read nor written, so nobody can be signed in on it. Check the
+/// sender yourself, for example by the signature it sends.
+pub fn Routes.without_csrf(mut r: Routes, name: str) {
+    for i in 0..r.list.len() {
+        if r.list[i].name == name { r.list[i].csrf_exempt = true }
+    }
+}
+
+/// Whether the route id opted out of CSRF. Routes that share an id by mistake
+/// must all have opted out, so a clash never removes the check.
+pub fn Routes.csrf_exempt(r: Routes, id: u32) -> bool {
+    let found = false
+    for route in r.list {
+        if route.id != id { continue }
+        if !route.csrf_exempt { return false }
+        found = true
+    }
+    found
+}
+
 /// Adds `inner` under a path prefix and a name prefix, with middleware that
 /// runs before each route's own. Use `""` for no prefix.
 pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inner: Routes) {
@@ -2729,7 +2828,7 @@ pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inne
         for m in middleware { chain.push(m.clone()) }
         for m in route.middleware { chain.push(m.clone()) }
         let pattern = if route.pattern == "/" && !path.is_empty() { path.clone() } else { "$path${route.pattern}" }
-        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads })
+        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, csrf_exempt: route.csrf_exempt })
     }
 }
 
@@ -2809,6 +2908,73 @@ pub fn escape_segment(text: str) -> str {
     out
 }
 
+/// Turns a form's POST with a `_method` field of PUT, PATCH or DELETE into
+/// that request, so it reaches that method's route. Call it before anything
+/// reads the method or the route. Other methods cannot be asked for, so this
+/// never turns a write into a read. When no route takes the method at this
+/// path, the request is left unmatched rather than handled as a plain POST.
+pub fn spoof_method(mut req: http.Request, routes: Routes) {
+    if req.method() != .Post { return }
+    let kind = req.header("content-type") ?? ""
+    if !kind.starts_with("application/x-www-form-urlencoded") && !kind.starts_with("multipart/form-data") { return }
+    let asked = std.text.lower(params(req).text("_method"))
+    let method: http.Method = if asked == "put" {
+        .Put
+    } else if asked == "patch" {
+        .Patch
+    } else if asked == "delete" {
+        .Delete
+    } else {
+        return
+    }
+    req.head.method = method
+    req.route_id = http.NO_ROUTE
+    req.match_status = 404
+    req.param_count = 0
+    let b = http.RouterBuilder.new()
+    let router = try {
+        routes.register(mut b)?
+        b.compile()?
+    } catch {
+        // The same table builds the app's router, so none of these can happen;
+        // were one to, the request stays unmatched.
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => return
+    }
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let found = false
+    let id: u32 = 0
+    let count: u8 = 0
+    match router.match_bytes(method, req.path(), mut spans) {
+        .Found { index, param_count } => {
+            found = true
+            id = index.to_u32()
+            count = param_count
+        }
+        .WrongMethod { allow } => req.match_status = 405
+        .NotFound => {}
+    }
+    if !found { return }
+    // Parameters are positions in the received bytes, counted from the path.
+    let from: u64 = if req.head.authority.len == 0 {
+        req.head.target.off.to_u64()
+    } else {
+        req.head.authority.off.to_u64() + req.head.authority.len.to_u64()
+    }
+    req.route_id = id
+    req.match_status = 200
+    req.param_count = count
+    for i in 0u64..count.to_u64() {
+        req.params[i] = std.bytes.Span { off: (from + spans[i].off.to_u64()).to_u32(), len: spans[i].len }
+    }
+}
+
+/// The hidden field that makes a form's POST reach a PUT, PATCH or DELETE route.
+pub fn method_field(method: str) -> html.Html {
+    html"""
+        <input type="hidden" name="_method" value="$method">
+        """
+}
+
 /// The action a request asks of the resource registered at `base`.
 ///
 /// `.None` when the request belongs to another resource or its id is not a number.
@@ -2880,6 +3046,12 @@ pub struct SessionData {
     pub pending_until: i64 = 0
     /// Names the server's record of this sign-in.
     pub sid: str = ""
+    /// What the application keeps with `put`.
+    pub values: Vec<Field> = []
+    /// What waits to be read once, from `flash_value`.
+    pub flashes: Vec<Field> = []
+    /// The page a guest asked for before being sent to sign in.
+    pub intended: str = ""
 }
 
 /// The visitor's session. It lives in a signed cookie: the visitor can read it
@@ -2905,6 +3077,20 @@ pub fn Old.text(o: Old, name: str, fallback: str) -> str {
 /// A session with a known CSRF token.
 pub fn Session.new(token: str, now: i64) -> Session {
     Session { data: SessionData { token: token.clone(), expires: now + SESSION_SECONDS } }
+}
+
+/// A session for a request that has no cookie to trust: signed in as nobody,
+/// with no CSRF token, so it allows no write. Do not save it.
+pub fn Session.guest() -> Session { Session { data: SessionData { token: "", expires: 0 } } }
+
+/// A throwaway session signed in as the account a token belongs to, so route
+/// middleware can run under `/api/`. Do not save it.
+pub fn token_session(user: User) -> Session needs { sql.Db } fails { sql.Error } {
+    let session = Session.guest()
+    let id = user.id
+    session.data.user = id
+    session.data.version = sql"SELECT session_version FROM users WHERE id = $id".scalar<i64>()?
+    session
 }
 
 /// The request's session, or `.None` when it is missing, altered or expired.
@@ -2964,6 +3150,8 @@ pub fn Session.assume_user(mut s: Session, user: i64) { s.data.user = user }
 /// Signs a user in. The CSRF token changes so an earlier one stops working.
 pub fn Session.login(mut s: Session, user: i64, version: i64, remember: bool = false) needs { std.sys.Random } fails { std.os.Errno } {
     s.data.token = random_hex(32)?
+    // What one account kept is not handed to the next.
+    if s.data.user != 0 && s.data.user != user { s.forget_values() }
     s.data.user = user
     s.data.sid = ""
     s.data.pending = 0
@@ -3002,6 +3190,7 @@ pub fn Session.logout(mut s: Session) needs { std.sys.Random } fails { std.os.Er
     s.data.remember = false
     s.data.notice = ""
     s.forget_form()
+    s.forget_values()
 }
 
 /// Whether this request may change data: reads always, writes only with the
@@ -3012,7 +3201,7 @@ pub fn Session.allows(s: Session, req: http.Request) -> bool {
     if cross_site(req) { return false }
     let header = req.header("x-csrf-token") ?? ""
     let sent = if header.is_empty() { params(req).text("_token") } else { header }
-    std.crypto.ct_eq(sent, s.data.token)
+    !s.data.token.is_empty() && std.crypto.ct_eq(sent, s.data.token)
 }
 
 /// Keeps a message for the next page that asks for it.
@@ -3023,6 +3212,87 @@ pub fn Session.take_notice(mut s: Session) -> str {
     let notice = s.data.notice.clone()
     s.data.notice = ""
     notice
+}
+
+/// Keeps a value across requests. False when the cookie has no room for it, in
+/// which case the old value stays. The visitor can read it.
+pub fn Session.put(mut s: Session, key: str, value: str) -> bool {
+    let next = with_field(s.data.values, key, value)
+    let previous = std.mem.replace(mut s.data.values, next)
+    if s.fits() { return true }
+    s.data.values = previous
+    false
+}
+
+/// The value kept under `key`.
+pub fn Session.get(s: Session, key: str) -> Option<str> { field_value(s.data.values, key) }
+
+pub fn Session.forget(mut s: Session, key: str) { s.data.values = without_field(s.data.values, key) }
+
+/// The value kept under `key`, which is then forgotten.
+pub fn Session.pull(mut s: Session, key: str) -> Option<str> {
+    let found = s.get(key)
+    s.forget(key)
+    found
+}
+
+/// Keeps a value until it is next read with `take_flash`, usually on the page
+/// redirected to. False when the cookie has no room for it.
+pub fn Session.flash_value(mut s: Session, key: str, value: str) -> bool {
+    let next = with_field(s.data.flashes, key, value)
+    let previous = std.mem.replace(mut s.data.flashes, next)
+    if s.fits() { return true }
+    s.data.flashes = previous
+    false
+}
+
+/// A flashed value, which is then forgotten.
+pub fn Session.take_flash(mut s: Session, key: str) -> Option<str> {
+    let found = field_value(s.data.flashes, key)
+    s.data.flashes = without_field(s.data.flashes, key)
+    found
+}
+
+/// Remembers the page to return to after sign-in. Anything that could leave the
+/// site is ignored.
+pub fn Session.intend(mut s: Session, path: str) {
+    s.data.intended = if local_path(path) { path.clone() } else { "" }
+    if !s.fits() { s.data.intended = "" }
+}
+
+/// The remembered page, which is then forgotten, or `fallback`.
+pub fn Session.take_intended(mut s: Session, fallback: str) -> str {
+    let path = std.mem.replace(mut s.data.intended, "")
+    if local_path(path) { path } else { fallback.clone() }
+}
+
+fn Session.fits(s: Session) -> bool { std.json.encode(s.data).len() <= MAX_SESSION_BYTES }
+
+priv fn Session.forget_values(mut s: Session) {
+    s.data.values = []
+    s.data.flashes = []
+    s.data.intended = ""
+}
+
+fn field_value(fields: Vec<Field>, name: str) -> Option<str> {
+    for field in fields {
+        if field.name == name { return .Some(field.value.clone()) }
+    }
+    .None
+}
+
+fn without_field(fields: Vec<Field>, name: str) -> Vec<Field> {
+    let kept: Vec<Field> = []
+    for field in fields {
+        if field.name != name { kept.push(Field { name: field.name.clone(), value: field.value.clone() }) }
+    }
+    kept
+}
+
+fn with_field(fields: Vec<Field>, name: str, value: str) -> Vec<Field> {
+    let kept = without_field(fields, name)
+    kept.push(Field { name: name.clone(), value: value.clone() })
+    kept
 }
 
 /// Remembers a rejected submission for the form at `form`.

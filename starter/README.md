@@ -15,7 +15,7 @@ blood run
 Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep sessions across restarts.
 
 - `routes/web.blood`: named URL patterns and which handler answers each (`/up` is the health check); build paths with `routes.url(name, args)`
-- `routes/api.blood`: the JSON API under `/api/`
+- `routes/api.blood`: the JSON API under `/api/`; route middleware applies to it too
 - `http/middleware/app.blood`: checks that run before a route
 - `http/errors.blood`: error pages
 - `http/handlers/`: one module per resource

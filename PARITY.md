@@ -26,16 +26,16 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Routing | Partial | named resource and plain routes, groups; no optional or wildcard parameters, no route model binding |
+| Routing | Partial | named resource and plain routes, groups, `_method` spoofing; no optional or wildcard parameters, no route model binding |
 | Handlers | Partial | plain functions; arguments are not injected |
-| Middleware | Partial | per-route and per-group, run before the handler only; CSRF, security headers and log are fixed |
-| Requests | Partial | urlencoded and multipart forms, one or several files per field |
+| Middleware | Partial | per-route and per-group, on web and `/api/` routes, run before the handler only; CSRF, security headers and log are fixed |
+| Requests | Partial | urlencoded and multipart forms, trimmed except passwords, one or several files per field |
 | Validation | Partial | presence, length, email, url, date, alpha-dash, accepted, confirmed, same, different, one of, integer, boolean, timestamp, numeric bounds, uuid, exists, required if/with, unique (generated); custom messages; written as calls, no nested or array rules |
-| Responses | Partial | pages, redirects, error pages, JSON under `/api/` and for clients that ask |
+| Responses | Partial | pages, redirects (back and to the intended page), error pages, JSON under `/api/` and for clients that ask |
 | URL generation | Partial | `routes.url(name, args)`; mistakes show up at run time, not compile time |
-| Session | Partial | signed cookie (readable, about 1.8 KB); sign-ins are recorded on the server and can be ended at `/sessions` |
+| Session | Partial | signed cookie (readable, about 1.8 KB) with text values and flash; sign-ins are recorded on the server and can be ended at `/sessions` |
 | Cookies | Blood | `http.Cookie` |
-| CSRF | Done | |
+| CSRF | Done | token and same-origin check; a route can opt out, and then has no session |
 | Error handling | Partial | `marrow.abort` with any status, 422 with per-field errors, JSON errors for API clients, your own 403, 404 and 500 pages in `http/errors.blood`; no custom error types |
 | Logging | Partial | one line per request on stderr |
 | Tracing | Blood | `pkg/otel` |

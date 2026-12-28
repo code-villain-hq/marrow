@@ -47,6 +47,12 @@ pub struct SessionData {
     pub pending_until: i64 = 0
     /// Names the server's record of this sign-in.
     pub sid: str = ""
+    /// What the application keeps with `put`.
+    pub values: Vec<Field> = []
+    /// What waits to be read once, from `flash_value`.
+    pub flashes: Vec<Field> = []
+    /// The page a guest asked for before being sent to sign in.
+    pub intended: str = ""
 }
 
 /// The visitor's session. It lives in a signed cookie: the visitor can read it
@@ -72,6 +78,20 @@ pub fn Old.text(o: Old, name: str, fallback: str) -> str {
 /// A session with a known CSRF token.
 pub fn Session.new(token: str, now: i64) -> Session {
     Session { data: SessionData { token: token.clone(), expires: now + SESSION_SECONDS } }
+}
+
+/// A session for a request that has no cookie to trust: signed in as nobody,
+/// with no CSRF token, so it allows no write. Do not save it.
+pub fn Session.guest() -> Session { Session { data: SessionData { token: "", expires: 0 } } }
+
+/// A throwaway session signed in as the account a token belongs to, so route
+/// middleware can run under `/api/`. Do not save it.
+pub fn token_session(user: User) -> Session needs { sql.Db } fails { sql.Error } {
+    let session = Session.guest()
+    let id = user.id
+    session.data.user = id
+    session.data.version = sql"SELECT session_version FROM users WHERE id = $id".scalar<i64>()?
+    session
 }
 
 /// The request's session, or `.None` when it is missing, altered or expired.
@@ -131,6 +151,8 @@ pub fn Session.assume_user(mut s: Session, user: i64) { s.data.user = user }
 /// Signs a user in. The CSRF token changes so an earlier one stops working.
 pub fn Session.login(mut s: Session, user: i64, version: i64, remember: bool = false) needs { std.sys.Random } fails { std.os.Errno } {
     s.data.token = random_hex(32)?
+    // What one account kept is not handed to the next.
+    if s.data.user != 0 && s.data.user != user { s.forget_values() }
     s.data.user = user
     s.data.sid = ""
     s.data.pending = 0
@@ -169,6 +191,7 @@ pub fn Session.logout(mut s: Session) needs { std.sys.Random } fails { std.os.Er
     s.data.remember = false
     s.data.notice = ""
     s.forget_form()
+    s.forget_values()
 }
 
 /// Whether this request may change data: reads always, writes only with the
@@ -179,7 +202,7 @@ pub fn Session.allows(s: Session, req: http.Request) -> bool {
     if cross_site(req) { return false }
     let header = req.header("x-csrf-token") ?? ""
     let sent = if header.is_empty() { params(req).text("_token") } else { header }
-    std.crypto.ct_eq(sent, s.data.token)
+    !s.data.token.is_empty() && std.crypto.ct_eq(sent, s.data.token)
 }
 
 /// Keeps a message for the next page that asks for it.
@@ -190,6 +213,87 @@ pub fn Session.take_notice(mut s: Session) -> str {
     let notice = s.data.notice.clone()
     s.data.notice = ""
     notice
+}
+
+/// Keeps a value across requests. False when the cookie has no room for it, in
+/// which case the old value stays. The visitor can read it.
+pub fn Session.put(mut s: Session, key: str, value: str) -> bool {
+    let next = with_field(s.data.values, key, value)
+    let previous = std.mem.replace(mut s.data.values, next)
+    if s.fits() { return true }
+    s.data.values = previous
+    false
+}
+
+/// The value kept under `key`.
+pub fn Session.get(s: Session, key: str) -> Option<str> { field_value(s.data.values, key) }
+
+pub fn Session.forget(mut s: Session, key: str) { s.data.values = without_field(s.data.values, key) }
+
+/// The value kept under `key`, which is then forgotten.
+pub fn Session.pull(mut s: Session, key: str) -> Option<str> {
+    let found = s.get(key)
+    s.forget(key)
+    found
+}
+
+/// Keeps a value until it is next read with `take_flash`, usually on the page
+/// redirected to. False when the cookie has no room for it.
+pub fn Session.flash_value(mut s: Session, key: str, value: str) -> bool {
+    let next = with_field(s.data.flashes, key, value)
+    let previous = std.mem.replace(mut s.data.flashes, next)
+    if s.fits() { return true }
+    s.data.flashes = previous
+    false
+}
+
+/// A flashed value, which is then forgotten.
+pub fn Session.take_flash(mut s: Session, key: str) -> Option<str> {
+    let found = field_value(s.data.flashes, key)
+    s.data.flashes = without_field(s.data.flashes, key)
+    found
+}
+
+/// Remembers the page to return to after sign-in. Anything that could leave the
+/// site is ignored.
+pub fn Session.intend(mut s: Session, path: str) {
+    s.data.intended = if local_path(path) { path.clone() } else { "" }
+    if !s.fits() { s.data.intended = "" }
+}
+
+/// The remembered page, which is then forgotten, or `fallback`.
+pub fn Session.take_intended(mut s: Session, fallback: str) -> str {
+    let path = std.mem.replace(mut s.data.intended, "")
+    if local_path(path) { path } else { fallback.clone() }
+}
+
+fn Session.fits(s: Session) -> bool { std.json.encode(s.data).len() <= MAX_SESSION_BYTES }
+
+priv fn Session.forget_values(mut s: Session) {
+    s.data.values = []
+    s.data.flashes = []
+    s.data.intended = ""
+}
+
+fn field_value(fields: Vec<Field>, name: str) -> Option<str> {
+    for field in fields {
+        if field.name == name { return .Some(field.value.clone()) }
+    }
+    .None
+}
+
+fn without_field(fields: Vec<Field>, name: str) -> Vec<Field> {
+    let kept: Vec<Field> = []
+    for field in fields {
+        if field.name != name { kept.push(Field { name: field.name.clone(), value: field.value.clone() }) }
+    }
+    kept
+}
+
+fn with_field(fields: Vec<Field>, name: str, value: str) -> Vec<Field> {
+    let kept = without_field(fields, name)
+    kept.push(Field { name: name.clone(), value: value.clone() })
+    kept
 }
 
 /// Remembers a rejected submission for the form at `form`.

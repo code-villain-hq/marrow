@@ -1,0 +1,94 @@
+namespace marrow
+
+test "only addresses on this site count as local" {
+    for good in ["/", "/posts/1?page=2", "/a/%2F%2Fevil.com", "/search?q=https://evil.com"] { assert local_path(good) }
+    for bad in ["", "posts", "https://evil.com", "//evil.com", "/\\evil.com", "\\/evil.com", "/\t/evil.com", "/\n/evil.com", "/ /evil.com", "javascript:alert(1)", "/é"] {
+        assert !local_path(bad)
+    }
+}
+
+test "an intended page that leaves the site is ignored" {
+    let s = Session.new("t", 100)
+    for bad in ["//evil.com", "https://evil.com/x", "/\\evil.com"] {
+        s.intend(bad)
+        assert s.take_intended("/home") == "/home"
+    }
+}
+
+layer Returning: http.App needs { sql.Db, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/back", 1)?
+        b.add(.Get, "/private", 2)?
+        b.add(.Post, "/private", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == 1 { return redirect_back(req, "/fallback") }
+        // A guest meets "auth"; the reply carries what was remembered.
+        let session = Session.guest()
+        let answer = try { route_middleware(req, "auth", mut session)? } catch { e => {
+            std.sys.Stdio.eprintln("$e")
+            .Some(server_error())
+        } }
+        let to = session.take_intended("none")
+        match answer {
+            .Some(found) => found.with_header("X-Intended", to)
+            .None => server_error()
+        }
+    }
+}
+
+test "back follows the referrer only within this site" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, Returning } {
+        let own = http.call(.Get, "/back", "referer: http://localhost/posts?page=2\r\n")
+        assert own.header("Location") is .Some(at) && at == "/posts?page=2"
+        for from in ["", "referer: https://evil.com/x\r\n", "referer: http://localhost.evil.com/x\r\n", "referer: http://localhost//evil.com\r\n", "referer: http://localhost@evil.com/x\r\n", "referer: /posts\r\n"] {
+            let answer = http.call(.Get, "/back", from)
+            assert answer.header("Location") is .Some(away) && away == "/fallback"
+        }
+    }
+}
+
+test "a guest's page is remembered for after sign-in, but not a submission" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, Returning } {
+        let page = http.call(.Get, "/private?tab=2")
+        assert page.header("X-Intended") is .Some(at) && at == "/private?tab=2"
+        assert http.call(.Post, "/private").header("X-Intended") is .Some(none) && none == "none"
+        let api = http.call(.Get, "/private", "accept: application/json\r\n")
+        assert api.status == 401
+        assert api.header("X-Intended") is .Some(nothing) && nothing == "none"
+    }
+}
+
+layer Trimming: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/x", 1)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let form = params(req)
+        http.Response.text(200, "[${form.text("name")}][${form.text("password")}][${form.text("password_confirmation")}]")
+    }
+}
+
+test "form fields are trimmed, passwords are not" {
+    provide { Trimming } {
+        let form = "name=+Ada+%0A&password=+secret+&password_confirmation=+secret+"
+        assert body_text(http.call(.Post, "/x", "content-type: application/x-www-form-urlencoded\r\n", form)) == "[Ada][ secret ][ secret ]"
+        let multipart = "--XX\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n  Ada  \r\n--XX\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n p \r\n--XX--\r\n"
+        assert body_text(http.call(.Post, "/x", "content-type: multipart/form-data; boundary=XX\r\n", multipart)) == "[Ada][ p ][]"
+    }
+}
+
+test "a token's account passes the middleware a session would" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let all = auth_migrations(1)
+        all.append_move(role_migrations(3))
+        all.append_move(account_migrations(4))
+        all.append_move(sign_in_migrations(10))
+        let _ = sql.migrate(all)?
+        let _ = sql"INSERT INTO users(id, name, email, password, session_version) VALUES(1, 'Ada', 'ada@example.com', '', 3)".exec()?
+        let session = token_session(User { id: 1, name: "Ada", email: "ada@example.com", role: "user" })?
+        assert middleware("auth", mut session)? is .None
+        assert middleware("admin", mut session)? is .Some(refused) && refused.status == 403
+        assert middleware("guest", mut session)? is .Some(_)
+    }
+}
