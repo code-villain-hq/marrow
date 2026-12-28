@@ -75,7 +75,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 |---|---|---|
 | Database | Partial | SQLite only |
 | Query builder | Partial | `marrow.query` filters, sorts, limits and aggregates one table, `marrow.upsert`; joins and groups are `sql"..."`; column names are checked at run time |
-| Transactions | Partial | `sql.tx_write` with `sql.InTx`; used by password reset, account changes and seeding, not yet by two-factor; no one-line helper (Blood) |
+| Transactions | Partial | `sql.tx_write` with `sql.InTx`; used by password reset, account changes, two-factor, verification mail and seeding; no one-line helper (Blood) |
 | Pagination | Partial | generated lists show 20 a page with previous and next; children are not paged |
 | Migrations | Partial | SQL strings, `migrate`, `migrate:status`, `migrate:rollback` for one created table, index or column at a time |
 | Seeding | Partial | `db:seed` |

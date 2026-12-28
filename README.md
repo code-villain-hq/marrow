@@ -161,7 +161,7 @@ sql.tx_write(|mut tx: sql.Tx| -> () {
 - `sql.migrate` and `sql.exec_script` do not work inside one.
 - Marrow has no `marrow.transaction(..)` shorthand: Blood cannot yet move a closure's database calls into the transaction from inside a helper.
 
-Marrow uses transactions for password reset, account changes and `db:seed`. Apps made earlier can wrap `database.seed()?` in `main.blood` the same way. Turning two-factor sign-in on or off is not in one yet.
+Marrow uses transactions for password reset, account changes, turning two-factor sign-in on or off, verification mail and `db:seed`. Apps made earlier can wrap `database.seed()?` in `main.blood` the same way.
 
 ## Queries and scopes
 
