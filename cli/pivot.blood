@@ -1,13 +1,21 @@
 namespace marrow_cli
 
 /// Links two resources many-to-many in the app here: a join table and the
-/// methods to attach, detach and list.
-pub fn make_pivot(left: str, right: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Refused } {
+/// methods to attach, detach and list. `specs` are extra columns of each link,
+/// as for `make:resource`, and may hold `timestamps`.
+pub fn make_pivot(left: str, right: str, specs: Vec<str> = []) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Refused } {
     if !valid_identifier(left) || !valid_identifier(right) || left == right {
         fail Refused { reason: "name two different resources, like post tag" }
     }
     for name in [left.clone(), right.clone()] {
         if !std.sys.Fs.exists("models/$name.blood")? { fail Refused { reason: "make the $name resource first" } }
+    }
+    let (columns, stamped) = read_columns(specs)?
+    for c in columns {
+        if c.kind == "references" || c.unique { fail Refused { reason: "a link column cannot be a reference or unique (${c.name})" } }
+        if c.name == "${left}_id" || c.name == "${right}_id" { fail Refused { reason: "the link already has ${c.name}" } }
+        // `sync` and `toggle` make links without knowing what to put there.
+        if !c.nullable && !c.has_default && c.kind != "boolean" { fail Refused { reason: "a link column needs :nullable or :default=value (${c.name})" } }
     }
     let joined = "${left}_$right"
     let model = "models/$joined.blood"
@@ -22,35 +30,40 @@ pub fn make_pivot(left: str, right: str) needs { std.sys.Fs } fails { std.sys.Io
         }
     }
     let list_text = std.sys.Fs.read_text("database/migrations.blood")?
+    let soft_left = std.sys.Fs.read_text("models/$left.blood")?.contains("fn ${type_name(left)}.trashed(")
+    let soft_right = std.sys.Fs.read_text("models/$right.blood")?.contains("fn ${type_name(right)}.trashed(")
     let version = next_version()?
     let listed = insert(list_text, "migrations", "    all.push(migrations.create_$joined())\n")?
 
-    std.sys.Fs.write_atomic(model, pivot_model(left, right))?
-    std.sys.Fs.write_atomic("database/migrations/${version}_create_$joined.blood", pivot_migration(left, right, version))?
+    std.sys.Fs.write_atomic(model, pivot_model(left, right, columns, stamped, soft_left, soft_right))?
+    std.sys.Fs.write_atomic("database/migrations/${version}_create_$joined.blood", pivot_migration(left, right, version, columns, stamped))?
     std.sys.Fs.write_atomic("database/migrations.blood", listed)?
 }
 
-pub fn pivot_migration(left: str, right: str, version: u64) -> str {
+pub fn pivot_migration(left: str, right: str, version: u64, columns: Vec<Column> = [], stamped: bool = false) -> str {
+    let extra = ""
+    for c in columns { extra.push(", ${column_sql(c)}") }
+    if stamped { extra.push(", created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP") }
     let template = r##"namespace migrations
 
 pub fn create___joined__() -> sql.Migration {
     sql.Migration {
         version: __version__,
         name: "create___joined__",
-        up: "CREATE TABLE __joined__(__left___id INTEGER NOT NULL REFERENCES __lefts__(id) ON DELETE CASCADE, __right___id INTEGER NOT NULL REFERENCES __rights__(id) ON DELETE CASCADE, PRIMARY KEY(__left___id, __right___id))",
+        up: "CREATE TABLE __joined__(__left___id INTEGER NOT NULL REFERENCES __lefts__(id) ON DELETE CASCADE, __right___id INTEGER NOT NULL REFERENCES __rights__(id) ON DELETE CASCADE__extra__, PRIMARY KEY(__left___id, __right___id))",
     }
 }
 "##
-    pivot_fill(template, left, right).replace("__version__", "$version")
+    pivot_fill(template, left, right).replace("__version__", "$version").replace("__extra__", extra)
 }
 
-pub fn pivot_model(left: str, right: str) -> str {
+priv fn pivot_model(left: str, right: str, columns: Vec<Column> = [], stamped: bool = false, soft_left: bool = false, soft_right: bool = false) -> str {
     let head = r##"namespace models
 
 /// Links a __left__ to a __right__. Linking twice does nothing.
-pub fn __Left__.attach___right__(record: __Left__, __right___id: i64) needs { sql.Db } fails { sql.Error } {
+pub fn __Left__.attach___right__(record: __Left__, __right___id: i64__params__) needs { sql.Db } fails { sql.Error } {
     let id = record.id
-    let _ = sql"INSERT OR IGNORE INTO __joined__(__left___id, __right___id) VALUES($id, $__right___id)".exec()?
+    let _ = sql"INSERT INTO __joined__(__left___id, __right___id__names__) VALUES($id, $__right___id__values__) ON CONFLICT(__left___id, __right___id) DO NOTHING".exec()?
 }
 
 pub fn __Left__.detach___right__(record: __Left__, __right___id: i64) needs { sql.Db } fails { sql.Error } {
@@ -72,16 +85,79 @@ pub fn __Left__.toggle___rights__(record: __Left__, __right___ids: [i64]) -> mar
 /// The __rights__ linked to this __left__, oldest first.
 pub fn __Left__.__rights__(record: __Left__) -> Vec<__Right__> needs { sql.Db } fails { sql.Error } {
     let id = record.id
-    sql"SELECT __rights__.* FROM __rights__ JOIN __joined__ ON __joined__.__right___id = __rights__.id WHERE __joined__.__left___id = $id ORDER BY __rights__.id".query_as<__Right__>()?
+    sql"SELECT __rights__.* FROM __rights__ JOIN __joined__ ON __joined__.__right___id = __rights__.id WHERE __joined__.__left___id = $id__live_right__ ORDER BY __rights__.id".query_as<__Right__>()?
 }
 
 /// The __lefts__ linked to this __right__, oldest first.
 pub fn __Right__.__lefts__(record: __Right__) -> Vec<__Left__> needs { sql.Db } fails { sql.Error } {
     let id = record.id
-    sql"SELECT __lefts__.* FROM __lefts__ JOIN __joined__ ON __joined__.__left___id = __lefts__.id WHERE __joined__.__right___id = $id ORDER BY __lefts__.id".query_as<__Left__>()?
+    sql"SELECT __lefts__.* FROM __lefts__ JOIN __joined__ ON __joined__.__left___id = __lefts__.id WHERE __joined__.__right___id = $id__live_left__ ORDER BY __lefts__.id".query_as<__Left__>()?
 }
 "##
-    pivot_fill(head, left, right)
+    let params = ""
+    let names = ""
+    let values = ""
+    let sets = ""
+    let fields = ""
+    for c in columns {
+        params.push(", ${c.name}: ${field_type(c)}")
+        names.push(", ${c.name}")
+        values.push(", $$${c.name}")
+        if !sets.is_empty() { sets.push(", ") }
+        sets.push("${c.name} = $$${c.name}")
+        fields.push("    pub ${c.name}: ${field_type(c)}\n")
+    }
+    if stamped { fields.push("    pub created_at: str\n    pub updated_at: str\n") }
+    if !fields.is_empty() {
+        let links = r##"
+/// What one link between a __left__ and a __right__ holds.
+@derive(__copy__sql.Row, Eq, Show)
+pub struct __Link__ {
+    pub __left___id: i64
+    pub __right___id: i64
+__fields__}
+
+/// The link to a __right__, if there is one.
+pub fn __Left__.__right___link(record: __Left__, __right___id: i64) -> Option<__Link__> needs { sql.Db } fails { sql.Error } {
+    let id = record.id
+    sql"SELECT __joined__.* FROM __joined____join_right__ WHERE __joined__.__left___id = $id AND __joined__.__right___id = $__right___id__live_right__".query_opt<__Link__>()?
+}
+
+/// The links of this __left__, in the order of `__rights__`.
+pub fn __Left__.__right___links(record: __Left__) -> Vec<__Link__> needs { sql.Db } fails { sql.Error } {
+    let id = record.id
+    sql"SELECT __joined__.* FROM __joined____join_right__ WHERE __joined__.__left___id = $id__live_right__ ORDER BY __joined__.__right___id".query_as<__Link__>()?
+}
+
+/// The links of this __right__, in the order of `__lefts__`.
+pub fn __Right__.__left___links(record: __Right__) -> Vec<__Link__> needs { sql.Db } fails { sql.Error } {
+    let id = record.id
+    sql"SELECT __joined__.* FROM __joined____join_left__ WHERE __joined__.__right___id = $id__live_left__ ORDER BY __joined__.__left___id".query_as<__Link__>()?
+}
+"##
+        if !sets.is_empty() {
+            let stamp = if stamped { ", updated_at = CURRENT_TIMESTAMP" } else { "" }
+            links.push(r##"
+/// Changes what the link to a __right__ holds. Returns 0 when there is no link.
+pub fn __Left__.update___right___link(record: __Left__, __right___id: i64__params__) -> i64 needs { sql.Db } fails { sql.Error } {
+    let id = record.id
+    sql"UPDATE __joined__ SET __sets____stamp__ WHERE __left___id = $id AND __right___id = $__right___id".exec()?
+}
+"##.replace("__stamp__", stamp))
+        }
+        // A link of numbers and flags only is one that copies.
+        let copies = !stamped
+        for c in columns {
+            if textual(c) { copies = false }
+        }
+        head.push(links.replace("__fields__", fields).replace("__copy__", if copies { "Copy, " } else { "" }))
+    }
+    let join_right = if soft_right { " JOIN __rights__ ON __rights__.id = __joined__.__right___id" } else { "" }
+    let join_left = if soft_left { " JOIN __lefts__ ON __lefts__.id = __joined__.__left___id" } else { "" }
+    let live_right = if soft_right { " AND __rights__.deleted_at IS NULL" } else { "" }
+    let live_left = if soft_left { " AND __lefts__.deleted_at IS NULL" } else { "" }
+    let filled = head.replace("__params__", params).replace("__names__", names).replace("__values__", values).replace("__sets__", sets).replace("__join_right__", join_right).replace("__join_left__", join_left).replace("__live_right__", live_right).replace("__live_left__", live_left).replace("__Link__", type_name("${left}_$right"))
+    pivot_fill(filled, left, right)
 }
 
 fn pivot_fill(template: str, left: str, right: str) -> str {

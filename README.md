@@ -393,7 +393,7 @@ marrow.create_table("notes").id().string("title").date("due").nullable().boolean
 marrow.alter_table("notes").string("state").default_text("open").rename_column("title", "heading").index("due").build()
 ```
 
-- Columns: `id`, `string`, `text`, `integer`, `boolean` (`false` unless told otherwise), `date`, `timestamp`, `references`, and `timestamps` for `created_at` and `updated_at`.
+- Columns: `id`, `string`, `text`, `integer`, `boolean` (`false` unless told otherwise), `date`, `timestamp`, `references`, `timestamps` for `created_at` and `updated_at`, and `soft_deletes` for a nullable `deleted_at`.
 - Change the column just added with `nullable`, `default_text`, `default_int`, `default_bool` or `default_now`. A nullable reference is emptied, not deleted, when its parent goes.
 - Table: `unique`, `index`, `drop_index`, `rename_column`, `drop_column`, `rename`. Indexes are named `<table>_<columns>_index` or `_unique`. Drop a column's index before the column.
 - On an existing table an added column must be `nullable` or have a default (`default_now` is refused by SQLite there), and `timestamps` adds two nullable columns. SQLite cannot change a column's type.
@@ -419,7 +419,7 @@ marrow make:resource event title:string venue:references:nullable done:boolean d
 - A column is `name:type` (`string`, `text`, `integer`, `boolean`, `date`, `timestamp`) or `other:references`, followed by `:nullable`, `:unique` and, last, `:default=value`. `timestamps` adds `created_at` and `updated_at`.
 - Forms use number, checkbox, date and date-and-time inputs, and each value is validated. Nullable columns are `Option` fields in the model, and may be left blank. A default fills the new-record form and the database column.
 - Times are UTC, stored as `YYYY-MM-DD HH:MM:SS`; the form says so and does not convert from the visitor's time zone.
-- With `timestamps`, save changes with the model's `revise`, which moves `updated_at`. The derived `update` writes both fields as the struct holds them.
+- With `timestamps`, `update` moves `updated_at` and leaves `created_at` alone, whatever the struct holds. (This changed: new models have no `revise`, and older ones keep theirs.)
 - A boolean cannot be nullable or unique, and SQL keywords such as `order` or `on` cannot name columns. A default may not contain quotes, backslashes, `$`, braces, `;`, `?` or `__`.
 
 ### Relationships
@@ -433,6 +433,51 @@ For a `reply` made with `post:references`:
 - `Reply.find_or_fail(id)` ends the request with 404 when there is no record. It needs `marrow.Abort` in the `fails` row of each function on the way to `routes.dispatch`, which a new app already has.
 
 `marrow make:pivot post tag` links two resources many-to-many: `post.attach_tag(id)`, `post.detach_tag(id)`, `post.tags()` and `tag.posts()`. `post.sync_tags(ids)` links exactly those, and `post.toggle_tags(ids)` flips each; both run in a transaction and return the ids `attached` and `detached`. Forms for choosing are yours to write.
+
+A link can hold columns of its own:
+
+```bash
+marrow make:pivot post tag note:string:nullable position:integer:default=0 timestamps
+```
+
+- `post.attach_tag(id, note, position)` sets them on a new link and leaves an existing link alone.
+- `post.update_tag_link(id, note, position)` changes them and returns 0 when there is no link.
+- `post.tag_link(id)` and `post.tag_links()` read them, as `models.PostTag`; `tag.post_links()` reads them from the other side.
+- `sync_tags` and `toggle_tags` give new links the defaults and keep what existing ones hold, so each column must be `:nullable` or have a default. A link column cannot be `:unique` or a reference.
+
+### Model hooks
+
+Each generated model has `creating`, `created`, `updating`, `updated`, `deleting` and `deleted`, empty until you write them. `create`, `update` and `delete` run them in one transaction with the write.
+
+```blood
+pub fn Post.creating(move record: Post) -> Post fails { sql.Error } {
+    Post { id: record.id, user_id: record.user_id, title: record.title.trim().to_owned() }
+}
+
+pub fn Post.deleting(record: Post) fails { sql.Error, marrow.Abort } {
+    marrow.abort_if(record.title == "Pinned", 409, "Pinned posts stay.")?
+}
+```
+
+- What `creating` and `updating` return is what is saved. `updating` also gets the record as it was.
+- A failure in any hook undoes the write. `updating` and `deleting` may refuse with `marrow.Abort`, which answers the request with its status. `creating` cannot: factories and seeders call `create`. Refuse new records in `validate` or `can_create`.
+- A hook that queries the database adds `needs { sql.Db }` to its signature.
+- Only these methods run them. SQL of your own, `marrow.upsert`, pivot links and rows removed by a database cascade do not.
+- `blood lint` gives advice that an empty hook never fails.
+
+### Soft deletes
+
+```bash
+marrow make:resource post title:string body:text soft_deletes
+```
+
+`delete` then sets `deleted_at` and keeps the row. A deleted record is gone from `find`, the list, search and counts, its own pages (404), parents' lists and counts, `post()` accessors and drop-downs of parents, pivot lists, and the cached public pages.
+
+- `models.Post.restore(id)` brings it back, `trashed()` and `find_trashed(id)` read deleted records, `force_delete(id)` removes the row. None has a route or page; add your own.
+- **Your own SQL still sees deleted rows.** Start from `models.Post.live()` (or `marrow.query("posts").without_trashed()`), or add `deleted_at IS NULL`. This includes API routes you write.
+- Records that belong to a deleted one stay, without the link to it. The database's cascade happens only on `force_delete`.
+- A deleted record still holds its `:unique` values.
+- A resource made with `references` or `make:pivot` after this one knows it is soft-deleted. To add soft deletes to an existing resource, edit its model and every query of it by hand.
 
 A list page gets counts from resources added after it, through the `// marrow:tallies` comment in its `index` handler. Resources and pivots made before this keep their code as it was.
 
@@ -494,7 +539,7 @@ assert marrow.database_count("posts")? == 3
 
 `sql.null()` matches NULL, and a column the table does not have is an error rather than a missing row. For one record, `assert models.Post.find(id)? is .None`.
 
-**Upgrading.** `make:resource` now writes code that needs the current framework: in an app made earlier, copy the new `vendor/marrow/` first. A list made before keeps its Previous and Next handler code and gets the numbered links by itself; `Paging.links` now gives nothing for a single page. A child list added to a parent page made before is not paged.
+**Upgrading.** `make:resource` and `make:pivot` now write code that needs the current framework: in an app made earlier, copy the new `vendor/marrow/` first. Models made earlier keep their derived `find`, `update` and `delete`, and have no hooks. A list made before keeps its Previous and Next handler code and gets the numbered links by itself; `Paging.links` now gives nothing for a single page. A child list added to a parent page made before is not paged.
 
 ## Sessions and CSRF
 

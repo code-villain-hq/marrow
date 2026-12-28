@@ -31,6 +31,6 @@ Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep 
 
 Commands: `blood run -- migrate`, `migrate:status`, `db:seed [name]`, `queue:work`, `queue:drain`, `schedule:run`, `token:create`, `token:revoke`, `token:prune`.
 
-Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource, and add `cursor` to page its list by cursor. Models have `factory(count, user_id)` for tests and seeders.
+Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource, add `cursor` to page its list by cursor and `soft_deletes` to keep deleted rows. Models have `factory(count, user_id)` for tests and seeders.
 
 Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `DB_PATH`. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`blood run -- user:admin <email>`). Each generated model has a policy (`can_view`, `can_create`, `can_change`, `can_delete`); before `can_view` refuses anyone, make the model's `open()` return false so its pages are no longer shared.
