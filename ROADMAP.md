@@ -21,7 +21,7 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 - [x] Per-client limits on sign-in, register and forgot (`pkg/http` does not expose the peer address, so these need `APP_TRUST_PROXY=true` behind a proxy)
 
 ## 2. Database
-- [ ] Transactions: documented, used in multi-write paths and seeding
+- [x] Transactions: documented, used in multi-write paths and seeding
 - [ ] Column types (boolean, date, timestamps), nullable and default, in schema builder and generator
 - [ ] PostgreSQL through `sql.pg` (`too_many` and `take_login_attempt` need a lock or serializable transaction there)
 - [ ] Alter, index and drop in the schema builder; `make:migration`; `migrate:fresh`
@@ -30,14 +30,14 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 - [ ] Pivot `sync` and `toggle`, extra pivot columns
 - [ ] Numbered and cursor pagination, child lists paged
 - [ ] Factories (states, count, parents), named seeders, database assertions for tests
-- [ ] Query helpers (where, order, aggregates, upsert), scopes
+- [x] Query helpers (where, order, aggregates, upsert), scopes
 - [ ] Model hooks and soft deletes
 
 ## 3. Routes and requests
 - [ ] Route middleware applies to `/api/` routes; routes can opt out of CSRF (webhooks)
 - [ ] Session key-value and flash; redirect back and intended; `_method`; trim input
-- [ ] Errors with a status (`abort`), 422, JSON errors for API clients
-- [ ] Missing validation rules (exists, same, numeric bounds, uuid, conditional) and custom messages
+- [x] Errors with a status (`abort`), 422, JSON errors for API clients
+- [x] Missing validation rules (exists, same, numeric bounds, uuid, conditional) and custom messages
 - [ ] Optional and wildcard parameters, route model binding
 - [ ] Partial and nested resources, redirect and fallback routes, `route:list`
 - [ ] After-response middleware and middleware parameters
@@ -62,8 +62,8 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 
 Ideas and folder names need no notice. If code is copied or closely adapted, add their MIT notice as `marrow/LICENSE-laravel.md`.
 
-- [ ] After the parallel branches are merged, in its own commit: group `marrow/` into core, database, http, validation, auth, cache, queue, workflow, schedule, notifications, console, testing. One package and one namespace, so no code changes.
-- [ ] Same commit, `starter/`: routes/api, http/middleware/app, http/errors, console/commands, console/schedule, jobs/handle. Update the READMEs; upgrading apps must delete `vendor/marrow/` first.
+- [x] After the parallel branches are merged, in its own commit: group `marrow/` into core, database, http, validation, auth, cache, queue, workflow, schedule, notifications, console, testing. One package and one namespace, so no code changes.
+- [x] Same commit, `starter/`: routes/api, http/middleware/app, http/errors, console/commands, console/schedule, jobs/handle. Update the READMEs; upgrading apps must delete `vendor/marrow/` first.
 
 Take along when building the items above: an `Access` result for policies, one place that renders errors by status, a quota result from the rate limiter, explicit transaction handles, a token `Scopes` enum, typed schema columns per database.
 
@@ -76,3 +76,10 @@ Take along when building the items above: an `Access` result for policies, one p
 - [ ] Request IDs, structured logging, debug error page, graceful shutdown
 - [ ] Mail and queue fakes for tests; typed console arguments and prompts
 - [ ] HTML mail layouts and attachments
+
+## 7. WebAssembly islands (optional, after sections 2 to 4)
+
+A test showed Blood compiles to wasm and can drive parts of a page (10,000 rows, shared store). Server rendering stays the default.
+
+- [ ] Opt-in islands helper: build step, loader, `'wasm-unsafe-eval'` in the CSP, one example
+- [ ] Keyed list updates and virtual scrolling (not tested yet)
