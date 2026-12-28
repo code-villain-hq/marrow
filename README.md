@@ -84,6 +84,33 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 - A resource's writes get `auth` automatically.
 - Sign-in's own paths (`/login`, `/register`, `/logout`) are fixed and not in the table.
 
+## Errors and validation
+
+A handler stops with a status by failing: give it `fails { sql.Error, marrow.Abort }` and write `marrow.abort(403)?`, `marrow.abort_if(condition, 409, "Already published")?` or `marrow.abort_unless(..)?`. The page shows the message; `errors.blood` still replaces the 403, 404 and 500 pages with yours.
+
+`errors.check()?` ends a request with 422 and every field's errors. `marrow.invalid(errors)` is the same JSON as a response:
+
+```json
+{"message":"The given data was invalid.","errors":{"email":["is not an email address"]}}
+```
+
+A client wants JSON when the path starts with `/api/`, the first type in `Accept` is JSON, or an `XMLHttpRequest` accepts anything. It gets error pages as `{"message": ..}`, `marrow.back` as the 422 above, and refusals by middleware as 401 or 403 instead of a redirect. Writes still need the CSRF token outside `/api/`.
+
+Apps made earlier need these edits, all as in `starter/`: add `marrow.Abort` to the `fails` row of `routes.dispatch` and catch it in `app.blood`, send responses through `errors.respond` there, and call `marrow.route_middleware` in `middleware.blood`.
+
+Beyond presence, length, email, url, date, alpha-dash, accepted, confirmed, one of and integer:
+
+```blood
+errors.same("email", email, ("backup_email", backup))   // and `different`
+errors.numeric("price", price)                          // `at_least`, `at_most` take a bound
+errors.uuid("key", key)
+errors.required_if("reason", reason, status == "closed")
+errors.required_with("city", city, postcode)
+errors.exists("team_id", team_id, "teams")?             // or "teams.slug"
+```
+
+Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`. Replace a message before the rules run: `errors.message("title.presence", "Give it a title")` for one field, or `errors.message("presence", ":field is needed")` for every field. A message that starts with a capital or the field's name is shown on its own, and any other follows the name.
+
 ## Accounts and API
 
 - "Remember me" keeps a visitor signed in for 30 days. Signing out ends that device's sign-in; `/sessions` lists them and signs out the others. A sign-in lasts at most 90 days. Apps made earlier need `marrow.sign_in_migrations(n)`.
