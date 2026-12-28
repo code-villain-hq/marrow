@@ -48,9 +48,9 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 ## 4. Accounts and API
 - [x] Abilities and policies with deny messages and 404 hiding
 - [x] API authentication as route middleware; `Created`, `NoContent`, per-field 422
-- [ ] Token page: list, revoke one, `last_used_at`, pruning
-- [ ] Token scopes
-- [ ] Token sign-in for mobile apps, including two-factor
+- [x] Token page: list, revoke one, `last_used_at`, pruning
+- [x] Token scopes
+- [x] Token sign-in for mobile apps, including two-factor
 - [ ] Password confirmation; intended redirect after sign-in
 - [ ] Rate limit middleware with `Retry-After` and `X-RateLimit` headers
 - [ ] Recovery codes can be regenerated; QR code for two-factor
@@ -109,3 +109,8 @@ Check how laravel/rust-framework does it first (`src/foundation/connections.rs`,
 - [ ] Connection limit, header and body time limits, clean shutdown
 - [ ] Performance target (set 2026-12-28): match or beat Laravel Rust on the same app and data. Benchmark, profile, fix the biggest cost, repeat; where Blood cannot get there, record why and by how much
 - [ ] Benchmark against Laravel PHP and Laravel Rust (needs a go-ahead for the downloads)
+
+## Choices to check (made while you were away)
+
+- API tokens from the page or mobile sign-in never expire; a route without `scope:` accepts any token; a mobile sign-in that names no scopes gets full access.
+- An app cannot revoke its own token over the API (no `DELETE /api/tokens/current`).
