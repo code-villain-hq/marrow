@@ -15,17 +15,20 @@ blood run
 Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep sessions across restarts.
 
 - `routes/web.blood`: named URL patterns and which handler answers each (`/up` is the health check); build paths with `routes.url(name, args)`
-- `middleware.blood`: checks that run before a route
+- `routes/api.blood`: the JSON API under `/api/`
+- `http/middleware/app.blood`: checks that run before a route
+- `http/errors.blood`: error pages
 - `http/handlers/`: one module per resource
 - `models/`: table structs, queries, validation
 - `database/migrations.blood`: the list of migrations
 - `resources/views/`: one module per resource
 - `vendor/marrow/`: the framework
 - `public/`: files served as they are
-- `jobs.blood`, `scheduled.blood`: queued and scheduled work
+- `jobs/handle.blood`: queued jobs
+- `console/schedule.blood`, `console/commands.blood`: scheduled work and your own commands
 
 Commands: `blood run -- migrate`, `migrate:status`, `db:seed`, `queue:work`, `queue:drain`, `schedule:run`.
 
 Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource.
 
-Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `DB_PATH`. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`blood run -- user:admin <email>`). Error pages are in `errors.blood`, the JSON API in `api.blood`.
+Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `DB_PATH`. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`blood run -- user:admin <email>`).

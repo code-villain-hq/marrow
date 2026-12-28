@@ -36,7 +36,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Session | Partial | signed cookie (readable, about 1.8 KB); sign-ins are recorded on the server and can be ended at `/sessions` |
 | Cookies | Blood | `http.Cookie` |
 | CSRF | Done | |
-| Error handling | Partial | `marrow.abort` with any status, 422 with per-field errors, JSON errors for API clients, your own 403, 404 and 500 pages in `errors.blood`; no custom error types |
+| Error handling | Partial | `marrow.abort` with any status, 422 with per-field errors, JSON errors for API clients, your own 403, 404 and 500 pages in `http/errors.blood`; no custom error types |
 | Logging | Partial | one line per request on stderr |
 | Tracing | Blood | `pkg/otel` |
 
@@ -52,7 +52,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Console | Partial | your own commands in `commands.blood`, arguments read by hand; `marrow make:resource` |
+| Console | Partial | your own commands in `console/commands.blood`, arguments read by hand; `marrow make:resource` |
 | Cache | Partial | database driver only: put, get, forget, increment, flush |
 | Queues | Partial | database queue, three tries, `queue:failed` and `queue:retry`, one handler file; a job dispatches the next itself, no batches |
 | Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC |

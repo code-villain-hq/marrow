@@ -58,7 +58,7 @@ Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`
 
 Sign-in is at `/register` and `/login`. Guests can read a resource but must sign in to change it. Every record has an owner (`user_id`). The model's `can_change` decides who may edit or delete it: by default the owner or an admin. Make an admin with `blood run -- user:admin ada@example.com`; the `admin` middleware limits a route to admins.
 
-A `references` column also lists the new records on the parent's page. Generated lists show 20 records a page. Edit `errors.blood` to change the 403, 404 and 500 pages.
+A `references` column also lists the new records on the parent's page. Generated lists show 20 records a page. Edit `http/errors.blood` to change the 403, 404 and 500 pages.
 
 Apps made before roles existed need `marrow.role_migrations(n)` in their migration list.
 
@@ -80,13 +80,13 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 ```
 
 - `routes.url("posts.show", ["5"])` builds a path. A wrong name or argument count gives `/missing-route/<name>`.
-- Middleware `auth` and `guest` are built in. Add your own in `middleware.blood`. A name nothing handles refuses the request.
+- Middleware `auth` and `guest` are built in. Add your own in `http/middleware/app.blood`. A name nothing handles refuses the request.
 - A resource's writes get `auth` automatically.
 - Sign-in's own paths (`/login`, `/register`, `/logout`) are fixed and not in the table.
 
 ## Errors and validation
 
-A handler stops with a status by failing: give it `fails { sql.Error, marrow.Abort }` and write `marrow.abort(403)?`, `marrow.abort_if(condition, 409, "Already published")?` or `marrow.abort_unless(..)?`. The page shows the message; `errors.blood` still replaces the 403, 404 and 500 pages with yours.
+A handler stops with a status by failing: give it `fails { sql.Error, marrow.Abort }` and write `marrow.abort(403)?`, `marrow.abort_if(condition, 409, "Already published")?` or `marrow.abort_unless(..)?`. The page shows the message; `http/errors.blood` still replaces the 403, 404 and 500 pages with yours.
 
 `errors.check()?` ends a request with 422 and every field's errors. `marrow.invalid(errors)` is the same JSON as a response:
 
@@ -96,7 +96,7 @@ A handler stops with a status by failing: give it `fails { sql.Error, marrow.Abo
 
 A client wants JSON when the path starts with `/api/`, the first type in `Accept` is JSON, or an `XMLHttpRequest` accepts anything. It gets error pages as `{"message": ..}`, `marrow.back` as the 422 above, and refusals by middleware as 401 or 403 instead of a redirect. Writes still need the CSRF token outside `/api/`.
 
-Apps made earlier need these edits, all as in `starter/`: add `marrow.Abort` to the `fails` row of `routes.dispatch` and catch it in `app.blood`, send responses through `errors.respond` there, and call `marrow.route_middleware` in `middleware.blood`.
+Apps made earlier need these edits, all as in `starter/` (in those apps the files may still be at the top level): add `marrow.Abort` to the `fails` row of `routes.dispatch` and catch it in `app.blood`, send responses through `errors.respond` there, and call `marrow.route_middleware` in `middleware.blood`.
 
 Beyond presence, length, email, url, date, alpha-dash, accepted, confirmed, one of and integer:
 
@@ -118,7 +118,7 @@ Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`
 - Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
 - **Mail is printed to the terminal** until `MAIL_PORT` names a mail server on the same machine (for example a local relay). Then it is queued, and `blood run -- queue:work` delivers it. `MAIL_FROM` sets the sender. There is no TLS or sign-in, so remote providers go through your relay.
-- `api.blood` answers `/api/`. Requests send `Authorization: Bearer <token>`; make one with `blood run -- token:create <email> <name>`. Cookies are ignored there, so no CSRF token is needed.
+- `routes/api.blood` answers `/api/`. Requests send `Authorization: Bearer <token>`; make one with `blood run -- token:create <email> <name>`. Cookies are ignored there, so no CSRF token is needed.
 - Apps made earlier need `marrow.account_migrations(n)` and `marrow.verify_migrations(m)` in their migration list.
 
 ## Limits and schedules
@@ -126,13 +126,13 @@ Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`
 - `marrow.too_many(key, max, seconds)` limits anything; the API allows each account 60 requests a minute. Each use is counted in one statement, so requests arriving together cannot pass the limit on SQLite. A password try is counted before the password is checked.
 - Behind your own proxy, set `APP_TRUST_PROXY=true` to also limit each client address: 20 sign-ins, 5 registrations and 5 reset requests a minute. The address is the last one in `X-Forwarded-For`, so the proxy must append or set that header. The server cannot see the connection's own address, so without the setting there is no per-client limit. Never set it if visitors can reach the server directly: they would choose their own address. Apps made earlier add `trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true"` to the `SessionConfig` in `main.blood`.
 - `token:create <email> <name> <days>` makes a token that expires.
-- In `scheduled.blood`: `marrow.due(n)`, `hourly_at`, `daily_at`, `weekly_on`, all UTC.
+- In `console/schedule.blood`: `marrow.due(n)`, `hourly_at`, `daily_at`, `weekly_on`, all UTC.
 - Apps made earlier need `marrow.limit_migrations(n)`.
 
 ## Flags, commands, pages and languages
 
 - `marrow.feature_enabled("name")`, switched with `blood run -- feature:on name`. Needs `marrow.feature_migrations(n)`.
-- Add your own commands in `commands.blood`.
+- Add your own commands in `console/commands.blood`.
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`.
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
 
@@ -222,21 +222,31 @@ Lists can be searched, `name:string:unique` forbids repeats, and `blood run -- d
 
 ## Layout
 
-The example app follows Laravel Rust's folders:
+A new app follows Laravel Rust's folders:
 
 ```text
-blog/
+shop/
   main.blood               starts the server
-  app.blood                the application and its middleware
+  app.blood                the application
   routes/web.blood         URL patterns and which handler answers each
+  routes/api.blood         the JSON API
   http/handlers/           one module per resource
+  http/middleware/         checks that run before a route
+  http/errors.blood        error pages
+  console/                 your commands and the schedule
+  jobs/handle.blood        queued jobs
   models/                  table structs, queries, validation
   database/migrations/     one file per migration, listed in database/migrations.blood
   resources/views/         one module per resource
   tests/
+  vendor/marrow/           the framework
 ```
 
-Blood does not tie namespaces to folders; each file declares its own.
+The example blog was made before this layout and keeps `api.blood`, `middleware.blood`, `errors.blood`, `commands.blood`, `scheduled.blood` and `jobs.blood` at its top level. Either works: Blood does not tie namespaces to folders, and each file declares its own.
+
+The framework in `marrow/` is grouped into `core`, `database`, `http`, `validation`, `auth`, `cache`, `queue`, `workflow`, `schedule`, `notifications`, `console` and `testing`. It is still one package and one `marrow` namespace.
+
+**Upgrading an app's copy of the framework:** delete its `vendor/marrow/` before copying the new one in. Files have moved, and old ones left beside the new ones would declare everything twice.
 
 ## Adding a resource
 
