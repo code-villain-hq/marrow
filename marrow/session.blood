@@ -1,0 +1,172 @@
+namespace marrow
+
+/// How long a session lasts after the last page it was saved on.
+const SESSION_SECONDS: i64 = 7200
+const COOKIE: str = "marrow_session"
+/// The cookie carries the data as hex, and browsers stop at about 4096 bytes.
+const MAX_SESSION_BYTES: u64 = 1800
+
+/// What an application must supply to sign its sessions.
+pub struct SessionConfig {
+    /// Secret signing key, at least 32 bytes.
+    pub key: str
+    /// Send the cookie only over HTTPS. Turn off for local development.
+    pub secure: bool = true
+}
+
+/// One submitted field, kept so a form can be filled in again.
+@derive(std.Json)
+pub struct Field {
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Json)
+pub struct SessionData {
+    pub token: str
+    pub expires: i64
+    pub notice: str = ""
+    pub form: str = ""
+    pub input: Vec<Field> = []
+    pub errors: Vec<FieldError> = []
+}
+
+/// The visitor's session. It lives in a signed cookie: the visitor can read it
+/// but cannot change it, so never put a secret in it.
+pub struct Session {
+    priv data: SessionData
+}
+
+/// What a form remembers from its last rejected submission.
+pub struct Old {
+    pub input: Vec<Field>
+    pub errors: Errors
+}
+
+/// The submitted value of `name`, or `fallback` when nothing is remembered.
+pub fn Old.text(o: Old, name: str, fallback: str) -> str {
+    for field in o.input {
+        if field.name == name { return field.value.clone() }
+    }
+    fallback.clone()
+}
+
+/// A session with a known CSRF token.
+pub fn Session.new(token: str, now: i64) -> Session {
+    Session { data: SessionData { token: token.clone(), expires: now + SESSION_SECONDS } }
+}
+
+/// The request's session, or `.None` when it is missing, altered or expired.
+pub fn Session.load(req: http.Request, config: SessionConfig, now: i64) -> Option<Session> {
+    let header = req.header("cookie") ?? ""
+    let signed = http.Cookie.get(header, COOKIE) ?? ""
+    let payload = http.Cookie.verify(config.key, signed) ?? ""
+    let data = try { std.json.decode<SessionData>(payload)? } catch { std.json.Bad { .. } => return .None }
+    if data.expires < now { return .None }
+    .Some(Session { data })
+}
+
+/// The request's session, or a new one with a fresh random token.
+pub fn Session.open(req: http.Request, config: SessionConfig) -> Session needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    match Session.load(req, config, now) {
+        .Some(found) => {
+            let session = found
+            session.data.expires = now + SESSION_SECONDS
+            session
+        }
+        .None => Session.new(random_hex(32)?, now)
+    }
+}
+
+/// `n` random bytes written as hex.
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(n)?
+    std.enc.hex_str(bytes.view_of())
+}
+
+/// The `Set-Cookie` value for this session, or `.None` when it cannot be written.
+pub fn Session.cookie(s: Session, config: SessionConfig) -> Option<str> {
+    let signed = http.Cookie.sign(config.key, std.json.encode(s.data))
+    http.Cookie.format(COOKIE, signed, http.CookieOptions { secure: config.secure, max_age: .Some(7200) })
+}
+
+/// Adds the session cookie to a response.
+pub fn Session.save(s: Session, move response: http.Response, config: SessionConfig) -> http.Response {
+    match s.cookie(config) {
+        .Some(cookie) => response.with_added_header("Set-Cookie", cookie)
+        .None => response
+    }
+}
+
+pub fn Session.token(s: Session) -> str { s.data.token.clone() }
+
+/// Whether this request may change data: reads always, writes only with the
+/// session's token in the `_token` field or the `X-CSRF-Token` header.
+pub fn Session.allows(s: Session, req: http.Request) -> bool {
+    let method = req.method()
+    if method == .Get || method == .Head || method == .Options { return true }
+    if cross_site(req) { return false }
+    let header = req.header("x-csrf-token") ?? ""
+    let sent = if header.is_empty() { params(req).text("_token") } else { header }
+    std.crypto.ct_eq(sent, s.data.token)
+}
+
+/// Keeps a message for the next page that asks for it.
+pub fn Session.flash(mut s: Session, message: str) { s.data.notice = message.clone() }
+
+/// The waiting message, which is then forgotten. Empty when there is none.
+pub fn Session.take_notice(mut s: Session) -> str {
+    let notice = s.data.notice.clone()
+    s.data.notice = ""
+    notice
+}
+
+/// Remembers a rejected submission for the form at `form`.
+///
+/// Only the fields named are kept. False when they are too large for a cookie,
+/// in which case nothing is kept and the caller should render the form itself.
+pub fn Session.remember(mut s: Session, form: str, req: http.Request, fields: [str], errors: Errors) -> bool {
+    let submitted = params(req)
+    s.data.form = form.clone()
+    s.data.input = []
+    for name in fields { s.data.input.push(Field { name: name.clone(), value: submitted.text(name) }) }
+    s.data.errors = []
+    for e in errors.list {
+        s.data.errors.push(FieldError { field: e.field.clone(), message: e.message.clone() })
+    }
+    if std.json.encode(s.data).len() <= MAX_SESSION_BYTES { return true }
+    s.forget_form()
+    false
+}
+
+/// What the form at `form` should show again, forgetting it.
+pub fn Session.old(mut s: Session, form: str) -> Old {
+    let old = Old { input: [], errors: Errors.new() }
+    if s.data.form != form { return old }
+    for f in s.data.input { old.input.push(Field { name: f.name.clone(), value: f.value.clone() }) }
+    for e in s.data.errors { old.errors.add(e.field, e.message) }
+    s.forget_form()
+    old
+}
+
+priv fn Session.forget_form(mut s: Session) {
+    s.data.form = ""
+    s.data.input = []
+    s.data.errors = []
+}
+
+/// The hidden field every form that writes must include.
+pub fn csrf_field(token: str) -> html.Html {
+    html"""
+        <input type="hidden" name="_token" value="$token">
+        """
+}
+
+/// The flash message, or nothing.
+pub fn notice(message: str) -> html.Html {
+    if message.is_empty() { return html.Html.empty() }
+    html"""
+        <p class="notice">$message</p>
+        """
+}
