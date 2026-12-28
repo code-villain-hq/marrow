@@ -1,0 +1,126 @@
+namespace marrow
+
+// Several threads serve one listening socket, so whichever is free accepts the
+// next connection. `SO_REUSEPORT` is not used: macOS gives every connection to
+// one of the sockets. Each thread answers one request at a time, so a slow one
+// holds up only the connections its own thread already has.
+//
+// Ideas from laravel/rust-framework: a connection limit that leaves the excess
+// in the accept queue, a time limit for receiving a request, and a drain on
+// SIGINT and SIGTERM.
+
+/// The most serving threads, whatever `WEB_THREADS` says.
+const MAX_THREADS: u64 = 128
+/// How often a serving thread looks whether it should stop.
+const STOP_CHECK_MS: u64 = 100
+
+/// How the web server runs. `server_options` fills it in from the settings.
+@derive(Copy)
+pub struct ServerOptions {
+    pub port: u16
+    /// Threads that answer requests.
+    pub threads: u64 = 1
+    /// Connections held open at once, shared between the threads; more wait in
+    /// the system's accept queue.
+    pub max_connections: u64 = 10000
+    /// How long a whole request may take to arrive, and how long an idle
+    /// connection is kept.
+    pub request_seconds: u64 = 30
+    /// The longest pause inside a request that is arriving.
+    pub stall_seconds: u64 = 10
+    /// How long requests in progress may take to finish when stopping.
+    pub drain_seconds: u64 = 10
+}
+
+/// The connections each thread may hold, at least one.
+pub fn ServerOptions.per_thread(o: ServerOptions) -> u64 {
+    std.num.max(o.max_connections / std.num.max(o.threads, 1), 1)
+}
+
+fn count_setting(name: str, fallback: u64) -> u64 needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, std.Overflow } {
+    let value = setting(name, "")
+    if value.is_empty() { return fallback }
+    std.num.parse_u64(value)?
+}
+
+/// The options from `WEB_THREADS`, `WEB_MAX_CONNECTIONS`, `WEB_REQUEST_SECONDS`,
+/// `WEB_STALL_SECONDS` and `WEB_DRAIN_SECONDS`. Without `WEB_THREADS` there are
+/// two threads for each CPU, as a thread hashing a password serves nobody else.
+pub fn server_options(port: u16) -> ServerOptions needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.Overflow } {
+    let threads = count_setting("WEB_THREADS", std.tasks.Tasks.width() * 2)?
+    ServerOptions {
+        port,
+        threads: std.num.clamp(threads, 1, MAX_THREADS),
+        max_connections: std.num.max(count_setting("WEB_MAX_CONNECTIONS", 10000)?, 1),
+        request_seconds: std.num.clamp(count_setting("WEB_REQUEST_SECONDS", 30)?, 1, 3600),
+        stall_seconds: std.num.min(count_setting("WEB_STALL_SECONDS", 10)?, 3600),
+        drain_seconds: std.num.min(count_setting("WEB_DRAIN_SECONDS", 10)?, 3600),
+    }
+}
+
+/// Serves the `http.App` in scope on `127.0.0.1` with `options.threads`
+/// threads, until SIGINT or SIGTERM. Requests in progress are then finished.
+/// The `sql.Db` behind the app is shared by the threads.
+pub fn serve(options: ServerOptions) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    // A bad route table is reported once, before any thread starts.
+    let _ = http.compile_app()?
+    let listener = http.listen(options.port)?
+    defer std.sys.Net.close(move listener) ?? ()
+    // Opened before the threads, which on Linux must inherit its signal mask.
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    let stop = std.sync.Atomic.new<bool>(false)
+    std.sys.Stdio.eprintln("serving on http://localhost:${options.port} with ${options.threads} thread(s)")
+    serve_threads(listener, options, 0, stop, watcher)
+    std.sys.Signals.close(move watcher) ?? ()
+    std.sys.Stdio.eprintln("stopped")
+}
+
+/// Starts one thread for each step down, and waits for a signal at the bottom.
+fn serve_threads(listener: std.os.Fd, options: ServerOptions, started: u64, stop: std.sync.Atomic<bool>, watcher: std.sys.SignalWatcher) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    if started >= options.threads {
+        wait_for_stop(stop, watcher)
+        return
+    }
+    scope {
+        let thread = fork { serve_thread(listener, options, stop) }
+        serve_threads(listener, options, started + 1, stop, watcher)
+        std.tasks.Task.join_ok(move thread)
+    }
+}
+
+fn wait_for_stop(stop: std.sync.Atomic<bool>, watcher: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    while !stop.load(std.sync.Ordering.SeqCst) {
+        try {
+            if std.sys.Signals.wait(watcher, .Some(200_000_000))? is .Some(_) { break }
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("cannot wait for signals: stopping")
+                break
+            }
+        }
+    }
+    stop.store(true, std.sync.Ordering.SeqCst)
+}
+
+fn serve_thread(listener: std.os.Fd, options: ServerOptions, stop: std.sync.Atomic<bool>) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let server = http.ServeOptions {
+        config: http.Config {
+            idle_ms: options.request_seconds * 1000,
+            read_progress_ms: options.stall_seconds * 1000,
+            queue_at_cap: true,
+        },
+        max_conns: options.per_thread(),
+        tick_ms: .Some(STOP_CHECK_MS),
+        drain_ms: options.drain_seconds * 1000,
+    }
+    try {
+        http.serve_on(listener, server, |_ms: u64| -> http.TickAction {
+            if stop.load(std.sync.Ordering.SeqCst) { http.TickAction.Stop } else { http.TickAction.Continue }
+        })?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("a serving thread failed: stopping")
+            stop.store(true, std.sync.Ordering.SeqCst)
+        }
+    }
+}
