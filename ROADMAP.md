@@ -27,11 +27,11 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 - [x] Alter, index and drop in the schema builder; `make:migration`; `migrate:fresh`
 - [x] `find_or_fail`, parent accessors (belongs-to), has-one
 - [x] Eager loading and `with_count`
-- [ ] Pivot `sync` and `toggle` (done), extra pivot columns (not done)
+- [x] Pivot `sync` and `toggle`, extra pivot columns
 - [x] Numbered and cursor pagination, child lists paged
 - [x] Factories (states, count, parents), named seeders, database assertions for tests
 - [x] Query helpers (where, order, aggregates, upsert), scopes
-- [ ] Model hooks and soft deletes
+- [x] Model hooks and soft deletes
 
 ## 3. Routes and requests
 - [x] Route middleware applies to `/api/` routes; routes can opt out of CSRF (webhooks)
@@ -107,6 +107,11 @@ Check how laravel/rust-framework does it first (`src/foundation/connections.rs`,
 - [ ] Password hashing and other slow work off the serving threads (`http.WorkerPool`) -- Blood cannot: `sql.Db` is not shareable, so a worker pool cannot serve App routes (from signatures and docs, not compiled). Many serving threads soften the effect.
 - [x] Async work inside a request: a small helper over `std.tasks` (scope, all, race, cancellation, `PoolTasks`), deterministic in tests
 - [x] Connection limit, header and body time limits, clean shutdown
+First run (2026-12-29, provisional, `../bench`): ahead on the database page, level on writes, behind on sign-in (about half), JSON and no keep-alive.
+
+- [ ] Cap concurrent password hashes (sign-in peaked at 1.2 GB against 63 MB, and half the throughput)
+- [ ] No keep-alive: stop every thread waking per accept (cause guessed, confirm first)
+- [ ] Profile the JSON endpoint and write p99
 - [ ] Performance target (set 2026-12-28): match or beat Laravel Rust on the same app and data. Benchmark, profile, fix the biggest cost, repeat; where Blood cannot get there, record why and by how much
 - [ ] Benchmark against Laravel PHP and Laravel Rust (needs a go-ahead for the downloads)
 
