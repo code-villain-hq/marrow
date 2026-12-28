@@ -113,6 +113,11 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 - `marrow.notify(user_id, message, url)` adds to the user's `/notifications` page.
 - Apps made earlier need `marrow.notification_migrations(n)` and `marrow.two_factor_migrations(m)` (four versions).
 
+## Migrations and failed jobs
+
+- `blood run -- migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**.
+- `queue:failed` lists jobs that used up their tries; `queue:retry` queues them again.
+
 ## Generated resources
 
 `marrow make:pivot post tag` links two resources many-to-many: `post.attach_tag(id)`, `post.detach_tag(id)`, `post.tags()` and `tag.posts()`. Forms for choosing are yours to write.

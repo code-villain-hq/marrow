@@ -29,7 +29,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Handlers | Partial | plain functions; arguments are not injected |
 | Middleware | Partial | per-route and per-group, run before the handler only; CSRF, security headers and log are fixed |
 | Requests | Partial | urlencoded and multipart forms; one file per field |
-| Validation | Partial | presence, length, email, confirmed, one of, integer, unique; written as calls |
+| Validation | Partial | presence, length, email, url, date, alpha-dash, accepted, confirmed, one of, integer, unique; written as calls |
 | Responses | Partial | pages, redirects, error pages, JSON under `/api/` |
 | URL generation | Partial | `routes.url(name, args)`; mistakes show up at run time, not compile time |
 | Session | Partial | signed cookie only: readable, about 1.8 KB, cannot be revoked on the server |
@@ -53,7 +53,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 |---|---|---|
 | Console | Partial | your own commands in `commands.blood`, arguments read by hand; `marrow make:resource` |
 | Cache | Partial | database driver only |
-| Queues | Partial | database queue, three tries, one handler file; no batches or chains |
+| Queues | Partial | database queue, three tries, `queue:failed` and `queue:retry`, one handler file; a job dispatches the next itself, no batches |
 | Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC |
 | Rate limiting | Partial | sign-in by email, API by account, `marrow.too_many` for your own |
 | Static files | Done | `public/` |
@@ -73,7 +73,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Database | Partial | SQLite only |
 | Query builder | Partial | `sql"..."` and `sql.Table`; no fluent builder |
 | Pagination | Partial | generated lists show 20 a page with previous and next; children are not paged |
-| Migrations | Partial | forward only, SQL strings, `migrate`, `migrate:status` |
+| Migrations | Partial | SQL strings, `migrate`, `migrate:status`, `migrate:rollback` for one created table, index or column at a time |
 | Seeding | Partial | `db:seed` |
 | Schema builder, Redis | No | `pkg/redis` exists |
 | Models | Partial | structs with `find`, `update`, `delete` |

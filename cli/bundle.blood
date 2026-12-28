@@ -205,7 +205,7 @@ pub fn handle(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
 "## },
         File { path: "main.blood", text: r##"namespace app
 
-const USAGE: str = "commands: serve (default), migrate, migrate:status, db:seed, queue:work, queue:drain, schedule:run, user:admin <email>, token:create <email> <name> [days], token:revoke <email>, feature:on <name>, feature:off <name>, and those in commands.blood"
+const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, queue:failed, queue:retry, db:seed, queue:work, queue:drain, schedule:run, user:admin <email>, token:create <email> <name> [days], token:revoke <email>, feature:on <name>, feature:off <name>, and those in commands.blood"
 
 /// The signing key from `APP_KEY`, or a temporary one for development.
 fn app_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
@@ -296,6 +296,16 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                     let _ = sql.migrate(database.migrations())?
                     std.sys.Stdio.eprintln("App running on http://localhost:$port")
                     http.serve(port.to_u16())?
+                }
+            } else if command == "migrate:rollback" {
+                std.sys.Stdio.eprintln(marrow.rollback(database.migrations())?)
+            } else if command == "queue:failed" || command == "queue:retry" {
+                let _ = sql.migrate(database.migrations())?
+                if command == "queue:retry" {
+                    let count = marrow.retry_failed()?
+                    std.sys.Stdio.eprintln("$count job(s) queued again")
+                } else {
+                    for line in marrow.failed_jobs()? { std.sys.Stdio.eprintln(line) }
                 }
             } else if command == "feature:on" || command == "feature:off" {
                 let _ = sql.migrate(database.migrations())?
@@ -1513,6 +1523,60 @@ pub fn forbidden() -> http.Response {
     page(403, "Forbidden", html"<h1>Forbidden</h1>")
 }
 "## },
+        File { path: "vendor/marrow/rollback.blood", text: r##"namespace marrow
+
+/// The words of a statement, split on spaces and the opening bracket.
+fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let current = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == ' ' || c == '(' || c == '\n' {
+            if !current.is_empty() { out.push(current) }
+            current = ""
+        } else {
+            let one: view str = text[i..i + 1]
+            current.push(one.to_owned())
+        }
+    }
+    if !current.is_empty() { out.push(current) }
+    out
+}
+
+/// The statement that undoes `up`, for the shapes Marrow writes: creating a
+/// table or index, and adding a column. `.None` for anything else.
+pub fn down_of(up: str) -> Option<str> {
+    // One statement only: undoing the first of several would leave the rest.
+    if up.contains(";") { return .None }
+    let w = words(up)
+    if w.len() >= 3 && w[0] == "CREATE" && w[1] == "TABLE" { return .Some("DROP TABLE ${w[2]}") }
+    if w.len() >= 3 && w[0] == "CREATE" && w[1] == "INDEX" { return .Some("DROP INDEX ${w[2]}") }
+    if w.len() >= 6 && w[0] == "ALTER" && w[1] == "TABLE" && w[3] == "ADD" && w[4] == "COLUMN" {
+        return .Some("ALTER TABLE ${w[2]} DROP COLUMN ${w[5]}")
+    }
+    .None
+}
+
+/// Undoes the highest-numbered migration that has run, **deleting what it
+/// holds**. Returns a line saying what happened.
+pub fn rollback(migrations: Vec<sql.Migration>) -> str needs { sql.Db } fails { sql.Error } {
+    let tables = sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'".scalar<i64>()?
+    let last: i64 = if tables == 0 { 0 } else {
+        sql"SELECT COALESCE(MAX(version), 0) FROM schema_migrations".scalar<i64>()?
+    }
+    if last == 0 { return "nothing to roll back" }
+    for m in migrations {
+        if m.version != last { continue }
+        let down = match down_of(m.up) {
+            .Some(found) => found
+            .None => return "cannot undo ${m.name}: write its reverse yourself"
+        }
+        sql.Db.exec_script("BEGIN; $down; DELETE FROM schema_migrations WHERE version = $last; COMMIT;")?
+        return "rolled back ${m.version} ${m.name}"
+    }
+    "version $last is not in the migration list"
+}
+"## },
         File { path: "vendor/marrow/routing.blood", text: r##"namespace marrow
 
 /// The seven conventional actions of a resource.
@@ -1800,6 +1864,20 @@ pub fn fail_job(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { s
 /// that cron runs once a minute.
 pub fn due(every: i64) -> bool needs { std.sys.Clock } {
     every > 0 && (now_seconds() / 60) % every == 0
+}
+
+/// The jobs that used up their tries, one line each.
+pub fn failed_jobs() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let lines: Vec<str> = []
+    for job in sql"SELECT id, name, error AS payload, attempts FROM jobs WHERE attempts >= $MAX_TRIES ORDER BY id".query_as<Job>()? {
+        lines.push("${job.id}  ${job.name}  ${job.payload}")
+    }
+    lines
+}
+
+/// Gives every failed job its tries again. Returns how many.
+pub fn retry_failed() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE jobs SET attempts = 0, available = 0 WHERE attempts >= $MAX_TRIES".exec()?
 }
 "## },
         File { path: "vendor/marrow/session.blood", text: r##"namespace marrow
@@ -2461,6 +2539,51 @@ pub fn Errors.one_of(mut e: Errors, field: str, value: str, allowed: [str]) {
 pub fn Errors.integer(mut e: Errors, field: str, value: str, min: i64, max: i64) {
     let number = std.num.parse_i64(value) ?? (min - 1)
     if number < min || number > max { e.add(field, "must be a whole number from $min to $max") }
+}
+
+/// Rejects anything but an `http://` or `https://` address without spaces, so
+/// it is safe to link to.
+pub fn Errors.url(mut e: Errors, field: str, value: str) {
+    let rest = value.starts_with("https://") && value.len() > 8 || value.starts_with("http://") && value.len() > 7
+    if !rest || value.contains(" ") || value.contains("\n") { e.add(field, "must be a web address") }
+}
+
+/// Rejects text that is not a real calendar date written `YYYY-MM-DD`.
+pub fn Errors.date(mut e: Errors, field: str, value: str) {
+    if !valid_date(value) { e.add(field, "must be a date as YYYY-MM-DD") }
+}
+
+fn valid_date(value: str) -> bool {
+    if value.len() != 10 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let fits = if i == 4 || i == 7 { c == '-' } else { c >= '0' && c <= '9' }
+        if !fits { return false }
+    }
+    let y: view str = value[0..4]
+    let m: view str = value[5..7]
+    let d: view str = value[8..10]
+    let year = std.num.parse_i64(y.to_owned()) ?? 0
+    let month = std.num.parse_i64(m.to_owned()) ?? 0
+    let day = std.num.parse_i64(d.to_owned()) ?? 0
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let days = if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+    month >= 1 && month <= 12 && day >= 1 && day <= days
+}
+
+/// Rejects anything but letters, digits, `-` and `_`.
+pub fn Errors.alpha_dash(mut e: Errors, field: str, value: str) {
+    let fine = !value.is_empty()
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { fine = false }
+    }
+    if !fine { e.add(field, "may hold only letters, numbers, dashes and underscores") }
+}
+
+/// Rejects a checkbox that was not ticked.
+pub fn Errors.accepted(mut e: Errors, field: str, value: str) {
+    if value != "on" && value != "1" && value != "true" { e.add(field, "must be accepted") }
 }
 "## },
         File { path: "vendor/marrow/verification.blood", text: r##"namespace marrow
