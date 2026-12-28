@@ -77,9 +77,13 @@ Take along when building the items above: an `Access` result for policies, one p
 - [ ] Mail and queue fakes for tests; typed console arguments and prompts
 - [ ] HTML mail layouts and attachments
 
-## 7. WebAssembly islands (optional, after sections 2 to 4)
+## 7. Caching, prebuilding and islands (asked for on 2026-12-28; being built now)
 
-A test showed Blood compiles to wasm and can drive parts of a page (10,000 rows, shared store). Server rendering stays the default.
+Rule: cache or prebuild only what is provably the same for every visitor. When in doubt, don't. A response with a session, CSRF token, cookie, flash or signed-in user is never stored.
 
-- [ ] Opt-in islands helper: build step, loader, `'wasm-unsafe-eval'` in the CSP, one example
+- [ ] Static assets: fingerprinted file names with long cache headers; ETag and 304 for the rest
+- [ ] Page cache for public pages, cleared when the data behind them changes
+- [ ] Prebuild static pages at deploy time (`marrow build`)
+- [ ] Preload hints and prefetch of likely next pages (never for signed-in or changing requests)
+- [ ] Islands: opt-in build step, loader, `'wasm-unsafe-eval'` only where used, one example
 - [ ] Keyed list updates and virtual scrolling (not tested yet)
