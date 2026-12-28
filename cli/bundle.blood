@@ -107,7 +107,7 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
             }
         }
         if !session.allows(req) { return marrow.secure(errors.render(marrow.forbidden())) }
-        let response = match marrow.auth(req, mut session, config.url) {
+        let response = match marrow.auth(req, mut session, config) {
             .Some(answer) => answer
             .None => try { routes.dispatch(req, mut session)? } catch {
                 e => {
@@ -130,6 +130,7 @@ pub fn migrations() -> Vec<sql.Migration> {
     all.append_move(marrow.service_migrations(3))
     all.append_move(marrow.role_migrations(5))
     all.append_move(marrow.account_migrations(6))
+    all.append_move(marrow.verify_migrations(9))
     // marrow:migrations
     all
 }
@@ -196,6 +197,13 @@ fn app_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Std
     marrow.random_hex(32)?
 }
 
+/// The port of the mail server on this machine, from `MAIL_PORT`; 0 prints mail.
+fn mail_port() -> u16 needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, std.Overflow } {
+    let port = std.num.parse_u64(marrow.setting("MAIL_PORT", "0"))?
+    if port > 65535 { fail std.Overflow {} }
+    port.to_u16()
+}
+
 pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let command = std.os.args().get_cloned(0) ?? "serve"
@@ -242,7 +250,12 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                 let _ = sql.migrate(database.migrations())?
                 loop {
                     if marrow.reserve_job()? is .Some(job) {
-                        match jobs.handle(job) {
+                        let outcome = if job.name == marrow.MAIL_JOB {
+                            marrow.deliver_job(job, mail_port()?, marrow.setting("MAIL_FROM", "app@localhost"))
+                        } else {
+                            jobs.handle(job)
+                        }
+                        match outcome {
                             .None => marrow.finish_job(job)?
                             .Some(reason) => {
                                 std.sys.Stdio.eprintln("job ${job.id} failed: $reason")
@@ -259,7 +272,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                 let _ = sql.migrate(database.migrations())?
                 scheduled.run()?
             } else if command == "serve" {
-                let config = marrow.SessionConfig { key: app_key()?, secure, url: marrow.setting("APP_URL", "http://localhost:$port") }
+                let config = marrow.SessionConfig { key: app_key()?, secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: mail_port()? != 0 }
                 provide { App.Web(config) } {
                     let _ = sql.migrate(database.migrations())?
                     std.sys.Stdio.eprintln("App running on http://localhost:$port")
@@ -578,7 +591,7 @@ pub fn auth_migrations(first: i64) -> Vec<sql.Migration> {
     ]
 }
 
-/// Registers `/register`, `/login`, `/logout`, `/forgot` and `/reset`.
+/// Registers `/register`, `/login`, `/logout`, `/forgot`, `/reset` and `/verify`.
 pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/register", AUTH)?
     b.add(.Post, "/register", AUTH + 1)?
@@ -589,12 +602,14 @@ pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/forgot", AUTH + 6)?
     b.add(.Get, "/reset", AUTH + 7)?
     b.add(.Post, "/reset", AUTH + 8)?
+    b.add(.Get, "/verify", AUTH + 9)?
+    b.add(.Post, "/verify", AUTH + 10)?
 }
 
 /// Answers a sign-in route, or `.None` when the request is for something else.
-/// A failure is logged and answered with a 500. `app_url` starts mailed links.
-pub fn auth(req: http.Request, mut session: Session, app_url: str) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    try { auth_route(req, mut session, app_url)? } catch {
+/// A failure is logged and answered with a 500. `config` supplies what mailed links need.
+pub fn auth(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    try { auth_route(req, mut session, config)? } catch {
         e => {
             std.sys.Stdio.eprintln("sign-in failed")
             .Some(server_error())
@@ -602,14 +617,20 @@ pub fn auth(req: http.Request, mut session: Session, app_url: str) -> Option<htt
     }
 }
 
-fn auth_route(req: http.Request, mut session: Session, app_url: str) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let route = req.route_id()
     if route == AUTH { return .Some(register_form(mut session)) }
-    if route == AUTH + 1 { return .Some(register(req, mut session)?) }
+    if route == AUTH + 1 { return .Some(register(req, mut session, config)?) }
     if route == AUTH + 2 { return .Some(login_form(mut session)) }
     if route == AUTH + 3 { return .Some(login(req, mut session)?) }
+    if route == AUTH + 9 { return .Some(verify(req, mut session, config)?) }
+    if route == AUTH + 10 {
+        if current_user(session)? is .Some(user) { send_verification(user, config)? }
+        session.flash("If your address is not verified yet, a link is on its way.")
+        return .Some(redirect("/verify"))
+    }
     if route == AUTH + 5 { return .Some(forgot_form(mut session)) }
-    if route == AUTH + 6 { return .Some(forgot(req, mut session, app_url)?) }
+    if route == AUTH + 6 { return .Some(forgot(req, mut session, config)?) }
     if route == AUTH + 7 { return .Some(reset_form(req, mut session)) }
     if route == AUTH + 8 { return .Some(reset(req, mut session)?) }
     if route == AUTH + 4 {
@@ -667,7 +688,7 @@ fn login_form(mut session: Session) -> http.Response {
     page(200, "Sign in", body)
 }
 
-fn register(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+fn register(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let form = params(req)
     let name = form.text("name")
     let email = form.text("email")
@@ -688,7 +709,8 @@ fn register(req: http.Request, mut session: Session) -> http.Response needs { sq
     sql"INSERT INTO users(name, email, password) VALUES($name, $email, $hashed)".exec()?
     let id = sql"SELECT id FROM users WHERE email = $email".scalar<i64>()?
     session.login(id, 0)?
-    session.flash("Welcome.")
+    send_verification(User { id, name: name.clone(), email: email.clone(), role: "user" }, config)?
+    session.flash("Welcome. Check your email to verify your address.")
     redirect("/")
 }
 
@@ -722,6 +744,27 @@ fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.D
     }
 }
 
+/// Handles a mailed link, or without one shows how to get another.
+fn verify(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let signature = query_value(req, "signature")
+    if !signature.is_empty() {
+        let id = std.num.parse_i64(query_value(req, "id")) ?? 0
+        let expires = std.num.parse_i64(query_value(req, "expires")) ?? 0
+        if verify_email(config.key, id, expires, signature)? {
+            session.flash("Email address verified.")
+            return redirect("/")
+        }
+        session.flash("That verification link is invalid or has expired.")
+        return redirect("/verify")
+    }
+    let flash = notice(session.take_notice())
+    let csrf = csrf_field(session.token())
+    let body = html"""
+        $flash<h1>Verify your email address</h1><p>Open the link we mailed you.</p><form method="post" action="/verify">$csrf<button>Send it again</button></form>
+        """
+    page(200, "Verify your email address", body)
+}
+
 fn forgot_form(mut session: Session) -> http.Response {
     let flash = notice(session.take_notice())
     let csrf = csrf_field(session.token())
@@ -732,11 +775,11 @@ fn forgot_form(mut session: Session) -> http.Response {
     page(200, "Reset your password", body)
 }
 
-fn forgot(req: http.Request, mut session: Session, app_url: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno } {
+fn forgot(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno } {
     let email = params(req).text("email")
     if create_reset(email)? is .Some(token) {
-        let link = "$app_url/reset?token=$token&email=${escape_segment(email)}"
-        send_mail(Mail { to: email.clone(), subject: "Reset your password", body: "Open this link within an hour: $link" })
+        let link = "${config.url}/reset?token=$token&email=${escape_segment(email)}"
+        send_mail(Mail { to: email.clone(), subject: "Reset your password", body: "Open this link within an hour: $link" }, config.queue_mail)?
     }
     // The same answer either way, so it does not tell who has an account.
     session.flash("If that address has an account, a reset link is on its way.")
@@ -893,9 +936,125 @@ pub fn verify_password(password: str, stored: str) -> bool fails { std.crypto.Ar
     std.crypto.ct_eq(digest(password, salt.to_owned())?, expected.to_owned())
 }
 "## },
+        File { path: "vendor/marrow/mail.blood", text: r##"namespace marrow
+
+/// The queued job that carries one message.
+pub const MAIL_JOB: str = "marrow.mail"
+
+/// A message to send.
+@derive(std.Json)
+pub struct Mail {
+    pub to: str
+    pub subject: str
+    pub body: str
+}
+
+/// Sends mail as the web application sees it: queued for `queue:work` when
+/// `queued`, otherwise printed to stderr so a developer can follow its links.
+pub fn send_mail(mail: Mail, queued: bool) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if queued {
+        dispatch(MAIL_JOB, std.json.encode(mail), 0)?
+    } else {
+        std.sys.Stdio.eprintln("mail to ${mail.to}: ${mail.subject}\n${mail.body}")
+    }
+}
+
+/// Delivers a queued message. `.None` means it was accepted.
+pub fn deliver_job(job: Job, port: u16, from: str) -> Option<str> needs { std.sys.Net } {
+    let mail = try { std.json.decode<Mail>(job.payload)? } catch {
+        std.json.Bad { .. } => return .Some("the queued mail cannot be read")
+    }
+    smtp_send(mail, port, from)
+}
+
+/// Whether `text` may go into a command or header line.
+fn one_line(text: str) -> bool { !text.contains("\r") && !text.contains("\n") }
+
+fn address(text: str) -> bool {
+    !text.is_empty() && one_line(text) && !text.contains("<") && !text.contains(">") && !text.contains(" ")
+}
+
+/// The message as SMTP carries it, or `.None` when an address or the subject
+/// could smuggle in a command.
+pub fn smtp_message(mail: Mail, from: str) -> Option<str> {
+    if !address(from) || !address(mail.to) || !one_line(mail.subject) { return .None }
+    let body = mail.body.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    // A line starting with a dot gets a second one, so it cannot end the message.
+    let stuffed = "\r\n$body".replace("\r\n.", "\r\n..")
+    .Some("From: <$from>\r\nTo: <${mail.to}>\r\nSubject: ${mail.subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n$stuffed\r\n.\r\n")
+}
+
+/// The status of a complete server reply, or `.None` while more is coming.
+pub fn smtp_code(reply: str) -> Option<u64> {
+    if !reply.ends_with("\r\n") { return .None }
+    let at: u64 = 0
+    let i: u64 = 0
+    while i + 2 < reply.len() {
+        if reply.byte(i) == '\n' { at = i + 1 }
+        i += 1
+    }
+    let line: view str = reply[at..]
+    if line.len() < 5 { return .None }
+    let code: view str = line[0..3]
+    // "250-..." is followed by more lines; "250 ..." is the last.
+    if line.byte(3) == '-' { return .None }
+    let status = try { std.num.parse_u64(code.to_owned())? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(status)
+}
+
+/// Reads one whole reply and checks its status.
+fn expect(fd: std.os.Fd, status: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let seen = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv(fd, mut seen)? == 0 { return false }
+        if seen.len() > 65536 { return false }
+        let text = std.text.from_utf8_slice(seen.view_of()) ?? ""
+        if smtp_code(text) is .Some(code) { return code == status }
+    }
+    false
+}
+
+fn converse(fd: std.os.Fd, to: str, from: str, message: str) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    if !expect(fd, 220)? { return .Some("the mail server did not greet") }
+    std.sys.Net.send(fd, "EHLO localhost\r\n")?
+    if !expect(fd, 250)? { return .Some("EHLO was refused") }
+    std.sys.Net.send(fd, "MAIL FROM:<$from>\r\n")?
+    if !expect(fd, 250)? { return .Some("the sender was refused") }
+    std.sys.Net.send(fd, "RCPT TO:<$to>\r\n")?
+    if !expect(fd, 250)? { return .Some("the recipient was refused") }
+    std.sys.Net.send(fd, "DATA\r\n")?
+    if !expect(fd, 354)? { return .Some("DATA was refused") }
+    std.sys.Net.send(fd, message)?
+    if !expect(fd, 250)? { return .Some("the message was refused") }
+    std.sys.Net.send(fd, "QUIT\r\n")?
+    .None
+}
+
+/// Hands a message to the mail server on this machine. Only the local machine:
+/// there is no TLS or sign-in here, so a local relay takes it further.
+/// `.None` means accepted; `.Some` says why not.
+pub fn smtp_send(mail: Mail, port: u16, from: str) -> Option<str> needs { std.sys.Net } {
+    let message = match smtp_message(mail, from) {
+        .Some(text) => text
+        .None => return .Some("the address or subject is not allowed")
+    }
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch {
+        std.sys.IoError { kind, .. } => return .Some("no mail server on port $port: $kind")
+    }
+    let result = try { converse(fd, mail.to, from, message)? } catch {
+        std.sys.IoError { kind, .. } => .Some("the mail server connection failed: $kind")
+    }
+    std.sys.Net.close_quiet(fd)
+    result
+}
+"## },
         File { path: "vendor/marrow/middleware.blood", text: r##"namespace marrow
 
-/// The built-in middleware ("admin" lets only admins through): "auth" lets only signed-in users through, and
+/// The built-in middleware: "admin" lets only admins through, "auth" lets only signed-in users through,
+/// "verified" only those who have also verified their email, and
 /// "guest" only visitors who are not. `.None` lets the request continue.
 ///
 /// A name nothing handles refuses the request, so a typo cannot open a route.
@@ -910,6 +1069,18 @@ pub fn middleware(name: str, mut session: Session) -> Option<http.Response> need
             .Some(user) => {
                 if user.is_admin() { return .None }
                 return .Some(forbidden())
+            }
+            .None => {
+                session.flash("Sign in first.")
+                return .Some(redirect("/login"))
+            }
+        }
+    }
+    if name == "verified" {
+        match current_user(session)? {
+            .Some(user) => {
+                if verified(user.id)? { return .None }
+                return .Some(redirect("/verify"))
             }
             .None => {
                 session.flash("Sign in first.")
@@ -1335,19 +1506,6 @@ pub fn fail_job(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { s
 pub fn due(every: i64) -> bool needs { std.sys.Clock } {
     every > 0 && (now_seconds() / 60) % every == 0
 }
-
-/// A message to send.
-pub struct Mail {
-    pub to: str
-    pub subject: str
-    pub body: str
-}
-
-/// Writes mail to stderr instead of delivering it. There is no SMTP transport
-/// yet, so nothing leaves this machine.
-pub fn send_mail(mail: Mail) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("mail to ${mail.to}: ${mail.subject}\n${mail.body}")
-}
 "## },
         File { path: "vendor/marrow/session.blood", text: r##"namespace marrow
 
@@ -1367,6 +1525,8 @@ pub struct SessionConfig {
     pub secure: bool = true
     /// The address visitors use, for links sent by mail. Never taken from a request.
     pub url: str = "http://localhost:3000"
+    /// Queue mail for `queue:work` to deliver, instead of printing it.
+    pub queue_mail: bool = false
 }
 
 /// One submitted field, kept so a form can be filled in again.
@@ -1829,6 +1989,61 @@ pub fn Errors.one_of(mut e: Errors, field: str, value: str, allowed: [str]) {
 pub fn Errors.integer(mut e: Errors, field: str, value: str, min: i64, max: i64) {
     let number = std.num.parse_i64(value) ?? (min - 1)
     if number < min || number > max { e.add(field, "must be a whole number from $min to $max") }
+}
+"## },
+        File { path: "vendor/marrow/verification.blood", text: r##"namespace marrow
+
+/// How long a verification link works: one day.
+const VERIFY_SECONDS: i64 = 86400
+const RESEND_PAUSE_SECONDS: i64 = 60
+
+/// The columns email verification needs. Uses versions `first` and `first + 1`.
+pub fn verify_migrations(first: i64) -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: first, name: "add_verified_at", up: "ALTER TABLE users ADD COLUMN verified_at INTEGER NOT NULL DEFAULT 0" },
+        sql.Migration { version: first + 1, name: "add_verify_sent", up: "ALTER TABLE users ADD COLUMN verify_sent INTEGER NOT NULL DEFAULT 0" },
+    ]
+}
+
+/// The signature of a link for this account, address and expiry, so nothing
+/// needs storing and a changed address invalidates old links.
+pub fn verify_signature(key: str, id: i64, email: str, expires: i64) -> str {
+    let mac = std.crypto.hmac_sha256(key, "verify\n$id\n$expires\n$email")
+    std.enc.hex_str(mac)
+}
+
+pub fn verified(user: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM users WHERE id = $user AND verified_at > 0".scalar<i64>()? > 0
+}
+
+/// Mails the signed-in user a verification link, at most once a minute.
+pub fn send_verification(user: User, config: SessionConfig) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let id = user.id
+    let since = now - RESEND_PAUSE_SECONDS
+    if sql"UPDATE users SET verify_sent = MAX($now, 1) WHERE id = $id AND verified_at = 0 AND (verify_sent = 0 OR verify_sent <= $since)".exec()? == 0 { return }
+    let expires = now + VERIFY_SECONDS
+    let signature = verify_signature(config.key, id, user.email, expires)
+    let link = "${config.url}/verify?id=$id&expires=$expires&signature=$signature"
+    send_mail(Mail { to: user.email.clone(), subject: "Verify your email address", body: "Open this link within a day: $link" }, config.queue_mail)?
+}
+
+/// Marks the account verified if the link is genuine and still in time.
+pub fn verify_email(key: str, id: i64, expires: i64, signature: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if expires < now { return false }
+    let email = match sql"SELECT email FROM users WHERE id = $id".query_opt<EmailRow>()? {
+        .Some(row) => row.email.clone()
+        .None => return false
+    }
+    if !std.crypto.ct_eq(verify_signature(key, id, email, expires), signature) { return false }
+    let _ = sql"UPDATE users SET verified_at = MAX($now, 1) WHERE id = $id AND verified_at = 0".exec()?
+    true
+}
+
+@derive(sql.Row)
+pub struct EmailRow {
+    pub email: str
 }
 "## },
         File { path: "vendor/marrow/views.blood", text: r##"namespace marrow

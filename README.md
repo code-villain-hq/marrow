@@ -87,9 +87,11 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 ## Accounts and API
 
 - "Remember me" keeps a visitor signed in for 30 days. Signing out of such a session ends it on every device.
-- `/forgot` makes a one-hour reset link. **It is printed to the terminal, not mailed.** Set `APP_URL` to the address visitors use.
+- `/forgot` makes a one-hour reset link. Set `APP_URL` to the address visitors use.
+- Registering sends an email verification link. Protect a route with the `verified` middleware to require it.
+- **Mail is printed to the terminal** until `MAIL_PORT` names a mail server on the same machine (for example a local relay). Then it is queued, and `blood run -- queue:work` delivers it. `MAIL_FROM` sets the sender. There is no TLS or sign-in, so remote providers go through your relay.
 - `api.blood` answers `/api/`. Requests send `Authorization: Bearer <token>`; make one with `blood run -- token:create <email> <name>`. Cookies are ignored there, so no CSRF token is needed.
-- Apps made earlier need `marrow.account_migrations(n)` in their migration list.
+- Apps made earlier need `marrow.account_migrations(n)` and `marrow.verify_migrations(m)` in their migration list.
 
 ## Generated resources
 

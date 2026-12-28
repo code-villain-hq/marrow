@@ -72,7 +72,7 @@ pub fn auth_migrations(first: i64) -> Vec<sql.Migration> {
     ]
 }
 
-/// Registers `/register`, `/login`, `/logout`, `/forgot` and `/reset`.
+/// Registers `/register`, `/login`, `/logout`, `/forgot`, `/reset` and `/verify`.
 pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/register", AUTH)?
     b.add(.Post, "/register", AUTH + 1)?
@@ -83,12 +83,14 @@ pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/forgot", AUTH + 6)?
     b.add(.Get, "/reset", AUTH + 7)?
     b.add(.Post, "/reset", AUTH + 8)?
+    b.add(.Get, "/verify", AUTH + 9)?
+    b.add(.Post, "/verify", AUTH + 10)?
 }
 
 /// Answers a sign-in route, or `.None` when the request is for something else.
-/// A failure is logged and answered with a 500. `app_url` starts mailed links.
-pub fn auth(req: http.Request, mut session: Session, app_url: str) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    try { auth_route(req, mut session, app_url)? } catch {
+/// A failure is logged and answered with a 500. `config` supplies what mailed links need.
+pub fn auth(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    try { auth_route(req, mut session, config)? } catch {
         e => {
             std.sys.Stdio.eprintln("sign-in failed")
             .Some(server_error())
@@ -96,14 +98,20 @@ pub fn auth(req: http.Request, mut session: Session, app_url: str) -> Option<htt
     }
 }
 
-fn auth_route(req: http.Request, mut session: Session, app_url: str) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let route = req.route_id()
     if route == AUTH { return .Some(register_form(mut session)) }
-    if route == AUTH + 1 { return .Some(register(req, mut session)?) }
+    if route == AUTH + 1 { return .Some(register(req, mut session, config)?) }
     if route == AUTH + 2 { return .Some(login_form(mut session)) }
     if route == AUTH + 3 { return .Some(login(req, mut session)?) }
+    if route == AUTH + 9 { return .Some(verify(req, mut session, config)?) }
+    if route == AUTH + 10 {
+        if current_user(session)? is .Some(user) { send_verification(user, config)? }
+        session.flash("If your address is not verified yet, a link is on its way.")
+        return .Some(redirect("/verify"))
+    }
     if route == AUTH + 5 { return .Some(forgot_form(mut session)) }
-    if route == AUTH + 6 { return .Some(forgot(req, mut session, app_url)?) }
+    if route == AUTH + 6 { return .Some(forgot(req, mut session, config)?) }
     if route == AUTH + 7 { return .Some(reset_form(req, mut session)) }
     if route == AUTH + 8 { return .Some(reset(req, mut session)?) }
     if route == AUTH + 4 {
@@ -161,7 +169,7 @@ fn login_form(mut session: Session) -> http.Response {
     page(200, "Sign in", body)
 }
 
-fn register(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+fn register(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let form = params(req)
     let name = form.text("name")
     let email = form.text("email")
@@ -182,7 +190,8 @@ fn register(req: http.Request, mut session: Session) -> http.Response needs { sq
     sql"INSERT INTO users(name, email, password) VALUES($name, $email, $hashed)".exec()?
     let id = sql"SELECT id FROM users WHERE email = $email".scalar<i64>()?
     session.login(id, 0)?
-    session.flash("Welcome.")
+    send_verification(User { id, name: name.clone(), email: email.clone(), role: "user" }, config)?
+    session.flash("Welcome. Check your email to verify your address.")
     redirect("/")
 }
 
@@ -216,6 +225,27 @@ fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.D
     }
 }
 
+/// Handles a mailed link, or without one shows how to get another.
+fn verify(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let signature = query_value(req, "signature")
+    if !signature.is_empty() {
+        let id = std.num.parse_i64(query_value(req, "id")) ?? 0
+        let expires = std.num.parse_i64(query_value(req, "expires")) ?? 0
+        if verify_email(config.key, id, expires, signature)? {
+            session.flash("Email address verified.")
+            return redirect("/")
+        }
+        session.flash("That verification link is invalid or has expired.")
+        return redirect("/verify")
+    }
+    let flash = notice(session.take_notice())
+    let csrf = csrf_field(session.token())
+    let body = html"""
+        $flash<h1>Verify your email address</h1><p>Open the link we mailed you.</p><form method="post" action="/verify">$csrf<button>Send it again</button></form>
+        """
+    page(200, "Verify your email address", body)
+}
+
 fn forgot_form(mut session: Session) -> http.Response {
     let flash = notice(session.take_notice())
     let csrf = csrf_field(session.token())
@@ -226,11 +256,11 @@ fn forgot_form(mut session: Session) -> http.Response {
     page(200, "Reset your password", body)
 }
 
-fn forgot(req: http.Request, mut session: Session, app_url: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno } {
+fn forgot(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno } {
     let email = params(req).text("email")
     if create_reset(email)? is .Some(token) {
-        let link = "$app_url/reset?token=$token&email=${escape_segment(email)}"
-        send_mail(Mail { to: email.clone(), subject: "Reset your password", body: "Open this link within an hour: $link" })
+        let link = "${config.url}/reset?token=$token&email=${escape_segment(email)}"
+        send_mail(Mail { to: email.clone(), subject: "Reset your password", body: "Open this link within an hour: $link" }, config.queue_mail)?
     }
     // The same answer either way, so it does not tell who has an account.
     session.flash("If that address has an account, a reset link is on its way.")

@@ -86,15 +86,17 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Hashing | Done | Argon2id |
 | Authorization | Partial | `user` and `admin` roles, a `can_change` policy per model; no other roles or abilities |
 | API authentication | Partial | bearer tokens under `/api/`; no scopes, expiry or rate limit |
-| Password reset | Partial | one-hour link, ends other sessions and API tokens; the link is printed, not mailed |
-| Two-factor, Email verification, Social login | No | |
+| Password reset | Partial | one-hour link, ends other sessions and API tokens |
+| Email verification | Partial | signed one-day link, resend once a minute, `verified` middleware; no address change |
+| Two-factor | No | |
+| Social login | No | skipped: needs accounts with the providers |
 | Encryption | Blood | `std.crypto` |
 
 ## Communication, AI, utilities, testing
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Mail | Partial | written to stderr; nothing is delivered |
+| Mail | Partial | queued and sent by `queue:work` to a mail server on the same machine; plain text only. Skipped: signing in to a remote provider (needs an account) |
 | Notifications, Slack, SMS, AI SDK | No | |
 | Dates and time, Strings | Blood | `std.time`, `std.text` |
 | Lottery | No | |

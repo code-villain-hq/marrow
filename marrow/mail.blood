@@ -1,0 +1,114 @@
+namespace marrow
+
+/// The queued job that carries one message.
+pub const MAIL_JOB: str = "marrow.mail"
+
+/// A message to send.
+@derive(std.Json)
+pub struct Mail {
+    pub to: str
+    pub subject: str
+    pub body: str
+}
+
+/// Sends mail as the web application sees it: queued for `queue:work` when
+/// `queued`, otherwise printed to stderr so a developer can follow its links.
+pub fn send_mail(mail: Mail, queued: bool) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if queued {
+        dispatch(MAIL_JOB, std.json.encode(mail), 0)?
+    } else {
+        std.sys.Stdio.eprintln("mail to ${mail.to}: ${mail.subject}\n${mail.body}")
+    }
+}
+
+/// Delivers a queued message. `.None` means it was accepted.
+pub fn deliver_job(job: Job, port: u16, from: str) -> Option<str> needs { std.sys.Net } {
+    let mail = try { std.json.decode<Mail>(job.payload)? } catch {
+        std.json.Bad { .. } => return .Some("the queued mail cannot be read")
+    }
+    smtp_send(mail, port, from)
+}
+
+/// Whether `text` may go into a command or header line.
+fn one_line(text: str) -> bool { !text.contains("\r") && !text.contains("\n") }
+
+fn address(text: str) -> bool {
+    !text.is_empty() && one_line(text) && !text.contains("<") && !text.contains(">") && !text.contains(" ")
+}
+
+/// The message as SMTP carries it, or `.None` when an address or the subject
+/// could smuggle in a command.
+pub fn smtp_message(mail: Mail, from: str) -> Option<str> {
+    if !address(from) || !address(mail.to) || !one_line(mail.subject) { return .None }
+    let body = mail.body.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    // A line starting with a dot gets a second one, so it cannot end the message.
+    let stuffed = "\r\n$body".replace("\r\n.", "\r\n..")
+    .Some("From: <$from>\r\nTo: <${mail.to}>\r\nSubject: ${mail.subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n$stuffed\r\n.\r\n")
+}
+
+/// The status of a complete server reply, or `.None` while more is coming.
+pub fn smtp_code(reply: str) -> Option<u64> {
+    if !reply.ends_with("\r\n") { return .None }
+    let at: u64 = 0
+    let i: u64 = 0
+    while i + 2 < reply.len() {
+        if reply.byte(i) == '\n' { at = i + 1 }
+        i += 1
+    }
+    let line: view str = reply[at..]
+    if line.len() < 5 { return .None }
+    let code: view str = line[0..3]
+    // "250-..." is followed by more lines; "250 ..." is the last.
+    if line.byte(3) == '-' { return .None }
+    let status = try { std.num.parse_u64(code.to_owned())? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(status)
+}
+
+/// Reads one whole reply and checks its status.
+fn expect(fd: std.os.Fd, status: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let seen = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv(fd, mut seen)? == 0 { return false }
+        if seen.len() > 65536 { return false }
+        let text = std.text.from_utf8_slice(seen.view_of()) ?? ""
+        if smtp_code(text) is .Some(code) { return code == status }
+    }
+    false
+}
+
+fn converse(fd: std.os.Fd, to: str, from: str, message: str) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    if !expect(fd, 220)? { return .Some("the mail server did not greet") }
+    std.sys.Net.send(fd, "EHLO localhost\r\n")?
+    if !expect(fd, 250)? { return .Some("EHLO was refused") }
+    std.sys.Net.send(fd, "MAIL FROM:<$from>\r\n")?
+    if !expect(fd, 250)? { return .Some("the sender was refused") }
+    std.sys.Net.send(fd, "RCPT TO:<$to>\r\n")?
+    if !expect(fd, 250)? { return .Some("the recipient was refused") }
+    std.sys.Net.send(fd, "DATA\r\n")?
+    if !expect(fd, 354)? { return .Some("DATA was refused") }
+    std.sys.Net.send(fd, message)?
+    if !expect(fd, 250)? { return .Some("the message was refused") }
+    std.sys.Net.send(fd, "QUIT\r\n")?
+    .None
+}
+
+/// Hands a message to the mail server on this machine. Only the local machine:
+/// there is no TLS or sign-in here, so a local relay takes it further.
+/// `.None` means accepted; `.Some` says why not.
+pub fn smtp_send(mail: Mail, port: u16, from: str) -> Option<str> needs { std.sys.Net } {
+    let message = match smtp_message(mail, from) {
+        .Some(text) => text
+        .None => return .Some("the address or subject is not allowed")
+    }
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch {
+        std.sys.IoError { kind, .. } => return .Some("no mail server on port $port: $kind")
+    }
+    let result = try { converse(fd, mail.to, from, message)? } catch {
+        std.sys.IoError { kind, .. } => .Some("the mail server connection failed: $kind")
+    }
+    std.sys.Net.close_quiet(fd)
+    result
+}
