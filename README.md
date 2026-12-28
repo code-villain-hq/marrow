@@ -120,6 +120,11 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 
 See [DEPLOY.md](DEPLOY.md) to put an app online.
 
+## Schema and workflows
+
+- `marrow.create_table("notes").id().string("title").references("user_id", "users").build()` writes a migration's `up`.
+- `marrow.step_result` and `marrow.finish_step` let a retried job skip finished steps. Needs `marrow.workflow_migrations(n)`.
+
 ## Generated resources
 
 `marrow make:pivot post tag` links two resources many-to-many: `post.attach_tag(id)`, `post.detach_tag(id)`, `post.tags()` and `tag.posts()`. Forms for choosing are yours to write.

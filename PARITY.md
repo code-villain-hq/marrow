@@ -20,7 +20,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Request lifecycle | Partial | one application layer, `app.blood` |
 | Service container | Blood | `provide` and `needs` |
 | Deployment, Upgrading | Partial | [DEPLOY.md](DEPLOY.md); no release tooling |
-| Context, The prelude | No | |
+| Context, The prelude | Blood | `provide` and `needs`; namespaces need no imports |
 
 ## The basics
 
@@ -46,7 +46,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 |---|---|---|
 | Views, Templates | Partial | `html"..."` functions, escaped; no template files |
 | Head metadata | Partial | title, description and canonical link with `marrow.page_with` |
-| Inertia | No | |
+| Inertia | No | skipped: needs your decision on a JavaScript framework and build tool |
 
 ## Digging deeper
 
@@ -65,7 +65,9 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Feature flags | Partial | on or off for everyone, `feature:on` and `feature:off` |
 | Localization | Partial | `lang/<locale>.txt` and `Accept-Language`; built-in pages and messages stay English |
 | Events | Blood | call a function, or `marrow.dispatch` a job |
-| Broadcasting, Package development, Workflows | No | |
+| Workflows | Partial | recorded steps a retried job skips; no timers or signals |
+| Broadcasting | Blood | `pkg/http` server-sent events and WebSockets |
+| Package development | Blood | Blood packages |
 
 ## Database and models
 
@@ -76,7 +78,8 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Pagination | Partial | generated lists show 20 a page with previous and next; children are not paged |
 | Migrations | Partial | SQL strings, `migrate`, `migrate:status`, `migrate:rollback` for one created table, index or column at a time |
 | Seeding | Partial | `db:seed` |
-| Schema builder, Redis | No | `pkg/redis` exists |
+| Schema builder | Partial | `marrow.create_table(..)` for new tables; change tables with SQL |
+| Redis | Blood | `pkg/redis`; needs a Redis server, not tried |
 | Models | Partial | structs with `find`, `update`, `delete` |
 | Relationships | Partial | `post:references` gives a cascading foreign key, has-many queries and a list on the parent page; `marrow make:pivot` gives many-to-many; no eager loading or pivot forms |
 | Search | Partial | generated lists search their text columns |
