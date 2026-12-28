@@ -44,14 +44,14 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
 | Views, Templates | Partial | `html"..."` functions, escaped; no template files |
-| Head metadata | No | title only |
+| Head metadata | Partial | title, description and canonical link with `marrow.page_with` |
 | Inertia | No | |
 
 ## Digging deeper
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Console | Partial | fixed commands; no user-defined ones; `marrow make:resource` |
+| Console | Partial | your own commands in `commands.blood`, arguments read by hand; `marrow make:resource` |
 | Cache | Partial | database driver only |
 | Queues | Partial | database queue, three tries, one handler file; no batches or chains |
 | Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC |
@@ -61,7 +61,10 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | HTTP client | Blood | `pkg/http` |
 | WebSockets | Blood | `pkg/http` |
 | Concurrency and tasks, Processes | Blood | |
-| Broadcasting, Events, Feature flags, Localization, Package development, Workflows | No | |
+| Feature flags | Partial | on or off for everyone, `feature:on` and `feature:off` |
+| Localization | Partial | `lang/<locale>.txt` and `Accept-Language`; built-in pages and messages stay English |
+| Events | Blood | call a function, or `marrow.dispatch` a job |
+| Broadcasting, Package development, Workflows | No | |
 
 ## Database and models
 

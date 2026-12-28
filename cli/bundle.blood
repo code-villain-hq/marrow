@@ -123,6 +123,19 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
     }
 }
 "## },
+        File { path: "commands.blood", text: r##"namespace commands
+
+/// Your own console commands: `blood run -- <name> <arguments>`. Say `false`
+/// for a name you do not handle.
+pub fn run(name: str) -> bool needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    if name == "users:count" {
+        let count = sql"SELECT COUNT(*) FROM users".scalar<i64>()?
+        std.sys.Stdio.eprintln("$count user(s)")
+        return true
+    }
+    false
+}
+"## },
         File { path: "database/migrations.blood", text: r##"namespace database
 
 /// Every migration, oldest first. `marrow make:resource` adds lines at the marker.
@@ -133,6 +146,7 @@ pub fn migrations() -> Vec<sql.Migration> {
     all.append_move(marrow.account_migrations(6))
     all.append_move(marrow.verify_migrations(9))
     all.append_move(marrow.limit_migrations(11))
+    all.append_move(marrow.feature_migrations(13))
     // marrow:migrations
     all
 }
@@ -189,7 +203,7 @@ pub fn handle(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
 "## },
         File { path: "main.blood", text: r##"namespace app
 
-const USAGE: str = "commands: serve (default), migrate, migrate:status, db:seed, queue:work, queue:drain, schedule:run, user:admin <email>, token:create <email> <name> [days], token:revoke <email>"
+const USAGE: str = "commands: serve (default), migrate, migrate:status, db:seed, queue:work, queue:drain, schedule:run, user:admin <email>, token:create <email> <name> [days], token:revoke <email>, feature:on <name>, feature:off <name>, and those in commands.blood"
 
 /// The signing key from `APP_KEY`, or a temporary one for development.
 fn app_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
@@ -281,8 +295,18 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                     std.sys.Stdio.eprintln("App running on http://localhost:$port")
                     http.serve(port.to_u16())?
                 }
+            } else if command == "feature:on" || command == "feature:off" {
+                let _ = sql.migrate(database.migrations())?
+                let flag = std.os.args().get_cloned(1) ?? ""
+                if flag.is_empty() {
+                    std.sys.Stdio.eprintln(USAGE)
+                } else {
+                    marrow.set_feature(flag, command == "feature:on")?
+                    std.sys.Stdio.eprintln("$command $flag")
+                }
             } else {
-                std.sys.Stdio.eprintln(USAGE)
+                let _ = sql.migrate(database.migrations())?
+                if !commands.run(command)? { std.sys.Stdio.eprintln(USAGE) }
             }
         }
     }
@@ -913,6 +937,23 @@ pub fn migration_status(migrations: Vec<sql.Migration>) -> Vec<str> needs { sql.
     lines
 }
 "## },
+        File { path: "vendor/marrow/features.blood", text: r##"namespace marrow
+
+/// The table feature flags use. One version.
+pub fn feature_migrations(first: i64) -> Vec<sql.Migration> {
+    [sql.Migration { version: first, name: "create_features", up: "CREATE TABLE features(name TEXT PRIMARY KEY, enabled INTEGER NOT NULL)" }]
+}
+
+/// Whether a flag is on. A flag nobody has set is off.
+pub fn feature_enabled(name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM features WHERE name = $name AND enabled = 1".scalar<i64>()? > 0
+}
+
+pub fn set_feature(name: str, on: bool) needs { sql.Db } fails { sql.Error } {
+    let enabled: i64 = if on { 1 } else { 0 }
+    let _ = sql"INSERT INTO features(name, enabled) VALUES($name, $enabled) ON CONFLICT(name) DO UPDATE SET enabled = excluded.enabled".exec()?
+}
+"## },
         File { path: "vendor/marrow/hashing.blood", text: r##"namespace marrow
 
 // Argon2id with the OWASP minimum cost. Blood's cryptography is unaudited.
@@ -941,6 +982,41 @@ pub fn verify_password(password: str, stored: str) -> bool fails { std.crypto.Ar
     let salt: view str = stored[9..41]
     let expected: view str = stored[42..]
     std.crypto.ct_eq(digest(password, salt.to_owned())?, expected.to_owned())
+}
+"## },
+        File { path: "vendor/marrow/language.blood", text: r##"namespace marrow
+
+/// The first of `supported` that the request's `Accept-Language` asks for, in
+/// the browser's order, else the first one. Quality values are ignored.
+pub fn preferred_locale(req: http.Request, supported: [str]) -> str {
+    pick_locale(req.header("accept-language") ?? "", supported)
+}
+
+pub fn pick_locale(header: str, supported: [str]) -> str {
+    let at: u64 = 0
+    while at < header.len() {
+        let end = at
+        while end < header.len() && header.byte(end) != ',' && header.byte(end) != ';' { end += 1 }
+        let asked: view str = header[at..end]
+        let wanted = asked.trim_view().to_owned()
+        for locale in supported {
+            if wanted == locale || wanted.starts_with("$locale-") { return locale.clone() }
+        }
+        // Skip a ";q=..." up to the next comma.
+        while end < header.len() && header.byte(end) != ',' { end += 1 }
+        at = end + 1
+    }
+    if supported.len() > 0 { supported[0].clone() } else { "en" }
+}
+
+/// A line of `lang/<locale>.txt`, which holds `key=text` lines. A missing file
+/// or key gives the key back, so nothing is ever blank.
+pub fn translate(locale: str, key: str) -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("lang/$locale.txt")? } catch {
+        std.sys.IoError { .. } => return key.clone()
+        std.Malformed { .. } => return key.clone()
+    }
+    dotenv_value(text, key) ?? key.clone()
 }
 "## },
         File { path: "vendor/marrow/limits.blood", text: r##"namespace marrow
@@ -1224,6 +1300,19 @@ pub fn Params.text(p: Params, key: str) -> str {
 /// An HTML page inside the shared layout.
 pub fn page(status: u16, title: str, body: html.Html) -> http.Response {
     http.Response.html(status, layout(title, body))
+}
+
+/// What search engines and link previews read from a page's head.
+pub struct Meta {
+    pub title: str
+    pub description: str = ""
+    /// The page's one true address, when several lead to it.
+    pub canonical: str = ""
+}
+
+/// A page with more in its head than a title.
+pub fn page_with(status: u16, meta: Meta, body: html.Html) -> http.Response {
+    http.Response.html(status, layout_with(meta, body))
 }
 
 /// Sends the browser to `location` with a GET, as after a successful form post.
@@ -2101,13 +2190,28 @@ pub struct EmailRow {
 
 /// Wraps a page body in the shared document layout.
 pub fn layout(title: str, body: html.Html) -> html.Html {
+    layout_with(Meta { title: title.clone() }, body)
+}
+
+pub fn layout_with(meta: Meta, body: html.Html) -> html.Html {
+    let description = if meta.description.is_empty() { html"" } else {
+        html"""
+            <meta name="description" content="${meta.description}">
+            """
+    }
+    let canonical = if meta.canonical.is_empty() { html"" } else {
+        html"""
+            <link rel="canonical" href="${meta.canonical}">
+            """
+    }
     html"""
     <!DOCTYPE html>
     <html lang="en">
     <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>$title</title>
+    <title>${meta.title}</title>
+    $description$canonical
     <style>
     body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem; }
     input, textarea { display: block; width: 100%; box-sizing: border-box; margin: .25rem 0 1rem; padding: .5rem; font: inherit; }

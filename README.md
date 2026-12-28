@@ -100,6 +100,13 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 - In `scheduled.blood`: `marrow.due(n)`, `hourly_at`, `daily_at`, `weekly_on`, all UTC.
 - Apps made earlier need `marrow.limit_migrations(n)`.
 
+## Flags, commands, pages and languages
+
+- `marrow.feature_enabled("name")`, switched with `blood run -- feature:on name`. Needs `marrow.feature_migrations(n)`.
+- Add your own commands in `commands.blood`.
+- `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`.
+- `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
+
 ## Generated resources
 
 Lists can be searched, `name:string:unique` forbids repeats, and `blood run -- db:seed` adds ten sample records per resource.
