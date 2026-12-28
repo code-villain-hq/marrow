@@ -56,7 +56,7 @@ blood run -- schedule:run        # from cron, once a minute
 marrow make:resource comment author:string body:text rating:integer
 ```
 
-Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH`.
+Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH`, `LOG_REQUESTS`, and the [server settings](#serving).
 
 Form fields are trimmed of leading and trailing whitespace, except `password`, `password_confirmation` and `current_password`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
 
@@ -197,6 +197,28 @@ errors.exists("team_id", team_id, "teams")?             // or "teams.slug"
 ```
 
 Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`. Replace a message before the rules run: `errors.message("title.presence", "Give it a title")` for one field, or `errors.message("presence", ":field is needed")` for every field. A message that starts with a capital or the field's name is shown on its own, and any other follows the name.
+
+## Serving
+
+One process serves on several threads (on 12 CPUs, 60), so one slow request does not hold up the rest. The threads share one [page cache](#caching-and-public-pages); a write, by any of them or by another process, is seen by the next request.
+
+| Setting | Default | |
+|---|---|---|
+| `WEB_THREADS` | 5 per CPU, from 16 to 64 | threads serving requests, up to 128 |
+| `DB_READERS` | one per CPU | read-only connections shared by the threads; writes queue on one more |
+| `WEB_MAX_CONNECTIONS` | 10000 | shared out between the threads; more wait to be accepted |
+| `WEB_REQUEST_SECONDS` | 30 | time for a request to arrive, and for an idle connection to live |
+| `WEB_STALL_SECONDS` | 10 | longest silence while a request arrives |
+| `WEB_DRAIN_SECONDS` | 10 | time to finish open requests after Ctrl-C or SIGTERM |
+| `LOG_REQUESTS` | `true` | `false` stops the line written to stderr for each request |
+
+A handler runs on the thread that read its request and keeps it until it answers. Password hashing and slow queries therefore occupy threads; hand longer work to the queue with `marrow.dispatch`. A connection already held by a busy thread waits for it.
+
+A write that returns rows (`INSERT .. RETURNING`) must use `returning_one`, `returning_opt` or `returning_all`. `scalar`, `query_one` and the like now go to a read-only connection, where a write fails with `sql.Error.Transaction`.
+
+To run work beside each other, use `std.tasks` (`all`, `race`, `scope`, `with_timeout`) or `marrow.together(count, limit, |i| ..)`, which keeps the results in order. Add `std.tasks.Tasks` to the `needs`; tests use `provide { std.tasks.Tasks.Deterministic }`. They only run in parallel while there are threads to spare. Cancelling is cooperative: `with_timeout` stops `std.tasks.sleep`, not a query or a computation.
+
+Apps made earlier copy `main.blood` from `starter/`, and add `log_requests` to `SessionConfig` if they want the setting.
 
 ## Policies
 
