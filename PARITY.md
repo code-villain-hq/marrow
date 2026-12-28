@@ -19,7 +19,8 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Development | Partial | `blood run`, `blood test`; no watcher |
 | Request lifecycle | Partial | one application layer, `app.blood` |
 | Service container | Blood | `provide` and `needs` |
-| Context, The prelude, Upgrading, Deployment | No | |
+| Deployment, Upgrading | Partial | [DEPLOY.md](DEPLOY.md); no release tooling |
+| Context, The prelude | No | |
 
 ## The basics
 
@@ -28,7 +29,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Routing | Partial | named resource and plain routes, groups; no optional or wildcard parameters, no route model binding |
 | Handlers | Partial | plain functions; arguments are not injected |
 | Middleware | Partial | per-route and per-group, run before the handler only; CSRF, security headers and log are fixed |
-| Requests | Partial | urlencoded and multipart forms; one file per field |
+| Requests | Partial | urlencoded and multipart forms, one or several files per field |
 | Validation | Partial | presence, length, email, url, date, alpha-dash, accepted, confirmed, one of, integer, unique; written as calls |
 | Responses | Partial | pages, redirects, error pages, JSON under `/api/` |
 | URL generation | Partial | `routes.url(name, args)`; mistakes show up at run time, not compile time |
@@ -52,12 +53,12 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
 | Console | Partial | your own commands in `commands.blood`, arguments read by hand; `marrow make:resource` |
-| Cache | Partial | database driver only |
+| Cache | Partial | database driver only: put, get, forget, increment, flush |
 | Queues | Partial | database queue, three tries, `queue:failed` and `queue:retry`, one handler file; a job dispatches the next itself, no batches |
 | Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC |
 | Rate limiting | Partial | sign-in by email, API by account, `marrow.too_many` for your own |
 | Static files | Done | `public/` |
-| File storage | Partial | local disk uploads up to 5 MB, fixed types; call `marrow.remove_upload` when a record drops its file |
+| File storage | Partial | local disk uploads up to 5 MB, several per field with `marrow.uploads` (6 MB a request), fixed types; call `marrow.remove_upload` when a record drops its file |
 | HTTP client | Blood | `pkg/http` |
 | WebSockets | Blood | `pkg/http` |
 | Concurrency and tasks, Processes | Blood | |
@@ -103,7 +104,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Notifications | Partial | stored per user with a `/notifications` page; mail them yourself with `send_mail` |
 | Slack, SMS, AI SDK | No | skipped: need outside accounts |
 | Dates and time, Strings | Blood | `std.time`, `std.text` |
-| Lottery | No | |
+| Lottery | Done | `marrow.lottery(wins, out_of)` |
 | Testing | Partial | `guest_headers`, `acting_as`, `headers_after`, `body_text` |
 
 ## Before putting an app online
