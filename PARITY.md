@@ -61,7 +61,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | File storage | Partial | local disk uploads up to 5 MB, several per field with `marrow.uploads` (6 MB a request), fixed types; call `marrow.remove_upload` when a record drops its file |
 | HTTP client | Blood | `pkg/http` |
 | WebSockets | Blood | `pkg/http` |
-| Concurrency and tasks, Processes | Blood | |
+| Concurrency and tasks, Processes | Partial | requests are served on several threads with connection and time limits; `std.tasks` and `marrow.together` run work beside each other, only as far as threads are spare; no async, so hashing and queries hold their thread |
 | Feature flags | Partial | on or off for everyone, `feature:on` and `feature:off` |
 | Localization | Partial | `lang/<locale>.txt` and `Accept-Language`; built-in pages and messages stay English |
 | Events | Blood | call a function, or `marrow.dispatch` a job |
@@ -114,5 +114,6 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 ## Before putting an app online
 
 - Blood is pre-alpha and its cryptography (including the Argon2 and cookie signing used here) is unaudited.
+- Serving was load tested on macOS only; Linux is untested.
 - Serve it behind an HTTPS proxy and set `APP_HTTPS=true`; the server itself listens on localhost.
 - The sign-in limit is per email, so someone can lock another person out for a minute. Set `APP_TRUST_PROXY=true` behind your proxy to limit each client address too; without it many emails can still be tried. An IPv6 client with many addresses is counted separately for each.
