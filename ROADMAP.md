@@ -22,9 +22,9 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 
 ## 2. Database
 - [x] Transactions: documented, used in multi-write paths and seeding
-- [ ] Column types (boolean, date, timestamps), nullable and default, in schema builder and generator
+- [x] Column types (boolean, date, timestamps), nullable and default, in schema builder and generator
 - [ ] PostgreSQL through `sql.pg` (`too_many` and `take_login_attempt` need a lock or serializable transaction there)
-- [ ] Alter, index and drop in the schema builder; `make:migration`; `migrate:fresh`
+- [x] Alter, index and drop in the schema builder; `make:migration`; `migrate:fresh`
 - [ ] `find_or_fail`, parent accessors (belongs-to), has-one
 - [ ] Eager loading and `with_count`
 - [ ] Pivot `sync` and `toggle`, extra pivot columns
@@ -34,8 +34,8 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 - [ ] Model hooks and soft deletes
 
 ## 3. Routes and requests
-- [ ] Route middleware applies to `/api/` routes; routes can opt out of CSRF (webhooks)
-- [ ] Session key-value and flash; redirect back and intended; `_method`; trim input
+- [x] Route middleware applies to `/api/` routes; routes can opt out of CSRF (webhooks)
+- [x] Session key-value and flash; redirect back and intended; `_method`; trim input
 - [x] Errors with a status (`abort`), 422, JSON errors for API clients
 - [x] Missing validation rules (exists, same, numeric bounds, uuid, conditional) and custom messages
 - [ ] Optional and wildcard parameters, route model binding
@@ -87,3 +87,14 @@ Rule: cache or prebuild only what is provably the same for every visitor. When i
 - [ ] Preload hints and prefetch of likely next pages (never for signed-in or changing requests)
 - [ ] Islands: opt-in build step, loader, `'wasm-unsafe-eval'` only where used, one example
 - [ ] Keyed list updates and virtual scrolling (not tested yet)
+
+## 8. Concurrency (asked for on 2026-12-28; before any benchmark)
+
+Check how laravel/rust-framework does it first (`src/foundation/connections.rs`, `crates/database/src/db/`). First prove that Blood's server functions behave as their signatures suggest, then measure.
+
+- [ ] SQLite: write-ahead mode, busy timeout, `synchronous = NORMAL`
+- [ ] Several serving threads (`http.serve_sharded_until`, `WEB_THREADS`); scheduler on one thread; page cache and rate limits correct across threads
+- [ ] Password hashing and other slow work off the serving threads (`http.WorkerPool`)
+- [ ] Async work inside a request: a small helper over `std.tasks` (scope, all, race, cancellation, `PoolTasks`), deterministic in tests
+- [ ] Connection limit, header and body time limits, clean shutdown
+- [ ] Benchmark against Laravel PHP and Laravel Rust (needs a go-ahead for the downloads)
