@@ -28,8 +28,8 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 - [x] `find_or_fail`, parent accessors (belongs-to), has-one
 - [x] Eager loading and `with_count`
 - [ ] Pivot `sync` and `toggle` (done), extra pivot columns (not done)
-- [ ] Numbered and cursor pagination, child lists paged
-- [ ] Factories (states, count, parents), named seeders, database assertions for tests
+- [x] Numbered and cursor pagination, child lists paged
+- [x] Factories (states, count, parents), named seeders, database assertions for tests
 - [x] Query helpers (where, order, aggregates, upsert), scopes
 - [ ] Model hooks and soft deletes
 
