@@ -1,0 +1,107 @@
+namespace marrow
+
+// SQLite gives a new row the highest id plus one, so the id of a deleted record
+// is given out again. A request that had already looked that record up could
+// then change or delete somebody else's new one. An `AUTOINCREMENT` key is
+// never used twice.
+//
+// `marrow.migrate` rebuilds every table with a plain `INTEGER PRIMARY KEY`, so
+// that apps made earlier, and migrations written by hand or with the schema
+// builder, are covered too. Migrations that have run cannot be edited: their
+// checksums are recorded.
+
+@derive(sql.Row)
+struct Stored {
+    kind: str
+    name: str
+    sql: str
+}
+
+/// A table's `CREATE TABLE` statement remade for `into`, with its
+/// `INTEGER PRIMARY KEY` never reusing ids; `.None` when nothing is to change.
+pub fn kept_ids_sql(create: str, into: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(create)
+    // These have no rowid to keep, or columns a copy cannot write.
+    for barred in ["without rowid", "generated always", " as (", "autoincrement"] {
+        if lower.contains(barred) { return .None }
+    }
+    let key = "integer primary key"
+    if !lower.contains(key) || !lower.contains("(") { return .None }
+    let at = lower.find(key) ?? 0
+    let end = at + key.len()
+    let after: view str = lower[end..lower.len()]
+    let next = after.trim_view().to_owned()
+    // A descending key is not the rowid, and a conflict clause goes before the word.
+    for barred in ["desc", "asc", "on conflict"] {
+        if next.starts_with(barred) { return .None }
+    }
+    let open = lower.find("(") ?? 0
+    let head: view str = create[open..end]
+    let tail: view str = create[end..create.len()]
+    .Some("CREATE TABLE \"${into.replace("\"", "\"\"")}\"${head.to_owned()} AUTOINCREMENT${tail.to_owned()}")
+}
+
+fn reusing_tables() -> Vec<Stored> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Stored> = []
+    for table in sql"SELECT type AS kind, name, sql FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%' AND name NOT LIKE 'sqlite^_%' ESCAPE '^' AND name NOT IN ('schema_migrations', 'marrow_versions')".query_as<Stored>()? {
+        if kept_ids_sql(table.sql, table.name) is .Some(_) { out.push(table.clone()) }
+    }
+    out
+}
+
+/// Makes every table with an `INTEGER PRIMARY KEY` stop reusing the ids of
+/// deleted rows, keeping its rows, indexes, triggers and the views over it.
+/// All tables change in one transaction. Returns how many were rebuilt; only
+/// for SQLite. `marrow.migrate` calls it.
+pub fn keep_ids() -> u64 needs { sql.Db } fails { sql.Error } {
+    if reusing_tables()?.is_empty() { return 0 }
+    // Foreign keys off, so that dropping the old table deletes nothing that
+    // points at it. The connection gets its setting back afterwards.
+    let (id, _) = sql.Db.begin_with_foreign_keys(.Off)?
+    let committed = false
+    defer {
+        if !committed { let _ = (try sql.Db.rollback(id)).ok() }
+    }
+    let count = provide { sql.InTx(id) } { rebuild_tables()? }
+    sql.Db.commit(id)?
+    committed = true
+    count
+}
+
+fn quoted_id(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+/// One statement built here from the schema itself. Inside a transaction
+/// `exec_script` is refused.
+fn run_statement(text: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.frag(text).exec()?
+}
+
+fn rebuild_tables() -> u64 needs { sql.Db } fails { sql.Error } {
+    // Asked again under the write lock: another process may have done it.
+    let tables = reusing_tables()?
+    if tables.is_empty() { return 0 }
+    // SQLite refuses to rename a table while a view or trigger names a missing
+    // one, so these are set aside and made again.
+    let aside = sql"SELECT type AS kind, name, sql FROM sqlite_master WHERE type IN ('view', 'trigger') ORDER BY type = 'trigger', rowid".query_as<Stored>()?
+    for item in aside {
+        if item.kind == "trigger" { run_statement("DROP TRIGGER ${quoted_id(item.name)}")? }
+    }
+    for item in aside {
+        if item.kind == "view" { run_statement("DROP VIEW ${quoted_id(item.name)}")? }
+    }
+    for table in tables {
+        let name = table.name
+        let indexes = sql"SELECT type AS kind, name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = $name AND sql IS NOT NULL".query_as<Stored>()?
+        let next = "marrow_keep_$name"
+        let create = kept_ids_sql(table.sql, next) ?? ""
+        let old = quoted_id(name)
+        let new = quoted_id(next)
+        run_statement(create)?
+        run_statement("INSERT INTO $new SELECT * FROM $old")?
+        run_statement("DROP TABLE $old")?
+        run_statement("ALTER TABLE $new RENAME TO $old")?
+        for index in indexes { run_statement(index.sql)? }
+    }
+    for item in aside { run_statement(item.sql)? }
+    tables.len()
+}

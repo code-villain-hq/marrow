@@ -341,6 +341,16 @@ sql.tx_write(|mut tx: sql.Tx| -> () {
 
 Marrow uses transactions for password reset, account changes, turning two-factor sign-in on or off, verification mail and `db:seed`. Apps made earlier can wrap `database.seed()?` in `main.blood` the same way.
 
+## Writes that arrive at once
+
+Requests run side by side, so a check followed by a write belongs in one [transaction](#transactions): `sql.tx_write` takes SQLite's write lock before the check.
+
+- **Ids are not reused.** A plain `INTEGER PRIMARY KEY` hands out the id of a deleted record again, so a request that had already looked that record up could change or delete somebody else's new one. Generated migrations say `AUTOINCREMENT`, and `marrow.migrate` rebuilds every other table that has a plain integer key, keeping its rows, indexes, triggers and views, in one transaction. Migrations that have run are not edited.
+- **Taken values answer with the validation message.** Generated `store` and `update` check unique columns and referenced records inside the transaction that writes (`insert_checked` and `change_checked`). The account page does the same for a new email address.
+- **Factories** number their records under the write lock.
+
+**Apps made earlier:** copy in the new `vendor/marrow/` and run `migrate` (serving does it too). That gives the ids and the account page. It needs `marrow.migrate` rather than `sql.migrate` in `main.blood`. The rebuild copies every such table once, so back the database up first and expect it to take a moment on a large one. Your own handlers and models are not changed: a resource with a `:unique` or `references` column still checks before its transaction and can answer 500 to one of two identical requests, and `factory_with` is not safe to run twice at once. Copy the shape from a newly generated resource.
+
 ## Queries and scopes
 
 ```blood

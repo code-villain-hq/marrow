@@ -1,0 +1,99 @@
+namespace marrow
+
+// Writes that arrive at once, on real threads and a database in a file, as a
+// server makes them.
+
+@derive(Copy, sql.Row)
+struct Numbered {
+    id: i64
+}
+
+test "a deleted record's id is not given out again, in tables made earlier too" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-ids")?
+        defer dir.close() ?? ()
+        let file = "${dir.path()}/app.db"
+        let before = [sql.Migration { version: 1, name: "tables", up: "CREATE TABLE posts(id INTEGER PRIMARY KEY, title TEXT NOT NULL UNIQUE); CREATE TABLE notes(id integer primary key, post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE, body TEXT NOT NULL); CREATE INDEX notes_post ON notes(post_id); CREATE TABLE audit(line TEXT NOT NULL)" }]
+        provide { sql.sqlite.Open(file, .{}) } {
+            let _ = sql.migrate(before)?
+            sql.Db.exec_script("CREATE TRIGGER noted AFTER INSERT ON notes BEGIN INSERT INTO audit(line) VALUES(NEW.body); END")?
+            sql.Db.exec_script("CREATE VIEW titles AS SELECT title FROM posts")?
+            let _ = sql"INSERT INTO posts(title) VALUES('a'), ('b')".exec()?
+            let _ = sql"INSERT INTO notes(post_id, body) VALUES(2, 'kept')".exec()?
+            assert keep_ids()? == 2
+            assert keep_ids()? == 0
+            // Rows, the index, the trigger and the view are all still there, and
+            // dropping the old table took nothing with it.
+            assert database_count("posts")? == 2 && database_count("notes")? == 1
+            assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name IN ('notes_post', 'noted', 'titles')".scalar<i64>()? == 3
+            assert sql"SELECT COUNT(*) FROM titles".scalar<i64>()? == 2
+            let _ = sql"INSERT INTO notes(post_id, body) VALUES(2, 'after')".exec()?
+            assert database_count("audit", [("line", sql.text("after"))])? == 1
+            let _ = sql"DELETE FROM posts WHERE id = 2".exec()?
+            // Foreign keys are on again.
+            assert database_count("notes")? == 0
+            assert sql"INSERT INTO posts(title) VALUES('c') RETURNING id".returning_one<Numbered>()?.id == 3
+            assert (try sql"INSERT INTO notes(post_id, body) VALUES(2, 'lost')".exec()).is_err()
+        }
+    }
+}
+
+test "only a plain integer primary key is remade" {
+    assert kept_ids_sql("CREATE TABLE \"a\" (\"id\" INTEGER PRIMARY KEY NOT NULL, b TEXT)", "a_next") is .Some(made) && made == "CREATE TABLE \"a_next\"(\"id\" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, b TEXT)"
+    assert kept_ids_sql("CREATE TABLE a(id INTEGER PRIMARY KEY AUTOINCREMENT)", "n") is .None
+    assert kept_ids_sql("CREATE TABLE a(email TEXT PRIMARY KEY)", "n") is .None
+    assert kept_ids_sql("CREATE TABLE a(id INTEGER PRIMARY KEY DESC)", "n") is .None
+    assert kept_ids_sql("CREATE TABLE a(id INTEGER PRIMARY KEY) WITHOUT ROWID", "n") is .None
+}
+
+test "marrow.migrate covers the framework's own tables" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let all = auth_migrations(1)
+        all.append_move(service_migrations(3))
+        let _ = migrate(all)?
+        assert keep_ids()? == 0
+        assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name IN ('users', 'jobs') AND sql LIKE '%AUTOINCREMENT%'".scalar<i64>()? == 2
+    }
+}
+
+const RACE_ROUNDS: u64 = 40
+
+test "two accounts changing to one address at once: one gets it, neither fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-email")?
+        defer dir.close() ?? ()
+        let file = "${dir.path()}/app.db"
+        let all = auth_migrations(1)
+        all.append_move(service_migrations(3))
+        all.append_move(role_migrations(5))
+        all.append_move(account_migrations(6))
+        all.append_move(verify_migrations(9))
+        provide { sql.sqlite.Open(file, .{}) } {
+            let _ = migrate(all)?
+            let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', ''), (2, 'Bob', 'bob@example.com', ''), (3, 'Cy', 'cy@example.com', ''), (4, 'Di', 'di@example.com', '')".exec()?
+        }
+        provide { sql.sqlite.Open(file, .{ readers: 4 }) } {
+            for round in 0..RACE_ROUNDS {
+                scope {
+                    let a = fork { try take_address(1, "ada@example.com", round) }
+                    let b = fork { try take_address(2, "bob@example.com", round) }
+                    let c = fork { try take_address(3, "cy@example.com", round) }
+                    let d = fork { try take_address(4, "di@example.com", round) }
+                    let won: u64 = 0
+                    for answer in [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move d)] {
+                        assert answer.is_ok()
+                        if answer.ok() ?? false { won += 1 }
+                    }
+                    assert won == 1
+                }
+            }
+        }
+    } }
+}
+
+/// Changes an account to the address everyone wants in this round.
+fn take_address(id: i64, old: str, round: u64) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let email = "wanted$round@example.com"
+    let user = User { id, name: "Somebody", email: old.clone(), role: "user" }
+    change_profile(user, "Somebody", email, testing_config())?
+}

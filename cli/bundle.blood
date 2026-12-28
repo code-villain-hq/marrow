@@ -842,25 +842,31 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
     errors.email("email", email)
     errors.max_length("email", email, 200)
     let moved = email != user.email
-    if moved && errors.is_empty() {
-        if !password_matches(id, form.text("current_password"))? {
-            errors.add("current_password", "is not right")
-        } else if sql"SELECT COUNT(*) FROM users WHERE lower(email) = $email AND id != $id".scalar<i64>()? > 0 {
-            errors.add("email", "is already registered")
-        }
+    if moved && errors.is_empty() && !password_matches(id, form.text("current_password"))? {
+        errors.add("current_password", "is not right")
     }
     if !errors.is_empty() { return account_page(user, session.token(), html"", error_list(errors)) }
-    sql.tx_write(|mut tx: sql.Tx| -> () {
-        provide { sql.InTx(tx.id()) } { save_profile(user, name, email, config)? }
-    })?
+    if !change_profile(user, name, email, config)? {
+        errors.add("email", "is already registered")
+        return account_page(user, session.token(), html"", error_list(errors))
+    }
     session.flash("Saved.")
     redirect("/account")
 }
 
-/// The writes of a profile change, run in one transaction: with them go the
-/// queued mails.
-fn save_profile(user: User, name: str, email: str, config: SessionConfig) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+/// Saves a new name and email in one transaction, with the queued mails.
+/// False, saving nothing, when another account has the address: it is looked up
+/// under the write lock, so no other request can take it before it is written.
+fn change_profile(user: User, name: str, email: str, config: SessionConfig) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } { save_profile(user, name, email, config)? }
+    })?
+}
+
+/// The writes of a profile change.
+fn save_profile(user: User, name: str, email: str, config: SessionConfig) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     let id = user.id
+    if email != user.email && sql"SELECT COUNT(*) FROM users WHERE lower(email) = $email AND id != $id".scalar<i64>()? > 0 { return false }
     let _ = sql"UPDATE users SET name = $name, email = $email WHERE id = $id".exec()?
     if email != user.email {
         let old = user.email
@@ -870,6 +876,7 @@ fn save_profile(user: User, name: str, email: str, config: SessionConfig) needs 
         send_mail(Mail { to: old.clone(), subject: "Your email address was changed", body: "If this was not you, contact the site's owner." }, config.queue_mail)?
         send_verification(User { id, name: name.clone(), email: email.clone(), role: user.role.clone() }, config)?
     }
+    true
 }
 
 /// Changes the password, ends every other sign-in and removes API tokens.
@@ -2829,6 +2836,114 @@ pub fn together<T: std.Portable>(count: u64, limit: u64, work: |u64| -> T from {
     std.tasks.for_n_bounded(count, std.num.max(limit, 1), work)
 }
 "## },
+        File { path: "vendor/marrow/database/ids.blood", text: r##"namespace marrow
+
+// SQLite gives a new row the highest id plus one, so the id of a deleted record
+// is given out again. A request that had already looked that record up could
+// then change or delete somebody else's new one. An `AUTOINCREMENT` key is
+// never used twice.
+//
+// `marrow.migrate` rebuilds every table with a plain `INTEGER PRIMARY KEY`, so
+// that apps made earlier, and migrations written by hand or with the schema
+// builder, are covered too. Migrations that have run cannot be edited: their
+// checksums are recorded.
+
+@derive(sql.Row)
+struct Stored {
+    kind: str
+    name: str
+    sql: str
+}
+
+/// A table's `CREATE TABLE` statement remade for `into`, with its
+/// `INTEGER PRIMARY KEY` never reusing ids; `.None` when nothing is to change.
+pub fn kept_ids_sql(create: str, into: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(create)
+    // These have no rowid to keep, or columns a copy cannot write.
+    for barred in ["without rowid", "generated always", " as (", "autoincrement"] {
+        if lower.contains(barred) { return .None }
+    }
+    let key = "integer primary key"
+    if !lower.contains(key) || !lower.contains("(") { return .None }
+    let at = lower.find(key) ?? 0
+    let end = at + key.len()
+    let after: view str = lower[end..lower.len()]
+    let next = after.trim_view().to_owned()
+    // A descending key is not the rowid, and a conflict clause goes before the word.
+    for barred in ["desc", "asc", "on conflict"] {
+        if next.starts_with(barred) { return .None }
+    }
+    let open = lower.find("(") ?? 0
+    let head: view str = create[open..end]
+    let tail: view str = create[end..create.len()]
+    .Some("CREATE TABLE \"${into.replace("\"", "\"\"")}\"${head.to_owned()} AUTOINCREMENT${tail.to_owned()}")
+}
+
+fn reusing_tables() -> Vec<Stored> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Stored> = []
+    for table in sql"SELECT type AS kind, name, sql FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%' AND name NOT LIKE 'sqlite^_%' ESCAPE '^' AND name NOT IN ('schema_migrations', 'marrow_versions')".query_as<Stored>()? {
+        if kept_ids_sql(table.sql, table.name) is .Some(_) { out.push(table.clone()) }
+    }
+    out
+}
+
+/// Makes every table with an `INTEGER PRIMARY KEY` stop reusing the ids of
+/// deleted rows, keeping its rows, indexes, triggers and the views over it.
+/// All tables change in one transaction. Returns how many were rebuilt; only
+/// for SQLite. `marrow.migrate` calls it.
+pub fn keep_ids() -> u64 needs { sql.Db } fails { sql.Error } {
+    if reusing_tables()?.is_empty() { return 0 }
+    // Foreign keys off, so that dropping the old table deletes nothing that
+    // points at it. The connection gets its setting back afterwards.
+    let (id, _) = sql.Db.begin_with_foreign_keys(.Off)?
+    let committed = false
+    defer {
+        if !committed { let _ = (try sql.Db.rollback(id)).ok() }
+    }
+    let count = provide { sql.InTx(id) } { rebuild_tables()? }
+    sql.Db.commit(id)?
+    committed = true
+    count
+}
+
+fn quoted_id(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+/// One statement built here from the schema itself. Inside a transaction
+/// `exec_script` is refused.
+fn run_statement(text: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.frag(text).exec()?
+}
+
+fn rebuild_tables() -> u64 needs { sql.Db } fails { sql.Error } {
+    // Asked again under the write lock: another process may have done it.
+    let tables = reusing_tables()?
+    if tables.is_empty() { return 0 }
+    // SQLite refuses to rename a table while a view or trigger names a missing
+    // one, so these are set aside and made again.
+    let aside = sql"SELECT type AS kind, name, sql FROM sqlite_master WHERE type IN ('view', 'trigger') ORDER BY type = 'trigger', rowid".query_as<Stored>()?
+    for item in aside {
+        if item.kind == "trigger" { run_statement("DROP TRIGGER ${quoted_id(item.name)}")? }
+    }
+    for item in aside {
+        if item.kind == "view" { run_statement("DROP VIEW ${quoted_id(item.name)}")? }
+    }
+    for table in tables {
+        let name = table.name
+        let indexes = sql"SELECT type AS kind, name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = $name AND sql IS NOT NULL".query_as<Stored>()?
+        let next = "marrow_keep_$name"
+        let create = kept_ids_sql(table.sql, next) ?? ""
+        let old = quoted_id(name)
+        let new = quoted_id(next)
+        run_statement(create)?
+        run_statement("INSERT INTO $new SELECT * FROM $old")?
+        run_statement("DROP TABLE $old")?
+        run_statement("ALTER TABLE $new RENAME TO $old")?
+        for index in indexes { run_statement(index.sql)? }
+    }
+    for item in aside { run_statement(item.sql)? }
+    tables.len()
+}
+"## },
         File { path: "vendor/marrow/database/links.blood", text: r##"namespace marrow
 
 // Changing many links of a join table at once. `marrow make:pivot` writes
@@ -3239,7 +3354,8 @@ pub fn down_of(up: str) -> Option<str> {
 }
 
 /// Runs the migrations not yet applied and returns how many ran. Use it in
-/// place of `sql.migrate`: it takes the page cache's triggers away first.
+/// place of `sql.migrate`: it takes the page cache's triggers away first, and
+/// afterwards stops tables from reusing the ids of deleted rows (`keep_ids`).
 pub fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
     let tables = sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'".scalar<i64>()?
     if tables != 0 {
@@ -3250,7 +3366,9 @@ pub fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { s
         }
         if pending { unwatch()? }
     }
-    sql.migrate(migrations)?
+    let count = sql.migrate(migrations)?
+    let _ = keep_ids()?
+    count
 }
 
 /// Undoes the highest-numbered migration that has run, **deleting what it
@@ -3293,7 +3411,7 @@ pub fn fresh(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql
     for table in tables { script.push("DROP TABLE IF EXISTS ${quoted_name(table.name)}; ") }
     script.push("COMMIT; PRAGMA foreign_keys = ON;")
     sql.Db.exec_script(script)?
-    sql.migrate(migrations)?
+    migrate(migrations)?
 }
 "## },
         File { path: "vendor/marrow/database/schema.blood", text: r##"namespace marrow
