@@ -46,7 +46,7 @@ Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`
         File { path: "api.blood", text: r##"namespace api
 
 /// The JSON API under `/api/`. Requests sign in with `Authorization: Bearer <token>`.
-pub fn handle(req: http.Request) -> http.Response needs { sql.Db, std.sys.Stdio } {
+pub fn handle(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     if http.unmatched_response(req) is .Some(answer) { return marrow.api_error(answer.status, "not found") }
     try { dispatch(req)? } catch {
         e => {
@@ -56,11 +56,12 @@ pub fn handle(req: http.Request) -> http.Response needs { sql.Db, std.sys.Stdio 
     }
 }
 
-fn dispatch(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+fn dispatch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let user = match marrow.token_user(req)? {
         .Some(found) => found
         .None => return marrow.api_error(401, "unauthenticated")
     }
+    if marrow.too_many("api:${user.id}", 60, 60)? { return marrow.api_error(429, "too many requests") }
     if req.route_id() == routes.API_ME {
         return http.Response.json(200, Me { id: user.id, name: user.name.clone(), email: user.email.clone() })
     }
@@ -131,6 +132,7 @@ pub fn migrations() -> Vec<sql.Migration> {
     all.append_move(marrow.role_migrations(5))
     all.append_move(marrow.account_migrations(6))
     all.append_move(marrow.verify_migrations(9))
+    all.append_move(marrow.limit_migrations(11))
     // marrow:migrations
     all
 }
@@ -187,7 +189,7 @@ pub fn handle(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
 "## },
         File { path: "main.blood", text: r##"namespace app
 
-const USAGE: str = "commands: serve (default), migrate, migrate:status, db:seed, queue:work, queue:drain, schedule:run, user:admin <email>, token:create <email> <name>, token:revoke <email>"
+const USAGE: str = "commands: serve (default), migrate, migrate:status, db:seed, queue:work, queue:drain, schedule:run, user:admin <email>, token:create <email> <name> [days], token:revoke <email>"
 
 /// The signing key from `APP_KEY`, or a temporary one for development.
 fn app_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
@@ -237,8 +239,9 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                             std.sys.Stdio.eprintln("removed the API tokens of $email")
                         } else {
                             let label = std.os.args().get_cloned(2) ?? "token"
+                            let days = std.num.parse_i64(std.os.args().get_cloned(3) ?? "0") ?? 0
                             std.sys.Stdio.eprintln("token, shown only now:")
-                            std.sys.Stdio.write_out("${marrow.create_token(user.id, label)?}\n")?
+                            std.sys.Stdio.write_out("${marrow.create_token(user.id, label, days)?}\n")?
                         }
                     }
                 }
@@ -482,11 +485,14 @@ pub fn user_by_email(email: str) -> Option<User> needs { sql.Db } fails { sql.Er
     }
 }
 
-/// A new API token for a user. It is shown once: only its digest is kept.
-pub fn create_token(user: i64, name: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+/// A new API token for a user, expiring after `days` (never when 0). It is
+/// shown once: only its digest is kept.
+pub fn create_token(user: i64, name: str, days: i64 = 0) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let token = "mt_${random_hex(32)?}"
     let hash = token_digest(token)
-    let _ = sql"INSERT INTO api_tokens(user_id, name, hash) VALUES($user, $name, $hash)".exec()?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let expires = if days > 0 { now + days * 86400 } else { 0 }
+    let _ = sql"INSERT INTO api_tokens(user_id, name, hash, expires) VALUES($user, $name, $hash, $expires)".exec()?
     token
 }
 
@@ -496,12 +502,13 @@ pub fn revoke_tokens(user: i64) needs { sql.Db } fails { sql.Error } {
 
 /// The user a request's `Authorization: Bearer` token belongs to. Cookies are
 /// never consulted, so API routes need no CSRF token.
-pub fn token_user(req: http.Request) -> Option<User> needs { sql.Db } fails { sql.Error } {
+pub fn token_user(req: http.Request) -> Option<User> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let header = req.header("authorization") ?? ""
     if !header.starts_with("Bearer ") { return .None }
     let token: view str = header[7..]
     let hash = token_digest(token.to_owned())
-    match sql"SELECT users.id, users.name, users.email, users.password, users.role, users.session_version FROM users JOIN api_tokens ON api_tokens.user_id = users.id WHERE api_tokens.hash = $hash".query_opt<Account>()? {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    match sql"SELECT users.id, users.name, users.email, users.password, users.role, users.session_version FROM users JOIN api_tokens ON api_tokens.user_id = users.id WHERE api_tokens.hash = $hash AND (api_tokens.expires = 0 OR api_tokens.expires > $now)".query_opt<Account>()? {
         .Some(a) => .Some(a.user())
         .None => .None
     }
@@ -934,6 +941,28 @@ pub fn verify_password(password: str, stored: str) -> bool fails { std.crypto.Ar
     let salt: view str = stored[9..41]
     let expected: view str = stored[42..]
     std.crypto.ct_eq(digest(password, salt.to_owned())?, expected.to_owned())
+}
+"## },
+        File { path: "vendor/marrow/limits.blood", text: r##"namespace marrow
+
+/// The table rate limiting uses and the expiry of API tokens. Uses versions
+/// `first` and `first + 1`.
+pub fn limit_migrations(first: i64) -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: first, name: "create_rate_hits", up: "CREATE TABLE rate_hits(key TEXT NOT NULL, at INTEGER NOT NULL)" },
+        sql.Migration { version: first + 1, name: "add_token_expiry", up: "ALTER TABLE api_tokens ADD COLUMN expires INTEGER NOT NULL DEFAULT 0" },
+    ]
+}
+
+/// Counts one more use of `key` and says whether that is over `max` in the last
+/// `seconds`. A refused use is not counted, so waiting always helps.
+pub fn too_many(key: str, max: i64, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let since = now - seconds
+    let _ = sql"DELETE FROM rate_hits WHERE key = $key AND at <= $since".exec()?
+    if sql"SELECT COUNT(*) FROM rate_hits WHERE key = $key".scalar<i64>()? >= max { return true }
+    let _ = sql"INSERT INTO rate_hits(key, at) VALUES($key, $now)".exec()?
+    false
 }
 "## },
         File { path: "vendor/marrow/mail.blood", text: r##"namespace marrow
@@ -1417,6 +1446,28 @@ pub fn action(req: http.Request, base: u32) -> Option<Action> {
     } else {
         .Some(.Destroy(id))
     }
+}
+"## },
+        File { path: "vendor/marrow/schedule.blood", text: r##"namespace marrow
+
+// Times are UTC, and each answer is true for the one minute that matches, so
+// cron must run `schedule:run` once a minute.
+
+/// Every hour at `minute`.
+pub fn hourly_at(minute: i64) -> bool needs { std.sys.Clock } { matches_time(std.sys.Clock.wall().ns / 1_000_000_000, -1, -1, minute) }
+
+/// Every day at `hour:minute`.
+pub fn daily_at(hour: i64, minute: i64) -> bool needs { std.sys.Clock } { matches_time(std.sys.Clock.wall().ns / 1_000_000_000, -1, hour, minute) }
+
+/// Every week on `day` (0 is Sunday) at `hour:minute`.
+pub fn weekly_on(day: i64, hour: i64, minute: i64) -> bool needs { std.sys.Clock } { matches_time(std.sys.Clock.wall().ns / 1_000_000_000, day, hour, minute) }
+
+/// Whether the Unix time `now` falls on this day, hour and minute; -1 means any.
+pub fn matches_time(now: i64, day: i64, hour: i64, minute: i64) -> bool {
+    let minutes = now / 60
+    // 1 January 1970 was a Thursday.
+    let weekday = (now / 86400 + 4) % 7
+    (day < 0 || weekday == day) && (hour < 0 || (minutes / 60) % 24 == hour) && minutes % 60 == minute
 }
 "## },
         File { path: "vendor/marrow/services.blood", text: r##"namespace marrow

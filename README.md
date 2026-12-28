@@ -93,6 +93,13 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 - `api.blood` answers `/api/`. Requests send `Authorization: Bearer <token>`; make one with `blood run -- token:create <email> <name>`. Cookies are ignored there, so no CSRF token is needed.
 - Apps made earlier need `marrow.account_migrations(n)` and `marrow.verify_migrations(m)` in their migration list.
 
+## Limits and schedules
+
+- `marrow.too_many(key, max, seconds)` limits anything; the API allows each account 60 requests a minute.
+- `token:create <email> <name> <days>` makes a token that expires.
+- In `scheduled.blood`: `marrow.due(n)`, `hourly_at`, `daily_at`, `weekly_on`, all UTC.
+- Apps made earlier need `marrow.limit_migrations(n)`.
+
 ## Generated resources
 
 Lists can be searched, `name:string:unique` forbids repeats, and `blood run -- db:seed` adds ten sample records per resource.

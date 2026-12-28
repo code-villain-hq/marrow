@@ -54,8 +54,8 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Console | Partial | fixed commands; no user-defined ones; `marrow make:resource` |
 | Cache | Partial | database driver only |
 | Queues | Partial | database queue, three tries, one handler file; no batches or chains |
-| Task scheduling | Partial | `schedule:run` from cron, every-N-minutes |
-| Rate limiting | Partial | sign-in only, by email |
+| Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC |
+| Rate limiting | Partial | sign-in by email, API by account, `marrow.too_many` for your own |
 | Static files | Done | `public/` |
 | File storage | Partial | local disk uploads up to 5 MB, fixed types; call `marrow.remove_upload` when a record drops its file |
 | HTTP client | Blood | `pkg/http` |
@@ -85,7 +85,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Authentication | Partial | register, sign in, sign out, remember me |
 | Hashing | Done | Argon2id |
 | Authorization | Partial | `user` and `admin` roles, a `can_change` policy per model; no other roles or abilities |
-| API authentication | Partial | bearer tokens under `/api/`; no scopes, expiry or rate limit |
+| API authentication | Partial | bearer tokens under `/api/` with optional expiry, 60 requests a minute; no scopes |
 | Password reset | Partial | one-hour link, ends other sessions and API tokens |
 | Email verification | Partial | signed one-day link, resend once a minute, `verified` middleware; no address change |
 | Two-factor | No | |
