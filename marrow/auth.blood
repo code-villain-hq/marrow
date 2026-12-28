@@ -1,0 +1,189 @@
+namespace marrow
+
+/// Route ids the sign-in pages use.
+const AUTH: u32 = 900000
+const MAX_ATTEMPTS: i64 = 5
+const WINDOW_SECONDS: i64 = 60
+/// Checked when no account matches, so that both answers take the same time.
+const NO_ACCOUNT: str = "argon2id:00000000000000000000000000000000:0000000000000000000000000000000000000000000000000000000000000000"
+
+/// The signed-in kind of visitor.
+pub struct User {
+    pub id: i64
+    pub name: str
+    pub email: str
+}
+
+@derive(sql.Row)
+pub struct Account {
+    pub id: i64
+    pub name: str
+    pub email: str
+    pub password: str
+}
+
+/// The tables sign-in needs, using versions `first` and `first + 1`.
+pub fn auth_migrations(first: i64) -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: first,
+            name: "create_users",
+            up: "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL)",
+        },
+        sql.Migration {
+            version: first + 1,
+            name: "create_login_attempts",
+            up: "CREATE TABLE login_attempts(email TEXT NOT NULL, at INTEGER NOT NULL)",
+        },
+    ]
+}
+
+/// Registers `/register`, `/login` and `/logout`.
+pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/register", AUTH)?
+    b.add(.Post, "/register", AUTH + 1)?
+    b.add(.Get, "/login", AUTH + 2)?
+    b.add(.Post, "/login", AUTH + 3)?
+    b.add(.Post, "/logout", AUTH + 4)?
+}
+
+/// Answers a sign-in route, or `.None` when the request is for something else.
+/// A failure is logged and answered with a 500.
+pub fn auth(req: http.Request, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    try { auth_route(req, mut session)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("sign-in failed")
+            .Some(server_error())
+        }
+    }
+}
+
+fn auth_route(req: http.Request, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let route = req.route_id()
+    if route == AUTH { return .Some(register_form(mut session)) }
+    if route == AUTH + 1 { return .Some(register(req, mut session)?) }
+    if route == AUTH + 2 { return .Some(login_form(mut session)) }
+    if route == AUTH + 3 { return .Some(login(req, mut session)?) }
+    if route == AUTH + 4 {
+        session.logout()?
+        session.flash("Signed out.")
+        return .Some(redirect("/"))
+    }
+    .None
+}
+
+/// The signed-in user, or `.None`.
+pub fn current_user(session: Session) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    let id = session.user_id()
+    if id == 0 { return .None }
+    match sql"SELECT id, name, email, password FROM users WHERE id = $id".query_opt<Account>()? {
+        .Some(a) => .Some(User { id: a.id, name: a.name.clone(), email: a.email.clone() })
+        .None => .None
+    }
+}
+
+fn register_form(mut session: Session) -> http.Response {
+    let old = session.old("/register")
+    let errors = error_list(old.errors)
+    let csrf = csrf_field(session.token())
+    let name = text_field("name", "Name", old.text("name", ""))
+    let email = text_field("email", "Email", old.text("email", ""))
+    let password = password_field("password", "Password")
+    let confirmation = password_field("password_confirmation", "Confirm password")
+    let body = html"""
+        <h1>Register</h1>$errors<form method="post" action="/register">$csrf$name$email$password$confirmation<button>Register</button></form>
+        <p><a href="/login">Sign in instead</a></p>
+        """
+    page(200, "Register", body)
+}
+
+fn login_form(mut session: Session) -> http.Response {
+    let old = session.old("/login")
+    let flash = notice(session.take_notice())
+    let errors = error_list(old.errors)
+    let csrf = csrf_field(session.token())
+    let email = text_field("email", "Email", old.text("email", ""))
+    let password = password_field("password", "Password")
+    let body = html"""
+        $flash<h1>Sign in</h1>$errors<form method="post" action="/login">$csrf$email$password<button>Sign in</button></form>
+        <p><a href="/register">Create an account</a></p>
+        """
+    page(200, "Sign in", body)
+}
+
+fn register(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let form = params(req)
+    let name = form.text("name")
+    let email = form.text("email")
+    let password = form.text("password")
+    let errors = Errors.new()
+    errors.presence("name", name)
+    errors.max_length("name", name, 100)
+    errors.email("email", email)
+    errors.max_length("email", email, 200)
+    errors.min_length("password", password, 8)
+    errors.max_length("password", password, 200)
+    errors.confirmed("password", password, form.text("password_confirmation"))
+    if errors.is_empty() && sql"SELECT COUNT(*) FROM users WHERE email = $email".scalar<i64>()? > 0 {
+        errors.add("email", "is already registered")
+    }
+    if !errors.is_empty() { return back(req, mut session, "/register", ["name", "email"], errors) }
+    let hashed = hash_password(password)?
+    sql"INSERT INTO users(name, email, password) VALUES($name, $email, $hashed)".exec()?
+    let id = sql"SELECT id FROM users WHERE email = $email".scalar<i64>()?
+    session.login(id)?
+    session.flash("Welcome.")
+    redirect("/")
+}
+
+fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let form = params(req)
+    let email = form.text("email")
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let since = now - WINDOW_SECONDS
+    sql"DELETE FROM login_attempts WHERE at < $since".exec()?
+    if sql"SELECT COUNT(*) FROM login_attempts WHERE email = $email".scalar<i64>()? >= MAX_ATTEMPTS {
+        return page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>")
+    }
+    let account = sql"SELECT id, name, email, password FROM users WHERE email = $email".query_opt<Account>()?
+    let stored = match account {
+        .Some(found) => found.password.clone()
+        .None => NO_ACCOUNT.clone()
+    }
+    if !verify_password(form.text("password"), stored)? {
+        sql"INSERT INTO login_attempts(email, at) VALUES($email, $now)".exec()?
+        let errors = Errors.new()
+        errors.add("email", "and password do not match")
+        return back(req, mut session, "/login", ["email"], errors)
+    }
+    match account {
+        .Some(found) => {
+            sql"DELETE FROM login_attempts WHERE email = $email".exec()?
+            session.login(found.id)?
+            redirect("/")
+        }
+        .None => redirect("/login")
+    }
+}
+
+/// Who is signed in with a sign-out button, or links to sign in and register.
+pub fn account_links(user: Option<User>, token: str) -> html.Html {
+    match user {
+        .Some(found) => {
+            let csrf = csrf_field(token)
+            html"""
+                <p>Signed in as ${found.name}.</p>
+                <form method="post" action="/logout">$csrf<button>Sign out</button></form>
+                """
+        }
+        .None => html"""
+            <p><a href="/login">Sign in</a> | <a href="/register">Register</a></p>
+            """
+    }
+}
+
+/// Sends a rejected form back with its errors and the fields worth keeping.
+pub fn back(req: http.Request, mut session: Session, form: str, fields: [str], errors: Errors) -> http.Response {
+    if session.remember(form, req, fields, errors) { return redirect(form) }
+    page(422, "Invalid", error_list(errors))
+}

@@ -3,7 +3,36 @@
 A small Rails/Laravel-style web framework written in Blood (first slice).
 
 - `marrow/`: the framework: resource routes, form params, validation, auto-escaped layout and form helpers, responses, signed-cookie sessions and CSRF tokens.
+- `cli/` and `starter/`: the `marrow new` command and the files it writes.
 - `blog/`: an example app: a `Post` model on SQLite, a controller, views, migrations and tests.
+
+## New project
+
+Build the `marrow` command once, from this folder:
+
+```bash
+blood build marrow_cli.main -o ~/.blood/bin/marrow
+```
+
+Then, anywhere:
+
+```bash
+marrow new shop
+```
+
+It creates a standalone app with a home page, sign-in, a health check at `/up`, sessions, CSRF protection, tests, and its own copy of the framework in `vendor/marrow/`. Later framework changes do not reach existing apps.
+
+The command carries the files of `starter/` and `marrow/` in `cli/bundle.blood`. After changing either, rebuild that file, check it, and build the command again:
+
+```bash
+blood run marrow_cli.main -- bundle
+```
+
+```bash
+blood run marrow_cli.main -- bundle --check
+```
+
+## Run the example
 
 ```bash
 blood test
@@ -13,7 +42,27 @@ blood test
 cd blog && blood run
 ```
 
-The app listens on http://localhost:3000 and keeps its data in `blog.db` in the directory you run it from.
+The blog listens on http://localhost:3000 and keeps its data in `blog.db` in the directory you run it from. Register at `/register` before writing posts.
+
+## In an app
+
+```bash
+blood run                        # serve
+blood run -- migrate             # also: migrate:status, db:seed
+blood run -- queue:work          # or queue:drain
+blood run -- schedule:run        # from cron, once a minute
+marrow make:resource comment author:string body:text rating:integer
+```
+
+Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH`.
+
+Sign-in is at `/register` and `/login`. Guests can read a resource but must sign in to change it. Every record has an owner (`user_id`), and only they can edit or delete it.
+
+`marrow make:resource reply comment:references body:text` adds a `comment_id` column that must point at an existing comment, and is deleted with it.
+
+For uploads, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. Pass `true` as the last argument of `marrow.resources` to accept larger requests.
+
+[PARITY.md](PARITY.md) lists what Laravel Rust has and Marrow does not.
 
 ## Sessions and CSRF
 
@@ -48,6 +97,4 @@ Blood does not tie namespaces to folders; each file declares its own.
 3. Handlers in `http/handlers/` under `namespace <name>`: `index`, `create`, `store`, `show`, `edit`, `update`, `destroy`.
 4. In `routes/web.blood`: a route id base, `marrow.resources(..)`, and the `match` over `marrow.Action`.
 
-## Not there yet
-
-Code generator, sign-in, model associations, static assets, server-side session storage.
+`marrow make:resource` does all four in apps made by `marrow new`.

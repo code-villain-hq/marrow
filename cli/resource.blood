@@ -1,0 +1,449 @@
+namespace marrow_cli
+
+/// A column of a generated resource.
+pub struct Column {
+    pub name: str
+    pub kind: str
+    /// The resource a `references` column points at, else empty.
+    pub target: str = ""
+}
+
+/// Names a resource may not take: folders and namespaces an app already uses.
+const TAKEN: [str; 12] = ["home", "user", "route", "model", "view", "migration", "database", "marrow", "http", "sql", "html", "app"]
+const RESERVED: [str; 15] = ["user_id", "id", "type", "fn", "let", "match", "move", "mut", "pub", "priv", "struct", "enum", "loop", "return", "test"]
+
+/// Lowercase letters, digits and `_`, starting with a letter.
+pub fn valid_identifier(name: str) -> bool {
+    if name.is_empty() || name.len() > 40 { return false }
+    let first = true
+    for c in name.chars() {
+        let letter = c >= 'a' && c <= 'z'
+        if !letter && (first || !((c >= '0' && c <= '9') || c == '_')) { return false }
+        first = false
+    }
+    for word in RESERVED {
+        if word == name { return false }
+    }
+    true
+}
+
+/// `comment` to `comments`, `box` to `boxes`, `story` to `stories`.
+pub fn plural(one: str) -> str {
+    if one.ends_with("y") && !one.ends_with("ay") && !one.ends_with("ey") && !one.ends_with("oy") {
+        let stem: view str = one[0..one.len() - 1]
+        return "${stem.to_owned()}ies"
+    }
+    if one.ends_with("s") || one.ends_with("x") || one.ends_with("ch") || one.ends_with("sh") { return "${one}es" }
+    "${one}s"
+}
+
+/// `blog_post` to `BlogPost`.
+pub fn type_name(one: str) -> str {
+    let out = ""
+    let start = true
+    for i in 0..one.len() {
+        if one.byte(i) == '_' {
+            start = true
+            continue
+        }
+        let letter: view str = one[i..i + 1]
+        if start { out.push(std.text.upper(letter.to_owned())) } else { out.push(letter.to_owned()) }
+        start = false
+    }
+    out
+}
+
+/// Reads one `name:kind` argument. `post:references` makes a `post_id` column.
+pub fn column(spec: str) -> Column fails { Refused } {
+    if spec.ends_with(":references") {
+        let head: view str = spec[0..spec.len() - 11]
+        let target = head.to_owned()
+        if !valid_identifier(target) || target == "user" { fail Refused { reason: "$target cannot be referenced" } }
+        return Column { name: "${target}_id", kind: "references", target }
+    }
+    for kind in ["string", "text", "integer"] {
+        if !spec.ends_with(":$kind") { continue }
+        let head: view str = spec[0..spec.len() - kind.len() - 1]
+        let name = head.to_owned()
+        if !valid_identifier(name) { fail Refused { reason: "$name cannot be a column name" } }
+        return Column { name, kind: kind.clone() }
+    }
+    fail Refused { reason: "write columns as name:string, name:text, name:integer or other:references, not $spec" }
+}
+
+/// Puts `lines` just above the `// marrow:<marker>` comment.
+fn insert(text: str, marker: str, lines: str) -> str fails { Refused } {
+    let tag = "// marrow:$marker"
+    if !text.contains(tag) { fail Refused { reason: "the marker `$tag` is missing" } }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at
+        while end < text.len() && text.byte(end) != '\n' { end += 1 }
+        let raw: view str = text[at..end]
+        let line = raw.to_owned()
+        if line.trim_view().to_owned() == tag { out.push(lines) }
+        out.push(line)
+        out.push("\n")
+        at = end + 1
+    }
+    out
+}
+
+fn fill(template: str, one: str, many: str) -> str {
+    template.replace("__one__", one).replace("__many__", many).replace("__Model__", type_name(one)).replace("__MANY__", std.text.upper(many))
+}
+
+/// A template repeated once per column.
+fn each(columns: Vec<Column>, template: str, separator: str) -> str {
+    let out = ""
+    for c in columns {
+        if !out.is_empty() { out.push(separator) }
+        out.push(template.replace("__c__", c.name))
+    }
+    out
+}
+
+fn model_file(columns: Vec<Column>, one: str, many: str) -> str {
+    let fields = ""
+    let rules = ""
+    let reads = ""
+    for c in columns {
+        if c.kind == "integer" || c.kind == "references" {
+            fields.push(r#"    pub __c__: i64
+"#.replace("__c__", c.name))
+            rules.push(r#"    errors.integer("__c__", form.text("__c__"), -1_000_000_000_000, 1_000_000_000_000)
+"#.replace("__c__", c.name))
+            reads.push(r#", __c__: std.num.parse_i64(form.text("__c__")) ?? 0"#.replace("__c__", c.name))
+        } else {
+            fields.push(r#"    pub __c__: str
+"#.replace("__c__", c.name))
+            rules.push(r#"    errors.presence("__c__", form.text("__c__"))
+"#.replace("__c__", c.name))
+            if c.kind == "string" {
+                rules.push(r#"    errors.max_length("__c__", form.text("__c__"), 255)
+"#.replace("__c__", c.name))
+            }
+            reads.push(r#", __c__: form.text("__c__")"#.replace("__c__", c.name))
+        }
+    }
+    let template = r##"namespace models
+
+@derive(sql.Table, Eq, Show)
+@sql.Table(name: "__many__")
+pub struct __Model__ {
+    pub id: i64
+    /// The owner: only they may change the record.
+    pub user_id: i64
+__fields__}
+
+pub fn __Model__.all() -> Vec<__Model__> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, user_id, __list__ FROM __many__ ORDER BY id DESC".query_as<__Model__>()?
+}
+
+/// Inserts a record and returns it with the id the database chose.
+pub fn __Model__.create(record: __Model__) -> __Model__ needs { sql.Db } fails { sql.Error } {
+    let owner = record.user_id
+__locals__    sql"INSERT INTO __many__(user_id, __list__) VALUES($owner, __values__) RETURNING id, user_id, __list__".returning_one<__Model__>()?
+}
+
+/// What is wrong with a submitted form.
+pub fn __Model__.validate(form: marrow.Params) -> marrow.Errors {
+    let errors = marrow.Errors.new()
+__rules__    errors
+}
+
+pub fn __Model__.from_form(id: i64, user_id: i64, form: marrow.Params) -> __Model__ {
+    __Model__ { id, user_id__reads__ }
+}
+"##
+    let list = each(columns, "__c__", ", ")
+    let locals = each(columns, r#"    let __c___value = record.__c__
+"#, "")
+    let bound = each(columns, r#"$__c___value"#, ", ")
+    fill(template, one, many).replace("__fields__", fields).replace("__locals__", locals).replace("__list__", list).replace("__values__", bound).replace("__rules__", rules).replace("__reads__", reads)
+}
+
+fn migration_file(columns: Vec<Column>, one: str, many: str, version: u64) -> str {
+    let defined = ""
+    for c in columns {
+        let storage = if c.kind == "text" || c.kind == "string" { "TEXT" } else { "INTEGER" }
+        defined.push(", ${c.name} $storage NOT NULL")
+        if c.kind == "references" { defined.push(" REFERENCES ${plural(c.target)}(id) ON DELETE CASCADE") }
+    }
+    let template = r##"namespace migrations
+
+pub fn create___many__() -> sql.Migration {
+    sql.Migration {
+        version: __version__,
+        name: "create___many__",
+        up: "CREATE TABLE __many__(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL__columns__)",
+    }
+}
+"##
+    fill(template, one, many).replace("__version__", "$version").replace("__columns__", defined)
+}
+
+fn views_file(columns: Vec<Column>, one: str, many: str) -> str {
+    let first = columns[0].name.clone()
+    let params = each(columns, "__c__: str", ", ")
+    let inputs = ""
+    for c in columns {
+        let helper = if c.kind == "text" { "text_area" } else { "text_field" }
+        inputs.push(r#"    let __c___input = marrow.__helper__("__c__", "__c__", __c__)
+"#.replace("__helper__", helper).replace("__c__", c.name))
+    }
+    let slots = each(columns, r#"$__c___input"#, "")
+    let shown = each(columns, r#"        <p><strong>__c__</strong>: ${record.__c__}</p>
+"#, "")
+    let parents = ""
+    for c in columns {
+        if c.kind != "references" { continue }
+        parents.push(r#"        <p><a href="/__parents__/${record.__c__}">View __target__</a></p>
+"#.replace("__parents__", plural(c.target)).replace("__target__", c.target).replace("__c__", c.name))
+    }
+    let template = r##"namespace views.__many__
+
+pub fn index(records: Vec<models.__Model__>, notice: str) -> html.Html {
+    let flash = marrow.notice(notice)
+    let items: Vec<html.Html> = []
+    for record in records {
+        items.push(html"""
+            <li><a href="/__many__/${record.id}">${record.__first__}</a></li>
+            """)
+    }
+    html"""
+        $flash<h1>__many__</h1><p><a href="/__many__/create">New __one__</a></p><ul>$items</ul>
+        """
+}
+
+pub fn show(record: models.__Model__, notice: str, token: str, owned: bool) -> html.Html {
+    let flash = marrow.notice(notice)
+    let controls = controls(record.id, token, owned)
+    html"""
+        $flash<h1>__Model__ ${record.id}</h1>
+__shown____parents__        <p><a href="/__many__">All __many__</a></p>
+        $controls
+        """
+}
+
+fn controls(id: i64, token: str, owned: bool) -> html.Html {
+    if !owned { return html.Html.empty() }
+    let csrf = marrow.csrf_field(token)
+    html"""
+        <p><a href="/__many__/$id/edit">Edit</a></p>
+        <form method="post" action="/__many__/$id/delete">$csrf<button>Delete</button></form>
+        """
+}
+
+pub fn form(heading: str, action: str, __params__, errors: marrow.Errors, token: str) -> html.Html {
+    let csrf = marrow.csrf_field(token)
+    let list = marrow.error_list(errors)
+__inputs__    html"""
+        <h1>$heading</h1>$list<form method="post" action="$action">$csrf__slots__<button>Save</button></form>
+        """
+}
+"##
+    fill(template, one, many).replace("__first__", first).replace("__shown__", shown).replace("__parents__", parents).replace("__params__", params).replace("__inputs__", inputs).replace("__slots__", slots)
+}
+
+fn handlers_file(columns: Vec<Column>, one: str, many: str) -> str {
+    let names = each(columns, r#""__c__""#, ", ")
+    let blanks = each(columns, r#"old.text("__c__", "")"#, ", ")
+    let kept = each(columns, r#"old.text("__c__", "${record.__c__}")"#, ", ")
+    let checks = ""
+    for c in columns {
+        if c.kind != "references" { continue }
+        checks.push(r#"    if models.__Target__.find(std.num.parse_i64(form.text("__c__")) ?? 0)? is .None { errors.add("__c__", "does not exist") }
+"#.replace("__Target__", type_name(c.target)).replace("__c__", c.name))
+    }
+    let template = r##"namespace __many__
+
+const FIELDS: [str; __count__] = [__names__]
+
+pub fn index(mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let records = models.__Model__.all()?
+    marrow.page(200, "__many__", views.__many__.index(records, session.take_notice()))
+}
+
+pub fn create(mut session: marrow.Session) -> http.Response {
+    let old = session.old("/__many__/create")
+    let body = views.__many__.form("New __one__", "/__many__", __blanks__, old.errors, session.token())
+    marrow.page(200, "New __one__", body)
+}
+
+pub fn store(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let form = marrow.params(req)
+    let errors = models.__Model__.validate(form)
+__checks__    if !errors.is_empty() { return marrow.back(req, mut session, "/__many__/create", FIELDS, errors) }
+    let made = models.__Model__.create(models.__Model__.from_form(0, session.user_id(), form))?
+    session.flash("__Model__ created.")
+    marrow.redirect("/__many__/${made.id}")
+}
+
+pub fn show(id: i64, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error } {
+    match models.__Model__.find(id)? {
+        .Some(record) => {
+            let notice = session.take_notice()
+            marrow.page(200, "__Model__", views.__many__.show(record, notice, session.token(), session.owns(record.user_id)))
+        }
+        .None => marrow.not_found()
+    }
+}
+
+pub fn edit(id: i64, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error } {
+    match models.__Model__.find(id)? {
+        .Some(record) => {
+            if !session.owns(record.user_id) { return marrow.forbidden() }
+            let old = session.old("/__many__/$id/edit")
+            let body = views.__many__.form("Edit __one__", "/__many__/$id", __kept__, old.errors, session.token())
+            marrow.page(200, "Edit __one__", body)
+        }
+        .None => marrow.not_found()
+    }
+}
+
+pub fn update(id: i64, req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error } {
+    match models.__Model__.find(id)? {
+        .Some(record) => {
+            if !session.owns(record.user_id) { return marrow.forbidden() }
+            let form = marrow.params(req)
+            let errors = models.__Model__.validate(form)
+__checks__            if !errors.is_empty() { return marrow.back(req, mut session, "/__many__/$id/edit", FIELDS, errors) }
+            let _ = models.__Model__.update(models.__Model__.from_form(id, record.user_id, form))?
+            session.flash("__Model__ updated.")
+            marrow.redirect("/__many__/$id")
+        }
+        .None => marrow.not_found()
+    }
+}
+
+pub fn destroy(id: i64, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error } {
+    match models.__Model__.find(id)? {
+        .Some(record) => {
+            if !session.owns(record.user_id) { return marrow.forbidden() }
+            let _ = models.__Model__.delete(id)?
+            session.flash("__Model__ deleted.")
+            marrow.redirect("/__many__")
+        }
+        .None => marrow.not_found()
+    }
+}
+"##
+    let count = columns.len()
+    fill(template, one, many).replace("__checks__", checks).replace("__count__", "$count").replace("__names__", names).replace("__blanks__", blanks).replace("__kept__", kept)
+}
+
+fn tests_file(columns: Vec<Column>, one: str, many: str) -> str {
+    let form = ""
+    let references = false
+    for c in columns {
+        form.push("&${c.name}=1")
+        if c.kind == "references" { references = true }
+    }
+    // A record that points at another needs one to exist, which this test
+    // cannot make up, so it checks that a missing one is refused.
+    let after = if references {
+        r#"        assert made.header("Location") is .Some(to) && to == "/__many__/create"
+"#
+    } else {
+        r#"        assert made.header("Location") is .Some(to) && to == "/__many__/1"
+        assert http.call(.Get, "/__many__/1").status == 200
+        assert http.call(.Get, "/__many__/1/edit", marrow.acting_as(1)).status == 200
+        assert http.call(.Get, "/__many__/1/edit", marrow.acting_as(2)).status == 403
+        assert http.call(.Post, "/__many__/1/delete", marrow.acting_as(2), "_token=t").status == 403
+"#
+    }
+    let template = r##"namespace app
+
+test "a signed-in user can create a __one__, and only its owner may change it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+        let _ = sql.migrate(database.migrations())?
+        let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', ''), (2, 'Bob', 'bob@example.com', '')".exec()?
+
+        let refused = http.call(.Post, "/__many__", marrow.guest_headers(), "_token=t__form__")
+        assert refused.header("Location") is .Some(at) && at == "/login"
+
+        let made = http.call(.Post, "/__many__", marrow.acting_as(1), "_token=t__form__")
+__after__    }
+}
+"##
+    fill(template.replace("__after__", after), one, many).replace("__form__", form)
+}
+
+fn dispatch_block(one: str, many: str) -> str {
+    let template = r##"    if marrow.action(req, __MANY__) is .Some(action) {
+        if action.writes() && marrow.current_user(session)? is .None {
+            session.flash("Sign in first.")
+            return marrow.redirect("/login")
+        }
+        return match action {
+            .Index => __many__.index(mut session)?
+            .Create => __many__.create(mut session)
+            .Store => __many__.store(req, mut session)?
+            .Show(id) => __many__.show(id, mut session)?
+            .Edit(id) => __many__.edit(id, mut session)?
+            .Update(id) => __many__.update(id, req, mut session)?
+            .Destroy(id) => __many__.destroy(id, mut session)?
+        }
+    }
+"##
+    fill(template, one, many)
+}
+
+fn occurrences(text: str, part: str) -> u64 {
+    let found: u64 = 0
+    for i in 0..text.len() {
+        if i + part.len() > text.len() { break }
+        let window: view str = text[i..i + part.len()]
+        if window.to_owned() == part { found += 1 }
+    }
+    found
+}
+
+/// Adds a resource to the app in the working directory: model, migration,
+/// views, handlers, a test, and its routes.
+pub fn make_resource(one: str, specs: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Refused } {
+    if !valid_identifier(one) { fail Refused { reason: "name the resource in lowercase, like blog_post" } }
+    for word in TAKEN {
+        if word == one { fail Refused { reason: "$one is already used by the app itself" } }
+    }
+    if specs.is_empty() { fail Refused { reason: "give at least one column, like title:string" } }
+    let columns: Vec<Column> = []
+    for spec in specs { columns.push(column(spec)?) }
+    for c in columns {
+        if c.kind == "references" && !std.sys.Fs.exists("models/${c.target}.blood")? {
+            fail Refused { reason: "make the ${c.target} resource first" }
+        }
+    }
+    let many = plural(one)
+    let model = "models/$one.blood"
+    if std.sys.Fs.exists(model)? { fail Refused { reason: "$model already exists" } }
+    if !std.sys.Fs.exists("routes/web.blood")? { fail Refused { reason: "run this in the folder of a Marrow app" } }
+
+    // Work out every edit before writing anything.
+    let routes_text = std.sys.Fs.read_text("routes/web.blood")?
+    let list_text = std.sys.Fs.read_text("database/migrations.blood")?
+    std.sys.Fs.make_dir_all("database/migrations")?
+    let version = 101 + std.sys.Fs.list("database/migrations")?.len()
+    let base = 10 * (1 + occurrences(routes_text, "\nconst "))
+    let upper = std.text.upper(many)
+    let with_id = insert(routes_text, "ids", "const $upper: u32 = $base\n")?
+    let with_route = insert(with_id, "routes", "    marrow.resources(mut b, \"/$many\", $upper)?\n")?
+    let routed = insert(with_route, "dispatch", dispatch_block(one, many))?
+    let listed = insert(list_text, "migrations", "    all.push(migrations.create_$many())\n")?
+
+    let files = [
+        File { path: model.clone(), text: model_file(columns, one, many) },
+        File { path: "database/migrations/${version}_create_$many.blood", text: migration_file(columns, one, many, version) },
+        File { path: "resources/views/$many.blood", text: views_file(columns, one, many) },
+        File { path: "http/handlers/$many.blood", text: handlers_file(columns, one, many) },
+        File { path: "tests/${many}_tests.blood", text: tests_file(columns, one, many) },
+    ]
+    for file in files {
+        std.sys.Fs.make_dir_all(parent(file.path))?
+        std.sys.Fs.write_atomic(file.path, file.text)?
+    }
+    std.sys.Fs.write_atomic("routes/web.blood", routed)?
+    std.sys.Fs.write_atomic("database/migrations.blood", listed)?
+}

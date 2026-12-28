@@ -1,0 +1,157 @@
+namespace marrow
+
+/// The largest file `store_upload` accepts.
+const MAX_UPLOAD_BYTES: u64 = 5_000_000
+/// Types a browser shows without running anything in them. SVG and HTML can
+/// carry scripts, so they are not here.
+const SAFE_TYPES: [str; 7] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".txt"]
+
+/// One part of a `multipart/form-data` body.
+pub struct Part {
+    pub name: str
+    pub filename: str
+    pub from: u64
+    pub to: u64
+}
+
+/// Where `needle` next starts in `hay` at or after `from`, or `hay.len()`.
+fn find(hay: [u8], needle: [u8], from: u64) -> u64 {
+    if needle.len() == 0 || needle.len() > hay.len() { return hay.len() }
+    let at = from
+    while at + needle.len() <= hay.len() {
+        let same = for i in 0..needle.len() {
+            if hay[at + i] != needle[i] { break false }
+        } else {
+            true
+        }
+        if same { return at }
+        at += 1
+    }
+    hay.len()
+}
+
+/// The text between `key="` and the next quote in a header block.
+fn quoted(headers: str, key: str) -> str {
+    let mark = "; $key=\""
+    let hay: [u8] = headers
+    let needle: [u8] = mark
+    let start = find(hay, needle, 0) + needle.len()
+    if start > headers.len() { return "" }
+    let end = start
+    while end < headers.len() && headers.byte(end) != '"' { end += 1 }
+    let value: view str = headers[start..end]
+    value.to_owned()
+}
+
+/// The boundary of a multipart content type, empty for any other type.
+pub fn boundary_of(content_type: str) -> str {
+    if !content_type.starts_with("multipart/form-data") { return "" }
+    let hay: [u8] = content_type
+    let needle: [u8] = "boundary="
+    let start = find(hay, needle, 0) + needle.len()
+    if start > content_type.len() { return "" }
+    let value: view str = content_type[start..]
+    value.to_owned().replace("\"", "")
+}
+
+/// Splits a multipart body into its parts. `from` and `to` bound each part's
+/// content within the body.
+pub fn parts(body: [u8], boundary: str) -> Vec<Part> {
+    let found: Vec<Part> = []
+    if boundary.is_empty() { return found }
+    let mark = "--$boundary"
+    let between = "\r\n--$boundary"
+    let delimiter: [u8] = mark
+    let next: [u8] = between
+    let at = find(body, delimiter, 0)
+    while at < body.len() {
+        let head = at + delimiter.len()
+        // The last delimiter is followed by "--".
+        if head + 2 > body.len() || body[head] == '-' { break }
+        let blank = find(body, "\r\n\r\n", head)
+        if blank >= body.len() { break }
+        let start = blank + 4
+        let end = find(body, next, start)
+        if end >= body.len() { break }
+        let headers = std.text.from_utf8_slice(body[head..blank]) ?? ""
+        found.push(Part { name: quoted(headers, "name"), filename: quoted(headers, "filename"), from: start, to: end })
+        at = end + 2
+    }
+    found
+}
+
+/// A file sent with a form.
+pub struct Upload {
+    pub filename: str
+    pub bytes: Vec<u8>
+}
+
+/// The file sent in field `name`, or `.None` when none was chosen.
+pub fn upload(req: http.Request, name: str) -> Option<Upload> {
+    let boundary = boundary_of(req.header("content-type") ?? "")
+    let body = req.body_bytes()
+    for part in parts(body, boundary) {
+        if part.name != name || part.filename.is_empty() { continue }
+        let bytes: Vec<u8> = Vec.with_capacity(part.to - part.from)
+        for i in part.from..part.to { bytes.push(body[i]) }
+        return .Some(Upload { filename: part.filename.clone(), bytes })
+    }
+    .None
+}
+
+/// The allowed extension a file name ends in, or empty.
+fn extension(filename: str) -> str {
+    let lower = std.text.lower(filename)
+    for kind in SAFE_TYPES {
+        if lower.ends_with(kind) { return kind.clone() }
+    }
+    ""
+}
+
+/// What is wrong with an upload, if anything.
+pub fn Errors.file(mut e: Errors, field: str, file: Upload) {
+    if extension(file.filename).is_empty() { e.add(field, "must be a png, jpg, gif, webp, pdf or txt file") }
+    if file.bytes.len() > MAX_UPLOAD_BYTES { e.add(field, "is larger than 5 MB") }
+}
+
+/// Saves an upload that passed `Errors.file` in `storage/uploads` under a random
+/// name, which is returned. The sender's file name is never used as a path.
+pub fn store_upload(file: Upload) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let name = "${random_hex(16)?}${extension(file.filename)}"
+    std.sys.Fs.make_dir_all("storage/uploads")?
+    std.sys.Fs.write_atomic("storage/uploads/$name", file.bytes.view_of())?
+    name
+}
+
+/// Whether `name` has the shape `store_upload` gives.
+pub fn stored_name(name: str) -> bool {
+    let kind = extension(name)
+    if kind.is_empty() || name.len() != 32 + kind.len() { return false }
+    for i in 0u64..32 {
+        let c = name.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// Deletes a stored upload once its record no longer needs it. Names that
+/// `store_upload` did not make are left alone, and a failure is only logged.
+pub fn remove_upload(name: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !stored_name(name) { return }
+    try { std.sys.Fs.remove("storage/uploads/$name")? } catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("could not remove upload: $kind at $path")
+    }
+}
+
+/// Serves a stored upload. Anything that is not a stored name is not found.
+pub fn serve_upload(req: http.Request, name: str) -> http.Response needs { std.sys.Fs } {
+    if !stored_name(name) { return not_found() }
+    http.serve_file(std.path.OsPath.from_str("storage/uploads"), "/$name", req)
+}
+
+/// A file input. Its form needs `enctype="multipart/form-data"`.
+pub fn file_field(name: str, label: str) -> html.Html {
+    html"""
+        <label>$label<input type="file" name="$name"></label>
+        """
+}
