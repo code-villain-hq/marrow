@@ -56,13 +56,44 @@ marrow make:resource comment author:string body:text rating:integer
 
 Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH`.
 
-Sign-in is at `/register` and `/login`. Guests can read a resource but must sign in to change it. Every record has an owner (`user_id`), and only they can edit or delete it.
+Sign-in is at `/register` and `/login`. Guests can read a resource but must sign in to change it. Every record has an owner (`user_id`). The model's `can_change` decides who may edit or delete it: by default the owner or an admin. Make an admin with `blood run -- user:admin ada@example.com`; the `admin` middleware limits a route to admins.
+
+A `references` column also lists the new records on the parent's page. Generated lists show 20 records a page. Edit `errors.blood` to change the 403, 404 and 500 pages.
+
+Apps made before roles existed need `marrow.role_migrations(n)` in their migration list.
 
 `marrow make:resource reply comment:references body:text` adds a `comment_id` column that must point at an existing comment, and is deleted with it.
 
 For uploads, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. Pass `true` as the last argument of `marrow.resources` to accept larger requests.
 
 [PARITY.md](PARITY.md) lists what Laravel Rust has and Marrow does not.
+
+## Routing
+
+`routes.table()` names every URL:
+
+```blood
+r.get("home", "/", HOME)
+r.resource("posts", "/posts", POSTS)        // posts.index, posts.show, ...
+r.protect("comments.store", "auth")         // middleware on one route
+r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
+```
+
+- `routes.url("posts.show", ["5"])` builds a path. A wrong name or argument count gives `/missing-route/<name>`.
+- Middleware `auth` and `guest` are built in. Add your own in `middleware.blood`. A name nothing handles refuses the request.
+- A resource's writes get `auth` automatically.
+- Sign-in's own paths (`/login`, `/register`, `/logout`) are fixed and not in the table.
+
+## Accounts and API
+
+- "Remember me" keeps a visitor signed in for 30 days. Signing out of such a session ends it on every device.
+- `/forgot` makes a one-hour reset link. **It is printed to the terminal, not mailed.** Set `APP_URL` to the address visitors use.
+- `api.blood` answers `/api/`. Requests send `Authorization: Bearer <token>`; make one with `blood run -- token:create <email> <name>`. Cookies are ignored there, so no CSRF token is needed.
+- Apps made earlier need `marrow.account_migrations(n)` in their migration list.
+
+## Generated resources
+
+Lists can be searched, `name:string:unique` forbids repeats, and `blood run -- db:seed` adds ten sample records per resource.
 
 ## Sessions and CSRF
 
@@ -95,6 +126,6 @@ Blood does not tie namespaces to folders; each file declares its own.
 1. Model in `models/`, migration in `database/migrations/` (add it to `database/migrations.blood`).
 2. Views in `resources/views/` under `namespace views.<name>`.
 3. Handlers in `http/handlers/` under `namespace <name>`: `index`, `create`, `store`, `show`, `edit`, `update`, `destroy`.
-4. In `routes/web.blood`: a route id base, `marrow.resources(..)`, and the `match` over `marrow.Action`.
+4. In `routes/web.blood`: a route id base, `r.resource(..)` in `table()`, and the `match` over `marrow.Action`.
 
 `marrow make:resource` does all four in apps made by `marrow new`.

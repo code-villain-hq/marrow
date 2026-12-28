@@ -27,7 +27,8 @@ blood run
 
 Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep sessions across restarts.
 
-- `routes/web.blood`: URL patterns and which handler answers each (`/up` is the health check)
+- `routes/web.blood`: named URL patterns and which handler answers each (`/up` is the health check); build paths with `routes.url(name, args)`
+- `middleware.blood`: checks that run before a route
 - `http/handlers/`: one module per resource
 - `models/`: table structs, queries, validation
 - `database/migrations.blood`: the list of migrations
@@ -40,7 +41,38 @@ Commands: `blood run -- migrate`, `migrate:status`, `db:seed`, `queue:work`, `qu
 
 Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource.
 
-Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH`. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner can change it.
+Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH`. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`blood run -- user:admin <email>`). Error pages are in `errors.blood`, the JSON API in `api.blood`.
+"## },
+        File { path: "api.blood", text: r##"namespace api
+
+/// The JSON API under `/api/`. Requests sign in with `Authorization: Bearer <token>`.
+pub fn handle(req: http.Request) -> http.Response needs { sql.Db, std.sys.Stdio } {
+    if http.unmatched_response(req) is .Some(answer) { return marrow.api_error(answer.status, "not found") }
+    try { dispatch(req)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("database error: $e")
+            marrow.api_error(500, "server error")
+        }
+    }
+}
+
+fn dispatch(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = match marrow.token_user(req)? {
+        .Some(found) => found
+        .None => return marrow.api_error(401, "unauthenticated")
+    }
+    if req.route_id() == routes.API_ME {
+        return http.Response.json(200, Me { id: user.id, name: user.name.clone(), email: user.email.clone() })
+    }
+    marrow.api_error(404, "not found")
+}
+
+@derive(std.Json)
+pub struct Me {
+    pub id: i64
+    pub name: str
+    pub email: str
+}
 "## },
         File { path: "app.blood", text: r##"namespace app
 
@@ -52,23 +84,30 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        // The API has no session or cookie: it signs in by token alone.
+        let requested = std.text.from_utf8_slice(req.path()) ?? "/"
+        if requested.starts_with("/api/") {
+            let answer = api.handle(req)
+            std.sys.Stdio.eprintln("${req.method().name()} $requested ${answer.status}")
+            return marrow.secure(answer)
+        }
         if http.unmatched_response(req) is .Some(answer) {
             // Anything no route claims may be a file in public/.
             if answer.status == 404 && req.method() == .Get {
                 let path = std.text.from_utf8_slice(req.path()) ?? "/"
                 let file = http.serve_file(std.path.OsPath.from_str("public"), path, req)
-                if file.status != 404 { return marrow.secure(file) }
+                if file.status != 404 { return marrow.secure(errors.render(file)) }
             }
-            return marrow.secure(answer)
+            return marrow.secure(errors.render(answer))
         }
         let session = try { marrow.Session.open(req, config)? } catch {
             e => {
                 std.sys.Stdio.eprintln("no random bytes for a session: $e")
-                return marrow.secure(marrow.server_error())
+                return marrow.secure(errors.render(marrow.server_error()))
             }
         }
-        if !session.allows(req) { return marrow.secure(marrow.forbidden()) }
-        let response = match marrow.auth(req, mut session) {
+        if !session.allows(req) { return marrow.secure(errors.render(marrow.forbidden())) }
+        let response = match marrow.auth(req, mut session, config.url) {
             .Some(answer) => answer
             .None => try { routes.dispatch(req, mut session)? } catch {
                 e => {
@@ -79,7 +118,7 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
         }
         let route = std.text.from_utf8_slice(req.path()) ?? "?"
         std.sys.Stdio.eprintln("${req.method().name()} $route ${response.status}")
-        marrow.secure(session.save(response, config))
+        marrow.secure(session.save(errors.render(response), config))
     }
 }
 "## },
@@ -89,6 +128,8 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
 pub fn migrations() -> Vec<sql.Migration> {
     let all = marrow.auth_migrations(1)
     all.append_move(marrow.service_migrations(3))
+    all.append_move(marrow.role_migrations(5))
+    all.append_move(marrow.account_migrations(6))
     // marrow:migrations
     all
 }
@@ -99,6 +140,24 @@ pub fn migrations() -> Vec<sql.Migration> {
 pub fn seed() needs { sql.Db } fails { sql.Error } {
     // Replace this with your inserts.
     let _ = sql"SELECT 1".scalar<i64>()?
+    // marrow:seeds
+}
+"## },
+        File { path: "errors.blood", text: r##"namespace errors
+
+/// Your error pages. Every response passes through here on its way out.
+pub fn render(move response: http.Response) -> http.Response {
+    if response.status == 403 { return page(403, "Not allowed", "You may not do that.") }
+    if response.status == 404 { return page(404, "Not found", "There is nothing at this address.") }
+    if response.status == 500 { return page(500, "Something went wrong", "The error has been logged.") }
+    response
+}
+
+fn page(status: u16, title: str, message: str) -> http.Response {
+    let body = html"""
+        <h1>$title</h1><p>$message</p><p><a href="/">Back to the start</a></p>
+        """
+    marrow.page(status, title, body)
 }
 "## },
         File { path: "http/handlers/home.blood", text: r##"namespace home
@@ -127,7 +186,7 @@ pub fn handle(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
 "## },
         File { path: "main.blood", text: r##"namespace app
 
-const USAGE: str = "commands: serve (default), migrate, migrate:status, db:seed, queue:work, queue:drain, schedule:run"
+const USAGE: str = "commands: serve (default), migrate, migrate:status, db:seed, queue:work, queue:drain, schedule:run, user:admin <email>, token:create <email> <name>, token:revoke <email>"
 
 /// The signing key from `APP_KEY`, or a temporary one for development.
 fn app_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
@@ -151,6 +210,30 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                 std.sys.Stdio.eprintln("applied $count migration(s)")
             } else if command == "migrate:status" {
                 for line in marrow.migration_status(database.migrations())? { std.sys.Stdio.eprintln(line) }
+            } else if command == "user:admin" {
+                let _ = sql.migrate(database.migrations())?
+                let email = std.os.args().get_cloned(1) ?? ""
+                if marrow.set_role(email, "admin")? {
+                    std.sys.Stdio.eprintln("$email is now an admin")
+                } else {
+                    std.sys.Stdio.eprintln("no account has the email `$email`")
+                }
+            } else if command == "token:create" || command == "token:revoke" {
+                let _ = sql.migrate(database.migrations())?
+                let email = std.os.args().get_cloned(1) ?? ""
+                match marrow.user_by_email(email)? {
+                    .None => std.sys.Stdio.eprintln("no account has the email `$email`")
+                    .Some(user) => {
+                        if command == "token:revoke" {
+                            marrow.revoke_tokens(user.id)?
+                            std.sys.Stdio.eprintln("removed the API tokens of $email")
+                        } else {
+                            let label = std.os.args().get_cloned(2) ?? "token"
+                            std.sys.Stdio.eprintln("token, shown only now:")
+                            std.sys.Stdio.write_out("${marrow.create_token(user.id, label)?}\n")?
+                        }
+                    }
+                }
             } else if command == "db:seed" {
                 let _ = sql.migrate(database.migrations())?
                 database.seed()?
@@ -176,7 +259,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                 let _ = sql.migrate(database.migrations())?
                 scheduled.run()?
             } else if command == "serve" {
-                let config = marrow.SessionConfig { key: app_key()?, secure }
+                let config = marrow.SessionConfig { key: app_key()?, secure, url: marrow.setting("APP_URL", "http://localhost:$port") }
                 provide { App.Web(config) } {
                     let _ = sql.migrate(database.migrations())?
                     std.sys.Stdio.eprintln("App running on http://localhost:$port")
@@ -187,6 +270,14 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
             }
         }
     }
+}
+"## },
+        File { path: "middleware.blood", text: r##"namespace middleware
+
+/// The application's middleware, by the name routes use. Add your own names
+/// above the last line; it handles "auth" and "guest" and refuses the rest.
+pub fn run(name: str, req: http.Request, mut session: marrow.Session) -> Option<http.Response> needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    marrow.middleware(name, mut session)?
 }
 "## },
         File { path: "package.blood", text: r##"Package {
@@ -218,21 +309,35 @@ pub fn index(notice: str, account: html.Html) -> html.Html {
 "## },
         File { path: "routes/web.blood", text: r##"namespace routes
 
-/// Route id bases. Each resource takes ten ids.
+/// Route ids. Each resource takes ten.
 const HOME: u32 = 0
 const HEALTH: u32 = 1
+pub const API_ME: u32 = 2
 // marrow:ids
 
-/// The URL patterns the application answers.
-pub fn web(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    marrow.auth_routes(mut b)?
-    b.add(.Get, "/", HOME)?
-    b.add(.Get, "/up", HEALTH)?
+/// Every URL the application answers, by name.
+pub fn table() -> marrow.Routes {
+    let r = marrow.Routes.new()
+    r.get("home", "/", HOME)
+    r.get("health", "/up", HEALTH)
+    r.get("api.me", "/api/me", API_ME)
     // marrow:routes
+    r
 }
 
-/// Which handler answers each route.
-pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error } {
+/// The path of a named route.
+pub fn url(name: str, args: [str]) -> str { table().url(name, args) }
+
+pub fn web(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    marrow.auth_routes(mut b)?
+    table().register(mut b)?
+}
+
+/// Runs the route's middleware, then its handler.
+pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    for name in table().middleware(req.route_id()) {
+        if middleware.run(name, req, mut session)? is .Some(answer) { return answer }
+    }
     if req.route_id() == HOME { return home.index(mut session)? }
     if req.route_id() == HEALTH { return home.up()? }
     // marrow:dispatch
@@ -305,6 +410,100 @@ test "repeated wrong passwords are throttled" {
 *.o
 *.obj
 "## },
+        File { path: "vendor/marrow/accounts.blood", text: r##"namespace marrow
+
+const RESET_SECONDS: i64 = 3600
+/// The least time between two reset links for one address.
+const RESET_PAUSE_SECONDS: i64 = 60
+
+/// The tables password reset and API tokens need, and the counter that lets a
+/// session be revoked. Uses versions `first` to `first + 2`.
+pub fn account_migrations(first: i64) -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: first, name: "add_session_version", up: "ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0" },
+        sql.Migration { version: first + 1, name: "create_password_resets", up: "CREATE TABLE password_resets(email TEXT PRIMARY KEY, hash TEXT NOT NULL, expires INTEGER NOT NULL)" },
+        sql.Migration { version: first + 2, name: "create_api_tokens", up: "CREATE TABLE api_tokens(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE)" },
+    ]
+}
+
+/// What is stored in place of a random token.
+fn token_digest(token: str) -> str {
+    let digest = std.crypto.sha256(token)
+    std.enc.hex_str(digest)
+}
+
+/// A one-hour reset token for the account with this email. `.None` when there
+/// is no such account, or one was made less than a minute ago.
+pub fn create_reset(email: str) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    if sql"SELECT COUNT(*) FROM users WHERE email = $email".scalar<i64>()? == 0 { return .None }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let recent = now + RESET_SECONDS - RESET_PAUSE_SECONDS
+    if sql"SELECT COUNT(*) FROM password_resets WHERE email = $email AND expires > $recent".scalar<i64>()? > 0 { return .None }
+    let token = random_hex(32)?
+    let hash = token_digest(token)
+    let expires = now + RESET_SECONDS
+    let _ = sql"INSERT INTO password_resets(email, hash, expires) VALUES($email, $hash, $expires) ON CONFLICT(email) DO UPDATE SET hash = excluded.hash, expires = excluded.expires".exec()?
+    .Some(token)
+}
+
+/// Sets a new password if `token` is this account's live reset token. The token
+/// is used up, every session of the account ends and its API tokens are removed.
+pub fn reset_password(email: str, token: str, password: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let hash = token_digest(token)
+    let found = sql"SELECT COUNT(*) FROM password_resets WHERE email = $email AND hash = $hash AND expires > $now".scalar<i64>()?
+    if found == 0 { return false }
+    let hashed = hash_password(password)?
+    let _ = sql"DELETE FROM password_resets WHERE email = $email".exec()?
+    let _ = sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE email = $email".exec()?
+    let _ = sql"DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM users WHERE email = $email)".exec()?
+    let _ = sql"DELETE FROM login_attempts WHERE email = $email".exec()?
+    true
+}
+
+/// The account with this email, or `.None`.
+pub fn user_by_email(email: str) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $email".query_opt<Account>()? {
+        .Some(a) => .Some(a.user())
+        .None => .None
+    }
+}
+
+/// A new API token for a user. It is shown once: only its digest is kept.
+pub fn create_token(user: i64, name: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let token = "mt_${random_hex(32)?}"
+    let hash = token_digest(token)
+    let _ = sql"INSERT INTO api_tokens(user_id, name, hash) VALUES($user, $name, $hash)".exec()?
+    token
+}
+
+pub fn revoke_tokens(user: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM api_tokens WHERE user_id = $user".exec()?
+}
+
+/// The user a request's `Authorization: Bearer` token belongs to. Cookies are
+/// never consulted, so API routes need no CSRF token.
+pub fn token_user(req: http.Request) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    let header = req.header("authorization") ?? ""
+    if !header.starts_with("Bearer ") { return .None }
+    let token: view str = header[7..]
+    let hash = token_digest(token.to_owned())
+    match sql"SELECT users.id, users.name, users.email, users.password, users.role, users.session_version FROM users JOIN api_tokens ON api_tokens.user_id = users.id WHERE api_tokens.hash = $hash".query_opt<Account>()? {
+        .Some(a) => .Some(a.user())
+        .None => .None
+    }
+}
+
+@derive(std.Json)
+pub struct ApiError {
+    pub message: str
+}
+
+/// A JSON error for an API route.
+pub fn api_error(status: u16, message: str) -> http.Response {
+    http.Response.json(status, ApiError { message: message.clone() })
+}
+"## },
         File { path: "vendor/marrow/auth.blood", text: r##"namespace marrow
 
 /// Route ids the sign-in pages use.
@@ -319,6 +518,34 @@ pub struct User {
     pub id: i64
     pub name: str
     pub email: str
+    /// "user" or "admin". Registration never sets it.
+    pub role: str
+}
+
+pub fn User.is_admin(u: User) -> bool { u.role == "admin" }
+
+/// The default policy: a record may be changed by its owner or an admin.
+pub fn owns_or_admin(user: Option<User>, owner: i64) -> bool {
+    match user {
+        .Some(found) => found.id == owner || found.is_admin()
+        .None => false
+    }
+}
+
+/// Adds the role column, as migration `version`.
+pub fn role_migrations(version: i64) -> Vec<sql.Migration> {
+    [
+        sql.Migration { version, name: "add_user_role", up: "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'" },
+    ]
+}
+
+/// Sets an account's role. False when no account has that email or the role
+/// is not one Marrow knows.
+pub fn set_role(email: str, role: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if role != "user" && role != "admin" { return false }
+    if sql"SELECT COUNT(*) FROM users WHERE email = $email".scalar<i64>()? == 0 { return false }
+    let _ = sql"UPDATE users SET role = $role WHERE email = $email".exec()?
+    true
 }
 
 @derive(sql.Row)
@@ -327,6 +554,12 @@ pub struct Account {
     pub name: str
     pub email: str
     pub password: str
+    pub role: str
+    pub session_version: i64
+}
+
+fn Account.user(a: Account) -> User {
+    User { id: a.id, name: a.name.clone(), email: a.email.clone(), role: a.role.clone() }
 }
 
 /// The tables sign-in needs, using versions `first` and `first + 1`.
@@ -345,19 +578,23 @@ pub fn auth_migrations(first: i64) -> Vec<sql.Migration> {
     ]
 }
 
-/// Registers `/register`, `/login` and `/logout`.
+/// Registers `/register`, `/login`, `/logout`, `/forgot` and `/reset`.
 pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/register", AUTH)?
     b.add(.Post, "/register", AUTH + 1)?
     b.add(.Get, "/login", AUTH + 2)?
     b.add(.Post, "/login", AUTH + 3)?
     b.add(.Post, "/logout", AUTH + 4)?
+    b.add(.Get, "/forgot", AUTH + 5)?
+    b.add(.Post, "/forgot", AUTH + 6)?
+    b.add(.Get, "/reset", AUTH + 7)?
+    b.add(.Post, "/reset", AUTH + 8)?
 }
 
 /// Answers a sign-in route, or `.None` when the request is for something else.
-/// A failure is logged and answered with a 500.
-pub fn auth(req: http.Request, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    try { auth_route(req, mut session)? } catch {
+/// A failure is logged and answered with a 500. `app_url` starts mailed links.
+pub fn auth(req: http.Request, mut session: Session, app_url: str) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    try { auth_route(req, mut session, app_url)? } catch {
         e => {
             std.sys.Stdio.eprintln("sign-in failed")
             .Some(server_error())
@@ -365,13 +602,23 @@ pub fn auth(req: http.Request, mut session: Session) -> Option<http.Response> ne
     }
 }
 
-fn auth_route(req: http.Request, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+fn auth_route(req: http.Request, mut session: Session, app_url: str) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let route = req.route_id()
     if route == AUTH { return .Some(register_form(mut session)) }
     if route == AUTH + 1 { return .Some(register(req, mut session)?) }
     if route == AUTH + 2 { return .Some(login_form(mut session)) }
     if route == AUTH + 3 { return .Some(login(req, mut session)?) }
+    if route == AUTH + 5 { return .Some(forgot_form(mut session)) }
+    if route == AUTH + 6 { return .Some(forgot(req, mut session, app_url)?) }
+    if route == AUTH + 7 { return .Some(reset_form(req, mut session)) }
+    if route == AUTH + 8 { return .Some(reset(req, mut session)?) }
     if route == AUTH + 4 {
+        // Signing out of a remembered session ends it everywhere, so a copy of
+        // its long-lived cookie stops working.
+        if session.remembered() {
+            let id = session.user_id()
+            let _ = sql"UPDATE users SET session_version = session_version + 1 WHERE id = $id".exec()?
+        }
         session.logout()?
         session.flash("Signed out.")
         return .Some(redirect("/"))
@@ -383,8 +630,9 @@ fn auth_route(req: http.Request, mut session: Session) -> Option<http.Response> 
 pub fn current_user(session: Session) -> Option<User> needs { sql.Db } fails { sql.Error } {
     let id = session.user_id()
     if id == 0 { return .None }
-    match sql"SELECT id, name, email, password FROM users WHERE id = $id".query_opt<Account>()? {
-        .Some(a) => .Some(User { id: a.id, name: a.name.clone(), email: a.email.clone() })
+    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE id = $id".query_opt<Account>()? {
+        // A password reset raises the counter, which ends older sessions.
+        .Some(a) => if a.session_version == session.version() { .Some(a.user()) } else { .None }
         .None => .None
     }
 }
@@ -411,9 +659,10 @@ fn login_form(mut session: Session) -> http.Response {
     let csrf = csrf_field(session.token())
     let email = text_field("email", "Email", old.text("email", ""))
     let password = password_field("password", "Password")
+    let remember = check_field("remember", "Remember me")
     let body = html"""
-        $flash<h1>Sign in</h1>$errors<form method="post" action="/login">$csrf$email$password<button>Sign in</button></form>
-        <p><a href="/register">Create an account</a></p>
+        $flash<h1>Sign in</h1>$errors<form method="post" action="/login">$csrf$email$password$remember<button>Sign in</button></form>
+        <p><a href="/register">Create an account</a> | <a href="/forgot">Forgot your password?</a></p>
         """
     page(200, "Sign in", body)
 }
@@ -438,7 +687,7 @@ fn register(req: http.Request, mut session: Session) -> http.Response needs { sq
     let hashed = hash_password(password)?
     sql"INSERT INTO users(name, email, password) VALUES($name, $email, $hashed)".exec()?
     let id = sql"SELECT id FROM users WHERE email = $email".scalar<i64>()?
-    session.login(id)?
+    session.login(id, 0)?
     session.flash("Welcome.")
     redirect("/")
 }
@@ -452,7 +701,7 @@ fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.D
     if sql"SELECT COUNT(*) FROM login_attempts WHERE email = $email".scalar<i64>()? >= MAX_ATTEMPTS {
         return page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>")
     }
-    let account = sql"SELECT id, name, email, password FROM users WHERE email = $email".query_opt<Account>()?
+    let account = sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $email".query_opt<Account>()?
     let stored = match account {
         .Some(found) => found.password.clone()
         .None => NO_ACCOUNT.clone()
@@ -466,11 +715,68 @@ fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.D
     match account {
         .Some(found) => {
             sql"DELETE FROM login_attempts WHERE email = $email".exec()?
-            session.login(found.id)?
+            session.login(found.id, found.session_version, form.text("remember") == "on")?
             redirect("/")
         }
         .None => redirect("/login")
     }
+}
+
+fn forgot_form(mut session: Session) -> http.Response {
+    let flash = notice(session.take_notice())
+    let csrf = csrf_field(session.token())
+    let email = text_field("email", "Email", "")
+    let body = html"""
+        $flash<h1>Reset your password</h1><form method="post" action="/forgot">$csrf$email<button>Send reset link</button></form>
+        """
+    page(200, "Reset your password", body)
+}
+
+fn forgot(req: http.Request, mut session: Session, app_url: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno } {
+    let email = params(req).text("email")
+    if create_reset(email)? is .Some(token) {
+        let link = "$app_url/reset?token=$token&email=${escape_segment(email)}"
+        send_mail(Mail { to: email.clone(), subject: "Reset your password", body: "Open this link within an hour: $link" })
+    }
+    // The same answer either way, so it does not tell who has an account.
+    session.flash("If that address has an account, a reset link is on its way.")
+    redirect("/login")
+}
+
+fn reset_form(req: http.Request, mut session: Session) -> http.Response {
+    let token = query_value(req, "token")
+    let email = query_value(req, "email")
+    let old = session.old(reset_path(token, email))
+    let errors = error_list(old.errors)
+    let csrf = csrf_field(session.token())
+    let password = password_field("password", "New password")
+    let confirmation = password_field("password_confirmation", "Confirm password")
+    let body = html"""
+        <h1>Choose a new password</h1>$errors<form method="post" action="/reset">$csrf<input type="hidden" name="token" value="$token"><input type="hidden" name="email" value="$email">$password$confirmation<button>Save password</button></form>
+        """
+    page(200, "Choose a new password", body)
+}
+
+fn reset_path(token: str, email: str) -> str {
+    "/reset?token=${escape_segment(token)}&email=${escape_segment(email)}"
+}
+
+fn reset(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let form = params(req)
+    let token = form.text("token")
+    let email = form.text("email")
+    let password = form.text("password")
+    let errors = Errors.new()
+    errors.min_length("password", password, 8)
+    errors.max_length("password", password, 200)
+    errors.confirmed("password", password, form.text("password_confirmation"))
+    if !errors.is_empty() { return back(req, mut session, reset_path(token, email), [], errors) }
+    if !reset_password(email, token, password)? {
+        session.flash("That reset link is invalid or has expired.")
+        return redirect("/forgot")
+    }
+    session.flash("Password changed. Sign in with the new one.")
+    redirect("/login")
 }
 
 /// Who is signed in with a sign-out button, or links to sign in and register.
@@ -587,6 +893,38 @@ pub fn verify_password(password: str, stored: str) -> bool fails { std.crypto.Ar
     std.crypto.ct_eq(digest(password, salt.to_owned())?, expected.to_owned())
 }
 "## },
+        File { path: "vendor/marrow/middleware.blood", text: r##"namespace marrow
+
+/// The built-in middleware ("admin" lets only admins through): "auth" lets only signed-in users through, and
+/// "guest" only visitors who are not. `.None` lets the request continue.
+///
+/// A name nothing handles refuses the request, so a typo cannot open a route.
+pub fn middleware(name: str, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    if name == "auth" {
+        if current_user(session)? is .Some(_) { return .None }
+        session.flash("Sign in first.")
+        return .Some(redirect("/login"))
+    }
+    if name == "admin" {
+        match current_user(session)? {
+            .Some(user) => {
+                if user.is_admin() { return .None }
+                return .Some(forbidden())
+            }
+            .None => {
+                session.flash("Sign in first.")
+                return .Some(redirect("/login"))
+            }
+        }
+    }
+    if name == "guest" {
+        if current_user(session)? is .None { return .None }
+        return .Some(redirect("/"))
+    }
+    std.sys.Stdio.eprintln("unknown middleware: $name")
+    .Some(server_error())
+}
+"## },
         File { path: "vendor/marrow/package.blood", text: r##"Package {
     name: "marrow"
     version: "0.1.0"
@@ -608,13 +946,19 @@ pub struct Paging {
     pub total: i64
 }
 
+/// The value of `name` in the request's query string, or empty.
+pub fn query_value(req: http.Request, name: str) -> str {
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    let value = ""
+    for pair in http.Form.parse(query) {
+        if pair.0 == name { value = pair.1.clone() }
+    }
+    value
+}
+
 /// The page the request asks for with `?page=`, kept within range.
 pub fn paging(req: http.Request, total: i64, per_page: i64) -> Paging {
-    let query = std.text.from_utf8_slice(req.query()) ?? ""
-    let asked: i64 = 1
-    for pair in http.Form.parse(query) {
-        if pair.0 == "page" { asked = std.num.parse_i64(pair.1) ?? 1 }
-    }
+    let asked = std.num.parse_i64(query_value(req, "page")) ?? 1
     let size = if per_page < 1 { 1 } else { per_page }
     let last = if total <= 0 { 1 } else { (total - 1) / size + 1 }
     let number = if asked < 1 { 1 } else if asked > last { last } else { asked }
@@ -623,19 +967,20 @@ pub fn paging(req: http.Request, total: i64, per_page: i64) -> Paging {
 
 pub fn Paging.offset(p: Paging) -> i64 { (p.number - 1) * p.per_page }
 
-/// Previous and next links for the list at `path`.
+/// Previous and next links for the list at `path`, which may carry a query.
 pub fn Paging.links(p: Paging, path: str) -> html.Html {
     let parts: Vec<html.Html> = []
     let before = p.number - 1
     let after = p.number + 1
+    let joint = if path.contains("?") { "&" } else { "?" }
     if p.number > 1 {
         parts.push(html"""
-            <a href="$path?page=$before">Previous</a>
+            <a href="$path${joint}page=$before">Previous</a>
             """)
     }
     if p.number * p.per_page < p.total {
         parts.push(html"""
-            <a href="$path?page=$after">Next</a>
+            <a href="$path${joint}page=$after">Next</a>
             """)
     }
     html"""
@@ -673,12 +1018,6 @@ pub fn Params.text(p: Params, key: str) -> str {
     }
     ""
 }
-"## },
-        File { path: "vendor/marrow/policy.blood", text: r##"namespace marrow
-
-/// Whether the signed-in visitor is the one who owns a record. A record owned
-/// by nobody (0) belongs to no one, so guests never match it.
-pub fn Session.owns(s: Session, owner: i64) -> bool { s.user_id() != 0 && s.user_id() == owner }
 "## },
         File { path: "vendor/marrow/responses.blood", text: r##"namespace marrow
 
@@ -744,26 +1083,147 @@ pub enum Action {
     Destroy { id: i64 }
 }
 
-/// Registers the conventional routes for a resource mounted at `path`, such as `/posts`.
-///
-/// Set `uploads` when the forms send files, to allow larger requests.
+/// One URL pattern, with its name and the middleware that runs before it.
+pub struct Route {
+    pub method: http.Method
+    pub pattern: str
+    pub id: u32
+    pub name: str
+    pub middleware: Vec<str>
+    /// Allow a request large enough to carry a file.
+    pub uploads: bool
+}
+
+/// An application's routes: registered with the router, and used to build URLs.
+pub struct Routes {
+    pub list: Vec<Route>
+}
+
+pub fn Routes.new() -> Routes { Routes { list: [] } }
+
+fn Routes.add(mut r: Routes, method: http.Method, name: str, pattern: str, id: u32, uploads: bool = false) {
+    r.list.push(Route { method, pattern: pattern.clone(), id, name: name.clone(), middleware: [], uploads })
+}
+
+pub fn Routes.get(mut r: Routes, name: str, pattern: str, id: u32) { r.add(.Get, name, pattern, id) }
+
+pub fn Routes.post(mut r: Routes, name: str, pattern: str, id: u32) { r.add(.Post, name, pattern, id) }
+
+/// The conventional routes of a resource at `path`, named `name.index`,
+/// `name.show` and so on. Those that change data require sign-in ("auth").
 ///
 /// Uses route ids `base` to `base + 9`, so give resources bases at least 10 apart.
 /// HTML forms can only send GET and POST, so update and destroy also answer POST.
-pub fn resources(mut b: http.RouterBuilder, path: str, base: u32, uploads: bool = false) fails { http.RouteConflict } {
-    // Room for one file of `store_upload`'s limit and the other fields.
-    let body = if uploads { http.RoutePolicy { max_body: .Some(6_000_000) } } else { http.RoutePolicy {} }
+/// Set `uploads` when the forms send files.
+pub fn Routes.resource(mut r: Routes, name: str, path: str, base: u32, uploads: bool = false) {
     let member = "$path/{id}"
-    b.add(.Get, path, base)?
-    b.add(.Get, "$path/create", base + 1)?
-    b.add(.Post, path, base + 2, body)?
-    b.add(.Get, member, base + 3)?
-    b.add(.Get, "$member/edit", base + 4)?
-    b.add(.Post, member, base + 5, body)?
-    b.add(.Put, member, base + 6)?
-    b.add(.Patch, member, base + 7)?
-    b.add(.Post, "$member/delete", base + 8)?
-    b.add(.Delete, member, base + 9)?
+    r.add(.Get, "$name.index", path, base)
+    r.add(.Get, "$name.show", member, base + 3)
+    let writes = r.list.len()
+    r.add(.Get, "$name.create", "$path/create", base + 1)
+    r.add(.Post, "$name.store", path, base + 2, uploads)
+    r.add(.Get, "$name.edit", "$member/edit", base + 4)
+    r.add(.Post, "$name.update", member, base + 5, uploads)
+    r.add(.Put, "$name.update", member, base + 6)
+    r.add(.Patch, "$name.update", member, base + 7)
+    r.add(.Post, "$name.destroy", "$member/delete", base + 8)
+    r.add(.Delete, "$name.destroy", member, base + 9)
+    for i in writes..r.list.len() { r.list[i].middleware.push("auth") }
+}
+
+/// Adds middleware to every route with this name.
+pub fn Routes.protect(mut r: Routes, name: str, middleware: str) {
+    for i in 0..r.list.len() {
+        if r.list[i].name == name { r.list[i].middleware.push(middleware.clone()) }
+    }
+}
+
+/// Adds `inner` under a path prefix and a name prefix, with middleware that
+/// runs before each route's own. Use `""` for no prefix.
+pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inner: Routes) {
+    for route in inner.list {
+        let chain: Vec<str> = []
+        for m in middleware { chain.push(m.clone()) }
+        for m in route.middleware { chain.push(m.clone()) }
+        let pattern = if route.pattern == "/" && !path.is_empty() { path.clone() } else { "$path${route.pattern}" }
+        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads })
+    }
+}
+
+pub fn Routes.register(r: Routes, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    for route in r.list {
+        // Room for one file of `store_upload`'s limit and the other fields.
+        let policy = if route.uploads { http.RoutePolicy { max_body: .Some(6_000_000) } } else { http.RoutePolicy {} }
+        b.add(route.method, route.pattern, route.id, policy)?
+    }
+}
+
+/// The middleware to run for a route id. Routes that share an id by mistake
+/// get all of each other's, so a clash never removes a check.
+pub fn Routes.middleware(r: Routes, id: u32) -> Vec<str> {
+    let names: Vec<str> = []
+    for route in r.list {
+        if route.id != id { continue }
+        for m in route.middleware {
+            let seen = false
+            for have in names {
+                if have == m { seen = true }
+            }
+            if !seen { names.push(m.clone()) }
+        }
+    }
+    names
+}
+
+/// The path of the named route, its `{...}` segments filled from `args` in
+/// order. A wrong name or number of arguments gives `/missing-route/<name>`,
+/// which is not found when followed.
+pub fn Routes.url(r: Routes, name: str, args: [str]) -> str {
+    for route in r.list {
+        if route.name != name { continue }
+        let out = ""
+        let used: u64 = 0
+        let inside = false
+        for i in 0..route.pattern.len() {
+            let c = route.pattern.byte(i)
+            if c == '{' {
+                inside = true
+                if used < args.len() { out.push(escape_segment(args[used])) }
+                used += 1
+            } else if c == '}' {
+                inside = false
+            } else if !inside {
+                let one: view str = route.pattern[i..i + 1]
+                out.push(one.to_owned())
+            }
+        }
+        if used == args.len() { return out }
+        break
+    }
+    "/missing-route/$name"
+}
+
+/// Percent-encodes everything that could change the meaning of a path.
+pub fn escape_segment(text: str) -> str {
+    let out = ""
+    let digits = "0123456789ABCDEF"
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if plain {
+            let one: view str = text[i..i + 1]
+            out.push(one.to_owned())
+        } else {
+            let high = (c / 16).to_u64()
+            let low = (c % 16).to_u64()
+            let first: view str = digits[high..high + 1]
+            let second: view str = digits[low..low + 1]
+            out.push("%")
+            out.push(first.to_owned())
+            out.push(second.to_owned())
+        }
+    }
+    out
 }
 
 /// The action a request asks of the resource registered at `base`.
@@ -785,19 +1245,6 @@ pub fn action(req: http.Request, base: u32) -> Option<Action> {
         .Some(.Update(id))
     } else {
         .Some(.Destroy(id))
-    }
-}
-
-/// Whether an action leads to changing data: every one except index and show.
-pub fn Action.writes(action: Action) -> bool {
-    match action {
-        .Index => false
-        .Show(_) => false
-        .Create => true
-        .Store => true
-        .Edit(_) => true
-        .Update(_) => true
-        .Destroy(_) => true
     }
 }
 "## },
@@ -906,6 +1353,8 @@ pub fn send_mail(mail: Mail) needs { std.sys.Stdio } {
 
 /// How long a session lasts after the last page it was saved on.
 const SESSION_SECONDS: i64 = 7200
+/// How long a "remember me" session lasts: 30 days.
+const REMEMBER_SECONDS: i64 = 2_592_000
 const COOKIE: str = "marrow_session"
 /// The cookie carries the data as hex, and browsers stop at about 4096 bytes.
 const MAX_SESSION_BYTES: u64 = 1800
@@ -916,6 +1365,8 @@ pub struct SessionConfig {
     pub key: str
     /// Send the cookie only over HTTPS. Turn off for local development.
     pub secure: bool = true
+    /// The address visitors use, for links sent by mail. Never taken from a request.
+    pub url: str = "http://localhost:3000"
 }
 
 /// One submitted field, kept so a form can be filled in again.
@@ -934,6 +1385,9 @@ pub struct SessionData {
     pub input: Vec<Field> = []
     pub errors: Vec<FieldError> = []
     pub user: i64 = 0
+    pub remember: bool = false
+    /// The account's session counter when this session signed in.
+    pub version: i64 = 0
 }
 
 /// The visitor's session. It lives in a signed cookie: the visitor can read it
@@ -977,12 +1431,14 @@ pub fn Session.open(req: http.Request, config: SessionConfig) -> Session needs {
     match Session.load(req, config, now) {
         .Some(found) => {
             let session = found
-            session.data.expires = now + SESSION_SECONDS
+            session.data.expires = now + session.lifetime()
             session
         }
         .None => Session.new(random_hex(32)?, now)
     }
 }
+
+fn Session.lifetime(s: Session) -> i64 { if s.data.remember { REMEMBER_SECONDS } else { SESSION_SECONDS } }
 
 /// `n` random bytes written as hex.
 pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
@@ -993,7 +1449,7 @@ pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno }
 /// The `Set-Cookie` value for this session, or `.None` when it cannot be written.
 pub fn Session.cookie(s: Session, config: SessionConfig) -> Option<str> {
     let signed = http.Cookie.sign(config.key, std.json.encode(s.data))
-    http.Cookie.format(COOKIE, signed, http.CookieOptions { secure: config.secure, max_age: .Some(7200) })
+    http.Cookie.format(COOKIE, signed, http.CookieOptions { secure: config.secure, max_age: .Some(s.lifetime().to_u64()) })
 }
 
 /// Adds the session cookie to a response.
@@ -1014,15 +1470,23 @@ pub fn Session.user_id(s: Session) -> i64 { s.data.user }
 pub fn Session.assume_user(mut s: Session, user: i64) { s.data.user = user }
 
 /// Signs a user in. The CSRF token changes so an earlier one stops working.
-pub fn Session.login(mut s: Session, user: i64) needs { std.sys.Random } fails { std.os.Errno } {
+pub fn Session.login(mut s: Session, user: i64, version: i64, remember: bool = false) needs { std.sys.Random } fails { std.os.Errno } {
     s.data.token = random_hex(32)?
     s.data.user = user
+    s.data.version = version
+    s.data.remember = remember
 }
+
+pub fn Session.version(s: Session) -> i64 { s.data.version }
+
+pub fn Session.remembered(s: Session) -> bool { s.data.remember }
 
 /// Signs out and forgets everything the session held.
 pub fn Session.logout(mut s: Session) needs { std.sys.Random } fails { std.os.Errno } {
     s.data.token = random_hex(32)?
     s.data.user = 0
+    s.data.version = 0
+    s.data.remember = false
     s.data.notice = ""
     s.forget_form()
 }
@@ -1410,6 +1874,12 @@ pub fn text_field(name: str, label: str, value: str) -> html.Html {
 pub fn password_field(name: str, label: str) -> html.Html {
     html"""
         <label>$label<input type="password" name="$name"></label>
+        """
+}
+
+pub fn check_field(name: str, label: str) -> html.Html {
+    html"""
+        <label><input type="checkbox" name="$name"> $label</label>
         """
 }
 

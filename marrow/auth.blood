@@ -12,6 +12,34 @@ pub struct User {
     pub id: i64
     pub name: str
     pub email: str
+    /// "user" or "admin". Registration never sets it.
+    pub role: str
+}
+
+pub fn User.is_admin(u: User) -> bool { u.role == "admin" }
+
+/// The default policy: a record may be changed by its owner or an admin.
+pub fn owns_or_admin(user: Option<User>, owner: i64) -> bool {
+    match user {
+        .Some(found) => found.id == owner || found.is_admin()
+        .None => false
+    }
+}
+
+/// Adds the role column, as migration `version`.
+pub fn role_migrations(version: i64) -> Vec<sql.Migration> {
+    [
+        sql.Migration { version, name: "add_user_role", up: "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'" },
+    ]
+}
+
+/// Sets an account's role. False when no account has that email or the role
+/// is not one Marrow knows.
+pub fn set_role(email: str, role: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if role != "user" && role != "admin" { return false }
+    if sql"SELECT COUNT(*) FROM users WHERE email = $email".scalar<i64>()? == 0 { return false }
+    let _ = sql"UPDATE users SET role = $role WHERE email = $email".exec()?
+    true
 }
 
 @derive(sql.Row)
@@ -20,6 +48,12 @@ pub struct Account {
     pub name: str
     pub email: str
     pub password: str
+    pub role: str
+    pub session_version: i64
+}
+
+fn Account.user(a: Account) -> User {
+    User { id: a.id, name: a.name.clone(), email: a.email.clone(), role: a.role.clone() }
 }
 
 /// The tables sign-in needs, using versions `first` and `first + 1`.
@@ -38,19 +72,23 @@ pub fn auth_migrations(first: i64) -> Vec<sql.Migration> {
     ]
 }
 
-/// Registers `/register`, `/login` and `/logout`.
+/// Registers `/register`, `/login`, `/logout`, `/forgot` and `/reset`.
 pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/register", AUTH)?
     b.add(.Post, "/register", AUTH + 1)?
     b.add(.Get, "/login", AUTH + 2)?
     b.add(.Post, "/login", AUTH + 3)?
     b.add(.Post, "/logout", AUTH + 4)?
+    b.add(.Get, "/forgot", AUTH + 5)?
+    b.add(.Post, "/forgot", AUTH + 6)?
+    b.add(.Get, "/reset", AUTH + 7)?
+    b.add(.Post, "/reset", AUTH + 8)?
 }
 
 /// Answers a sign-in route, or `.None` when the request is for something else.
-/// A failure is logged and answered with a 500.
-pub fn auth(req: http.Request, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    try { auth_route(req, mut session)? } catch {
+/// A failure is logged and answered with a 500. `app_url` starts mailed links.
+pub fn auth(req: http.Request, mut session: Session, app_url: str) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    try { auth_route(req, mut session, app_url)? } catch {
         e => {
             std.sys.Stdio.eprintln("sign-in failed")
             .Some(server_error())
@@ -58,13 +96,23 @@ pub fn auth(req: http.Request, mut session: Session) -> Option<http.Response> ne
     }
 }
 
-fn auth_route(req: http.Request, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+fn auth_route(req: http.Request, mut session: Session, app_url: str) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let route = req.route_id()
     if route == AUTH { return .Some(register_form(mut session)) }
     if route == AUTH + 1 { return .Some(register(req, mut session)?) }
     if route == AUTH + 2 { return .Some(login_form(mut session)) }
     if route == AUTH + 3 { return .Some(login(req, mut session)?) }
+    if route == AUTH + 5 { return .Some(forgot_form(mut session)) }
+    if route == AUTH + 6 { return .Some(forgot(req, mut session, app_url)?) }
+    if route == AUTH + 7 { return .Some(reset_form(req, mut session)) }
+    if route == AUTH + 8 { return .Some(reset(req, mut session)?) }
     if route == AUTH + 4 {
+        // Signing out of a remembered session ends it everywhere, so a copy of
+        // its long-lived cookie stops working.
+        if session.remembered() {
+            let id = session.user_id()
+            let _ = sql"UPDATE users SET session_version = session_version + 1 WHERE id = $id".exec()?
+        }
         session.logout()?
         session.flash("Signed out.")
         return .Some(redirect("/"))
@@ -76,8 +124,9 @@ fn auth_route(req: http.Request, mut session: Session) -> Option<http.Response> 
 pub fn current_user(session: Session) -> Option<User> needs { sql.Db } fails { sql.Error } {
     let id = session.user_id()
     if id == 0 { return .None }
-    match sql"SELECT id, name, email, password FROM users WHERE id = $id".query_opt<Account>()? {
-        .Some(a) => .Some(User { id: a.id, name: a.name.clone(), email: a.email.clone() })
+    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE id = $id".query_opt<Account>()? {
+        // A password reset raises the counter, which ends older sessions.
+        .Some(a) => if a.session_version == session.version() { .Some(a.user()) } else { .None }
         .None => .None
     }
 }
@@ -104,9 +153,10 @@ fn login_form(mut session: Session) -> http.Response {
     let csrf = csrf_field(session.token())
     let email = text_field("email", "Email", old.text("email", ""))
     let password = password_field("password", "Password")
+    let remember = check_field("remember", "Remember me")
     let body = html"""
-        $flash<h1>Sign in</h1>$errors<form method="post" action="/login">$csrf$email$password<button>Sign in</button></form>
-        <p><a href="/register">Create an account</a></p>
+        $flash<h1>Sign in</h1>$errors<form method="post" action="/login">$csrf$email$password$remember<button>Sign in</button></form>
+        <p><a href="/register">Create an account</a> | <a href="/forgot">Forgot your password?</a></p>
         """
     page(200, "Sign in", body)
 }
@@ -131,7 +181,7 @@ fn register(req: http.Request, mut session: Session) -> http.Response needs { sq
     let hashed = hash_password(password)?
     sql"INSERT INTO users(name, email, password) VALUES($name, $email, $hashed)".exec()?
     let id = sql"SELECT id FROM users WHERE email = $email".scalar<i64>()?
-    session.login(id)?
+    session.login(id, 0)?
     session.flash("Welcome.")
     redirect("/")
 }
@@ -145,7 +195,7 @@ fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.D
     if sql"SELECT COUNT(*) FROM login_attempts WHERE email = $email".scalar<i64>()? >= MAX_ATTEMPTS {
         return page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>")
     }
-    let account = sql"SELECT id, name, email, password FROM users WHERE email = $email".query_opt<Account>()?
+    let account = sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $email".query_opt<Account>()?
     let stored = match account {
         .Some(found) => found.password.clone()
         .None => NO_ACCOUNT.clone()
@@ -159,11 +209,68 @@ fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.D
     match account {
         .Some(found) => {
             sql"DELETE FROM login_attempts WHERE email = $email".exec()?
-            session.login(found.id)?
+            session.login(found.id, found.session_version, form.text("remember") == "on")?
             redirect("/")
         }
         .None => redirect("/login")
     }
+}
+
+fn forgot_form(mut session: Session) -> http.Response {
+    let flash = notice(session.take_notice())
+    let csrf = csrf_field(session.token())
+    let email = text_field("email", "Email", "")
+    let body = html"""
+        $flash<h1>Reset your password</h1><form method="post" action="/forgot">$csrf$email<button>Send reset link</button></form>
+        """
+    page(200, "Reset your password", body)
+}
+
+fn forgot(req: http.Request, mut session: Session, app_url: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno } {
+    let email = params(req).text("email")
+    if create_reset(email)? is .Some(token) {
+        let link = "$app_url/reset?token=$token&email=${escape_segment(email)}"
+        send_mail(Mail { to: email.clone(), subject: "Reset your password", body: "Open this link within an hour: $link" })
+    }
+    // The same answer either way, so it does not tell who has an account.
+    session.flash("If that address has an account, a reset link is on its way.")
+    redirect("/login")
+}
+
+fn reset_form(req: http.Request, mut session: Session) -> http.Response {
+    let token = query_value(req, "token")
+    let email = query_value(req, "email")
+    let old = session.old(reset_path(token, email))
+    let errors = error_list(old.errors)
+    let csrf = csrf_field(session.token())
+    let password = password_field("password", "New password")
+    let confirmation = password_field("password_confirmation", "Confirm password")
+    let body = html"""
+        <h1>Choose a new password</h1>$errors<form method="post" action="/reset">$csrf<input type="hidden" name="token" value="$token"><input type="hidden" name="email" value="$email">$password$confirmation<button>Save password</button></form>
+        """
+    page(200, "Choose a new password", body)
+}
+
+fn reset_path(token: str, email: str) -> str {
+    "/reset?token=${escape_segment(token)}&email=${escape_segment(email)}"
+}
+
+fn reset(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let form = params(req)
+    let token = form.text("token")
+    let email = form.text("email")
+    let password = form.text("password")
+    let errors = Errors.new()
+    errors.min_length("password", password, 8)
+    errors.max_length("password", password, 200)
+    errors.confirmed("password", password, form.text("password_confirmation"))
+    if !errors.is_empty() { return back(req, mut session, reset_path(token, email), [], errors) }
+    if !reset_password(email, token, password)? {
+        session.flash("That reset link is invalid or has expired.")
+        return redirect("/forgot")
+    }
+    session.flash("Password changed. Sign in with the new one.")
+    redirect("/login")
 }
 
 /// Who is signed in with a sign-out button, or links to sign in and register.

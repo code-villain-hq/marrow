@@ -25,17 +25,17 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Routing | Partial | resource and plain routes; no groups or named routes |
+| Routing | Partial | named resource and plain routes, groups; no optional or wildcard parameters, no route model binding |
 | Handlers | Partial | plain functions; arguments are not injected |
-| Middleware | Partial | fixed: CSRF, sign-in routes, security headers, log; no per-route list |
+| Middleware | Partial | per-route and per-group, run before the handler only; CSRF, security headers and log are fixed |
 | Requests | Partial | urlencoded and multipart forms; one file per field |
-| Validation | Partial | presence, length, email, confirmed, one of, integer; written as calls |
-| Responses | Partial | pages, redirects, 404/500; JSON comes from `pkg/http` |
-| URL generation | No | paths are written by hand |
+| Validation | Partial | presence, length, email, confirmed, one of, integer, unique; written as calls |
+| Responses | Partial | pages, redirects, error pages, JSON under `/api/` |
+| URL generation | Partial | `routes.url(name, args)`; mistakes show up at run time, not compile time |
 | Session | Partial | signed cookie only: readable, about 1.8 KB, cannot be revoked on the server |
 | Cookies | Blood | `http.Cookie` |
 | CSRF | Done | |
-| Error handling | Partial | 404, 403, 429, 500 pages; no custom handler |
+| Error handling | Partial | your own 403, 404 and 500 pages in `errors.blood`; no custom error types |
 | Logging | Partial | one line per request on stderr |
 | Tracing | Blood | `pkg/otel` |
 
@@ -69,22 +69,25 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 |---|---|---|
 | Database | Partial | SQLite only |
 | Query builder | Partial | `sql"..."` and `sql.Table`; no fluent builder |
-| Pagination | Partial | `marrow.paging`; generated pages do not use it yet |
+| Pagination | Partial | generated lists show 20 a page with previous and next; children are not paged |
 | Migrations | Partial | forward only, SQL strings, `migrate`, `migrate:status` |
 | Seeding | Partial | `db:seed` |
 | Schema builder, Redis | No | `pkg/redis` exists |
 | Models | Partial | structs with `find`, `update`, `delete` |
-| Relationships | Partial | `post:references` gives a checked foreign key that cascades; has-many queries are written by hand |
-| Factories, Search | No | |
+| Relationships | Partial | `post:references` gives a checked foreign key that cascades; the generator writes has-many queries and lists children on the parent page; no many-to-many or eager loading |
+| Search | Partial | generated lists search their text columns |
+| Factories | Partial | `Model.fake` and `db:seed` |
 
 ## Security
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Authentication | Partial | register, sign in, sign out; no remember-me |
+| Authentication | Partial | register, sign in, sign out, remember me |
 | Hashing | Done | Argon2id |
-| Authorization | Partial | only a record's owner may change it; no roles or policies |
-| Two-factor, API authentication, Email verification, Password reset, Social login | No | |
+| Authorization | Partial | `user` and `admin` roles, a `can_change` policy per model; no other roles or abilities |
+| API authentication | Partial | bearer tokens under `/api/`; no scopes, expiry or rate limit |
+| Password reset | Partial | one-hour link, ends other sessions and API tokens; the link is printed, not mailed |
+| Two-factor, Email verification, Social login | No | |
 | Encryption | Blood | `std.crypto` |
 
 ## Communication, AI, utilities, testing

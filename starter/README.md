@@ -14,7 +14,8 @@ blood run
 
 Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep sessions across restarts.
 
-- `routes/web.blood`: URL patterns and which handler answers each (`/up` is the health check)
+- `routes/web.blood`: named URL patterns and which handler answers each (`/up` is the health check); build paths with `routes.url(name, args)`
+- `middleware.blood`: checks that run before a route
 - `http/handlers/`: one module per resource
 - `models/`: table structs, queries, validation
 - `database/migrations.blood`: the list of migrations
@@ -27,4 +28,4 @@ Commands: `blood run -- migrate`, `migrate:status`, `db:seed`, `queue:work`, `qu
 
 Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource.
 
-Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH`. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner can change it.
+Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH`. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`blood run -- user:admin <email>`). Error pages are in `errors.blood`, the JSON API in `api.blood`.
