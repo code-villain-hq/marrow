@@ -497,7 +497,10 @@ fn password_matches(user: i64, password: str) -> bool needs { sql.Db } fails { s
 fn update_profile(req: http.Request, mut session: Session, user: User, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.crypto.Argon2Error } {
     let form = params(req)
     let name = form.text("name")
-    let email = form.text("email")
+    let typed = normalize_email(form.text("email"))
+    // A change of case only is no change, so an address saved with capitals
+    // is kept as it is.
+    let email = if typed == normalize_email(user.email) { user.email.clone() } else { typed }
     let id = user.id
     let errors = Errors.new()
     errors.presence("name", name)
@@ -508,7 +511,7 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
     if moved && errors.is_empty() {
         if !password_matches(id, form.text("current_password"))? {
             errors.add("current_password", "is not right")
-        } else if sql"SELECT COUNT(*) FROM users WHERE email = $email AND id != $id".scalar<i64>()? > 0 {
+        } else if sql"SELECT COUNT(*) FROM users WHERE lower(email) = $email AND id != $id".scalar<i64>()? > 0 {
             errors.add("email", "is already registered")
         }
     }
@@ -538,13 +541,11 @@ fn update_password(req: http.Request, mut session: Session, user: User) -> http.
     if errors.is_empty() && !password_matches(id, form.text("current_password"))? { errors.add("current_password", "is not right") }
     if !errors.is_empty() { return account_page(user, session.token(), html"", error_list(errors)) }
     let hashed = hash_password(password)?
-    let _ = sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE id = $id".exec()?
-    let _ = sql"DELETE FROM user_sessions WHERE user_id = $id".exec()?
+    let _ = sql"UPDATE users SET password = $hashed WHERE id = $id".exec()?
     let _ = sql"DELETE FROM api_tokens WHERE user_id = $id".exec()?
     let email = user.email
     let _ = sql"DELETE FROM password_resets WHERE email = $email".exec()?
-    let version = sql"SELECT session_version FROM users WHERE id = $id".scalar<i64>()?
-    sign_in(req, mut session, id, version, session.remembered())?
+    sign_out_others(req, mut session, id)?
     session.flash("Password changed. Other devices are signed out.")
     redirect("/account")
 }
@@ -571,17 +572,39 @@ fn token_digest(token: str) -> str {
     std.enc.hex_str(digest)
 }
 
+/// An email address as new accounts store it: no surrounding space, ASCII
+/// lowercase.
+pub fn normalize_email(email: str) -> str {
+    let trimmed = email.trim()
+    std.text.ascii_lower_str(trimmed)
+}
+
+/// The address, as stored, of the account that `email` names, ignoring case
+/// and surrounding space. Accounts saved with capitals keep them, so where two
+/// differ only by case the one typed exactly wins.
+pub fn stored_email(email: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let typed = email.trim()
+    let plain = normalize_email(email)
+    match sql"SELECT email FROM users WHERE lower(email) = $plain ORDER BY email = $typed DESC, id LIMIT 1".query_opt<EmailRow>()? {
+        .Some(row) => .Some(row.email.clone())
+        .None => .None
+    }
+}
+
 /// A one-hour reset token for the account with this email. `.None` when there
 /// is no such account, or one was made less than a minute ago.
 pub fn create_reset(email: str) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
-    if sql"SELECT COUNT(*) FROM users WHERE email = $email".scalar<i64>()? == 0 { return .None }
+    let stored = match stored_email(email)? {
+        .Some(found) => found
+        .None => return .None
+    }
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let recent = now + RESET_SECONDS - RESET_PAUSE_SECONDS
-    if sql"SELECT COUNT(*) FROM password_resets WHERE email = $email AND expires > $recent".scalar<i64>()? > 0 { return .None }
+    if sql"SELECT COUNT(*) FROM password_resets WHERE email = $stored AND expires > $recent".scalar<i64>()? > 0 { return .None }
     let token = random_hex(32)?
     let hash = token_digest(token)
     let expires = now + RESET_SECONDS
-    let _ = sql"INSERT INTO password_resets(email, hash, expires) VALUES($email, $hash, $expires) ON CONFLICT(email) DO UPDATE SET hash = excluded.hash, expires = excluded.expires".exec()?
+    let _ = sql"INSERT INTO password_resets(email, hash, expires) VALUES($stored, $hash, $expires) ON CONFLICT(email) DO UPDATE SET hash = excluded.hash, expires = excluded.expires".exec()?
     .Some(token)
 }
 
@@ -589,20 +612,27 @@ pub fn create_reset(email: str) -> Option<str> needs { sql.Db, std.sys.Clock, st
 /// is used up, every session of the account ends and its API tokens are removed.
 pub fn reset_password(email: str, token: str, password: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let stored = match stored_email(email)? {
+        .Some(found) => found
+        .None => return false
+    }
     let hash = token_digest(token)
-    let found = sql"SELECT COUNT(*) FROM password_resets WHERE email = $email AND hash = $hash AND expires > $now".scalar<i64>()?
+    let found = sql"SELECT COUNT(*) FROM password_resets WHERE email = $stored AND hash = $hash AND expires > $now".scalar<i64>()?
     if found == 0 { return false }
     let hashed = hash_password(password)?
-    let _ = sql"DELETE FROM password_resets WHERE email = $email".exec()?
-    let _ = sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE email = $email".exec()?
-    let _ = sql"DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM users WHERE email = $email)".exec()?
-    let _ = sql"DELETE FROM login_attempts WHERE email = $email".exec()?
+    let _ = sql"DELETE FROM password_resets WHERE email = $stored".exec()?
+    let _ = sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE email = $stored".exec()?
+    let _ = sql"DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM users WHERE email = $stored)".exec()?
+    let _ = sql"DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email = $stored)".exec()?
+    let plain = normalize_email(stored)
+    let _ = sql"DELETE FROM login_attempts WHERE email = $plain".exec()?
     true
 }
 
 /// The account with this email, or `.None`.
 pub fn user_by_email(email: str) -> Option<User> needs { sql.Db } fails { sql.Error } {
-    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $email".query_opt<Account>()? {
+    let stored = stored_email(email)? ?? ""
+    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $stored".query_opt<Account>()? {
         .Some(a) => .Some(a.user())
         .None => .None
     }
@@ -686,8 +716,11 @@ pub fn role_migrations(version: i64) -> Vec<sql.Migration> {
 /// is not one Marrow knows.
 pub fn set_role(email: str, role: str) -> bool needs { sql.Db } fails { sql.Error } {
     if role != "user" && role != "admin" { return false }
-    if sql"SELECT COUNT(*) FROM users WHERE email = $email".scalar<i64>()? == 0 { return false }
-    let _ = sql"UPDATE users SET role = $role WHERE email = $email".exec()?
+    let stored = match stored_email(email)? {
+        .Some(found) => found
+        .None => return false
+    }
+    let _ = sql"UPDATE users SET role = $role WHERE email = $stored".exec()?
     true
 }
 
@@ -861,7 +894,7 @@ fn login_form(mut session: Session) -> http.Response {
 fn register(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let form = params(req)
     let name = form.text("name")
-    let email = form.text("email")
+    let email = normalize_email(form.text("email"))
     let password = form.text("password")
     let errors = Errors.new()
     errors.presence("name", name)
@@ -871,7 +904,7 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
     errors.min_length("password", password, 8)
     errors.max_length("password", password, 200)
     errors.confirmed("password", password, form.text("password_confirmation"))
-    if errors.is_empty() && sql"SELECT COUNT(*) FROM users WHERE email = $email".scalar<i64>()? > 0 {
+    if errors.is_empty() && stored_email(email)? is .Some {
         errors.add("email", "is already registered")
     }
     if !errors.is_empty() { return back(req, mut session, "/register", ["name", "email"], errors) }
@@ -886,14 +919,15 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
 
 fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let form = params(req)
-    let email = form.text("email")
+    let email = normalize_email(form.text("email"))
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let since = now - WINDOW_SECONDS
     sql"DELETE FROM login_attempts WHERE at < $since".exec()?
     if sql"SELECT COUNT(*) FROM login_attempts WHERE email = $email".scalar<i64>()? >= MAX_ATTEMPTS {
         return page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>")
     }
-    let account = sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $email".query_opt<Account>()?
+    let known = stored_email(form.text("email"))? ?? ""
+    let account = sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $known".query_opt<Account>()?
     let stored = match account {
         .Some(found) => found.password.clone()
         .None => NO_ACCOUNT.clone()
@@ -938,7 +972,8 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
         }
         if route == AUTH + 15 {
             disable_two_factor(id)?
-            session.flash("Two-factor sign-in is off.")
+            sign_out_others(req, mut session, id)?
+            session.flash("Two-factor sign-in is off. Other devices are signed out.")
             return redirect("/two-factor")
         }
         if enabled { return redirect("/two-factor") }
@@ -999,6 +1034,19 @@ fn verify(req: http.Request, mut session: Session, config: SessionConfig) -> htt
     if !signature.is_empty() {
         let id = std.num.parse_i64(query_value(req, "id")) ?? 0
         let expires = std.num.parse_i64(query_value(req, "expires")) ?? 0
+        // Only the account itself may verify its address: whoever registered
+        // with someone else's must not have it verified by that person's click.
+        let user = match current_user(session)? {
+            .Some(found) => found
+            .None => {
+                session.flash("Sign in, then open the verification link again.")
+                return redirect("/login")
+            }
+        }
+        if user.id != id {
+            session.flash("That verification link is for another account.")
+            return redirect("/verify")
+        }
         if verify_email(config.key, id, expires, signature)? {
             session.flash("Email address verified.")
             return redirect("/")
@@ -1025,7 +1073,7 @@ fn forgot_form(mut session: Session) -> http.Response {
 }
 
 fn forgot(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno } {
-    let email = params(req).text("email")
+    let email = stored_email(params(req).text("email"))? ?? ""
     if create_reset(email)? is .Some(token) {
         let link = "${config.url}/reset?token=$token&email=${escape_segment(email)}"
         send_mail(Mail { to: email.clone(), subject: "Reset your password", body: "Open this link within an hour: $link" }, config.queue_mail)?
@@ -2335,6 +2383,15 @@ pub fn end_other_sign_ins(session: Session) needs { sql.Db } fails { sql.Error }
     let user = session.user_id()
     let sid = session.sid()
     let _ = sql"DELETE FROM user_sessions WHERE user_id = $user AND sid != $sid".exec()?
+}
+
+/// Ends every other sign-in of `user`, unrecorded ones included, and signs
+/// this session in afresh.
+pub fn sign_out_others(req: http.Request, mut session: Session, user: i64) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let _ = sql"UPDATE users SET session_version = session_version + 1 WHERE id = $user".exec()?
+    let _ = sql"DELETE FROM user_sessions WHERE user_id = $user".exec()?
+    let version = sql"SELECT session_version FROM users WHERE id = $user".scalar<i64>()?
+    sign_in(req, mut session, user, version, session.remembered())?
 }
 
 /// Whether the session's sign-in still stands. A session without a record was

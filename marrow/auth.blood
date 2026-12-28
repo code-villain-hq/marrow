@@ -37,8 +37,11 @@ pub fn role_migrations(version: i64) -> Vec<sql.Migration> {
 /// is not one Marrow knows.
 pub fn set_role(email: str, role: str) -> bool needs { sql.Db } fails { sql.Error } {
     if role != "user" && role != "admin" { return false }
-    if sql"SELECT COUNT(*) FROM users WHERE email = $email".scalar<i64>()? == 0 { return false }
-    let _ = sql"UPDATE users SET role = $role WHERE email = $email".exec()?
+    let stored = match stored_email(email)? {
+        .Some(found) => found
+        .None => return false
+    }
+    let _ = sql"UPDATE users SET role = $role WHERE email = $stored".exec()?
     true
 }
 
@@ -212,7 +215,7 @@ fn login_form(mut session: Session) -> http.Response {
 fn register(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let form = params(req)
     let name = form.text("name")
-    let email = form.text("email")
+    let email = normalize_email(form.text("email"))
     let password = form.text("password")
     let errors = Errors.new()
     errors.presence("name", name)
@@ -222,7 +225,7 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
     errors.min_length("password", password, 8)
     errors.max_length("password", password, 200)
     errors.confirmed("password", password, form.text("password_confirmation"))
-    if errors.is_empty() && sql"SELECT COUNT(*) FROM users WHERE email = $email".scalar<i64>()? > 0 {
+    if errors.is_empty() && stored_email(email)? is .Some {
         errors.add("email", "is already registered")
     }
     if !errors.is_empty() { return back(req, mut session, "/register", ["name", "email"], errors) }
@@ -237,14 +240,15 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
 
 fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let form = params(req)
-    let email = form.text("email")
+    let email = normalize_email(form.text("email"))
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let since = now - WINDOW_SECONDS
     sql"DELETE FROM login_attempts WHERE at < $since".exec()?
     if sql"SELECT COUNT(*) FROM login_attempts WHERE email = $email".scalar<i64>()? >= MAX_ATTEMPTS {
         return page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>")
     }
-    let account = sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $email".query_opt<Account>()?
+    let known = stored_email(form.text("email"))? ?? ""
+    let account = sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $known".query_opt<Account>()?
     let stored = match account {
         .Some(found) => found.password.clone()
         .None => NO_ACCOUNT.clone()
@@ -289,7 +293,8 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
         }
         if route == AUTH + 15 {
             disable_two_factor(id)?
-            session.flash("Two-factor sign-in is off.")
+            sign_out_others(req, mut session, id)?
+            session.flash("Two-factor sign-in is off. Other devices are signed out.")
             return redirect("/two-factor")
         }
         if enabled { return redirect("/two-factor") }
@@ -350,6 +355,19 @@ fn verify(req: http.Request, mut session: Session, config: SessionConfig) -> htt
     if !signature.is_empty() {
         let id = std.num.parse_i64(query_value(req, "id")) ?? 0
         let expires = std.num.parse_i64(query_value(req, "expires")) ?? 0
+        // Only the account itself may verify its address: whoever registered
+        // with someone else's must not have it verified by that person's click.
+        let user = match current_user(session)? {
+            .Some(found) => found
+            .None => {
+                session.flash("Sign in, then open the verification link again.")
+                return redirect("/login")
+            }
+        }
+        if user.id != id {
+            session.flash("That verification link is for another account.")
+            return redirect("/verify")
+        }
         if verify_email(config.key, id, expires, signature)? {
             session.flash("Email address verified.")
             return redirect("/")
@@ -376,7 +394,7 @@ fn forgot_form(mut session: Session) -> http.Response {
 }
 
 fn forgot(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno } {
-    let email = params(req).text("email")
+    let email = stored_email(params(req).text("email"))? ?? ""
     if create_reset(email)? is .Some(token) {
         let link = "${config.url}/reset?token=$token&email=${escape_segment(email)}"
         send_mail(Mail { to: email.clone(), subject: "Reset your password", body: "Open this link within an hour: $link" }, config.queue_mail)?

@@ -88,7 +88,8 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 
 - "Remember me" keeps a visitor signed in for 30 days. Signing out ends that device's sign-in; `/sessions` lists them and signs out the others. A sign-in lasts at most 90 days. Apps made earlier need `marrow.sign_in_migrations(n)`.
 - `/forgot` makes a one-hour reset link. Set `APP_URL` to the address visitors use.
-- Registering sends an email verification link. Protect a route with the `verified` middleware to require it.
+- Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
+- Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
 - **Mail is printed to the terminal** until `MAIL_PORT` names a mail server on the same machine (for example a local relay). Then it is queued, and `blood run -- queue:work` delivers it. `MAIL_FROM` sets the sender. There is no TLS or sign-in, so remote providers go through your relay.
 - `api.blood` answers `/api/`. Requests send `Authorization: Bearer <token>`; make one with `blood run -- token:create <email> <name>`. Cookies are ignored there, so no CSRF token is needed.
 - Apps made earlier need `marrow.account_migrations(n)` and `marrow.verify_migrations(m)` in their migration list.
@@ -109,7 +110,7 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 
 ## Two-factor and notifications
 
-- Signed-in users turn on two-factor sign-in at `/two-factor`. Recovery codes are shown once.
+- Signed-in users turn on two-factor sign-in at `/two-factor`. Recovery codes are shown once. Turning it off signs out the account's other sessions.
 - Secrets are stored encrypted under a key derived from `APP_KEY`, so set it to something permanent. After it changes, codes from the app are refused (the second step is still asked for): sign in with a recovery code, turn two-factor off and set it up again.
 - A secret saved by an earlier version still works and is encrypted the first time it is used.
 - `marrow.notify(user_id, message, url)` adds to the user's `/notifications` page.
