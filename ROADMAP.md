@@ -77,7 +77,17 @@ Take along when building the items above: an `Access` result for policies, one p
 - [ ] Mail and queue fakes for tests; typed console arguments and prompts
 - [ ] HTML mail layouts and attachments
 
-## 7. Caching, prebuilding and islands (asked for on 2026-12-28; being built now)
+## 7. Caching, prebuilding and islands (asked for on 2026-12-28)
+
+**Needs another look (2026-12-28): the current state of islands and caching is not liked. Review it together before ticking anything here or putting it into main.**
+
+What was wrong: the home page and generated pages are not cached, so the first thing a visitor sees can be slow. Required:
+
+- [ ] The home page is served from cache or prebuilt, for guests and signed-in users; name, flash and owner buttons are filled in per request
+- [ ] Generated resource pages cache their shared parts (records, counts) the same way, with no hand-written public version
+- [ ] Warm at startup and at deploy, so the first visitor after a start does not build the page
+- [ ] After a change, rebuild without making a visitor wait where showing the old page briefly is safe; never for a user's own change
+- [ ] Measure first-request and repeat-request time for the home page
 
 Rule: cache or prebuild only what is provably the same for every visitor. When in doubt, don't. A response with a session, CSRF token, cookie, flash or signed-in user is never stored.
 
