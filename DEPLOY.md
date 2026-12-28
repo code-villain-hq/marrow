@@ -31,7 +31,7 @@ Set these in the environment or in `.env` (never commit it):
 | `DB_PATH` | where the SQLite file lives |
 | `MAIL_PORT`, `MAIL_FROM` | a mail relay on the same machine, and the sender |
 | `LOG_REQUESTS` | `false` if the proxy already logs requests |
-| `WEB_THREADS`, `DB_READERS`, `WEB_MAX_CONNECTIONS` and the time limits | see [Serving](README.md#serving) |
+| `WEB_THREADS`, `DB_READERS`, `PASSWORD_HASHES`, `WEB_MAX_CONNECTIONS` and the time limits | see [Serving](README.md#serving) |
 
 ## Run
 

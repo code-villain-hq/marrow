@@ -5071,6 +5071,12 @@ pub fn action(req: http.Request, base: u32) -> Option<Action> {
 // Ideas from laravel/rust-framework: a connection limit that leaves the excess
 // in the accept queue, a time limit for receiving a request, and a drain on
 // SIGINT and SIGTERM.
+//
+// A password hash takes 19 MiB and a whole CPU for milliseconds, so only a few
+// run at once: with a thread per hash, 60 threads held over 1 GiB. A request
+// that brings a password takes one of those places for as long as it is
+// handled. The gate is here, around the app, because Blood has no global state:
+// inside `verify_password` it would put a `needs` on every caller.
 
 /// The most serving threads, whatever `WEB_THREADS` says.
 const MAX_THREADS: u64 = 128
@@ -5085,6 +5091,9 @@ pub struct ServerOptions {
     pub threads: u64 = 1
     /// Read-only database connections for the threads to share.
     pub readers: u64 = 1
+    /// Requests carrying a password that are handled at once, and so the most
+    /// password hashes running; the rest wait their turn.
+    pub password_hashes: u64 = 4
     /// Connections held open at once, shared between the threads; more wait in
     /// the system's accept queue.
     pub max_connections: u64 = 10000
@@ -5112,8 +5121,38 @@ fn count_setting(name: str, fallback: u64) -> u64 needs { std.sys.Env, std.sys.F
 /// thread hashing a password serves nobody else, and an idle one costs little.
 pub fn default_threads(cpus: u64) -> u64 { std.num.clamp(std.num.min(cpus, MAX_THREADS) * 5, 16, 64) }
 
-/// The options from `WEB_THREADS`, `DB_READERS`, `WEB_MAX_CONNECTIONS`,
-/// `WEB_REQUEST_SECONDS`, `WEB_STALL_SECONDS` and `WEB_DRAIN_SECONDS`.
+/// Whether handling a request may hash a password: it brings a `password` or
+/// `current_password` field, as every form and API call that hashes does. The
+/// last three arguments are its method, `Content-Type` and body.
+pub fn brings_password(method: http.Method, kind: str, body: [u8]) -> bool {
+    if method == .Get || method == .Head { return false }
+    let text = std.text.from_utf8_slice(body) ?? ""
+    // JSON may spell a key with `\u` escapes, and a form with `%` ones.
+    if kind.starts_with("application/json") { return text.contains("password") || text.contains("\\u") }
+    if text.contains("password") { return true }
+    if !text.contains("%") { return false }
+    for pair in http.Form.parse(text) {
+        if pair.0 == "password" || pair.0 == "current_password" { return true }
+    }
+    false
+}
+
+/// The app in scope, handling no more than `slots` password requests at once.
+layer PasswordGate(permits: u64): http.App needs { http.App } {
+    let slots: std.sync.Semaphore = std.sync.Semaphore.new(permits)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !brings_password(req.method(), req.header("content-type") ?? "", req.body_bytes()) { return http.App.handle(mut req) }
+        slots.acquire(1)
+        defer slots.release(1)
+        http.App.handle(mut req)
+    }
+}
+
+/// The options from `WEB_THREADS`, `DB_READERS`, `PASSWORD_HASHES`,
+/// `WEB_MAX_CONNECTIONS`, `WEB_REQUEST_SECONDS`, `WEB_STALL_SECONDS` and `WEB_DRAIN_SECONDS`.
 pub fn server_options(port: u16) -> ServerOptions needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.Overflow } {
     let cpus = std.tasks.Tasks.width()
     let threads = std.num.clamp(count_setting("WEB_THREADS", default_threads(cpus))?, 1, MAX_THREADS)
@@ -5122,6 +5161,8 @@ pub fn server_options(port: u16) -> ServerOptions needs { std.sys.Env, std.sys.F
         threads,
         // Queries are short, so more readers than CPUs only use memory.
         readers: std.num.min(count_setting("DB_READERS", std.num.min(cpus, threads))?, MAX_THREADS),
+        // More hashes than CPUs finish no sooner and only hold memory.
+        password_hashes: std.num.clamp(count_setting("PASSWORD_HASHES", cpus)?, 1, MAX_THREADS),
         max_connections: std.num.max(count_setting("WEB_MAX_CONNECTIONS", 10000)?, 1),
         request_seconds: std.num.clamp(count_setting("WEB_REQUEST_SECONDS", 30)?, 1, 3600),
         stall_seconds: std.num.min(count_setting("WEB_STALL_SECONDS", 10)?, 3600),
@@ -5141,7 +5182,9 @@ pub fn serve(options: ServerOptions) needs { http.App, std.sys.Net, std.sys.Poll
     let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     let stop = std.sync.Atomic.new<bool>(false)
     std.sys.Stdio.eprintln("serving on http://localhost:${options.port} with ${options.threads} thread(s)")
-    serve_threads(listener, options, 0, stop, watcher)
+    provide { PasswordGate(options.password_hashes) } {
+        serve_threads(listener, options, 0, stop, watcher)
+    }
     std.sys.Signals.close(move watcher) ?? ()
     std.sys.Stdio.eprintln("stopped")
 }

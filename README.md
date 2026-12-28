@@ -205,6 +205,7 @@ One process serves on several threads (on 12 CPUs, 60), so one slow request does
 | Setting | Default | |
 |---|---|---|
 | `WEB_THREADS` | 5 per CPU, from 16 to 64 | threads serving requests, up to 128 |
+| `PASSWORD_HASHES` | the CPUs | requests carrying a password handled at once, so also the most Argon2id hashes running (19 MiB each); the rest wait |
 | `DB_READERS` | one per CPU | read-only connections shared by the threads; writes queue on one more |
 | `WEB_MAX_CONNECTIONS` | 10000 | shared out between the threads; more wait to be accepted |
 | `WEB_REQUEST_SECONDS` | 30 | time for a request to arrive, and for an idle connection to live |
@@ -213,6 +214,10 @@ One process serves on several threads (on 12 CPUs, 60), so one slow request does
 | `LOG_REQUESTS` | `true` | `false` stops the line written to stderr for each request |
 
 A handler runs on the thread that read its request and keeps it until it answers. Password hashing and slow queries therefore occupy threads; hand longer work to the queue with `marrow.dispatch`. A connection already held by a busy thread waits for it.
+
+Only `PASSWORD_HASHES` requests with a `password` or `current_password` field are handled at once, so a flood of sign-ins uses that many times 19 MiB rather than one per thread. A waiting one still holds its thread. Hashing done elsewhere (from another field, or outside a request) is not counted.
+
+On macOS every serving thread wakes for each new connection, so connections that are not kept alive cost more CPU the more threads there are. Keep-alive, or a proxy that keeps its connections to the app open, avoids it; `WEB_THREADS` lowers it.
 
 A write that returns rows (`INSERT .. RETURNING`) must use `returning_one`, `returning_opt` or `returning_all`. `scalar`, `query_one` and the like now go to a read-only connection, where a write fails with `sql.Error.Transaction`.
 
