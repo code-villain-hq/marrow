@@ -53,18 +53,48 @@ pub fn base32(bytes: [u8]) -> str {
     out
 }
 
-fn hex_bytes(text: str) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let i: u64 = 0
-    while i + 1 < text.len() {
-        let high = text.byte(i)
-        let low = text.byte(i + 1)
-        let a = if high >= 'a' { high - 'a' + 10 } else { high - '0' }
-        let b = if low >= 'a' { low - 'a' + 10 } else { low - '0' }
-        out.push((a.to_i64() * 16 + b.to_i64()).to_u8())
-        i += 2
-    }
-    out
+/// Marks an encrypted secret. Without it, a stored secret is one saved before
+/// secrets were encrypted: 40 hex digits.
+const SEALED: str = "v1:"
+
+/// The key that secrets are encrypted with, derived from the app key so that it
+/// is never the key that signs cookies.
+fn totp_cipher_key(config: SessionConfig) -> [u8; 32] {
+    std.crypto.hkdf_sha256_extract("marrow/totp-secret/v1", config.key)
+}
+
+/// `secret` encrypted with AES-256-GCM under a random nonce. The account's id is
+/// authenticated too, so one account's value does not open for another.
+fn seal_secret(user: i64, secret: str, config: SessionConfig) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.AeadError } {
+    let key = totp_cipher_key(config)
+    let nonce = std.sys.Random.bytes(std.crypto.AEAD_NONCE_LEN)?
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key, nonce.view_of(), "totp:$user", secret, mut out)?
+    "$SEALED${std.enc.hex_str(nonce.view_of())}${std.enc.hex_str(out.view_of())}"
+}
+
+/// The secret inside `stored`, or `.None` when it was altered, belongs to
+/// another account or was encrypted under another app key.
+fn open_secret(user: i64, stored: str, config: SessionConfig) -> Option<str> {
+    // "v1:" then 24 hex digits of nonce and the sealed bytes.
+    if stored.len() <= 27 || !stored.starts_with(SEALED) { return .None }
+    let nonce_hex: view str = stored[3..27]
+    let body_hex: view str = stored[27..]
+    let nonce = try { std.enc.hex_decode_vec(nonce_hex.to_owned())? } catch { std.Malformed { .. } => return .None }
+    let body = try { std.enc.hex_decode_vec(body_hex.to_owned())? } catch { std.Malformed { .. } => return .None }
+    let key = totp_cipher_key(config)
+    let out = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_open(key, nonce.view_of(), "totp:$user", body.view_of(), mut out)? } catch { std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => return .None }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The account's stored secret in the clear. One saved unencrypted is encrypted
+/// as it is read.
+fn read_secret(user: i64, stored: str, config: SessionConfig) -> Option<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
+    if stored.len() != 40 || !std.enc.is_lower_hex(stored) { return open_secret(user, stored, config) }
+    let sealed = seal_secret(user, stored, config)?
+    let _ = sql"UPDATE users SET totp_secret = $sealed WHERE id = $user AND totp_secret = $stored".exec()?
+    .Some(stored.clone())
 }
 
 @derive(sql.Row)
@@ -85,25 +115,33 @@ pub fn two_factor_enabled(user: i64) -> bool needs { sql.Db } fails { sql.Error 
     }
 }
 
-/// The account's secret, made on first use.
-fn totp_secret(user: i64) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
-    if totp_row(user)? is .Some(row) {
-        if !row.totp_secret.is_empty() { return row.totp_secret.clone() }
+/// The secret to set up with, made on first use. One that no longer opens is
+/// replaced, but only while two-factor sign-in is off.
+fn totp_secret(user: i64, config: SessionConfig) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
+    let stored = match totp_row(user)? {
+        .Some(row) => row.totp_secret.clone()
+        .None => ""
     }
+    if read_secret(user, stored, config)? is .Some(found) { return found }
     let secret = random_hex(20)?
-    let _ = sql"UPDATE users SET totp_secret = $secret WHERE id = $user AND totp_secret = ''".exec()?
+    let sealed = seal_secret(user, secret, config)?
+    let _ = sql"UPDATE users SET totp_secret = $sealed WHERE id = $user AND totp_enabled = 0 AND totp_secret = $stored".exec()?
     secret
 }
 
 /// Whether `code` is the current one, allowing a step either side for clock
-/// drift. Each step is accepted once, so a code cannot be replayed.
-pub fn check_totp(user: i64, code: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// drift. Each step is accepted once, so a code cannot be replayed. A secret
+/// that cannot be read accepts no code.
+pub fn check_totp(user: i64, code: str, config: SessionConfig) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
     let row = match totp_row(user)? {
         .Some(found) => found
         .None => return false
     }
-    if row.totp_secret.is_empty() { return false }
-    let key = hex_bytes(row.totp_secret)
+    let secret = match read_secret(user, row.totp_secret, config)? {
+        .Some(found) => found
+        .None => return false
+    }
+    let key = try { std.enc.hex_decode_vec(secret)? } catch { std.Malformed { .. } => return false }
     let now = std.sys.Clock.wall().ns / 1_000_000_000 / 30
     for drift in 0i64..3 {
         let step = now + drift - 1
@@ -133,8 +171,8 @@ pub fn disable_two_factor(user: i64) needs { sql.Db } fails { sql.Error } {
 }
 
 /// A code from the app, or a recovery code, which is used up.
-pub fn check_second_factor(user: i64, code: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    if check_totp(user, code)? { return true }
+pub fn check_second_factor(user: i64, code: str, config: SessionConfig) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
+    if check_totp(user, code, config)? { return true }
     let hash = token_digest(code)
     sql"DELETE FROM recovery_codes WHERE user_id = $user AND hash = $hash".exec()? > 0
 }

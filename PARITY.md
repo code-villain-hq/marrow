@@ -95,7 +95,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | API authentication | Partial | bearer tokens under `/api/` with optional expiry, 60 requests a minute; no scopes |
 | Password reset | Partial | one-hour link, ends other sessions and API tokens |
 | Email verification | Partial | signed one-day link, resend once a minute, `verified` middleware; a changed address is verified again |
-| Two-factor | Partial | authenticator app codes and eight recovery codes; no QR image, and the secret is stored unencrypted |
+| Two-factor | Partial | authenticator app codes and eight recovery codes; secrets encrypted with AES-256-GCM under a key derived from `APP_KEY`; no QR image, and no re-keying when `APP_KEY` changes |
 | Social login | No | skipped: needs accounts with the providers |
 | Encryption | Blood | `std.crypto` |
 

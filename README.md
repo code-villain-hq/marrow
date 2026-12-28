@@ -110,6 +110,8 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 ## Two-factor and notifications
 
 - Signed-in users turn on two-factor sign-in at `/two-factor`. Recovery codes are shown once.
+- Secrets are stored encrypted under a key derived from `APP_KEY`, so set it to something permanent. After it changes, codes from the app are refused (the second step is still asked for): sign in with a recovery code, turn two-factor off and set it up again.
+- A secret saved by an earlier version still works and is encrypted the first time it is used.
 - `marrow.notify(user_id, message, url)` adds to the user's `/notifications` page.
 - Apps made earlier need `marrow.notification_migrations(n)` and `marrow.two_factor_migrations(m)` (four versions).
 

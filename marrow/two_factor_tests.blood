@@ -11,3 +11,69 @@ test "base32 matches the RFC 4648 test values" {
     assert base32("f") == "MY"
     assert base32("foobar") == "MZXW6YTBOI"
 }
+
+/// Two accounts, the first with the secret `12345678901234567890` saved the way
+/// it was before secrets were encrypted.
+fn plaintext_account() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"CREATE TABLE users(id INTEGER PRIMARY KEY)".exec()?
+    let _ = sql.migrate(two_factor_migrations(1))?
+    let _ = sql"INSERT INTO users(id, totp_secret, totp_enabled) VALUES(1, '3132333435363738393031323334353637383930', 1), (2, '', 1)".exec()?
+}
+
+/// The next step's code, which is within the allowed drift and newer than any
+/// used, even where the test clock reads zero.
+fn current_code() -> str needs { std.sys.Clock } {
+    totp_code("12345678901234567890", std.sys.Clock.wall().ns / 1_000_000_000 / 30 + 1)
+}
+
+fn stored_secret(user: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT totp_secret FROM users WHERE id = $user".scalar<str>()?
+}
+
+test "a secret saved unencrypted still works and is encrypted when used" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        plaintext_account()?
+        let config = testing_config()
+        assert check_totp(1, current_code(), config)?
+        let stored = stored_secret(1)?
+        assert stored.starts_with("v1:")
+        assert !stored.contains("3132333435363738")
+        assert open_secret(1, stored, config) is .Some(secret) && secret == "3132333435363738393031323334353637383930"
+        let _ = sql"UPDATE users SET totp_last = 0".exec()?
+        assert check_totp(1, current_code(), config)?
+    }
+}
+
+test "another app key or another account cannot use an encrypted secret" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        plaintext_account()?
+        let config = testing_config()
+        let _ = check_totp(1, "", config)?
+        let stored = stored_secret(1)?
+        let changed = SessionConfig { key: "another key, also 32 bytes long!", secure: false }
+        assert !check_totp(1, current_code(), changed)?
+        assert !check_second_factor(1, current_code(), changed)?
+        assert stored_secret(1)? == stored
+        assert two_factor_enabled(1)?
+        let _ = sql"UPDATE users SET totp_secret = $stored WHERE id = 2".exec()?
+        assert !check_totp(2, current_code(), config)?
+        let cut: view str = stored[0..stored.len() - 2]
+        let altered = "${cut.to_owned()}${if stored.ends_with("00") { "01" } else { "00" }}"
+        let _ = sql"UPDATE users SET totp_secret = $altered WHERE id = 1".exec()?
+        assert !check_totp(1, current_code(), config)?
+    }
+}
+
+test "setting up again replaces a secret that cannot be read, only while off" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        plaintext_account()?
+        let config = testing_config()
+        let _ = sql"UPDATE users SET totp_secret = 'v1:00' WHERE id = 1".exec()?
+        let _ = totp_secret(1, config)?
+        assert stored_secret(1)? == "v1:00"
+        let _ = sql"UPDATE users SET totp_enabled = 0".exec()?
+        let secret = totp_secret(1, config)?
+        assert open_secret(1, stored_secret(1)?, config) is .Some(found) && found == secret
+        assert totp_secret(1, config)? == secret
+    }
+}
