@@ -87,7 +87,7 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 ## Accounts and API
 
 - "Remember me" keeps a visitor signed in for 30 days. Signing out ends that device's sign-in; `/sessions` lists them and signs out the others. A sign-in lasts at most 90 days. Apps made earlier need `marrow.sign_in_migrations(n)`.
-- `/forgot` makes a one-hour reset link. Set `APP_URL` to the address visitors use.
+- `/forgot` makes a one-hour reset link. Set `APP_URL` to the address visitors use. A reset for an address that was never verified also turns two-factor sign-in off, so whoever registered with someone else's address cannot keep them out. A verified account keeps it. Changing the email makes the account unverified until the new address is verified.
 - Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
 - **Mail is printed to the terminal** until `MAIL_PORT` names a mail server on the same machine (for example a local relay). Then it is queued, and `blood run -- queue:work` delivers it. `MAIL_FROM` sets the sender. There is no TLS or sign-in, so remote providers go through your relay.
@@ -96,7 +96,8 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 
 ## Limits and schedules
 
-- `marrow.too_many(key, max, seconds)` limits anything; the API allows each account 60 requests a minute.
+- `marrow.too_many(key, max, seconds)` limits anything; the API allows each account 60 requests a minute. Each use is counted in one statement, so requests arriving together cannot pass the limit on SQLite. A password try is counted before the password is checked.
+- Behind your own proxy, set `APP_TRUST_PROXY=true` to also limit each client address: 20 sign-ins, 5 registrations and 5 reset requests a minute. The address is the last one in `X-Forwarded-For`, so the proxy must append or set that header. The server cannot see the connection's own address, so without the setting there is no per-client limit. Never set it if visitors can reach the server directly: they would choose their own address. Apps made earlier add `trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true"` to the `SessionConfig` in `main.blood`.
 - `token:create <email> <name> <days>` makes a token that expires.
 - In `scheduled.blood`: `marrow.due(n)`, `hourly_at`, `daily_at`, `weekly_on`, all UTC.
 - Apps made earlier need `marrow.limit_migrations(n)`.

@@ -56,7 +56,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Cache | Partial | database driver only: put, get, forget, increment, flush |
 | Queues | Partial | database queue, three tries, `queue:failed` and `queue:retry`, one handler file; a job dispatches the next itself, no batches |
 | Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC |
-| Rate limiting | Partial | sign-in by email, API by account, `marrow.too_many` for your own |
+| Rate limiting | Partial | atomic on SQLite; sign-in by email, API by account, `marrow.too_many` for your own; sign-in, register and forgot by client address behind a trusted proxy only |
 | Static files | Done | `public/` |
 | File storage | Partial | local disk uploads up to 5 MB, several per field with `marrow.uploads` (6 MB a request), fixed types; call `marrow.remove_upload` when a record drops its file |
 | HTTP client | Blood | `pkg/http` |
@@ -93,7 +93,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Hashing | Done | Argon2id |
 | Authorization | Partial | `user` and `admin` roles, a `can_change` policy per model; no other roles or abilities |
 | API authentication | Partial | bearer tokens under `/api/` with optional expiry, 60 requests a minute; no scopes |
-| Password reset | Partial | one-hour link, ends other sessions and API tokens |
+| Password reset | Partial | one-hour link, ends other sessions and API tokens, and turns two-factor off for a never-verified address |
 | Email verification | Partial | signed one-day link that only the signed-in account can use, resend once a minute, `verified` middleware; a changed address is verified again |
 | Two-factor | Partial | authenticator app codes and eight recovery codes; secrets encrypted with AES-256-GCM under a key derived from `APP_KEY`; no QR image, and no re-keying when `APP_KEY` changes |
 | Social login | No | skipped: needs accounts with the providers |
@@ -114,4 +114,4 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 
 - Blood is pre-alpha and its cryptography (including the Argon2 and cookie signing used here) is unaudited.
 - Serve it behind an HTTPS proxy and set `APP_HTTPS=true`; the server itself listens on localhost.
-- The sign-in limit is per email, so someone can lock another person out for a minute, and many emails can still be tried.
+- The sign-in limit is per email, so someone can lock another person out for a minute. Set `APP_TRUST_PROXY=true` behind your proxy to limit each client address too; without it many emails can still be tried. An IPv6 client with many addresses is counted separately for each.

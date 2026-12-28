@@ -41,7 +41,7 @@ Commands: `blood run -- migrate`, `migrate:status`, `db:seed`, `queue:work`, `qu
 
 Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource.
 
-Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH`. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`blood run -- user:admin <email>`). Error pages are in `errors.blood`, the JSON API in `api.blood`.
+Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `DB_PATH`. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`blood run -- user:admin <email>`). Error pages are in `errors.blood`, the JSON API in `api.blood`.
 "## },
         File { path: "api.blood", text: r##"namespace api
 
@@ -293,7 +293,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                 let _ = sql.migrate(database.migrations())?
                 scheduled.run()?
             } else if command == "serve" {
-                let config = marrow.SessionConfig { key: app_key()?, secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: mail_port()? != 0 }
+                let config = marrow.SessionConfig { key: app_key()?, secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: mail_port()? != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true" }
                 provide { App.Web(config) } {
                     let _ = sql.migrate(database.migrations())?
                     std.sys.Stdio.eprintln("App running on http://localhost:$port")
@@ -610,6 +610,8 @@ pub fn create_reset(email: str) -> Option<str> needs { sql.Db, std.sys.Clock, st
 
 /// Sets a new password if `token` is this account's live reset token. The token
 /// is used up, every session of the account ends and its API tokens are removed.
+/// An account that never verified its address also loses two-factor sign-in:
+/// whoever registered with someone else's address must not keep them out.
 pub fn reset_password(email: str, token: str, password: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let stored = match stored_email(email)? {
@@ -624,6 +626,8 @@ pub fn reset_password(email: str, token: str, password: str) -> bool needs { sql
     let _ = sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE email = $stored".exec()?
     let _ = sql"DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM users WHERE email = $stored)".exec()?
     let _ = sql"DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email = $stored)".exec()?
+    let id = sql"SELECT id FROM users WHERE email = $stored".scalar<i64>()?
+    if !verified(id)? { disable_two_factor(id)? }
     let plain = normalize_email(stored)
     let _ = sql"DELETE FROM login_attempts WHERE email = $plain".exec()?
     true
@@ -683,6 +687,10 @@ pub fn api_error(status: u16, message: str) -> http.Response {
 const AUTH: u32 = 900000
 const MAX_ATTEMPTS: i64 = 5
 const WINDOW_SECONDS: i64 = 60
+/// Tries a minute from one client address, when a trusted proxy names it.
+const CLIENT_LOGINS: i64 = 20
+const CLIENT_REGISTERS: i64 = 5
+const CLIENT_FORGOTS: i64 = 5
 /// Checked when no account matches, so that both answers take the same time.
 const NO_ACCOUNT: str = "argon2id:00000000000000000000000000000000:0000000000000000000000000000000000000000000000000000000000000000"
 
@@ -795,9 +803,15 @@ pub fn auth(req: http.Request, mut session: Session, config: SessionConfig) -> O
 fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError, std.Malformed } {
     let route = req.route_id()
     if route == AUTH { return .Some(register_form(mut session)) }
-    if route == AUTH + 1 { return .Some(register(req, mut session, config)?) }
+    if route == AUTH + 1 {
+        if client_limited(req, config, "register", CLIENT_REGISTERS)? { return .Some(too_many_attempts()) }
+        return .Some(register(req, mut session, config)?)
+    }
     if route == AUTH + 2 { return .Some(login_form(mut session)) }
-    if route == AUTH + 3 { return .Some(login(req, mut session)?) }
+    if route == AUTH + 3 {
+        if client_limited(req, config, "login", CLIENT_LOGINS)? { return .Some(too_many_attempts()) }
+        return .Some(login(req, mut session)?)
+    }
     if route == AUTH + 11 || route == AUTH + 12 {
         let user = match current_user(session)? {
             .Some(found) => found
@@ -827,7 +841,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         if route == AUTH + 20 { return .Some(account_page(user, session.token(), notice(session.take_notice()), html"")) }
         // Each attempt may guess the password, so they are limited.
         let id = user.id
-        if too_many("account:$id", 5, 60)? { return .Some(page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>")) }
+        if too_many("account:$id", 5, 60)? { return .Some(too_many_attempts()) }
         if route == AUTH + 21 { return .Some(update_profile(req, mut session, user, config)?) }
         return .Some(update_password(req, mut session, user)?)
     }
@@ -838,7 +852,10 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         return .Some(redirect("/verify"))
     }
     if route == AUTH + 5 { return .Some(forgot_form(mut session)) }
-    if route == AUTH + 6 { return .Some(forgot(req, mut session, config)?) }
+    if route == AUTH + 6 {
+        if client_limited(req, config, "forgot", CLIENT_FORGOTS)? { return .Some(too_many_attempts()) }
+        return .Some(forgot(req, mut session, config)?)
+    }
     if route == AUTH + 7 { return .Some(reset_form(req, mut session)) }
     if route == AUTH + 8 { return .Some(reset(req, mut session)?) }
     if route == AUTH + 4 {
@@ -848,6 +865,10 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         return .Some(redirect("/"))
     }
     .None
+}
+
+fn too_many_attempts() -> http.Response {
+    page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>")
 }
 
 /// The signed-in user, or `.None`.
@@ -923,9 +944,9 @@ fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.D
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let since = now - WINDOW_SECONDS
     sql"DELETE FROM login_attempts WHERE at < $since".exec()?
-    if sql"SELECT COUNT(*) FROM login_attempts WHERE email = $email".scalar<i64>()? >= MAX_ATTEMPTS {
-        return page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>")
-    }
+    // Taken before the password is checked: checking is slow, and requests that
+    // arrive meanwhile must already see this one.
+    if !take_login_attempt(email, now)? { return too_many_attempts() }
     let known = stored_email(form.text("email"))? ?? ""
     let account = sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $known".query_opt<Account>()?
     let stored = match account {
@@ -933,7 +954,6 @@ fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.D
         .None => NO_ACCOUNT.clone()
     }
     if !verify_password(form.text("password"), stored)? {
-        sql"INSERT INTO login_attempts(email, at) VALUES($email, $now)".exec()?
         let errors = Errors.new()
         errors.add("email", "and password do not match")
         return back(req, mut session, "/login", ["email"], errors)
@@ -952,6 +972,12 @@ fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.D
     }
 }
 
+/// Records one try at this address unless the limit is reached, in one
+/// statement. A right password removes the address's tries.
+fn take_login_attempt(email: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO login_attempts(email, at) SELECT $email, $now WHERE (SELECT COUNT(*) FROM login_attempts WHERE email = $email) < $MAX_ATTEMPTS".exec()? == 1
+}
+
 /// Setting up and turning off the second factor. Both ask for the password, so
 /// someone at an unlocked screen cannot lock the owner out.
 fn two_factor_route(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError, std.Malformed } {
@@ -963,7 +989,7 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
     let enabled = two_factor_enabled(user.id)?
     if route != AUTH + 13 {
         let id = user.id
-        if too_many("2fa:$id", 5, 60)? { return page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>") }
+        if too_many("2fa:$id", 5, 60)? { return too_many_attempts() }
         let form = params(req)
         let stored = sql"SELECT password FROM users WHERE id = $id".scalar<str>()?
         if !verify_password(form.text("password"), stored)? {
@@ -1019,7 +1045,7 @@ fn challenge_route(req: http.Request, mut session: Session, config: SessionConfi
             """
         return page(200, "Second step", body)
     }
-    if too_many("2fa:$id", 5, 60)? { return page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>") }
+    if too_many("2fa:$id", 5, 60)? { return too_many_attempts() }
     if !check_second_factor(id, params(req).text("code"), config)? {
         session.flash("That code is not right.")
         return redirect("/two-factor/challenge")
@@ -1296,15 +1322,69 @@ pub fn limit_migrations(first: i64) -> Vec<sql.Migration> {
     ]
 }
 
+/// The most a client address can take of a rate key.
+const MAX_ADDRESS_BYTES: u64 = 64
+
 /// Counts one more use of `key` and says whether that is over `max` in the last
-/// `seconds`. A refused use is not counted, so waiting always helps.
+/// `seconds`. A refused use is not counted, so waiting always helps. The count
+/// and the new row are one statement, so uses at the same moment cannot pass
+/// `max` on SQLite, which runs one write at a time.
 pub fn too_many(key: str, max: i64, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let since = now - seconds
     let _ = sql"DELETE FROM rate_hits WHERE key = $key AND at <= $since".exec()?
-    if sql"SELECT COUNT(*) FROM rate_hits WHERE key = $key".scalar<i64>()? >= max { return true }
-    let _ = sql"INSERT INTO rate_hits(key, at) VALUES($key, $now)".exec()?
-    false
+    sql"INSERT INTO rate_hits(key, at) SELECT $key, $now WHERE (SELECT COUNT(*) FROM rate_hits WHERE key = $key) < $max".exec()? == 0
+}
+
+/// The last address in `X-Forwarded-For`: the one the nearest proxy added.
+/// Anything before it came from the visitor and may be made up. Only meaningful
+/// behind a proxy that always sets the header. `.None` when there is none.
+pub fn forwarded_for(req: http.Request) -> Option<str> {
+    last_forwarded(req.rx.view_of(), req.head.target.off.to_u64())
+}
+
+/// `forwarded_for` over the received bytes, `start` being inside the request line.
+fn last_forwarded(raw: [u8], start: u64) -> Option<str> {
+    let total = raw.len()
+    let at = start
+    // Past the request line, then header by header: `header` only reads the
+    // first of several.
+    while at < total && raw[at] != '\n' { at += 1 }
+    at += 1
+    let found = ""
+    while at < total {
+        let end = at
+        while end < total && raw[end] != '\n' { end += 1 }
+        let line = try { std.text.from_utf8_slice(raw[at..end])? } catch { std.Malformed { .. } => "-" }
+        at = end + 1
+        let header = line.trim()
+        if header.is_empty() { break }
+        let lower = std.text.ascii_lower_str(header)
+        if !lower.starts_with("x-forwarded-for:") { continue }
+        let value: view str = lower[16..]
+        let parts = value.to_owned().split(",")
+        let last = parts.get_cloned(parts.len() - 1) ?? ""
+        found = last.trim()
+    }
+    if found.is_empty() || found.len() > MAX_ADDRESS_BYTES { .None } else { .Some(found) }
+}
+
+/// Whether this visitor has tried `action` more than `max` times in the last
+/// minute. Visitors can only be told apart behind a trusted proxy, so without
+/// one nothing is limited here.
+fn client_limited(req: http.Request, config: SessionConfig, action: str, max: i64) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if !config.trust_proxy { return false }
+    let address = match forwarded_for(req) {
+        .Some(found) => found
+        .None => {
+            std.sys.Stdio.eprintln("no X-Forwarded-For header: check the proxy")
+            return false
+        }
+    }
+    // Addresses come and go, so their old rows are removed here for all of them.
+    let since = std.sys.Clock.wall().ns / 1_000_000_000 - 60
+    let _ = sql"DELETE FROM rate_hits WHERE key LIKE 'client:%' AND at <= $since".exec()?
+    too_many("client:$action:$address", max, 60)?
 }
 "## },
         File { path: "vendor/marrow/lottery.blood", text: r##"namespace marrow
@@ -2130,6 +2210,9 @@ pub struct SessionConfig {
     pub url: str = "http://localhost:3000"
     /// Queue mail for `queue:work` to deliver, instead of printing it.
     pub queue_mail: bool = false
+    /// Every request arrives through a proxy of yours that sets
+    /// `X-Forwarded-For`: limit sign-in, register and forgot by that address.
+    pub trust_proxy: bool = false
 }
 
 /// One submitted field, kept so a form can be filled in again.

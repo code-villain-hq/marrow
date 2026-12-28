@@ -20,6 +20,7 @@ Set these in the environment or in `.env` (never commit it):
 |---|---|
 | `APP_KEY` | 32 or more random characters, kept the same across restarts: `openssl rand -hex 32`. It signs sessions and links and encrypts two-factor secrets |
 | `APP_HTTPS` | `true`, so the cookie is only sent over HTTPS |
+| `APP_TRUST_PROXY` | `true` once your proxy sets `X-Forwarded-For`, to limit sign-in, register and forgot-password by client address |
 | `APP_URL` | the address visitors use, for mailed links |
 | `APP_PORT` | the local port, 3000 unless set |
 | `DB_PATH` | where the SQLite file lives |
@@ -27,7 +28,7 @@ Set these in the environment or in `.env` (never commit it):
 
 ## Run
 
-The server listens on localhost only. Put a reverse proxy that terminates HTTPS in front of it.
+The server listens on localhost only. Put a reverse proxy that terminates HTTPS in front of it. Have it append or set `X-Forwarded-For` (nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, Caddy does it by default) and set `APP_TRUST_PROXY=true`.
 
 - `./app` serves, and applies pending migrations as it starts.
 - `./app queue:work` delivers queued mail and jobs. Keep it running with your process supervisor.
