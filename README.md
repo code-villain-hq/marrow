@@ -62,7 +62,7 @@ A `references` column also lists the new records on the parent's page. Generated
 
 Apps made before roles existed need `marrow.role_migrations(n)` in their migration list.
 
-`marrow make:resource reply comment:references body:text` adds a `comment_id` column that must point at an existing comment, and is deleted with it.
+`marrow make:resource reply comment:references body:text` adds a `comment_id` column that must point at an existing comment, and is deleted with it. Its forms offer a drop-down of comments, named by their first column that is not a reference; `?comment_id=3` on the create page selects one.
 
 For uploads, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. Pass `true` as the last argument of `marrow.resources` to accept larger requests.
 

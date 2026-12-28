@@ -81,7 +81,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Schema builder | Partial | `marrow.create_table(..)` for new tables; change tables with SQL |
 | Redis | Blood | `pkg/redis`; needs a Redis server, not tried |
 | Models | Partial | structs with `find`, `update`, `delete` |
-| Relationships | Partial | `post:references` gives a cascading foreign key, has-many queries and a list on the parent page; `marrow make:pivot` gives many-to-many; no eager loading or pivot forms |
+| Relationships | Partial | `post:references` gives a cascading foreign key, has-many queries, a list on the parent page and a drop-down of parents in forms (every record, named by its first column that is not a reference); `marrow make:pivot` gives many-to-many; no eager loading or pivot forms |
 | Search | Partial | generated lists search their text columns |
 | Factories | Partial | `Model.fake` and `db:seed` |
 
