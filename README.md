@@ -118,6 +118,8 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 - `blood run -- migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**.
 - `queue:failed` lists jobs that used up their tries; `queue:retry` queues them again.
 
+Needs Blood 0.0.26 (`blood toolchain install 0.0.26`, then `blood toolchain default 0.0.26`).
+
 See [DEPLOY.md](DEPLOY.md) to put an app online.
 
 ## Schema and workflows
