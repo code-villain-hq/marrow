@@ -109,6 +109,8 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 
 ## Generated resources
 
+`marrow make:pivot post tag` links two resources many-to-many: `post.attach_tag(id)`, `post.detach_tag(id)`, `post.tags()` and `tag.posts()`. Forms for choosing are yours to write.
+
 Lists can be searched, `name:string:unique` forbids repeats, and `blood run -- db:seed` adds ten sample records per resource.
 
 ## Sessions and CSRF

@@ -77,7 +77,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Seeding | Partial | `db:seed` |
 | Schema builder, Redis | No | `pkg/redis` exists |
 | Models | Partial | structs with `find`, `update`, `delete` |
-| Relationships | Partial | `post:references` gives a checked foreign key that cascades; the generator writes has-many queries and lists children on the parent page; no many-to-many or eager loading |
+| Relationships | Partial | `post:references` gives a cascading foreign key, has-many queries and a list on the parent page; `marrow make:pivot` gives many-to-many; no eager loading or pivot forms |
 | Search | Partial | generated lists search their text columns |
 | Factories | Partial | `Model.fake` and `db:seed` |
 
