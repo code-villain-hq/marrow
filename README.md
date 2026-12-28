@@ -115,6 +115,49 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 - `marrow.notify(user_id, message, url)` adds to the user's `/notifications` page.
 - Apps made earlier need `marrow.notification_migrations(n)` and `marrow.two_factor_migrations(m)` (four versions).
 
+## Transactions
+
+Writes that belong together go in a function, run in a transaction:
+
+```blood
+sql.tx_write(|mut tx: sql.Tx| -> () {
+    provide { sql.InTx(tx.id()) } { place_order(draft)? }
+})?
+```
+
+`place_order` is a `needs { sql.Db }` function of yours. Its writes are all kept when it returns, and all undone when it fails. A transaction inside it, written the same way, is a savepoint.
+
+- Keep the `provide` line. Database calls written straight in the block, without it, fail with `Busy` on SQLite.
+- The write lock is held until the end, so hash passwords and call other servers outside.
+- `sql.migrate` and `sql.exec_script` do not work inside one.
+- Marrow has no `marrow.transaction(..)` shorthand: Blood cannot yet move a closure's database calls into the transaction from inside a helper.
+
+Marrow uses transactions for password reset, account changes and `db:seed`. Apps made earlier can wrap `database.seed()?` in `main.blood` the same way. Turning two-factor sign-in on or off is not in one yet.
+
+## Queries and scopes
+
+```blood
+let posts = marrow.query("posts").where_eq("user_id", id).latest().take(5).all<models.Post>()?
+let total = marrow.query("orders").where_eq("status", "paid").sum<i64>("amount")?
+let _ = marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabled", sql.int(1))])?
+```
+
+- Narrow: `where_eq`, `where_in`, and `filter` with any `sql` condition (`sql.gt`, `sql.like`, `sql.is_null`, `sql.or_all`, `sql"..."`). Typed column names work: `.filter(sql.eq(models.Post.c().title, "Hello"))`.
+- Sort and cut: `order_by`, `order_by_desc`, `latest`, `take`, `skip`.
+- Run: `all`, `first`, `count`, `exists`, `sum`, `min`, `max`, `avg`. Aggregates ignore `take` and `skip`; all but `count` and `exists` are `.None` over no values.
+- `marrow.upsert` needs a unique index or primary key on the columns it matches, and every required column in the row.
+
+A scope is a function that narrows a query:
+
+```blood
+pub fn Post.by(move q: marrow.Select, user: i64) -> marrow.Select { q.where_eq("user_id", user) }
+pub fn Post.titled(move q: marrow.Select) -> marrow.Select { q.filter(sql.ne(models.Post.c().title, "")) }
+
+marrow.query("posts").scope(models.Post.titled).scope({ move q => models.Post.by(q, id) }).count()?
+```
+
+Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no joins, groups, column lists or bulk updates here (write `sql"..."` or use `sql.Update`), no `where_<column>` methods made up from names, and no scopes applied to every query by themselves.
+
 ## Migrations and failed jobs
 
 - `blood run -- migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**.

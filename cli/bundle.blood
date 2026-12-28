@@ -157,7 +157,8 @@ pub fn migrations() -> Vec<sql.Migration> {
 "## },
         File { path: "database/seeders.blood", text: r##"namespace database
 
-/// Sample data for development, run by `blood run -- db:seed`.
+/// Sample data for development, run by `blood run -- db:seed` in one
+/// transaction: all of it is kept, or none.
 pub fn seed() needs { sql.Db } fails { sql.Error } {
     // Replace this with your inserts.
     let _ = sql"SELECT 1".scalar<i64>()?
@@ -265,7 +266,10 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                 }
             } else if command == "db:seed" {
                 let _ = sql.migrate(database.migrations())?
-                database.seed()?
+                // All of the sample data, or none of it.
+                sql.tx_write(|mut tx: sql.Tx| -> () {
+                    provide { sql.InTx(tx.id()) } { database.seed()? }
+                })?
                 std.sys.Stdio.eprintln("seeded")
             } else if command == "queue:work" || command == "queue:drain" {
                 let _ = sql.migrate(database.migrations())?
@@ -513,8 +517,19 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
         }
     }
     if !errors.is_empty() { return account_page(user, session.token(), html"", error_list(errors)) }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { save_profile(user, name, email, config)? }
+    })?
+    session.flash("Saved.")
+    redirect("/account")
+}
+
+/// The writes of a profile change, run in one transaction: with them go the
+/// queued mails.
+fn save_profile(user: User, name: str, email: str, config: SessionConfig) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let id = user.id
     let _ = sql"UPDATE users SET name = $name, email = $email WHERE id = $id".exec()?
-    if moved {
+    if email != user.email {
         let old = user.email
         // A reset link mailed to the old address must not outlive it.
         let _ = sql"DELETE FROM password_resets WHERE email = $old".exec()?
@@ -522,8 +537,6 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
         send_mail(Mail { to: old.clone(), subject: "Your email address was changed", body: "If this was not you, contact the site's owner." }, config.queue_mail)?
         send_verification(User { id, name: name.clone(), email: email.clone(), role: user.role.clone() }, config)?
     }
-    session.flash("Saved.")
-    redirect("/account")
 }
 
 /// Changes the password, ends every other sign-in and removes API tokens.
@@ -538,15 +551,23 @@ fn update_password(req: http.Request, mut session: Session, user: User) -> http.
     if errors.is_empty() && !password_matches(id, form.text("current_password"))? { errors.add("current_password", "is not right") }
     if !errors.is_empty() { return account_page(user, session.token(), html"", error_list(errors)) }
     let hashed = hash_password(password)?
-    let _ = sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE id = $id".exec()?
-    let _ = sql"DELETE FROM user_sessions WHERE user_id = $id".exec()?
-    let _ = sql"DELETE FROM api_tokens WHERE user_id = $id".exec()?
     let email = user.email
-    let _ = sql"DELETE FROM password_resets WHERE email = $email".exec()?
-    let version = sql"SELECT session_version FROM users WHERE id = $id".scalar<i64>()?
+    let version = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } { save_password(id, email, hashed)? }
+    })?
     sign_in(req, mut session, id, version, session.remembered())?
     session.flash("Password changed. Other devices are signed out.")
     redirect("/account")
+}
+
+/// The writes of a password change, run in one transaction. Returns the new
+/// session version.
+fn save_password(id: i64, email: str, hashed: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE id = $id".exec()?
+    let _ = sql"DELETE FROM user_sessions WHERE user_id = $id".exec()?
+    let _ = sql"DELETE FROM api_tokens WHERE user_id = $id".exec()?
+    let _ = sql"DELETE FROM password_resets WHERE email = $email".exec()?
+    sql"SELECT session_version FROM users WHERE id = $id".scalar<i64>()?
 }
 "## },
         File { path: "vendor/marrow/accounts.blood", text: r##"namespace marrow
@@ -593,7 +614,15 @@ pub fn reset_password(email: str, token: str, password: str) -> bool needs { sql
     let found = sql"SELECT COUNT(*) FROM password_resets WHERE email = $email AND hash = $hash AND expires > $now".scalar<i64>()?
     if found == 0 { return false }
     let hashed = hash_password(password)?
-    let _ = sql"DELETE FROM password_resets WHERE email = $email".exec()?
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } { use_reset(email, hash, now, hashed)? }
+    })?
+}
+
+/// The writes of a password reset, run in one transaction.
+fn use_reset(email: str, hash: str, now: i64, hashed: str) -> bool needs { sql.Db } fails { sql.Error } {
+    // The token is used up first, so one link cannot be used twice at once.
+    if sql"DELETE FROM password_resets WHERE email = $email AND hash = $hash AND expires > $now".exec()? == 0 { return false }
     let _ = sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE email = $email".exec()?
     let _ = sql"DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM users WHERE email = $email)".exec()?
     let _ = sql"DELETE FROM login_attempts WHERE email = $email".exec()?
@@ -1577,6 +1606,182 @@ pub fn Params.text(p: Params, key: str) -> str {
         if pair.0 == key { return pair.1.clone() }
     }
     ""
+}
+"## },
+        File { path: "vendor/marrow/query.blood", text: r##"namespace marrow
+
+// A small builder for the common reads of one table. Column and table names are
+// checked and quoted, and values are sent as bound parameters. For joins, groups
+// and anything else, write `sql"..."`.
+//
+//     marrow.query("posts").where_eq("user_id", id).latest().take(5).all<models.Post>()?
+//
+// A scope is a function that narrows a query:
+//
+//     pub fn Post.published(move q: marrow.Select) -> marrow.Select { q.where_eq("published", 1) }
+//     marrow.query("posts").scope(models.Post.published).count()?
+
+/// A query on one table, not run yet.
+pub struct Select {
+    priv table: str
+    priv filters: Vec<sql.Query>
+    priv orders: Vec<sql.Query>
+    priv limit: Option<i64>
+    priv offset: i64
+}
+
+pub fn query(table: str) -> Select {
+    Select { table: table.clone(), filters: [], orders: [], limit: .None, offset: 0 }
+}
+
+/// Adds a condition made with `sql.gt`, `sql.like`, `sql.or_all`, `sql"..."`
+/// and the like. Every condition has to hold.
+pub fn Select.filter(move q: Select, condition: sql.Query) -> Select {
+    let next = q
+    next.filters.push(condition.clone())
+    next
+}
+
+pub fn Select.where_eq<T: sql.ToVal>(move q: Select, column: str, value: T) -> Select {
+    q.filter(sql.eq(sql.ident(column), value))
+}
+
+/// Rows whose column holds one of `values`; none when the list is empty.
+pub fn Select.where_in<T: sql.ToVal>(move q: Select, column: str, values: [T]) -> Select {
+    if values.is_empty() { return q.filter(sql.frag("1 = 0")) }
+    q.filter(sql.in_list(sql.ident(column), values))
+}
+
+/// Applies a scope, or any other change to the query.
+pub fn Select.scope(move q: Select, apply: (move Select) -> Select from { apply }) -> Select {
+    apply(move q)
+}
+
+/// Sorts by a column, after any sort already given.
+pub fn Select.order_by(move q: Select, column: str) -> Select {
+    let next = q
+    next.orders.push(sql.asc(sql.ident(column)))
+    next
+}
+
+pub fn Select.order_by_desc(move q: Select, column: str) -> Select {
+    let next = q
+    next.orders.push(sql.desc(sql.ident(column)))
+    next
+}
+
+/// Newest first, by `id`.
+pub fn Select.latest(move q: Select) -> Select { q.order_by_desc("id") }
+
+/// At most `count` rows. Aggregates ignore it.
+pub fn Select.take(move q: Select, count: i64) -> Select {
+    let next = q
+    next.limit = .Some(count)
+    next
+}
+
+/// Leaves out the first `count` rows. Aggregates ignore it.
+pub fn Select.skip(move q: Select, count: i64) -> Select {
+    let next = q
+    next.offset = count
+    next
+}
+
+fn Select.source(q: Select) -> sql.Query {
+    let table = sql.ident(q.table)
+    let filter = sql.where_all(q.filters)
+    sql"FROM $table $filter"
+}
+
+fn Select.rows(q: Select, limit: Option<i64>) -> sql.Query {
+    let source = q.source()
+    let order = sql.order_by(q.orders)
+    let offset = q.offset
+    // Both databases want a limit before an offset.
+    let count = limit ?? (if offset > 0 { std.i64.MAX } else { -1 })
+    if count < 0 { return sql"SELECT * $source $order" }
+    sql"SELECT * $source $order LIMIT $count OFFSET $offset"
+}
+
+pub fn Select.all<T: sql.Row>(move q: Select) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    q.rows(q.limit).query_as<T>()?
+}
+
+pub fn Select.first<T: sql.Row>(move q: Select) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    q.rows(.Some(1)).query_opt<T>()?
+}
+
+pub fn Select.count(move q: Select) -> i64 needs { sql.Db } fails { sql.Error } {
+    let source = q.source()
+    sql"SELECT COUNT(*) $source".scalar<i64>()?
+}
+
+pub fn Select.exists(move q: Select) -> bool needs { sql.Db } fails { sql.Error } {
+    q.count()? > 0
+}
+
+/// `.None` when no row has a value in the column; the same for `min`, `max`
+/// and `avg`.
+pub fn Select.sum<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    let name = sql.ident(column)
+    let source = q.source()
+    sql"SELECT SUM($name) $source".scalar_opt<T>()?
+}
+
+pub fn Select.min<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    let name = sql.ident(column)
+    let source = q.source()
+    sql"SELECT MIN($name) $source".scalar_opt<T>()?
+}
+
+pub fn Select.max<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    let name = sql.ident(column)
+    let source = q.source()
+    sql"SELECT MAX($name) $source".scalar_opt<T>()?
+}
+
+pub fn Select.avg(move q: Select, column: str) -> Option<f64> needs { sql.Db } fails { sql.Error } {
+    let name = sql.ident(column)
+    let source = q.source()
+    sql"SELECT AVG($name) $source".scalar_opt<f64>()?
+}
+
+/// Inserts a row, or updates the one that already has the same values in
+/// `unique_by`, which needs a unique index or primary key. With no other
+/// column to change, the existing row is left alone. Returns how many rows
+/// were written.
+///
+///     marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabled", sql.int(1))])?
+pub fn upsert(table: str, unique_by: [str], row: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let names: Vec<sql.Query> = []
+    let values: Vec<sql.Query> = []
+    let changes: Vec<sql.Query> = []
+    let keys: Vec<sql.Query> = []
+    for key in unique_by { keys.push(sql.ident(key)) }
+    for pair in row {
+        let (column, value) = pair
+        names.push(sql.ident(column))
+        values.push(sql.bind(value.clone()))
+        let is_key = false
+        for key in unique_by {
+            if key == column { is_key = true }
+        }
+        if !is_key {
+            let name = sql.ident(column)
+            changes.push(sql"$name = excluded.$name")
+        }
+    }
+    let target = sql.ident(table)
+    let columns = sql.join_queries(names, ", ")
+    let bound = sql.join_queries(values, ", ")
+    let conflict = sql.join_queries(keys, ", ")
+    let action = if changes.is_empty() {
+        sql"DO NOTHING"
+    } else {
+        let assigned = sql.join_queries(changes, ", ")
+        sql"DO UPDATE SET $assigned"
+    }
+    sql"INSERT INTO $target($columns) VALUES($bound) ON CONFLICT($conflict) $action".exec()?
 }
 "## },
         File { path: "vendor/marrow/responses.blood", text: r##"namespace marrow
