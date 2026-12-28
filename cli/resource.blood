@@ -301,7 +301,8 @@ fn read_for(c: Column) -> str {
 /// The made-up value of `c` in `fake`.
 fn fake_for(c: Column) -> str {
     let value = if c.kind == "references" {
-        "1"
+        // Only one record may point at each parent, so each takes its own.
+        if c.unique { "n" } else { "1" }
     } else if c.kind == "integer" {
         "n"
     } else if c.kind == "boolean" {
@@ -315,6 +316,17 @@ fn fake_for(c: Column) -> str {
     }
     let wrapped = if c.nullable { ".Some($value)" } else { value.clone() }
     ", ${c.name}: ${wrapped.replace("__c__", c.name)}"
+}
+
+/// Method names a generated model already has.
+const METHODS: [str; 11] = ["all", "c", "count", "create", "delete", "fake", "find", "page", "revise", "update", "validate"]
+
+/// The name of the method that reads the related `name`.
+fn accessor(name: str, prefix: str) -> str {
+    for taken in METHODS {
+        if taken == name { return "${prefix}_$name" }
+    }
+    name.clone()
 }
 
 fn model_file(columns: Vec<Column>, one: str, many: str, stamped: bool = false) -> str {
@@ -339,6 +351,11 @@ pub struct __Model__ {
     /// The owner: only they may change the record.
     pub user_id: i64
 __fields__}
+
+/// The record with this id, or a 404.
+pub fn __Model__.find_or_fail(id: i64) -> __Model__ needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    marrow.found(__Model__.find(id)?)?
+}
 
 /// How many records match the search `q`; all of them when it is empty.
 pub fn __Model__.count(q: str) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -380,14 +397,62 @@ pub fn __Model__.from_form(id: i64, user_id: i64, form: marrow.Params) -> __Mode
     let owned = ""
     for c in columns {
         if c.kind != "references" { continue }
-        let children = r##"
+        let parent = if c.nullable {
+            r##"
+/// The __target__ this __one__ belongs to, if it has one.
+pub fn __Model__.__parent__(record: __Model__) -> Option<__Target__> needs { sql.Db } fails { sql.Error } {
+    let .Some(id) = record.__c__ else { return .None }
+    __Target__.find(id)?
+}
+"##
+        } else {
+            r##"
+/// The __target__ this __one__ belongs to.
+pub fn __Model__.__parent__(record: __Model__) -> Option<__Target__> needs { sql.Db } fails { sql.Error } {
+    __Target__.find(record.__c__)?
+}
+"##
+        }
+        let push = if c.nullable { "if record.__c__ is .Some(id) { ids.push(id) }" } else { "ids.push(record.__c__)" }
+        let eager = r##"
+/// The __parents__ that `records` belong to, by id, in one query.
+pub fn __Model__.load___target__(records: [__Model__]) -> Map<i64, __Target__> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<i64> = []
+    for record in records { __push__ }
+    let found: Map<i64, __Target__> = Map.new()
+    if ids.is_empty() { return found }
+    for parent in marrow.query("__parents__").where_in("id", ids).all<__Target__>()? { found.insert(parent.id, parent.clone()) }
+    found
+}
+"##
+        // A unique reference is one to one: the parent has one, not a list.
+        let children = if c.unique {
+            r##"
+/// The __one__ of one __target__, if there is one.
+pub fn __Target__.__child__(parent: __Target__) -> Option<__Model__> needs { sql.Db } fails { sql.Error } {
+    let id = parent.id
+    sql"SELECT id, user_id, __selected__ FROM __many__ WHERE __c__ = $id".query_opt<__Model__>()?
+}
+"##
+        } else {
+            r##"
 /// The __many__ that belong to one __target__, oldest first.
 pub fn __Target__.__many__(parent: __Target__) -> Vec<__Model__> needs { sql.Db } fails { sql.Error } {
     let id = parent.id
     sql"SELECT id, user_id, __selected__ FROM __many__ WHERE __c__ = $id ORDER BY id".query_as<__Model__>()?
 }
+
+/// How many __many__ each of `parents` has, by its id, in one query.
+pub fn __Target__.count___many__(parents: [__Target__]) -> Map<i64, i64> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<i64> = []
+    for parent in parents { ids.push(parent.id) }
+    marrow.count_by("__many__", "__c__", ids)?
+}
 "##
-        owned.push(children.replace("__Target__", type_name(c.target)).replace("__target__", c.target).replace("__c__", c.name))
+        }
+        for piece in [parent.clone(), eager.replace("__push__", push), children.clone()] {
+            owned.push(piece.replace("__parent__", accessor(c.target, "parent")).replace("__child__", accessor(one, "child")).replace("__parents__", plural(c.target)).replace("__Target__", type_name(c.target)).replace("__target__", c.target).replace("__c__", c.name))
+        }
         let choices = r##"
 /// The records a __one__ may belong to, by their __label__.
 pub fn __Model__.__target___choices() -> Vec<marrow.Choice> needs { sql.Db } fails { sql.Error } {
@@ -537,11 +602,54 @@ fn views_file(columns: Vec<Column>, one: str, many: str, stamped: bool = false) 
     if stamped {
         shown.push("        <p><small>Created $${record.created_at}, updated $${record.updated_at} (UTC)</small></p>\n")
     }
+    // What the index shows of each record's parents, loaded once for the page.
+    let maps = ""
+    let passed = ""
+    let empty = ""
+    let labels = ""
+    let single = ""
+    for c in columns {
+        if c.kind != "references" { continue }
+        maps.push(", __target___by_id: Map<i64, models.__Target__>".replace("__target__", c.target).replace("__Target__", type_name(c.target)))
+        passed.push(", ${c.target}_by_id")
+        empty.push(", Map.new()")
+        let label = if c.nullable {
+            r#"        if record.__c__ is .Some(key) {
+            if __target___by_id.lookup(key) is .Some(parent) { about.push(" · __target__: ${parent.__label__}") }
+        }
+"#
+        } else {
+            r#"        if __target___by_id.lookup(record.__c__) is .Some(parent) { about.push(" · __target__: ${parent.__label__}") }
+"#
+        }
+        labels.push(label.replace("__label__", c.label).replace("__target__", c.target).replace("__c__", c.name))
+        if c.unique && single.is_empty() {
+            single = r##"
+/// The __one__ of another record, shown on its page.
+pub fn single(record: Option<models.__Model__>, create: str) -> html.Html {
+    let body = match record {
+        .Some(found) => {
+            let link = routes.url("__many__.show", ["${found.id}"])
+            html"""
+                <p><a href="$link">${found.__first__}</a></p>
+                """
+        }
+        .None => html"""
+            <p><a href="$create">New __one__</a></p>
+            """
+    }
+    html"""
+        <h2>__one__</h2>$body
+        """
+}
+"##
+        }
+    }
     let template = r##"namespace views.__many__
 
-pub fn index(records: Vec<models.__Model__>, q: str, notice: str, pages: html.Html) -> html.Html {
+pub fn index(records: Vec<models.__Model__>, q: str, notice: str, pages: html.Html__maps__, tallies: Vec<marrow.Tally>) -> html.Html {
     let flash = marrow.notice(notice)
-    let items = rows(records)
+    let items = rows(records__passed__, tallies)
     let create = routes.url("__many__.create", [])
     let all = routes.url("__many__.index", [])
     html"""
@@ -554,18 +662,20 @@ pub fn index(records: Vec<models.__Model__>, q: str, notice: str, pages: html.Ht
 
 /// The __many__ belonging to another record, shown on its page.
 pub fn listing(records: Vec<models.__Model__>, create: str) -> html.Html {
-    let items = rows(records)
+    let items = rows(records__empty__, [])
     html"""
         <h2>__many__</h2><ul>$items</ul><p><a href="$create">New __one__</a></p>
         """
 }
 
-fn rows(records: Vec<models.__Model__>) -> Vec<html.Html> {
+__single__
+fn rows(records: Vec<models.__Model__>__maps__, tallies: Vec<marrow.Tally>) -> Vec<html.Html> {
     let items: Vec<html.Html> = []
     for record in records {
         let link = routes.url("__many__.show", ["${record.id}"])
-        items.push(html"""
-            <li><a href="$link">${record.__first__}</a></li>
+        let about = marrow.tally_text(tallies, record.id)
+__labels__        items.push(html"""
+            <li><a href="$link">${record.__first__}</a><small>$about</small></li>
             """)
     }
     items
@@ -602,7 +712,8 @@ __inputs__    html"""
         """
 }
 "##
-    fill(template, one, many).replace("__first__", first).replace("__shown__", shown).replace("__parents__", parents).replace("__lets__", parent_lets).replace("__params__", params).replace("__inputs__", inputs).replace("__slots__", slots)
+    let filled = template.replace("__single__", single).replace("__maps__", maps).replace("__passed__", passed).replace("__empty__", empty).replace("__labels__", labels)
+    fill(filled, one, many).replace("__first__", first).replace("__shown__", shown).replace("__parents__", parents).replace("__lets__", parent_lets).replace("__params__", params).replace("__inputs__", inputs).replace("__slots__", slots)
 }
 
 /// What the create form starts with: the query string, else the default.
@@ -661,6 +772,13 @@ fn handlers_file(columns: Vec<Column>, one: str, many: str, stamped: bool = fals
         uniques.push(r#"    if __guard__models.__Target__.taken___c__(__value__, __except__)? { errors.add("__c__", "is already taken") }
 "#.replace("__guard__", guard).replace("__value__", value).replace("__Target__", type_name(one)).replace("__c__", c.name))
     }
+    let loads = ""
+    let maps = ""
+    for c in columns {
+        if c.kind != "references" { continue }
+        loads.push("    let ${c.target}_by_id = models.__Model__.load_${c.target}(records)?\n")
+        maps.push(", ${c.target}_by_id")
+    }
     let template = r##"namespace __many__
 
 const FIELDS: [str; __count__] = [__names__]
@@ -671,7 +789,9 @@ pub fn index(req: http.Request, mut session: marrow.Session) -> http.Response ne
     let records = models.__Model__.page(q, paging)?
     let list = routes.url("__many__.index", [])
     let pages = paging.links(if q.is_empty() { list } else { "$list?q=${marrow.escape_segment(q)}" })
-    marrow.page(200, "__many__", views.__many__.index(records, q, session.take_notice(), pages))
+__loads__    let tallies: Vec<marrow.Tally> = []
+    // marrow:tallies
+    marrow.page(200, "__many__", views.__many__.index(records, q, session.take_notice(), pages__maps__, tallies))
 }
 
 pub fn create(req: http.Request, mut session: marrow.Session) -> http.Response__reads__ {
@@ -689,65 +809,49 @@ __store_checks__    if !errors.is_empty() { return marrow.back(req, mut session,
     marrow.redirect(routes.url("__many__.show", ["${made.id}"]))
 }
 
-pub fn show(id: i64, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error } {
-    match models.__Model__.find(id)? {
-        .Some(record) => {
-            let notice = session.take_notice()
-            let owned = record.can_change(marrow.current_user(session)?)
-            let related: Vec<html.Html> = []
-            // marrow:related
-            marrow.page(200, "__Model__", views.__many__.show(record, notice, session.token(), owned, related))
-        }
-        .None => marrow.not_found()
-    }
+pub fn show(id: i64, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    let record = models.__Model__.find_or_fail(id)?
+    let notice = session.take_notice()
+    let owned = record.can_change(marrow.current_user(session)?)
+    let related: Vec<html.Html> = []
+    // marrow:related
+    marrow.page(200, "__Model__", views.__many__.show(record, notice, session.token(), owned, related))
 }
 
-pub fn edit(id: i64, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error } {
-    match models.__Model__.find(id)? {
-        .Some(record) => {
-            if !record.can_change(marrow.current_user(session)?) { return marrow.forbidden() }
-            let old = session.old(routes.url("__many__.edit", ["$id"]))
-            let body = views.__many__.form("Edit __one__", routes.url("__many__.update", ["$id"]), __kept____choices__, old.errors, session.token())
-            marrow.page(200, "Edit __one__", body)
-        }
-        .None => marrow.not_found()
-    }
+pub fn edit(id: i64, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    let record = models.__Model__.find_or_fail(id)?
+    if !record.can_change(marrow.current_user(session)?) { return marrow.forbidden() }
+    let old = session.old(routes.url("__many__.edit", ["$id"]))
+    let body = views.__many__.form("Edit __one__", routes.url("__many__.update", ["$id"]), __kept____choices__, old.errors, session.token())
+    marrow.page(200, "Edit __one__", body)
 }
 
-pub fn update(id: i64, req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error } {
-    match models.__Model__.find(id)? {
-        .Some(record) => {
-            if !record.can_change(marrow.current_user(session)?) { return marrow.forbidden() }
-            let form = marrow.params(req)
-            let errors = models.__Model__.validate(form)
-__update_checks__            if !errors.is_empty() { return marrow.back(req, mut session, routes.url("__many__.edit", ["$id"]), FIELDS, errors) }
+pub fn update(id: i64, req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    let record = models.__Model__.find_or_fail(id)?
+    if !record.can_change(marrow.current_user(session)?) { return marrow.forbidden() }
+    let form = marrow.params(req)
+    let errors = models.__Model__.validate(form)
+__update_checks__    if !errors.is_empty() { return marrow.back(req, mut session, routes.url("__many__.edit", ["$id"]), FIELDS, errors) }
 __save__
-            session.flash("__Model__ updated.")
-            marrow.redirect(routes.url("__many__.show", ["$id"]))
-        }
-        .None => marrow.not_found()
-    }
+    session.flash("__Model__ updated.")
+    marrow.redirect(routes.url("__many__.show", ["$id"]))
 }
 
-pub fn destroy(id: i64, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error } {
-    match models.__Model__.find(id)? {
-        .Some(record) => {
-            if !record.can_change(marrow.current_user(session)?) { return marrow.forbidden() }
-            let _ = models.__Model__.delete(id)?
-            session.flash("__Model__ deleted.")
-            marrow.redirect(routes.url("__many__.index", []))
-        }
-        .None => marrow.not_found()
-    }
+pub fn destroy(id: i64, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    let record = models.__Model__.find_or_fail(id)?
+    if !record.can_change(marrow.current_user(session)?) { return marrow.forbidden() }
+    let _ = models.__Model__.delete(id)?
+    session.flash("__Model__ deleted.")
+    marrow.redirect(routes.url("__many__.index", []))
 }
 "##
     let count = columns.len()
     let save = if stamped {
-        "            models.__Model__.revise(models.__Model__.from_form(id, record.user_id, form))?"
+        "    models.__Model__.revise(models.__Model__.from_form(id, record.user_id, form))?"
     } else {
-        "            let _ = models.__Model__.update(models.__Model__.from_form(id, record.user_id, form))?"
+        "    let _ = models.__Model__.update(models.__Model__.from_form(id, record.user_id, form))?"
     }
-    fill(template.replace("__save__", save).replace("__reads__", reads).replace("__choices__", choices), one, many).replace("__store_checks__", "$checks${uniques.replace("__except__", "0")}").replace("__update_checks__", "$checks${uniques.replace("__except__", "id")}").replace("__count__", "$count").replace("__names__", names).replace("__blanks__", blanks).replace("__kept__", kept)
+    fill(template.replace("__save__", save).replace("__reads__", reads).replace("__choices__", choices), one, many).replace("__store_checks__", "$checks${uniques.replace("__except__", "0")}").replace("__update_checks__", "$checks${uniques.replace("__except__", "id")}").replace("__loads__", loads.replace("__Model__", type_name(one))).replace("__maps__", maps).replace("__count__", "$count").replace("__names__", names).replace("__blanks__", blanks).replace("__kept__", kept)
 }
 
 fn tests_file(columns: Vec<Column>, one: str, many: str) -> str {
@@ -926,10 +1030,23 @@ pub fn make_resource(one: str, specs: Vec<str>) -> Vec<str> needs { std.sys.Fs }
             skipped.push(c.target.clone())
             continue
         }
-        let lines = r##"            let __many___link = routes.url("__many__.create", [])
-            related.push(views.__many__.listing(record.__many__()?, "$__many___link?__c__=${record.id}"))
+        let lines = if c.unique {
+            r##"    let __many___link = routes.url("__many__.create", [])
+    related.push(views.__many__.single(record.__child__()?, "$__many___link?__c__=${record.id}"))
 "##
-        parents.push(File { path, text: insert(text, "related", lines.replace("__c__", c.name).replace("__many__", many))? })
+        } else {
+            r##"    let __many___link = routes.url("__many__.create", [])
+    related.push(views.__many__.listing(record.__many__()?, "$__many___link?__c__=${record.id}"))
+"##
+        }
+        let changed = insert(text, "related", lines.replace("__child__", accessor(one, "child")).replace("__c__", c.name).replace("__many__", many))?
+        // A list page made before counts has no marker for them, and needs none.
+        if !c.unique && changed.contains("// marrow:tallies") {
+            let tally = r##"    tallies.push(marrow.Tally { name: "__many__", by_id: models.__Target__.count___many__(records)? })
+"##
+            changed = insert(changed, "tallies", tally.replace("__Target__", type_name(c.target)).replace("__many__", many))?
+        }
+        parents.push(File { path, text: changed })
     }
 
     let seeds = "database/seeders.blood"

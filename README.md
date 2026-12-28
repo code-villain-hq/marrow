@@ -255,7 +255,19 @@ marrow make:resource event title:string venue:references:nullable done:boolean d
 - With `timestamps`, save changes with the model's `revise`, which moves `updated_at`. The derived `update` writes both fields as the struct holds them.
 - A boolean cannot be nullable or unique, and SQL keywords such as `order` or `on` cannot name columns. A default may not contain quotes, backslashes, `$`, braces, `;`, `?` or `__`.
 
-`marrow make:pivot post tag` links two resources many-to-many: `post.attach_tag(id)`, `post.detach_tag(id)`, `post.tags()` and `tag.posts()`. Forms for choosing are yours to write.
+### Relationships
+
+For a `reply` made with `post:references`:
+
+- `reply.post()` is the parent, as an `Option`. A resource called `page`, `count`, `find` or the like would clash with a model method, so its accessor is `parent_page()` and so on.
+- `post.replies()` lists the children, and the post's page shows them.
+- `models.Reply.load_post(replies)` reads the parents of a whole list in one query, as a `Map` by id. `models.Post.count_replies(posts)` counts the children of each in one query. The generated index pages use both, so they ask the same number of queries however many rows they show.
+- With `post:references:unique` it is one to one: `post.reply()` returns an `Option`, and the post's page shows that one or a link to make it.
+- `Reply.find_or_fail(id)` ends the request with 404 when there is no record. It needs `marrow.Abort` in the `fails` row of each function on the way to `routes.dispatch`, which a new app already has.
+
+`marrow make:pivot post tag` links two resources many-to-many: `post.attach_tag(id)`, `post.detach_tag(id)`, `post.tags()` and `tag.posts()`. `post.sync_tags(ids)` links exactly those, and `post.toggle_tags(ids)` flips each; both run in a transaction and return the ids `attached` and `detached`. Forms for choosing are yours to write.
+
+A list page gets counts from resources added after it, through the `// marrow:tallies` comment in its `index` handler. Resources and pivots made before this keep their code as it was.
 
 Lists can be searched, `name:string:unique` forbids repeats, and `blood run -- db:seed` adds ten sample records per resource.
 

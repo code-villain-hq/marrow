@@ -81,8 +81,8 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Seeding | Partial | `db:seed` |
 | Schema builder | Partial | create and alter tables; string, text, integer, boolean, date, timestamp, nullable, default, indexes, rename and drop; SQLite only, no column type changes, few types (no decimal, JSON, UUID or enum) |
 | Redis | Blood | `pkg/redis`; needs a Redis server, not tried |
-| Models | Partial | structs with `find`, `update`, `delete`; scopes are functions given to `Select.scope`, none applied by themselves |
-| Relationships | Partial | `post:references` gives a cascading foreign key, has-many queries, a list on the parent page and a drop-down of parents in forms (every record, named by its first column that is not a reference); `marrow make:pivot` gives many-to-many; no eager loading or pivot forms |
+| Models | Partial | structs with `find`, generated `find_or_fail` (404), `update`, `delete`; scopes are functions given to `Select.scope`, none applied by themselves |
+| Relationships | Partial | `post:references` gives a cascading foreign key, a parent accessor, has-many (has-one when `:unique`), a list on the parent page and a drop-down of parents in forms (every record, named by its first column that is not a reference); index pages load parents and child counts in one query each; `marrow make:pivot` gives many-to-many with attach, detach, sync and toggle. No nested or constrained eager loading, has-through, extra pivot columns or pivot forms |
 | Search | Partial | generated lists search their text columns |
 | Factories | Partial | `Model.fake` and `db:seed` |
 
