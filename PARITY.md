@@ -78,15 +78,15 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Database | Partial | SQLite only |
 | Query builder | Partial | `marrow.query` filters, sorts, limits and aggregates one table, `marrow.upsert`; joins and groups are `sql"..."`; column names are checked at run time |
 | Transactions | Partial | `sql.tx_write` with `sql.InTx`; used by password reset, account changes, two-factor, verification mail and seeding; no one-line helper (Blood) |
-| Pagination | Partial | generated lists show 20 a page with previous and next; children are not paged |
+| Pagination | Partial | numbered (generated lists and child lists, 20 a page) and cursor (`make:resource .. cursor`, `Select.cursor_page`); cursors are by `id` only, not signed; no page-size choice from the request, no JSON paginator shape |
 | Migrations | Partial | SQL strings or builders, `make:migration`, `migrate`, `migrate:status`, `migrate:rollback` for creates, added columns and renames (no hand-written `down`), `migrate:fresh --force` |
-| Seeding | Partial | `db:seed` |
+| Seeding | Partial | named seeders, `db:seed [name]`, in one transaction; no calling one seeder from another once per run |
 | Schema builder | Partial | create and alter tables; string, text, integer, boolean, date, timestamp, nullable, default, indexes, rename and drop; SQLite only, no column type changes, few types (no decimal, JSON, UUID or enum) |
 | Redis | Blood | `pkg/redis`; needs a Redis server, not tried |
 | Models | Partial | structs with `find`, generated `find_or_fail` (404), `update`, `delete`; scopes are functions given to `Select.scope`, none applied by themselves |
 | Relationships | Partial | `post:references` gives a cascading foreign key, a parent accessor, has-many (has-one when `:unique`), a list on the parent page and a drop-down of parents in forms (every record, named by its first column that is not a reference); index pages load parents and child counts in one query each; `marrow make:pivot` gives many-to-many with attach, detach, sync and toggle. No nested or constrained eager loading, has-through, extra pivot columns or pivot forms |
 | Search | Partial | generated lists search their text columns |
-| Factories | Partial | `Model.fake` and `db:seed` |
+| Factories | Partial | generated `Model.factory(count, owner)` and `factory_with(.., state)`, parents made for required references; no sequences, `has` for children, after-creating hooks or fake-data library |
 
 ## Security
 
@@ -111,7 +111,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Slack, SMS, AI SDK | No | skipped: need outside accounts |
 | Dates and time, Strings | Blood | `std.time`, `std.text` |
 | Lottery | Done | `marrow.lottery(wins, out_of)` |
-| Testing | Partial | `guest_headers`, `acting_as`, `headers_after`, `body_text` |
+| Testing | Partial | `guest_headers`, `acting_as`, `headers_after`, `body_text`; `database_has`, `database_missing`, `database_count` (a failure shows the expression, not the rows) |
 
 ## Before putting an app online
 

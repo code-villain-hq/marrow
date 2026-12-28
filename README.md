@@ -48,7 +48,8 @@ The blog listens on http://localhost:3000 and keeps its data in `blog.db` in the
 
 ```bash
 blood run                        # serve
-blood run -- migrate             # also: migrate:status, migrate:rollback, db:seed
+blood run -- migrate             # also: migrate:status, migrate:rollback
+blood run -- db:seed             # or db:seed posts, one seeder
 blood run -- migrate:fresh --force   # delete every table and migrate again
 blood run -- queue:work          # or queue:drain
 blood run -- schedule:run        # from cron, once a minute
@@ -61,7 +62,7 @@ Form fields are trimmed of leading and trailing whitespace, except `password`, `
 
 Sign-in is at `/register` and `/login`. Guests can read a resource but must sign in to change it. Every record has an owner (`user_id`). The model's [policy](#policies) decides who may see, make, edit and delete it: by default anyone sees it, and the owner or an admin changes it. Make an admin with `blood run -- user:admin ada@example.com`; the `admin` middleware limits a route to admins.
 
-A `references` column also lists the new records on the parent's page. Generated lists show 20 records a page. Edit `http/errors.blood` to change the 403, 404 and 500 pages.
+A `references` column also lists the new records on the parent's page. Generated lists and child lists show 20 records a page ([pagination](#pagination)). Edit `http/errors.blood` to change the 403, 404 and 500 pages.
 
 Apps made before roles existed need `marrow.role_migrations(n)` in their migration list.
 
@@ -136,7 +137,7 @@ The server keeps only that shared part and adds each visitor's own parts per req
 | no session cookie or `Authorization` | signed-out menu; `public, max-age=0, must-revalidate`, `ETag`, `Vary: Cookie` |
 | with a session | their menu, token and message; `private, no-store` |
 
-**Generated resources** keep the list (per search and page number) and each record page, with its child lists. `index_page` and `show_page` in the handlers build them and are not told who is asking, so **everyone sees the same records**. To show some records only to some people, remove the `public_live` line or protect the route (`r.protect("stories.show", "auth")`): the page is then built per request through `dispatch`, where `marrow.page_for` takes the same shared page, and you can check the session there. The generated test expects the pages to be public. Sign-in forms and create and edit forms are never kept.
+**Generated resources** keep the list (per search and page number or cursor) and each record page, with its child lists (per page of each). `index_page` and `show_page` in the handlers build them and are not told who is asking, so **everyone sees the same records**. To show some records only to some people, remove the `public_live` line or protect the route (`r.protect("stories.show", "auth")`): the page is then built per request through `dispatch`, where `marrow.page_for` takes the same shared page, and you can check the session there. The generated test expects the pages to be public. Sign-in forms and create and edit forms are never kept.
 
 **Warming.** `serve` calls `marrow.warm(routes.table())` after migrating: it asks for every public page without `{...}` in its path as a signed-out visitor, so the home page and resource lists are built before the first visitor arrives. A deploy restarts the server, so it warms too.
 
@@ -403,7 +404,65 @@ For a `reply` made with `post:references`:
 
 A list page gets counts from resources added after it, through the `// marrow:tallies` comment in its `index` handler. Resources and pivots made before this keep their code as it was.
 
-Lists can be searched, `name:string:unique` forbids repeats, and `blood run -- db:seed` adds ten sample records per resource.
+Lists can be searched and `name:string:unique` forbids repeats.
+
+## Pagination
+
+**Numbered**, the default. A generated list shows 20 records a page at `?page=2`, with links to the first two pages, the last two and two on each side. A child list on a parent's page has its own query value, such as `?replies_page=2` (moving through one list returns the others on that page to their first).
+
+**Cursor**, for long lists: `marrow make:resource entry body:text cursor`. The list is at `?cursor=n41`, with Previous and Next only. It counts no records, and records added meanwhile do not shift the next page. Child lists stay numbered.
+
+In your own code:
+
+```blood
+let paging = marrow.paging(req, total, 20)          // then paging.offset() and paging.links("/posts")
+let (shown, paging) = marrow.paged(records, number, 20)   // a list already in memory
+let page = marrow.query("posts").cursor_page(marrow.query_value(req, "cursor"), 20, { post => post.id })?
+page.items; page.next; page.previous; page.links("/posts")
+```
+
+`cursor_page` orders by `id`, newest first (pass `true` last for oldest first), and replaces the query's own `order_by`, `take` and `skip`. A cursor is `n` or `p` and an id. It comes from the visitor, so anything not written exactly that way reads as the first page, and the id is only ever bound as a number. It is not signed: a visitor can start at any id, which shows nothing they could not page to, as the query's filters still apply.
+
+**Public pages.** The page number or cursor is part of the stored page's key: `public_live("posts.index", ["q", "page"])`, and `r.also_vary("posts.show", "replies_page")` for a child list, both written by `make:resource`. A value you read but do not list there is always empty on a public page. A page asked for with a number it does not have, or a cursor naming no record of the list, is shown and not stored (`PublicPage.keep`; set it from `paging.exact(asked)` or `page.exact`).
+
+## Factories and seeders
+
+Each generated model makes and saves sample records:
+
+```blood
+let posts = models.Post.factory(3, user.id)?            // 3 posts owned by that user
+let replies = models.Reply.factory(2, user.id)?         // and one new post for both
+let closed = models.Post.factory_with(2, user.id, models.Post.closed)?
+let mine = models.Reply.factory_with(2, user.id, { move reply => models.Reply.on(reply, post.id) })?
+```
+
+A state is a function you write that changes a record before it is saved:
+
+```blood
+pub fn Post.closed(move post: Post) -> Post {
+    let next = post
+    next.open_to_comments = false
+    next
+}
+```
+
+A required reference the state leaves alone gets a new parent from the parent's factory, one for the whole call, or one each when the reference is `:unique`. A nullable reference stays empty. `Model.fake(user_id, n)` builds one record without saving it; edit it to change what every factory makes.
+
+`database/seeders.blood` lists seeders by name, one per resource, each saving ten records. `db:seed` runs all of them in order and `db:seed comments` just one, in one transaction. Add your own name to `seeders` and a branch to `seed`. Apps made earlier keep their `seed()` and its lines.
+
+## Database assertions
+
+In tests, naming a row by some of its columns:
+
+```blood
+assert marrow.database_has("posts", [("title", sql.text("Hello"))])?
+assert marrow.database_missing("posts", [("user_id", sql.int(2))])?
+assert marrow.database_count("posts")? == 3
+```
+
+`sql.null()` matches NULL, and a column the table does not have is an error rather than a missing row. For one record, `assert models.Post.find(id)? is .None`.
+
+**Upgrading.** `make:resource` now writes code that needs the current framework: in an app made earlier, copy the new `vendor/marrow/` first. A list made before keeps its Previous and Next handler code and gets the numbered links by itself; `Paging.links` now gives nothing for a single page. A child list added to a parent page made before is not paged.
 
 ## Sessions and CSRF
 
