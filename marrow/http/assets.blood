@@ -13,6 +13,52 @@ pub fn fingerprint(bytes: [u8]) -> str {
     short.to_owned()
 }
 
+/// The most files whose hash is remembered.
+const MAX_ASSETS: u64 = 500
+
+/// A file's hash, and what the file looked like when it was read.
+struct Asset {
+    len: u64
+    modified: i64
+    changed: i64
+    inode: u64
+    version: str
+}
+
+/// Hashes of the files in `public/`, so a page does not read them again until
+/// they change. Each lookup only asks the file system about the file.
+struct Assets {
+    seen: std.sync.Mutex<Map<str, Asset>>
+}
+
+fn Assets.new() -> Assets { Assets { seen: std.sync.Mutex.new(Map.new()) } }
+
+fn Assets.close(move assets: Assets) {
+    let Assets { seen } = move assets
+    let _ = std.sync.Mutex.into_inner(move seen)
+}
+
+/// `asset_version`, remembered.
+fn Assets.version(assets: Assets, path: str) -> str needs { std.sys.Fs } {
+    if path.contains("..") { return "" }
+    let now = try { std.sys.Fs.stat("public/$path")? } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    let kept = std.sync.Mutex.with(assets.seen, |mut seen: Map<str, Asset>| -> Option<str> {
+        let .Some(asset) = seen.lookup(path.clone()) else { return .None }
+        if asset.len != now.len || asset.modified != now.modified.ns || asset.changed != now.changed.ns || asset.inode != now.inode { return .None }
+        .Some(asset.version.clone())
+    })
+    if kept is .Some(version) { return version }
+    let version = asset_version(path)
+    if !version.is_empty() {
+        std.sync.Mutex.with(assets.seen, |mut seen: Map<str, Asset>| {
+            if seen.len() < MAX_ASSETS { seen.insert(path.clone(), Asset { len: now.len, modified: now.modified.ns, changed: now.changed.ns, inode: now.inode, version: version.clone() }) }
+        })
+    }
+    version
+}
+
 /// The fingerprint of the file `public/<path>`, or empty when there is none.
 pub fn asset_version(path: str) -> str needs { std.sys.Fs } {
     if path.contains("..") { return "" }
@@ -28,12 +74,18 @@ pub fn asset_version(path: str) -> str needs { std.sys.Fs } {
 /// kept for a year. Any other address has to be revalidated, which the file's
 /// `ETag` answers with `304 Not Modified`.
 pub fn asset_response(req: http.Request, move response: http.Response) -> http.Response needs { std.sys.Fs } {
+    let assets = Assets.new()
+    defer { Assets.close(move assets) }
+    asset_headers(assets, req, response)
+}
+
+fn asset_headers(assets: Assets, req: http.Request, move response: http.Response) -> http.Response needs { std.sys.Fs } {
     if response.status != 200 && response.status != 206 && response.status != 304 { return response }
     let path = std.text.from_utf8_slice(req.path()) ?? "/"
     let wanted = query_value(req, "v")
     let current = if wanted.is_empty() || path.len() < 2 { "" } else {
         let rest: view str = path[1..]
-        asset_version(rest.to_owned())
+        assets.version(rest.to_owned())
     }
     let policy = if !wanted.is_empty() && wanted == current { FOREVER } else { REVALIDATE }
     response.with_header("Cache-Control", policy)
@@ -42,6 +94,12 @@ pub fn asset_response(req: http.Request, move response: http.Response) -> http.R
 /// `text` with every `href="/file"` and `src="/file"` that names a file in
 /// `public/` given that file's fingerprint.
 pub fn stamp_assets(text: str) -> str needs { std.sys.Fs } {
+    let assets = Assets.new()
+    defer { Assets.close(move assets) }
+    stamp_links(assets, text)
+}
+
+fn stamp_links(assets: Assets, text: str) -> str needs { std.sys.Fs } {
     let out = std.bytes.Bytes.with_capacity(text.len() + 64)
     let copied: u64 = 0
     let from: u64 = 0
@@ -56,7 +114,7 @@ pub fn stamp_assets(text: str) -> str needs { std.sys.Fs } {
         let inner: view str = text[start..end]
         let path = inner.to_owned()
         if linked && !path.is_empty() && !path.contains("?") && !path.contains("#") {
-            let version = asset_version(path)
+            let version = assets.version(path)
             if !version.is_empty() {
                 let before: view str = text[copied..end]
                 out.push_str(before.to_owned())
@@ -80,10 +138,16 @@ fn named(text: str, from: u64, to: u64, name: str) -> bool {
 
 /// Finishes an HTML page: loads its islands and fingerprints its asset links.
 pub fn stamped(move response: http.Response) -> http.Response needs { std.sys.Fs } {
+    let assets = Assets.new()
+    defer { Assets.close(move assets) }
+    stamp_page(assets, response)
+}
+
+fn stamp_page(assets: Assets, move response: http.Response) -> http.Response needs { std.sys.Fs } {
     if !is_html(response) { return response }
     let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
     if text.is_empty() { return response }
-    response.body = .Text(stamp_assets(load_islands(text)))
+    response.body = .Text(stamp_links(assets, load_islands(text)))
     response
 }
 

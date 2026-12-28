@@ -33,7 +33,7 @@ Set these in the environment or in `.env` (never commit it):
 
 The server listens on localhost only. Put a reverse proxy that terminates HTTPS in front of it. Have it append or set `X-Forwarded-For` (nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, Caddy does it by default) and set `APP_TRUST_PROXY=true`.
 
-- `./app` serves, and applies pending migrations as it starts.
+- `./app` serves, applies pending migrations as it starts, and builds the public pages with a fixed address (the home page and resource lists) before it listens.
 - `./app queue:work` delivers queued mail and jobs. Keep it running with your process supervisor.
 - Cron, once a minute: `* * * * * cd /path/to/app && ./app schedule:run`
 - `./app user:admin you@example.com` makes the first administrator, after you register.

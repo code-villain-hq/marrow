@@ -113,7 +113,9 @@ HTML forms send only GET and POST. Add `marrow.method_field("DELETE")` (or `"PUT
 
 Nothing is cached unless you say so. Every response is `Cache-Control: private, no-store` except files in `public/` and public pages.
 
-**Assets.** `href="/file"` and `src="/file"` links to files in `public/` get `?v=<content hash>`. That address is kept for a year (`immutable`); any other address is revalidated with its `ETag` (`304`).
+The home page of a new app and the list and record pages of generated resources are public pages.
+
+**Assets.** `href="/file"` and `src="/file"` links to files in `public/` get `?v=<content hash>`. The server remembers each hash and reads a file again only when its size, times or inode change. That address is kept for a year (`immutable`); any other address is revalidated with its `ETag` (`304`).
 
 **Public pages** are opt-in, per route, in `routes/web.blood`:
 
@@ -124,18 +126,20 @@ r.get("feed", "/feed", FEED)
 r.public_live("feed", ["q"])         // page comes from live_pages, reads ?q=
 ```
 
-A public page is not a handler that returns a response. It gets a `marrow.Visit` (the path's `{...}` parts and the query values you declared, nothing else) and returns a `marrow.PublicPage` (title, description, canonical, body). It has no session, cookie or headers, so it cannot differ by visitor. `fixed_pages` has no `needs`, so the compiler refuses a database or clock call in it. `live_pages` has `needs { sql.Db }`. This is as strong as your code: a page that `provide`s its own capability, or reads a private table by an id in the address, is still yours to get right. A route with middleware is never public.
+A public page is not a handler that returns a response. It gets a `marrow.Visit` (the path's `{...}` parts and the query values you declared, nothing else) and returns a `marrow.PublicPage` (title, description, canonical, body and an optional tail). It has no session, cookie or headers, so it cannot differ by visitor. `fixed_pages` has no `needs`, so the compiler refuses a database or clock call in it. `live_pages` has `needs { sql.Db }`. This is as strong as your code: a page that `provide`s its own capability, or reads a private table by an id in the address, is still yours to get right. A route with middleware is never public.
 
-The server keeps only that shared part and adds each visitor's account menu and flash message on top, on the server:
+The server keeps only that shared part and adds each visitor's own parts per request, on the server, with no JavaScript: the account menu and flash message on top, and what `own_parts` returns between the body and the tail. `own_parts(visit, user, token)` is asked only for a signed-in visitor and its answer is never stored; it is where a generated record page gets its edit and delete buttons for the owner or an admin.
 
 | Request | Response |
 |---|---|
 | no session cookie or `Authorization` | signed-out menu; `public, max-age=0, must-revalidate`, `ETag`, `Vary: Cookie` |
 | with a session | their menu, token and message; `private, no-store` |
 
-Pages with anything per visitor in the body, such as the edit and delete buttons on a generated record page, stay private routes. Generated resources are private.
+**Generated resources** keep the list (per search and page number) and each record page, with its child lists. `index_page` and `show_page` in the handlers build them and are not told who is asking, so **everyone sees the same records**. To show some records only to some people, remove the `public_live` line or protect the route (`r.protect("stories.show", "auth")`): the page is then built per request through `dispatch`, where `marrow.page_for` takes the same shared page, and you can check the session there. The generated test expects the pages to be public. Sign-in forms and create and edit forms are never kept.
 
-**When a stored page is dropped.** Triggers count every write in the database (table `marrow_versions`), so a write by any thread, server process, `queue:work`, `db:seed` or the SQLite shell is seen on the next request. Creating, altering or dropping a table counts too. Writes to `login_attempts`, `rate_hits`, `user_sessions`, `jobs` and `schema_migrations` do not: a public page that reads those, or whose query depends on the time, can be up to 60 seconds old. The cache is in memory, per worker: 200 pages, 200 KB a page, 8 MB in all, least recently used dropped first. A public page that writes to the database is shown but not kept.
+**Warming.** `serve` calls `marrow.warm(routes.table())` after migrating: it asks for every public page without `{...}` in its path as a signed-out visitor, so the home page and resource lists are built before the first visitor arrives. A deploy restarts the server, so it warms too.
+
+**When a stored page is dropped.** Triggers count every write in the database (table `marrow_versions`), so a write by any thread, server process, `queue:work`, `db:seed` or the SQLite shell is seen on the next request. Creating, altering or dropping a table counts too. Writes to `login_attempts`, `rate_hits`, `user_sessions`, `jobs` and `schema_migrations` do not: a public page that reads those, or whose query depends on the time, can be up to 60 seconds old. The cache is in memory, per worker: 200 pages, 200 KB a page, 8 MB in all, least recently used dropped first. A public page that writes to the database is shown but not kept. An old page is never shown after a write: the next request builds the new one while it waits, which takes well under a millisecond for the generated pages with 2,000 records.
 
 Run migrations with `marrow.migrate`, not `sql.migrate`. Blood 0.0.26 refuses `ALTER TABLE ... RENAME` and `DROP COLUMN` while the database holds triggers; `marrow.migrate` and `migrate:rollback` remove them first (`marrow.unwatch`) and the next cached page puts them back.
 
@@ -299,7 +303,9 @@ marrow.alter_table("notes").string("state").default_text("open").rename_column("
 - `/account` changes name, email and password.
 - `public/app.css` is loaded by every page.
 
-**Apps made earlier** get the `no-store` default and lazy session cookies by copying in the new `vendor/marrow/`. Asset caching, public pages and islands need these edits, as in `starter/`: in `app.blood` pass served files through `marrow.asset_response`, pages through `marrow.stamped` and `marrow.hinted`, and add `App.Pages`, the page cache and the public branch; add `fixed_pages` and `live_pages` to `routes/web.blood`. In `main.blood` replace `sql.migrate` with `marrow.migrate`, without which a migration that renames or drops a column fails once a page has been cached.
+**Apps made earlier** get the `no-store` default and lazy session cookies by copying in the new `vendor/marrow/`. Asset caching, public pages and islands need these edits, as in `starter/`: in `app.blood` pass served files through `marrow.asset_response`, pages through `marrow.stamped` and `marrow.hinted`, and add `App.Pages`, the page cache and the public branch; add `fixed_pages`, `live_pages` and `own_parts` to `routes/web.blood`. In `main.blood` replace `sql.migrate` with `marrow.migrate`, without which a migration that renames or drops a column fails once a page has been cached.
+
+**Apps with a page cache from before** (breaking): add `own` to `App.Pages` calling `routes.own_parts`; use `pages.stamped` and `pages.asset_response` in place of the `marrow.` ones to remember file hashes; call `marrow.warm` in `serve`; `marrow.public_document` takes a fourth argument, the visitor's own part (`html.Html.empty()`). `make:resource` now needs the `// marrow:pages` and `// marrow:own` comments in `live_pages` and `own_parts` in `routes/web.blood`, as in `starter/`. Resources made earlier keep working and stay private.
 
 ## Generated resources
 
