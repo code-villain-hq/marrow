@@ -1,0 +1,80 @@
+namespace marrow
+
+/// The signed-in user's own settings.
+fn account_page(user: User, token: str, note: html.Html, errors: html.Html) -> http.Response {
+    let csrf = csrf_field(token)
+    let name = text_field("name", "Name", user.name)
+    let email = text_field("email", "Email", user.email)
+    let confirm = password_field("current_password", "Current password (needed to change the email)")
+    let current = password_field("current_password", "Current password")
+    let password = password_field("password", "New password")
+    let repeated = password_field("password_confirmation", "Confirm new password")
+    let body = html"""
+        $note<h1>Your account</h1>$errors<form method="post" action="/account/profile">$csrf$name$email$confirm<button>Save</button></form>
+        <h2>Change password</h2><form method="post" action="/account/password">$csrf$current$password$repeated<button>Change password</button></form>
+        <p><a href="/">Home</a></p>
+        """
+    page(200, "Your account", body)
+}
+
+fn password_matches(user: i64, password: str) -> bool needs { sql.Db } fails { sql.Error, std.crypto.Argon2Error } {
+    let stored = sql"SELECT password FROM users WHERE id = $user".scalar<str>()?
+    verify_password(password, stored)?
+}
+
+/// Saves a new name and email. A new email needs the password, has to be free
+/// and has to be verified again; the old address is told.
+fn update_profile(req: http.Request, mut session: Session, user: User, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.crypto.Argon2Error } {
+    let form = params(req)
+    let name = form.text("name")
+    let email = form.text("email")
+    let id = user.id
+    let errors = Errors.new()
+    errors.presence("name", name)
+    errors.max_length("name", name, 100)
+    errors.email("email", email)
+    errors.max_length("email", email, 200)
+    let moved = email != user.email
+    if moved && errors.is_empty() {
+        if !password_matches(id, form.text("current_password"))? {
+            errors.add("current_password", "is not right")
+        } else if sql"SELECT COUNT(*) FROM users WHERE email = $email AND id != $id".scalar<i64>()? > 0 {
+            errors.add("email", "is already registered")
+        }
+    }
+    if !errors.is_empty() { return account_page(user, session.token(), html"", error_list(errors)) }
+    let _ = sql"UPDATE users SET name = $name, email = $email WHERE id = $id".exec()?
+    if moved {
+        let old = user.email
+        // A reset link mailed to the old address must not outlive it.
+        let _ = sql"DELETE FROM password_resets WHERE email = $old".exec()?
+        let _ = sql"UPDATE users SET verified_at = 0, verify_sent = 0 WHERE id = $id".exec()?
+        send_mail(Mail { to: old.clone(), subject: "Your email address was changed", body: "If this was not you, contact the site's owner." }, config.queue_mail)?
+        send_verification(User { id, name: name.clone(), email: email.clone(), role: user.role.clone() }, config)?
+    }
+    session.flash("Saved.")
+    redirect("/account")
+}
+
+/// Changes the password, ends every other sign-in and removes API tokens.
+fn update_password(req: http.Request, mut session: Session, user: User) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let form = params(req)
+    let password = form.text("password")
+    let id = user.id
+    let errors = Errors.new()
+    errors.min_length("password", password, 8)
+    errors.max_length("password", password, 200)
+    errors.confirmed("password", password, form.text("password_confirmation"))
+    if errors.is_empty() && !password_matches(id, form.text("current_password"))? { errors.add("current_password", "is not right") }
+    if !errors.is_empty() { return account_page(user, session.token(), html"", error_list(errors)) }
+    let hashed = hash_password(password)?
+    let _ = sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE id = $id".exec()?
+    let _ = sql"DELETE FROM user_sessions WHERE user_id = $id".exec()?
+    let _ = sql"DELETE FROM api_tokens WHERE user_id = $id".exec()?
+    let email = user.email
+    let _ = sql"DELETE FROM password_resets WHERE email = $email".exec()?
+    let version = sql"SELECT session_version FROM users WHERE id = $id".scalar<i64>()?
+    sign_in(req, mut session, id, version, session.remembered())?
+    session.flash("Password changed. Other devices are signed out.")
+    redirect("/account")
+}

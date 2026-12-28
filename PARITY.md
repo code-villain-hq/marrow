@@ -44,7 +44,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Views, Templates | Partial | `html"..."` functions, escaped; no template files |
+| Views, Templates | Partial | `html"..."` functions, escaped; `public/app.css` restyles every page; the built-in pages' markup is fixed |
 | Head metadata | Partial | title, description and canonical link with `marrow.page_with` |
 | Inertia | No | skipped: needs your decision on a JavaScript framework and build tool |
 
@@ -89,12 +89,12 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Authentication | Partial | register, sign in, sign out, remember me |
+| Authentication | Partial | register, sign in, sign out, remember me, `/account` to change name, email and password; no account deletion |
 | Hashing | Done | Argon2id |
 | Authorization | Partial | `user` and `admin` roles, a `can_change` policy per model; no other roles or abilities |
 | API authentication | Partial | bearer tokens under `/api/` with optional expiry, 60 requests a minute; no scopes |
 | Password reset | Partial | one-hour link, ends other sessions and API tokens |
-| Email verification | Partial | signed one-day link, resend once a minute, `verified` middleware; no address change |
+| Email verification | Partial | signed one-day link, resend once a minute, `verified` middleware; a changed address is verified again |
 | Two-factor | Partial | authenticator app codes and eight recovery codes; no QR image, and the secret is stored unencrypted |
 | Social login | No | skipped: needs accounts with the providers |
 | Encryption | Blood | `std.crypto` |
