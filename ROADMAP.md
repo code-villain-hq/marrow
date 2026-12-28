@@ -102,11 +102,11 @@ Rule: cache or prebuild only what is provably the same for every visitor. When i
 
 Check how laravel/rust-framework does it first (`src/foundation/connections.rs`, `crates/database/src/db/`). First prove that Blood's server functions behave as their signatures suggest, then measure.
 
-- [ ] SQLite: write-ahead mode, busy timeout, `synchronous = NORMAL`
-- [ ] Several serving threads (`http.serve_sharded_until`, `WEB_THREADS`); scheduler on one thread; page cache and rate limits correct across threads
-- [ ] Password hashing and other slow work off the serving threads (`http.WorkerPool`)
-- [ ] Async work inside a request: a small helper over `std.tasks` (scope, all, race, cancellation, `PoolTasks`), deterministic in tests
-- [ ] Connection limit, header and body time limits, clean shutdown
+- [x] SQLite: write-ahead mode, busy timeout, `synchronous = NORMAL`
+- [x] Several serving threads (`http.serve_sharded_until`, `WEB_THREADS`); scheduler on one thread; page cache and rate limits correct across threads
+- [ ] Password hashing and other slow work off the serving threads (`http.WorkerPool`) -- Blood cannot: `sql.Db` is not shareable, so a worker pool cannot serve App routes (from signatures and docs, not compiled). Many serving threads soften the effect.
+- [x] Async work inside a request: a small helper over `std.tasks` (scope, all, race, cancellation, `PoolTasks`), deterministic in tests
+- [x] Connection limit, header and body time limits, clean shutdown
 - [ ] Performance target (set 2026-12-28): match or beat Laravel Rust on the same app and data. Benchmark, profile, fix the biggest cost, repeat; where Blood cannot get there, record why and by how much
 - [ ] Benchmark against Laravel PHP and Laravel Rust (needs a go-ahead for the downloads)
 
