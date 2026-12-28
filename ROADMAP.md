@@ -46,8 +46,8 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 - [ ] Prototype a typed input derive; adopt it only if it works
 
 ## 4. Accounts and API
-- [ ] Abilities and policies with deny messages and 404 hiding
-- [ ] API authentication as route middleware; `Created`, `NoContent`, per-field 422
+- [x] Abilities and policies with deny messages and 404 hiding
+- [x] API authentication as route middleware; `Created`, `NoContent`, per-field 422
 - [ ] Token page: list, revoke one, `last_used_at`, pruning
 - [ ] Token scopes
 - [ ] Token sign-in for mobile apps, including two-factor
