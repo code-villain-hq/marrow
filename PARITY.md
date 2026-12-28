@@ -91,7 +91,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | API authentication | Partial | bearer tokens under `/api/` with optional expiry, 60 requests a minute; no scopes |
 | Password reset | Partial | one-hour link, ends other sessions and API tokens |
 | Email verification | Partial | signed one-day link, resend once a minute, `verified` middleware; no address change |
-| Two-factor | No | |
+| Two-factor | Partial | authenticator app codes and eight recovery codes; no QR image, and the secret is stored unencrypted |
 | Social login | No | skipped: needs accounts with the providers |
 | Encryption | Blood | `std.crypto` |
 
@@ -100,7 +100,8 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
 | Mail | Partial | queued and sent by `queue:work` to a mail server on the same machine; plain text only. Skipped: signing in to a remote provider (needs an account) |
-| Notifications, Slack, SMS, AI SDK | No | |
+| Notifications | Partial | stored per user with a `/notifications` page; mail them yourself with `send_mail` |
+| Slack, SMS, AI SDK | No | skipped: need outside accounts |
 | Dates and time, Strings | Blood | `std.time`, `std.text` |
 | Lottery | No | |
 | Testing | Partial | `guest_headers`, `acting_as`, `headers_after`, `body_text` |

@@ -107,6 +107,12 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`.
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
 
+## Two-factor and notifications
+
+- Signed-in users turn on two-factor sign-in at `/two-factor`. Recovery codes are shown once.
+- `marrow.notify(user_id, message, url)` adds to the user's `/notifications` page.
+- Apps made earlier need `marrow.notification_migrations(n)` and `marrow.two_factor_migrations(m)` (four versions).
+
 ## Generated resources
 
 `marrow make:pivot post tag` links two resources many-to-many: `post.attach_tag(id)`, `post.detach_tag(id)`, `post.tags()` and `tag.posts()`. Forms for choosing are yours to write.

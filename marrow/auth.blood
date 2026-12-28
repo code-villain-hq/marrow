@@ -72,7 +72,7 @@ pub fn auth_migrations(first: i64) -> Vec<sql.Migration> {
     ]
 }
 
-/// Registers `/register`, `/login`, `/logout`, `/forgot`, `/reset` and `/verify`.
+/// Registers `/register`, `/login`, `/logout`, `/forgot`, `/reset`, `/verify`, `/notifications` and `/two-factor`.
 pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/register", AUTH)?
     b.add(.Post, "/register", AUTH + 1)?
@@ -85,6 +85,13 @@ pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/reset", AUTH + 8)?
     b.add(.Get, "/verify", AUTH + 9)?
     b.add(.Post, "/verify", AUTH + 10)?
+    b.add(.Get, "/notifications", AUTH + 11)?
+    b.add(.Post, "/notifications", AUTH + 12)?
+    b.add(.Get, "/two-factor", AUTH + 13)?
+    b.add(.Post, "/two-factor", AUTH + 14)?
+    b.add(.Post, "/two-factor/disable", AUTH + 15)?
+    b.add(.Get, "/two-factor/challenge", AUTH + 16)?
+    b.add(.Post, "/two-factor/challenge", AUTH + 17)?
 }
 
 /// Answers a sign-in route, or `.None` when the request is for something else.
@@ -104,6 +111,19 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
     if route == AUTH + 1 { return .Some(register(req, mut session, config)?) }
     if route == AUTH + 2 { return .Some(login_form(mut session)) }
     if route == AUTH + 3 { return .Some(login(req, mut session)?) }
+    if route == AUTH + 11 || route == AUTH + 12 {
+        let user = match current_user(session)? {
+            .Some(found) => found
+            .None => return .Some(redirect("/login"))
+        }
+        if route == AUTH + 12 {
+            mark_all_read(user.id)?
+            return .Some(redirect("/notifications"))
+        }
+        return .Some(notification_list(notifications_for(user.id)?, session.token()))
+    }
+    if route == AUTH + 13 || route == AUTH + 14 || route == AUTH + 15 { return .Some(two_factor_route(req, mut session)?) }
+    if route == AUTH + 16 || route == AUTH + 17 { return .Some(challenge_route(req, mut session)?) }
     if route == AUTH + 9 { return .Some(verify(req, mut session, config)?) }
     if route == AUTH + 10 {
         if current_user(session)? is .Some(user) { send_verification(user, config)? }
@@ -218,11 +238,90 @@ fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.D
     match account {
         .Some(found) => {
             sql"DELETE FROM login_attempts WHERE email = $email".exec()?
+            if two_factor_enabled(found.id)? {
+                session.challenge(found.id, found.session_version, form.text("remember") == "on", now + CHALLENGE_SECONDS)
+                return redirect("/two-factor/challenge")
+            }
             session.login(found.id, found.session_version, form.text("remember") == "on")?
             redirect("/")
         }
         .None => redirect("/login")
     }
+}
+
+/// Setting up and turning off the second factor. Both ask for the password, so
+/// someone at an unlocked screen cannot lock the owner out.
+fn two_factor_route(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let user = match current_user(session)? {
+        .Some(found) => found
+        .None => return redirect("/login")
+    }
+    let route = req.route_id()
+    let enabled = two_factor_enabled(user.id)?
+    if route != AUTH + 13 {
+        let id = user.id
+        if too_many("2fa:$id", 5, 60)? { return page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>") }
+        let form = params(req)
+        let stored = sql"SELECT password FROM users WHERE id = $id".scalar<str>()?
+        if !verify_password(form.text("password"), stored)? {
+            session.flash("That password is not right.")
+            return redirect("/two-factor")
+        }
+        if route == AUTH + 15 {
+            disable_two_factor(id)?
+            session.flash("Two-factor sign-in is off.")
+            return redirect("/two-factor")
+        }
+        if enabled { return redirect("/two-factor") }
+        if !check_totp(id, form.text("code"))? {
+            session.flash("That code is not right. Check your device's clock.")
+            return redirect("/two-factor")
+        }
+        let items: Vec<html.Html> = []
+        for code in enable_two_factor(id)? { items.push(html"<li><code>$code</code></li>") }
+        let body = html"""
+            <h1>Two-factor sign-in is on</h1><p>Save these recovery codes now. Each works once, and they are not shown again.</p><ul>$items</ul><p><a href="/">Done</a></p>
+            """
+        return page(200, "Recovery codes", body)
+    }
+    let flash = notice(session.take_notice())
+    let csrf = csrf_field(session.token())
+    let password = password_field("password", "Password")
+    if enabled {
+        let body = html"""
+            $flash<h1>Two-factor sign-in is on</h1><form method="post" action="/two-factor/disable">$csrf$password<button>Turn it off</button></form>
+            """
+        return page(200, "Two-factor sign-in", body)
+    }
+    let secret = base32(hex_bytes(totp_secret(user.id)?).view_of())
+    let uri = "otpauth://totp/Marrow:${escape_segment(user.email)}?secret=$secret&issuer=Marrow"
+    let code = text_field("code", "Code from the app", "")
+    let body = html"""
+        $flash<h1>Turn on two-factor sign-in</h1><p>Add this key to your authenticator app: <code>$secret</code></p><p><a href="$uri">Open in an authenticator app</a></p><form method="post" action="/two-factor">$csrf$code$password<button>Turn it on</button></form>
+        """
+    page(200, "Two-factor sign-in", body)
+}
+
+fn challenge_route(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let id = session.pending(now)
+    if id == 0 { return redirect("/login") }
+    if req.route_id() == AUTH + 16 {
+        let flash = notice(session.take_notice())
+        let csrf = csrf_field(session.token())
+        let code = text_field("code", "Code from your app, or a recovery code", "")
+        let body = html"""
+            $flash<h1>Second step</h1><form method="post" action="/two-factor/challenge">$csrf$code<button>Sign in</button></form>
+            """
+        return page(200, "Second step", body)
+    }
+    if too_many("2fa:$id", 5, 60)? { return page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>") }
+    if !check_second_factor(id, params(req).text("code"))? {
+        session.flash("That code is not right.")
+        return redirect("/two-factor/challenge")
+    }
+    session.login(id, session.version(), session.remembered())?
+    redirect("/")
 }
 
 /// Handles a mailed link, or without one shows how to get another.
@@ -309,7 +408,7 @@ pub fn account_links(user: Option<User>, token: str) -> html.Html {
         .Some(found) => {
             let csrf = csrf_field(token)
             html"""
-                <p>Signed in as ${found.name}.</p>
+                <p>Signed in as ${found.name}. <a href="/notifications">Notifications</a> | <a href="/two-factor">Security</a></p>
                 <form method="post" action="/logout">$csrf<button>Sign out</button></form>
                 """
         }

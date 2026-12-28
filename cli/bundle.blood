@@ -147,6 +147,8 @@ pub fn migrations() -> Vec<sql.Migration> {
     all.append_move(marrow.verify_migrations(9))
     all.append_move(marrow.limit_migrations(11))
     all.append_move(marrow.feature_migrations(13))
+    all.append_move(marrow.notification_migrations(14))
+    all.append_move(marrow.two_factor_migrations(15))
     // marrow:migrations
     all
 }
@@ -622,7 +624,7 @@ pub fn auth_migrations(first: i64) -> Vec<sql.Migration> {
     ]
 }
 
-/// Registers `/register`, `/login`, `/logout`, `/forgot`, `/reset` and `/verify`.
+/// Registers `/register`, `/login`, `/logout`, `/forgot`, `/reset`, `/verify`, `/notifications` and `/two-factor`.
 pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/register", AUTH)?
     b.add(.Post, "/register", AUTH + 1)?
@@ -635,6 +637,13 @@ pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/reset", AUTH + 8)?
     b.add(.Get, "/verify", AUTH + 9)?
     b.add(.Post, "/verify", AUTH + 10)?
+    b.add(.Get, "/notifications", AUTH + 11)?
+    b.add(.Post, "/notifications", AUTH + 12)?
+    b.add(.Get, "/two-factor", AUTH + 13)?
+    b.add(.Post, "/two-factor", AUTH + 14)?
+    b.add(.Post, "/two-factor/disable", AUTH + 15)?
+    b.add(.Get, "/two-factor/challenge", AUTH + 16)?
+    b.add(.Post, "/two-factor/challenge", AUTH + 17)?
 }
 
 /// Answers a sign-in route, or `.None` when the request is for something else.
@@ -654,6 +663,19 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
     if route == AUTH + 1 { return .Some(register(req, mut session, config)?) }
     if route == AUTH + 2 { return .Some(login_form(mut session)) }
     if route == AUTH + 3 { return .Some(login(req, mut session)?) }
+    if route == AUTH + 11 || route == AUTH + 12 {
+        let user = match current_user(session)? {
+            .Some(found) => found
+            .None => return .Some(redirect("/login"))
+        }
+        if route == AUTH + 12 {
+            mark_all_read(user.id)?
+            return .Some(redirect("/notifications"))
+        }
+        return .Some(notification_list(notifications_for(user.id)?, session.token()))
+    }
+    if route == AUTH + 13 || route == AUTH + 14 || route == AUTH + 15 { return .Some(two_factor_route(req, mut session)?) }
+    if route == AUTH + 16 || route == AUTH + 17 { return .Some(challenge_route(req, mut session)?) }
     if route == AUTH + 9 { return .Some(verify(req, mut session, config)?) }
     if route == AUTH + 10 {
         if current_user(session)? is .Some(user) { send_verification(user, config)? }
@@ -768,11 +790,90 @@ fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.D
     match account {
         .Some(found) => {
             sql"DELETE FROM login_attempts WHERE email = $email".exec()?
+            if two_factor_enabled(found.id)? {
+                session.challenge(found.id, found.session_version, form.text("remember") == "on", now + CHALLENGE_SECONDS)
+                return redirect("/two-factor/challenge")
+            }
             session.login(found.id, found.session_version, form.text("remember") == "on")?
             redirect("/")
         }
         .None => redirect("/login")
     }
+}
+
+/// Setting up and turning off the second factor. Both ask for the password, so
+/// someone at an unlocked screen cannot lock the owner out.
+fn two_factor_route(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let user = match current_user(session)? {
+        .Some(found) => found
+        .None => return redirect("/login")
+    }
+    let route = req.route_id()
+    let enabled = two_factor_enabled(user.id)?
+    if route != AUTH + 13 {
+        let id = user.id
+        if too_many("2fa:$id", 5, 60)? { return page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>") }
+        let form = params(req)
+        let stored = sql"SELECT password FROM users WHERE id = $id".scalar<str>()?
+        if !verify_password(form.text("password"), stored)? {
+            session.flash("That password is not right.")
+            return redirect("/two-factor")
+        }
+        if route == AUTH + 15 {
+            disable_two_factor(id)?
+            session.flash("Two-factor sign-in is off.")
+            return redirect("/two-factor")
+        }
+        if enabled { return redirect("/two-factor") }
+        if !check_totp(id, form.text("code"))? {
+            session.flash("That code is not right. Check your device's clock.")
+            return redirect("/two-factor")
+        }
+        let items: Vec<html.Html> = []
+        for code in enable_two_factor(id)? { items.push(html"<li><code>$code</code></li>") }
+        let body = html"""
+            <h1>Two-factor sign-in is on</h1><p>Save these recovery codes now. Each works once, and they are not shown again.</p><ul>$items</ul><p><a href="/">Done</a></p>
+            """
+        return page(200, "Recovery codes", body)
+    }
+    let flash = notice(session.take_notice())
+    let csrf = csrf_field(session.token())
+    let password = password_field("password", "Password")
+    if enabled {
+        let body = html"""
+            $flash<h1>Two-factor sign-in is on</h1><form method="post" action="/two-factor/disable">$csrf$password<button>Turn it off</button></form>
+            """
+        return page(200, "Two-factor sign-in", body)
+    }
+    let secret = base32(hex_bytes(totp_secret(user.id)?).view_of())
+    let uri = "otpauth://totp/Marrow:${escape_segment(user.email)}?secret=$secret&issuer=Marrow"
+    let code = text_field("code", "Code from the app", "")
+    let body = html"""
+        $flash<h1>Turn on two-factor sign-in</h1><p>Add this key to your authenticator app: <code>$secret</code></p><p><a href="$uri">Open in an authenticator app</a></p><form method="post" action="/two-factor">$csrf$code$password<button>Turn it on</button></form>
+        """
+    page(200, "Two-factor sign-in", body)
+}
+
+fn challenge_route(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let id = session.pending(now)
+    if id == 0 { return redirect("/login") }
+    if req.route_id() == AUTH + 16 {
+        let flash = notice(session.take_notice())
+        let csrf = csrf_field(session.token())
+        let code = text_field("code", "Code from your app, or a recovery code", "")
+        let body = html"""
+            $flash<h1>Second step</h1><form method="post" action="/two-factor/challenge">$csrf$code<button>Sign in</button></form>
+            """
+        return page(200, "Second step", body)
+    }
+    if too_many("2fa:$id", 5, 60)? { return page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>") }
+    if !check_second_factor(id, params(req).text("code"))? {
+        session.flash("That code is not right.")
+        return redirect("/two-factor/challenge")
+    }
+    session.login(id, session.version(), session.remembered())?
+    redirect("/")
 }
 
 /// Handles a mailed link, or without one shows how to get another.
@@ -859,7 +960,7 @@ pub fn account_links(user: Option<User>, token: str) -> html.Html {
         .Some(found) => {
             let csrf = csrf_field(token)
             html"""
-                <p>Signed in as ${found.name}.</p>
+                <p>Signed in as ${found.name}. <a href="/notifications">Notifications</a> | <a href="/two-factor">Security</a></p>
                 <form method="post" action="/logout">$csrf<button>Sign out</button></form>
                 """
         }
@@ -1199,6 +1300,60 @@ pub fn middleware(name: str, mut session: Session) -> Option<http.Response> need
     }
     std.sys.Stdio.eprintln("unknown middleware: $name")
     .Some(server_error())
+}
+"## },
+        File { path: "vendor/marrow/notifications.blood", text: r##"namespace marrow
+
+/// The table notifications use. One version.
+pub fn notification_migrations(first: i64) -> Vec<sql.Migration> {
+    [sql.Migration { version: first, name: "create_notifications", up: "CREATE TABLE notifications(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, message TEXT NOT NULL, url TEXT NOT NULL, read INTEGER NOT NULL DEFAULT 0)" }]
+}
+
+@derive(sql.Row)
+pub struct Notification {
+    pub id: i64
+    pub message: str
+    pub url: str
+    pub read: i64
+}
+
+/// Tells a user something the next time they look. `url` is a path in the app,
+/// or empty. To mail it as well, call `send_mail`.
+pub fn notify(user: i64, message: str, url: str = "") needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO notifications(user_id, message, url) VALUES($user, $message, $url)".exec()?
+}
+
+pub fn unread_count(user: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM notifications WHERE user_id = $user AND read = 0".scalar<i64>()?
+}
+
+/// The user's latest 50, newest first.
+pub fn notifications_for(user: i64) -> Vec<Notification> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, message, url, read FROM notifications WHERE user_id = $user ORDER BY id DESC LIMIT 50".query_as<Notification>()?
+}
+
+pub fn mark_all_read(user: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE notifications SET read = 1 WHERE user_id = $user".exec()?
+}
+
+fn notification_list(found: Vec<Notification>, token: str) -> http.Response {
+    let items: Vec<html.Html> = []
+    for n in found {
+        let text = if n.read == 0 { html"<strong>${n.message}</strong>" } else { html"${n.message}" }
+        // Only paths in this app become links.
+        if n.url.starts_with("/") && !n.url.starts_with("//") {
+            items.push(html"""
+                <li><a href="${n.url}">$text</a></li>
+                """)
+        } else {
+            items.push(html"<li>$text</li>")
+        }
+    }
+    let csrf = csrf_field(token)
+    let body = html"""
+        <h1>Notifications</h1><ul>$items</ul><form method="post" action="/notifications">$csrf<button>Mark all read</button></form>
+        """
+    page(200, "Notifications", body)
 }
 "## },
         File { path: "vendor/marrow/package.blood", text: r##"Package {
@@ -1688,6 +1843,9 @@ pub struct SessionData {
     pub remember: bool = false
     /// The account's session counter when this session signed in.
     pub version: i64 = 0
+    /// Who has given a right password and still owes a second factor.
+    pub pending: i64 = 0
+    pub pending_until: i64 = 0
 }
 
 /// The visitor's session. It lives in a signed cookie: the visitor can read it
@@ -1773,9 +1931,23 @@ pub fn Session.assume_user(mut s: Session, user: i64) { s.data.user = user }
 pub fn Session.login(mut s: Session, user: i64, version: i64, remember: bool = false) needs { std.sys.Random } fails { std.os.Errno } {
     s.data.token = random_hex(32)?
     s.data.user = user
+    s.data.pending = 0
     s.data.version = version
     s.data.remember = remember
 }
+
+/// Remembers a right password while the second factor is asked for. The
+/// visitor is not signed in yet.
+pub fn Session.challenge(mut s: Session, user: i64, version: i64, remember: bool, until: i64) {
+    s.data.user = 0
+    s.data.pending = user
+    s.data.pending_until = until
+    s.data.version = version
+    s.data.remember = remember
+}
+
+/// Who owes a second factor, or 0.
+pub fn Session.pending(s: Session, now: i64) -> i64 { if s.data.pending_until > now { s.data.pending } else { 0 } }
 
 pub fn Session.version(s: Session) -> i64 { s.data.version }
 
@@ -1785,6 +1957,7 @@ pub fn Session.remembered(s: Session) -> bool { s.data.remember }
 pub fn Session.logout(mut s: Session) needs { std.sys.Random } fails { std.os.Errno } {
     s.data.token = random_hex(32)?
     s.data.user = 0
+    s.data.pending = 0
     s.data.version = 0
     s.data.remember = false
     s.data.notice = ""
@@ -1896,6 +2069,165 @@ pub fn headers_after(response: http.Response) -> str {
 /// The response body as text.
 pub fn body_text(response: http.Response) -> str {
     std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+}
+
+/// The CSRF token of the first form on a page, or empty.
+pub fn body_token(page: str) -> str {
+    let marker = "name=\"_token\" value=\""
+    let i: u64 = 0
+    while i + marker.len() <= page.len() {
+        let window: view str = page[i..i + marker.len()]
+        if window.to_owned() == marker {
+            let start = i + marker.len()
+            let end = start
+            while end < page.len() && page.byte(end) != '"' { end += 1 }
+            let token: view str = page[start..end]
+            return token.to_owned()
+        }
+        i += 1
+    }
+    ""
+}
+"## },
+        File { path: "vendor/marrow/two_factor.blood", text: r##"namespace marrow
+
+/// How long a password sign-in waits for its second step.
+const CHALLENGE_SECONDS: i64 = 300
+
+/// The columns and table two-factor sign-in needs. Uses versions `first` to
+/// `first + 3`.
+pub fn two_factor_migrations(first: i64) -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: first, name: "add_totp_secret", up: "ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''" },
+        sql.Migration { version: first + 1, name: "add_totp_enabled", up: "ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0" },
+        sql.Migration { version: first + 2, name: "add_totp_last", up: "ALTER TABLE users ADD COLUMN totp_last INTEGER NOT NULL DEFAULT 0" },
+        sql.Migration { version: first + 3, name: "create_recovery_codes", up: "CREATE TABLE recovery_codes(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, hash TEXT NOT NULL)" },
+    ]
+}
+
+/// The six-digit code of RFC 6238 for one 30-second step, as authenticator
+/// apps compute it (HMAC-SHA1).
+pub fn totp_code(key: [u8], step: i64) -> str {
+    let counter: Vec<u8> = []
+    for i in 0i64..8 {
+        counter.push(((step >> ((7 - i) * 8)) & 255).to_u8())
+    }
+    let mac = std.crypto.hmac_sha1(key, counter.view_of())
+    let at = (mac[19] & 15).to_u64()
+    let word = (mac[at] & 127).to_i64() * 16_777_216 + mac[at + 1].to_i64() * 65_536 + mac[at + 2].to_i64() * 256 + mac[at + 3].to_i64()
+    let digits = "${word % 1_000_000}"
+    while digits.len() < 6 { digits = "0$digits" }
+    digits
+}
+
+/// Bytes as the base32 that authenticator apps accept, without padding.
+pub fn base32(bytes: [u8]) -> str {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    let out = ""
+    let held: u64 = 0
+    let bits: u64 = 0
+    for i in 0..bytes.len() {
+        held = (held % 32) * 256 + bytes[i].to_u64()
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            let index = (held >> bits) % 32
+            let letter: view str = letters[index..index + 1]
+            out.push(letter.to_owned())
+        }
+    }
+    if bits > 0 {
+        let index = (held << (5 - bits)) % 32
+        let letter: view str = letters[index..index + 1]
+        out.push(letter.to_owned())
+    }
+    out
+}
+
+fn hex_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        let high = text.byte(i)
+        let low = text.byte(i + 1)
+        let a = if high >= 'a' { high - 'a' + 10 } else { high - '0' }
+        let b = if low >= 'a' { low - 'a' + 10 } else { low - '0' }
+        out.push((a.to_i64() * 16 + b.to_i64()).to_u8())
+        i += 2
+    }
+    out
+}
+
+@derive(sql.Row)
+pub struct TotpRow {
+    pub totp_secret: str
+    pub totp_enabled: i64
+    pub totp_last: i64
+}
+
+fn totp_row(user: i64) -> Option<TotpRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT totp_secret, totp_enabled, totp_last FROM users WHERE id = $user".query_opt<TotpRow>()?
+}
+
+pub fn two_factor_enabled(user: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    match totp_row(user)? {
+        .Some(row) => row.totp_enabled == 1
+        .None => false
+    }
+}
+
+/// The account's secret, made on first use.
+fn totp_secret(user: i64) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    if totp_row(user)? is .Some(row) {
+        if !row.totp_secret.is_empty() { return row.totp_secret.clone() }
+    }
+    let secret = random_hex(20)?
+    let _ = sql"UPDATE users SET totp_secret = $secret WHERE id = $user AND totp_secret = ''".exec()?
+    secret
+}
+
+/// Whether `code` is the current one, allowing a step either side for clock
+/// drift. Each step is accepted once, so a code cannot be replayed.
+pub fn check_totp(user: i64, code: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let row = match totp_row(user)? {
+        .Some(found) => found
+        .None => return false
+    }
+    if row.totp_secret.is_empty() { return false }
+    let key = hex_bytes(row.totp_secret)
+    let now = std.sys.Clock.wall().ns / 1_000_000_000 / 30
+    for drift in 0i64..3 {
+        let step = now + drift - 1
+        if step <= row.totp_last || !std.crypto.ct_eq(totp_code(key.view_of(), step), code) { continue }
+        return sql"UPDATE users SET totp_last = $step WHERE id = $user AND totp_last < $step".exec()? == 1
+    }
+    false
+}
+
+/// Turns two-factor sign-in on and returns eight recovery codes, shown once.
+pub fn enable_two_factor(user: i64) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let _ = sql"DELETE FROM recovery_codes WHERE user_id = $user".exec()?
+    let codes: Vec<str> = []
+    for _ in 0i64..8 {
+        let code = random_hex(8)?
+        let hash = token_digest(code)
+        let _ = sql"INSERT INTO recovery_codes(user_id, hash) VALUES($user, $hash)".exec()?
+        codes.push(code)
+    }
+    let _ = sql"UPDATE users SET totp_enabled = 1 WHERE id = $user".exec()?
+    codes
+}
+
+pub fn disable_two_factor(user: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM recovery_codes WHERE user_id = $user".exec()?
+    let _ = sql"UPDATE users SET totp_enabled = 0, totp_secret = '', totp_last = 0 WHERE id = $user".exec()?
+}
+
+/// A code from the app, or a recovery code, which is used up.
+pub fn check_second_factor(user: i64, code: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if check_totp(user, code)? { return true }
+    let hash = token_digest(code)
+    sql"DELETE FROM recovery_codes WHERE user_id = $user AND hash = $hash".exec()? > 0
 }
 "## },
         File { path: "vendor/marrow/uploads.blood", text: r##"namespace marrow
