@@ -56,6 +56,8 @@ marrow make:resource comment author:string body:text rating:integer
 
 Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH`.
 
+Form fields are trimmed of leading and trailing whitespace, except `password`, `password_confirmation` and `current_password`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
+
 Sign-in is at `/register` and `/login`. Guests can read a resource but must sign in to change it. Every record has an owner (`user_id`). The model's `can_change` decides who may edit or delete it: by default the owner or an admin. Make an admin with `blood run -- user:admin ada@example.com`; the `admin` middleware limits a route to admins.
 
 A `references` column also lists the new records on the parent's page. Generated lists show 20 records a page. Edit `http/errors.blood` to change the 403, 404 and 500 pages.
@@ -82,7 +84,29 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 - `routes.url("posts.show", ["5"])` builds a path. A wrong name or argument count gives `/missing-route/<name>`.
 - Middleware `auth` and `guest` are built in. Add your own in `http/middleware/app.blood`. A name nothing handles refuses the request.
 - A resource's writes get `auth` automatically.
+- Middleware runs on `/api/` routes too, after the token is checked and the request counted. It sees the token's account as signed in, and a refusal is 401 or 403 as JSON. The session it is given there is thrown away, so `flash` and `put` do nothing lasting.
+
+### Webhooks and other writes without a CSRF token
+
+```blood
+r.post("hooks.payments", "/hooks/payments", PAYMENTS)
+r.without_csrf("hooks.payments")
+```
+
+Only the routes named opt out; a misspelt name opts nothing out. Such a route has no session: the cookie is neither read nor written, so nobody is signed in there and a forged request can act for nobody. A route that needs `auth` therefore refuses every request once it opts out. **Anyone can call it**, so check the sender yourself, for example by verifying the signature it sends over `req.body_bytes()`.
+
+### `_method`
+
+HTML forms send only GET and POST. Add `marrow.method_field("DELETE")` (or `"PUT"`, `"PATCH"`) to a POST form to reach that method's route. Nothing else can be asked for, the CSRF token is still needed, and a method the path does not take gets 405. Resources also still answer the plain POST paths.
+
+### Redirects
+
+- `marrow.redirect_back(req, "/posts")` returns to the page the browser came from, when its `Referer` is on this site, and to the fallback otherwise.
+- A guest refused by `auth`, `admin` or `verified` on a GET is returned to that page after signing in or registering. In your own handlers use `session.intend(marrow.current_path(req))` and `marrow.redirect(session.take_intended("/"))`.
+- Both follow only paths on this site: one leading `/`, no backslash, space or control character. `marrow.local_path` is that check, for any address you take from a request.
 - Sign-in's own paths (`/login`, `/register`, `/logout`) are fixed and not in the table.
+
+**Apps made earlier** get none of the following until edited, as in `starter/`: the middleware loop with `marrow.token_session(user)` in `api.blood` (**without it, route middleware is silently not applied to `/api/`**), and `marrow.spoof_method` and the `csrf_exempt` branch in `app.blood` (without them `_method` and `without_csrf` do nothing).
 
 ## Errors and validation
 
@@ -94,7 +118,7 @@ A handler stops with a status by failing: give it `fails { sql.Error, marrow.Abo
 {"message":"The given data was invalid.","errors":{"email":["is not an email address"]}}
 ```
 
-A client wants JSON when the path starts with `/api/`, the first type in `Accept` is JSON, or an `XMLHttpRequest` accepts anything. It gets error pages as `{"message": ..}`, `marrow.back` as the 422 above, and refusals by middleware as 401 or 403 instead of a redirect. Writes still need the CSRF token outside `/api/`.
+A client wants JSON when the path starts with `/api/`, the first type in `Accept` is JSON, or an `XMLHttpRequest` accepts anything. It gets error pages as `{"message": ..}`, `marrow.back` as the 422 above, and refusals by middleware as 401 or 403 instead of a redirect. Writes still need the CSRF token outside `/api/`, except on routes that opted out.
 
 Apps made earlier need these edits, all as in `starter/` (in those apps the files may still be at the top level): add `marrow.Abort` to the `fails` row of `routes.dispatch` and catch it in `app.blood`, send responses through `errors.respond` there, and call `marrow.route_middleware` in `middleware.blood`.
 
@@ -216,6 +240,8 @@ Lists can be searched, `name:string:unique` forbids repeats, and `blood run -- d
 
 - Sessions live in a cookie signed with `APP_KEY` (at least 32 bytes). Without it the app uses a temporary key and sessions end on restart. The cookie is signed, not encrypted: never put a secret in it.
 - `session.flash("Saved.")` shows a message on the next page that calls `session.take_notice()`.
+- `session.put("cart", "3")` keeps a value; `get`, `pull` and `forget` read and remove it. `session.flash_value("status", "sent")` keeps one until `session.take_flash("status")` reads it (it does not expire after one request, as Laravel's does).
+- Values are text, the visitor can read them, and the whole session must stay under 1.8 KB: `put` and `flash_value` return false, and keep nothing new, when there is no room. Signing out forgets them, as does signing in as a different account.
 - After a rejected form, `session.remember(..)` keeps the errors and input and `session.old(..)` brings them back.
 - Every write needs the session's token: add `marrow.csrf_field(session.token())` to each form, or send an `X-CSRF-Token` header.
 - The blog sends the cookie over plain HTTP for localhost. Set `secure: true` in `SessionConfig` behind HTTPS.
