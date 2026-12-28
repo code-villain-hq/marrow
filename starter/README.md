@@ -24,6 +24,8 @@ Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep 
 - `resources/views/`: one module per resource
 - `vendor/marrow/`: the framework
 - `public/`: files served as they are
+- public pages: opt in with `r.public_fixed(name)` or `r.public_live(name, vary)` in `routes/web.blood`; `./app build` prebuilds the fixed ones into `dist/`
+- `islands/`: WebAssembly islands, from `marrow make:island <name>`
 - `jobs/handle.blood`: queued jobs
 - `console/schedule.blood`, `console/commands.blood`: scheduled work and your own commands
 

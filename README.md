@@ -109,6 +109,62 @@ HTML forms send only GET and POST. Add `marrow.method_field("DELETE")` (or `"PUT
 
 **Apps made earlier** get none of the following until edited, as in `starter/`: the middleware loop with `marrow.token_session(user)` in `api.blood` (**without it, route middleware is silently not applied to `/api/`**), and `marrow.spoof_method` and the `csrf_exempt` branch in `app.blood` (without them `_method` and `without_csrf` do nothing).
 
+## Caching and public pages
+
+Nothing is cached unless you say so. Every response is `Cache-Control: private, no-store` except files in `public/` and public pages.
+
+**Assets.** `href="/file"` and `src="/file"` links to files in `public/` get `?v=<content hash>`. That address is kept for a year (`immutable`); any other address is revalidated with its `ETag` (`304`).
+
+**Public pages** are opt-in, per route, in `routes/web.blood`:
+
+```blood
+r.get("about", "/about", ABOUT)
+r.public_fixed("about")              // page comes from fixed_pages
+r.get("feed", "/feed", FEED)
+r.public_live("feed", ["q"])         // page comes from live_pages, reads ?q=
+```
+
+A public page is not a handler that returns a response. It gets a `marrow.Visit` (the path's `{...}` parts and the query values you declared, nothing else) and returns a `marrow.PublicPage` (title, description, canonical, body). It has no session, cookie or headers, so it cannot differ by visitor. `fixed_pages` has no `needs`, so the compiler refuses a database or clock call in it. `live_pages` has `needs { sql.Db }`. This is as strong as your code: a page that `provide`s its own capability, or reads a private table by an id in the address, is still yours to get right. A route with middleware is never public.
+
+The server keeps only that shared part and adds each visitor's account menu and flash message on top, on the server:
+
+| Request | Response |
+|---|---|
+| no session cookie or `Authorization` | signed-out menu; `public, max-age=0, must-revalidate`, `ETag`, `Vary: Cookie` |
+| with a session | their menu, token and message; `private, no-store` |
+
+Pages with anything per visitor in the body, such as the edit and delete buttons on a generated record page, stay private routes. Generated resources are private.
+
+**When a stored page is dropped.** Triggers count every write in the database (table `marrow_versions`), so a write by any thread, server process, `queue:work`, `db:seed` or the SQLite shell is seen on the next request. Creating, altering or dropping a table counts too. Writes to `login_attempts`, `rate_hits`, `user_sessions`, `jobs` and `schema_migrations` do not: a public page that reads those, or whose query depends on the time, can be up to 60 seconds old. The cache is in memory, per worker: 200 pages, 200 KB a page, 8 MB in all, least recently used dropped first. A public page that writes to the database is shown but not kept.
+
+Run migrations with `marrow.migrate`, not `sql.migrate`. Blood 0.0.26 refuses `ALTER TABLE ... RENAME` and `DROP COLUMN` while the database holds triggers; `marrow.migrate` and `migrate:rollback` remove them first (`marrow.unwatch`) and the next cached page puts them back.
+
+A guest gets no session cookie until there is something to keep: a form with a CSRF token, a message, or a sign-in.
+
+## Prebuild and prefetch
+
+`./app build` writes every `public_fixed` page without `{...}` in its path to `dist/`, as a signed-out visitor sees it, and fails if one holds anything personal. It also compiles `islands/`. The server does not read `dist/`; it is for a proxy or CDN (see [DEPLOY.md](DEPLOY.md)).
+
+A page that links (`<a href="/about">`) to a public route with a fixed address gets `<link rel="prefetch">` for it, five at most. Sign-in pages, private routes and anything that changes data are never prefetched. Stylesheets are also named in a `Link: rel=preload` header.
+
+## Islands
+
+A part of a page can run in the browser as Blood compiled to WebAssembly:
+
+```bash
+marrow make:island counter
+```
+
+```blood
+marrow.island("counter", "5", html"<p>Count: 5</p>")   // name, props, server HTML
+```
+
+```bash
+BLOOD_WASM_LD=/path/to/wasm-ld ./app build
+```
+
+Only a page with an island loads `/islands.js`, preloads the module and allows `'wasm-unsafe-eval'`. The server HTML stays if JavaScript or the module fails. An app without `islands/` needs no `wasm-ld`. The island's `render` sets HTML: escape text of your own. `std.sys.Clock` and `std.sys.Random` do not link for wasm in Blood 0.0.26.
+
 ## Errors and validation
 
 A handler stops with a status by failing: give it `fails { sql.Error, marrow.Abort }` and write `marrow.abort(403)?`, `marrow.abort_if(condition, 409, "Already published")?` or `marrow.abort_unless(..)?`. The page shows the message; `http/errors.blood` still replaces the 403, 404 and 500 pages with yours.
@@ -243,6 +299,8 @@ marrow.alter_table("notes").string("state").default_text("open").rename_column("
 - `/account` changes name, email and password.
 - `public/app.css` is loaded by every page.
 
+**Apps made earlier** get the `no-store` default and lazy session cookies by copying in the new `vendor/marrow/`. Asset caching, public pages and islands need these edits, as in `starter/`: in `app.blood` pass served files through `marrow.asset_response`, pages through `marrow.stamped` and `marrow.hinted`, and add `App.Pages`, the page cache and the public branch; add `fixed_pages` and `live_pages` to `routes/web.blood`. In `main.blood` replace `sql.migrate` with `marrow.migrate`, without which a migration that renames or drops a column fails once a page has been cached.
+
 ## Generated resources
 
 ```bash
@@ -299,6 +357,8 @@ shop/
   models/                  table structs, queries, validation
   database/migrations/     one file per migration, listed in database/migrations.blood
   resources/views/         one module per resource
+  public/                  files served as they are
+  islands/                 WebAssembly islands, if you add any
   tests/
   vendor/marrow/           the framework
 ```

@@ -1,0 +1,310 @@
+namespace marrow
+
+/// A small site: a fixed page, a live list, a live record and a page marked
+/// public by mistake. `jobs` is not watched for changes, so its text shows
+/// whether an answer came from the cache.
+fn site_table() -> Routes {
+    let r = Routes.new()
+    r.get("about", "/about", 1)
+    r.get("notes", "/notes", 2)
+    r.get("note", "/notes/{id}", 3)
+    r.get("mistake", "/mistake", 4)
+    r.post("notes.store", "/notes", 5)
+    r.public_fixed("about")
+    r.public_live("notes", ["q"])
+    r.public_live("note")
+    r.public_live("mistake")
+    r.protect("mistake", "auth")
+    r
+}
+
+fn hidden() -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT body FROM jobs LIMIT 1".scalar<str>()?
+}
+
+fn latest() -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT body FROM notes ORDER BY id DESC LIMIT 1".scalar<str>()?
+}
+
+layer Testing.Pages: Pages needs { sql.Db } {
+    fn fixed(visit: Visit) -> Option<PublicPage> { .Some(PublicPage { title: "About", body: html"<p>about</p>" }) }
+
+    fn live(visit: Visit) -> Option<PublicPage> fails { sql.Error } {
+        let q = visit.query("q")
+        let other = visit.query("other")
+        let id = visit.param(0)
+        if id == "0" { return .None }
+        let text = latest()?
+        let marker = hidden()?
+        let token = if q == "token" { csrf_field("t") } else { html.Html.empty() }
+        .Some(PublicPage { title: "Notes", body: html"<p>note=$text hidden=$marker q=$q other=$other id=$id</p>$token" })
+    }
+}
+
+layer Testing.Site: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let cache: PageCache = PageCache.new()
+    defer { PageCache.close(move cache) }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        site_table().register(mut b)?
+        b.add(.Get, "/stat", 99)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == 99 { return http.Response.text(200, "${cache.len()} ${cache.bytes()}") }
+        let table = site_table()
+        if table.visit(req) is .Some(visit) {
+            let kind = table.kind(visit.route)
+            let answer = provide { Testing.Pages } {
+                try { public_response(req, visit, kind, cache, testing_config())? } catch {
+                    e => server_error().with_header("X-Error", std.text.show(e))
+                }
+            }
+            return secure(answer)
+        }
+        secure(http.Response.text(200, "private"))
+    }
+}
+
+fn site_setup() needs { sql.Db } fails { sql.Error } {
+    let all = auth_migrations(1)
+    all.append_move(role_migrations(3))
+    all.append_move(account_migrations(4))
+    let _ = sql.migrate(all)?
+    let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', ''), (2, 'Bob', 'bob@example.com', '')".exec()?
+    let _ = sql"CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL)".exec()?
+    let _ = sql"CREATE TABLE jobs(body TEXT NOT NULL)".exec()?
+    let _ = sql"INSERT INTO notes(body) VALUES('first')".exec()?
+    let _ = sql"INSERT INTO jobs(body) VALUES('one')".exec()?
+}
+
+fn hide(value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE jobs SET body = $value".exec()?
+}
+
+test "a signed-out visitor gets a public page with no cookie, and can revalidate it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Testing.Site } {
+        site_setup()?
+        let first = http.call(.Get, "/notes")
+        assert first.status == 200
+        assert first.header("Set-Cookie") is .None
+        assert first.header("Cache-Control") is .Some(c) && c == "public, max-age=0, must-revalidate"
+        assert first.header("Vary") is .Some(v) && v == "Cookie"
+        assert body_text(first).contains("href=\"/login\"")
+        assert !body_text(first).contains("_token")
+        let tag = first.header("ETag") ?? ""
+        assert http.call(.Get, "/notes", "if-none-match: $tag\r\n").status == 304
+        let missing = http.call(.Get, "/notes/0")
+        assert missing.status == 404
+        assert missing.header("Cache-Control") is .Some(n) && n == "private, no-store"
+    }
+}
+
+test "the shared part is cached and each visitor's own part is never stored" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Testing.Site } {
+        site_setup()?
+        // Ada asks first, so hers is the request that fills the cache.
+        let ada = http.call(.Get, "/notes", acting_as(1))
+        assert body_text(ada).contains("Signed in as Ada.")
+        assert body_text(ada).contains("name=\"_token\" value=\"t\"")
+        assert ada.header("Cache-Control") is .Some(a) && a == "private, no-store"
+        assert ada.header("Set-Cookie") is .Some(_)
+        assert ada.header("ETag") is .None
+        // Change what the cache cannot see: a hit still shows the old text.
+        hide("two")?
+
+        let guest = body_text(http.call(.Get, "/notes"))
+        assert guest.contains("hidden=one")
+        assert !guest.contains("Ada")
+        assert !guest.contains("_token")
+
+        let bob = body_text(http.call(.Get, "/notes", acting_as(2)))
+        assert bob.contains("hidden=one")
+        assert bob.contains("Signed in as Bob.")
+        assert !bob.contains("Ada")
+        assert !body_text(http.call(.Get, "/notes")).contains("Bob")
+    }
+}
+
+test "a message is shown once, to its own visitor, and not used up by a fetch ahead" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Testing.Site } {
+        site_setup()?
+        let session = Session.new("t", 4_000_000_000)
+        session.flash("Saved your note.")
+        let headers = headers_after(session.save(http.Response.text(200, ""), testing_config()))
+        let ahead = http.call(.Get, "/about", "${headers}sec-purpose: prefetch\r\n")
+        assert !body_text(ahead).contains("Saved your note.")
+        assert ahead.header("Set-Cookie") is .None
+        let seen = http.call(.Get, "/about", headers)
+        assert body_text(seen).contains("Saved your note.")
+        assert !body_text(http.call(.Get, "/about", headers_after(seen))).contains("Saved your note.")
+        assert !body_text(http.call(.Get, "/about")).contains("Saved your note.")
+    }
+}
+
+test "any write to the data drops the stored pages" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Testing.Site } {
+        site_setup()?
+        assert body_text(http.call(.Get, "/notes")).contains("note=first hidden=one")
+        hide("two")?
+        assert body_text(http.call(.Get, "/notes")).contains("hidden=one")
+        let _ = sql"INSERT INTO notes(body) VALUES('made')".exec()?
+        assert body_text(http.call(.Get, "/notes")).contains("note=made hidden=two")
+        let _ = sql"UPDATE notes SET body = 'changed' WHERE body = 'made'".exec()?
+        assert body_text(http.call(.Get, "/notes")).contains("note=changed")
+        let _ = sql"DELETE FROM notes WHERE body = 'changed'".exec()?
+        assert body_text(http.call(.Get, "/notes")).contains("note=first")
+        // A table made after the first build is watched too.
+        let _ = sql"CREATE TABLE later(x INTEGER)".exec()?
+        hide("three")?
+        assert body_text(http.call(.Get, "/notes")).contains("hidden=three")
+        hide("four")?
+        assert body_text(http.call(.Get, "/notes")).contains("hidden=three")
+        let _ = sql"INSERT INTO later(x) VALUES(1)".exec()?
+        assert body_text(http.call(.Get, "/notes")).contains("hidden=four")
+    }
+}
+
+test "a write through one cache is seen by every other" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Testing.Site } {
+        site_setup()?
+        assert body_text(http.call(.Get, "/notes")).contains("note=first hidden=one")
+        hide("two")?
+        // A second worker: its own cache, the same database.
+        provide { Testing.Site } {
+            assert body_text(http.call(.Get, "/notes")).contains("hidden=two")
+            let _ = sql"INSERT INTO notes(body) VALUES('elsewhere')".exec()?
+            assert body_text(http.call(.Get, "/notes")).contains("note=elsewhere")
+        }
+        assert body_text(http.call(.Get, "/notes")).contains("note=elsewhere hidden=two")
+        // Dropping a table fires no trigger but changes the schema.
+        hide("three")?
+        let _ = sql"CREATE TABLE scratch(x INTEGER)".exec()?
+        assert body_text(http.call(.Get, "/notes")).contains("hidden=three")
+        hide("four")?
+        let _ = sql"DROP TABLE scratch".exec()?
+        assert body_text(http.call(.Get, "/notes")).contains("hidden=four")
+    }
+}
+
+test "the key is the path and the declared query, and the cache is bounded" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Testing.Site } {
+        site_setup()?
+        assert body_text(http.call(.Get, "/notes?q=a")).contains("q=a ")
+        assert body_text(http.call(.Get, "/notes?q=b")).contains("q=b ")
+        // A name the route did not declare is invisible to the page.
+        assert body_text(http.call(.Get, "/notes?q=a&other=x")).contains("q=a other= ")
+        assert body_text(http.call(.Get, "/notes/7")).contains("id=7")
+        assert body_text(http.call(.Get, "/notes/8")).contains("id=8")
+        assert body_text(http.call(.Get, "/stat")).starts_with("4 ")
+        for i in 0..250u64 {
+            assert http.call(.Get, "/notes?q=n$i").status == 200
+        }
+        assert body_text(http.call(.Get, "/stat")).starts_with("200 ")
+    }
+}
+
+test "pages with a token, private routes and posts are not stored" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Testing.Site } {
+        site_setup()?
+        let leaked = http.call(.Get, "/notes?q=token")
+        assert leaked.header("Cache-Control") is .Some(c) && c == "private, no-store"
+        assert http.call(.Get, "/mistake").header("Cache-Control") is .Some(m) && m == "private, no-store"
+        assert body_text(http.call(.Get, "/mistake")) == "private"
+        assert http.call(.Post, "/notes").header("Cache-Control") is .Some(p) && p == "private, no-store"
+        assert body_text(http.call(.Get, "/stat")) == "0 0"
+    }
+}
+
+test "a visitor gets a session cookie only when a page needs one" {
+    let plain = Session.new("tok", 4_000_000_000)
+    assert plain.save(http.Response.text(200, "hello"), testing_config()).header("Set-Cookie") is .None
+    assert plain.save(http.Response.text(200, "<input value=\"tok\">"), testing_config()).header("Set-Cookie") is .Some(_)
+}
+
+test "a guest's kept values, flashes and return path are saved in a cookie" {
+    let plain = http.Response.text(200, "hello")
+    let kept = Session.new("tok", 4_000_000_000)
+    assert kept.put("cart", "1")
+    assert kept.save(plain, testing_config()).header("Set-Cookie") is .Some(_)
+    let flashed = Session.new("tok", 4_000_000_000)
+    assert flashed.flash_value("status", "saved")
+    assert flashed.save(http.Response.text(200, "hello"), testing_config()).header("Set-Cookie") is .Some(_)
+    let returning = Session.new("tok", 4_000_000_000)
+    returning.intend("/account")
+    assert returning.save(http.Response.text(200, "hello"), testing_config()).header("Set-Cookie") is .Some(_)
+    assert Session.guest().save(http.Response.text(200, "hello"), testing_config()).header("Set-Cookie") is .None
+}
+
+test "syncing and toggling links drops the stored pages" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql"CREATE TABLE post_tag(post_id INTEGER NOT NULL, tag_id INTEGER NOT NULL)".exec()?
+        let cache = PageCache.new()
+        defer { PageCache.close(move cache) }
+        let empty = cache.data_version()?
+        let _ = sync_links("post_tag", "post_id", 1, "tag_id", [2, 3])?
+        let synced = cache.data_version()?
+        assert synced != empty
+        let _ = toggle_links("post_tag", "post_id", 1, "tag_id", [2])?
+        let toggled = cache.data_version()?
+        assert toggled != synced
+        let _ = sync_links("post_tag", "post_id", 1, "tag_id", [])?
+        assert cache.data_version()? != toggled
+    }
+}
+
+test "a new table is watched when another holds triggers under its name" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql"CREATE TABLE archive(body TEXT)".exec()?
+        let _ = sql"CREATE TABLE notes(body TEXT)".exec()?
+        // As a rename outside Marrow leaves it.
+        sql.Db.exec_script("CREATE TABLE marrow_versions(version INTEGER NOT NULL); INSERT INTO marrow_versions VALUES(0); CREATE TRIGGER marrow_v_notes_INSERT AFTER INSERT ON archive BEGIN UPDATE marrow_versions SET version = version + 1; END")?
+        let cache = PageCache.new()
+        defer { PageCache.close(move cache) }
+        let before = cache.data_version()?
+        let _ = sql"INSERT INTO notes(body) VALUES('new')".exec()?
+        let after = cache.data_version()?
+        assert after != before
+        let _ = sql"INSERT INTO archive(body) VALUES('old')".exec()?
+        assert cache.data_version()? != after
+    }
+}
+
+test "migrations can rename and drop after pages were cached" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let first = sql.Migration { version: 1, name: "notes", up: "CREATE TABLE notes(body TEXT, old TEXT)" }
+        assert migrate([first])? == 1
+        let cache = PageCache.new()
+        defer { PageCache.close(move cache) }
+        let _ = cache.data_version()?
+        let change = sql.Migration { version: 2, name: "rename", up: "ALTER TABLE notes RENAME COLUMN body TO text; ALTER TABLE notes DROP COLUMN old; ALTER TABLE notes RENAME TO memos" }
+        let again = sql.Migration { version: 1, name: "notes", up: "CREATE TABLE notes(body TEXT, old TEXT)" }
+        assert migrate([again, change])? == 1
+        let before = cache.data_version()?
+        let _ = sql"INSERT INTO memos(text) VALUES('x')".exec()?
+        assert cache.data_version()? != before
+    }
+}
+
+test "a rollback works after pages were cached" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let made = sql.Migration { version: 1, name: "notes", up: "CREATE TABLE notes(body TEXT)" }
+        let added = sql.Migration { version: 2, name: "add", up: "ALTER TABLE notes ADD COLUMN x TEXT" }
+        assert migrate([made, added])? == 2
+        let cache = PageCache.new()
+        defer { PageCache.close(move cache) }
+        let _ = cache.data_version()?
+        let listed: Vec<sql.Migration> = [
+            sql.Migration { version: 1, name: "notes", up: "CREATE TABLE notes(body TEXT)" },
+            sql.Migration { version: 2, name: "add", up: "ALTER TABLE notes ADD COLUMN x TEXT" },
+        ]
+        assert rollback(listed)? == "rolled back 2 add"
+    }
+}
+
+test "If-None-Match takes a list, weak tags and a star" {
+    assert tag_matches("\"a\", W/\"b\"", "\"b\"")
+    assert tag_matches("*", "\"b\"")
+    assert !tag_matches("\"bb\"", "\"b\"")
+    assert !tag_matches("", "\"b\"")
+}

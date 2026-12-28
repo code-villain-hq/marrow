@@ -1,0 +1,172 @@
+namespace marrow
+
+/// Who may see a route's page. `Fixed` pages depend only on their address;
+/// `Live` pages also read the database. Everything else is `Private`.
+@derive(Copy, Eq, Show)
+pub enum RouteKind {
+    Private
+    Fixed
+    Live
+}
+
+/// All a public page is told about a request: which route, the parts of the
+/// path, and the query values the route declared. No headers, no cookie, no
+/// session, so the page cannot differ by who is asking, and these are the whole
+/// cache key.
+pub struct Visit {
+    pub route: u32
+    pub params: Vec<str>
+    pub fields: Vec<Field>
+}
+
+/// The `i`th `{...}` part of the path, or empty.
+pub fn Visit.param(v: Visit, i: u64) -> str { v.params.get_cloned(i) ?? "" }
+
+/// A declared query value, or empty. Undeclared names are always empty.
+pub fn Visit.query(v: Visit, name: str) -> str {
+    for field in v.fields {
+        if field.name == name { return field.value.clone() }
+    }
+    ""
+}
+
+/// The shared part of a public page: what goes under the account menu.
+pub struct PublicPage {
+    pub title: str
+    pub description: str = ""
+    pub canonical: str = ""
+    pub body: html.Html
+}
+
+/// Where an application's public pages come from. `fixed` has no effects, so
+/// the compiler proves those pages read nothing but their address.
+pub service Pages {
+    fn fixed(visit: Visit) -> Option<PublicPage>;
+    fn live(visit: Visit) -> Option<PublicPage> fails { sql.Error };
+}
+
+/// Marks the GET route `name` public: its page comes from the address alone.
+pub fn Routes.public_fixed(mut r: Routes, name: str) { r.publish(name, .Fixed, []) }
+
+/// Marks the GET route `name` public: its page comes from the address and the
+/// database. `vary` names the query values it reads.
+pub fn Routes.public_live(mut r: Routes, name: str, vary: [str] = []) { r.publish(name, .Live, vary) }
+
+fn Routes.publish(mut r: Routes, name: str, kind: RouteKind, vary: [str]) {
+    for i in 0..r.list.len() {
+        if r.list[i].name != name || r.list[i].method != .Get { continue }
+        r.list[i].kind = kind
+        r.list[i].vary = []
+        for v in vary { r.list[i].vary.push(v.clone()) }
+    }
+}
+
+/// Whether the route with this id is public. One with middleware, or whose id
+/// also answers another method, is private whatever it was marked.
+pub fn Routes.kind(r: Routes, id: u32) -> RouteKind {
+    let found: RouteKind = .Private
+    for route in r.list {
+        if route.id != id { continue }
+        if route.method != .Get || !route.middleware.is_empty() || route.kind == .Private { return .Private }
+        found = route.kind
+    }
+    found
+}
+
+/// The public visit a request makes, or `.None` when it needs the private path.
+pub fn Routes.visit(r: Routes, req: http.Request) -> Option<Visit> {
+    let method = req.method()
+    if method != .Get && method != .Head { return .None }
+    let id = req.route_id()
+    if r.kind(id) == .Private { return .None }
+    for route in r.list {
+        if route.id != id { continue }
+        let params: Vec<str> = []
+        loop (i: u64 = 0) {
+            match req.param(i) {
+                .Some(value) => {
+                    params.push(value)
+                    continue(i + 1)
+                }
+                .None => break
+            }
+        }
+        let fields: Vec<Field> = []
+        for name in route.vary { fields.push(Field { name: name.clone(), value: query_value(req, name) }) }
+        return .Some(Visit { route: id, params, fields })
+    }
+    .None
+}
+
+/// The whole document: the visitor's own parts, then the shared body. They are
+/// joined here rather than by replacing markers, so nothing a user typed can
+/// move or fake a part.
+pub fn public_document(page: PublicPage, account: html.Html, flash: html.Html) -> http.Response {
+    let body = page.body
+    let content = html"""
+        <div data-account>$account</div>$flash$body
+        """
+    page_with(200, Meta { title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone() }, content)
+}
+
+/// Whether a request carries anything that could make the answer its own.
+pub fn has_identity(req: http.Request) -> bool {
+    let header = req.header("cookie") ?? ""
+    http.Cookie.get(header, "marrow_session") is .Some(_) || req.header("authorization") is .Some(_)
+}
+
+/// Whether the browser is fetching ahead, before anyone asked to see the page.
+pub fn is_prefetch(req: http.Request) -> bool {
+    let purpose = req.header("sec-purpose") ?? req.header("purpose") ?? ""
+    purpose.starts_with("prefetch")
+}
+
+/// Whether an `If-None-Match` list names `tag`. Weak and strong forms match,
+/// as that header compares weakly.
+pub fn tag_matches(asked: str, tag: str) -> bool {
+    for entry in asked.split(",") {
+        let one = entry.trim_view().to_owned()
+        let strong = one.replace("W/", "")
+        if strong == "*" || strong == tag { return true }
+    }
+    false
+}
+
+/// Answers a public route.
+///
+/// Only the shared part is ever stored. A visitor with no session gets a public
+/// response that caches may keep and revalidate. A visitor with one gets the
+/// same shared part under their own menu and message, `private, no-store`.
+pub fn public_response(req: http.Request, visit: Visit, kind: RouteKind, cache: PageCache, config: SessionConfig) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    let page = match cache.fetch(visit, kind)? {
+        .Some(found) => found
+        .None => return not_found()
+    }
+    if !has_identity(req) {
+        let response = stamped(public_document(page, account_links(.None, ""), html.Html.empty()))
+        let tag = "\"${fingerprint(response.body.as_bytes())}\""
+        let asked = req.header("if-none-match") ?? ""
+        let answer = if tag_matches(asked, tag) { http.Response.empty(304) } else { response }
+        return answer.with_header("Cache-Control", "public, max-age=0, must-revalidate").with_header("ETag", tag).with_header("Vary", "Cookie")
+    }
+    let session = try { Session.open(req, config)? } catch {
+        std.os.Errno { .. } => return server_error()
+    }
+    let user = current_user(session)?
+    // A fetch ahead must not use up the message.
+    let ahead = is_prefetch(req)
+    let flash = if ahead { html.Html.empty() } else { notice(session.take_notice()) }
+    let response = stamped(public_document(page, account_links(user, session.token()), flash)).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie")
+    if ahead { response } else { session.save(response, config) }
+}
+
+/// The account menu on its own, for the script that fills it into prebuilt
+/// files. Never stored.
+pub fn account_fragment(req: http.Request, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let menu = match Session.load(req, config, now) {
+        .Some(session) => account_links(current_user(session)?, session.token())
+        .None => account_links(.None, "")
+    }
+    http.Response.html(200, menu).with_header("Cache-Control", "private, no-store")
+}

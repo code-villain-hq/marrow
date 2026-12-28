@@ -37,6 +37,8 @@ Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep 
 - `resources/views/`: one module per resource
 - `vendor/marrow/`: the framework
 - `public/`: files served as they are
+- public pages: opt in with `r.public_fixed(name)` or `r.public_live(name, vary)` in `routes/web.blood`; `./app build` prebuilds the fixed ones into `dist/`
+- `islands/`: WebAssembly islands, from `marrow make:island <name>`
 - `jobs/handle.blood`: queued jobs
 - `console/schedule.blood`, `console/commands.blood`: scheduled work and your own commands
 
@@ -48,9 +50,19 @@ Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`
 "## },
         File { path: "app.blood", text: r##"namespace app
 
+/// Where the public pages come from: see routes/web.blood.
+layer App.Pages: marrow.Pages needs { sql.Db } {
+    fn fixed(visit: marrow.Visit) -> Option<marrow.PublicPage> { routes.fixed_pages(visit) }
+
+    fn live(visit: marrow.Visit) -> Option<marrow.PublicPage> fails { sql.Error } { routes.live_pages(visit)? }
+}
+
 /// The application: sessions, CSRF protection and security headers around
 /// sign-in and the web routes.
 pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let pages: marrow.PageCache = marrow.PageCache.new()
+    defer { marrow.PageCache.close(move pages) }
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         routes.web(mut b)?
     }
@@ -63,20 +75,44 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
             std.sys.Stdio.eprintln("${req.method().name()} $requested ${answer.status}")
             return marrow.secure(answer)
         }
+        let table = routes.table()
         // A form may ask for PUT, PATCH or DELETE with a `_method` field.
-        marrow.spoof_method(mut req, routes.table())
+        marrow.spoof_method(mut req, table)
+        // The account menu for prebuilt pages: see public/account.js.
+        if requested == "/_account" && req.method() == .Get {
+            let menu = try { marrow.account_fragment(req, config)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("request failed: $e")
+                    marrow.server_error()
+                }
+            }
+            return marrow.secure(menu)
+        }
         if http.unmatched_response(req) is .Some(answer) {
             // Anything no route claims may be a file in public/.
             if answer.status == 404 && req.method() == .Get {
                 let path = std.text.from_utf8_slice(req.path()) ?? "/"
                 let file = http.serve_file(std.path.OsPath.from_str("public"), path, req)
-                if file.status != 404 { return marrow.secure(errors.respond(req, file)) }
+                if file.status != 404 { return marrow.secure(errors.respond(req, marrow.asset_response(req, file))) }
             }
-            return marrow.secure(errors.respond(req, answer))
+            return marrow.secure(marrow.stamped(errors.respond(req, answer)))
+        }
+        if table.visit(req) is .Some(visit) {
+            let kind = table.kind(visit.route)
+            let answer = provide { App.Pages } {
+                try { marrow.public_response(req, visit, kind, pages, config)? } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("request failed: $e")
+                        marrow.server_error()
+                    }
+                }
+            }
+            std.sys.Stdio.eprintln("${req.method().name()} $requested ${answer.status}")
+            return marrow.secure(marrow.hinted(req, table, marrow.stamped(errors.respond(req, answer))))
         }
         // A route that opted out of CSRF has no session: its cookie is neither
         // read nor written, so a forged request cannot act for anyone.
-        let exempt = routes.table().csrf_exempt(req.route_id())
+        let exempt = table.csrf_exempt(req.route_id())
         let session = if exempt {
             marrow.Session.guest()
         } else {
@@ -100,8 +136,8 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
         }
         let route = std.text.from_utf8_slice(req.path()) ?? "?"
         std.sys.Stdio.eprintln("${req.method().name()} $route ${response.status}")
-        if exempt { return marrow.secure(errors.respond(req, response)) }
-        marrow.secure(session.save(errors.respond(req, response), config))
+        if exempt { return marrow.secure(marrow.hinted(req, table, marrow.stamped(errors.respond(req, response)))) }
+        marrow.secure(session.save(marrow.hinted(req, table, marrow.stamped(errors.respond(req, response))), config))
     }
 }
 "## },
@@ -178,6 +214,13 @@ fn page(status: u16, title: str, message: str) -> http.Response {
     marrow.page(status, title, body)
 }
 "## },
+        File { path: "http/handlers/about.blood", text: r##"namespace about
+
+/// A public page: no session, so it is the same for everybody and can be kept.
+pub fn show() -> marrow.PublicPage {
+    marrow.PublicPage { title: "About", description: "About this app", body: views.about.show() }
+}
+"## },
         File { path: "http/handlers/home.blood", text: r##"namespace home
 
 pub fn index(mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -212,7 +255,7 @@ pub fn handle(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
 "## },
         File { path: "main.blood", text: r##"namespace app
 
-const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry, db:seed, queue:work, queue:drain, schedule:run, user:admin <email>, token:create <email> <name> [days], token:revoke <email>, feature:on <name>, feature:off <name>, and those in console/commands.blood"
+const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry, db:seed, queue:work, queue:drain, schedule:run, build, user:admin <email>, token:create <email> <name> [days], token:revoke <email>, feature:on <name>, feature:off <name>, and those in console/commands.blood"
 
 /// A destructive command was given without its confirmation flag.
 @derive(Copy, Show)
@@ -233,7 +276,7 @@ fn mail_port() -> u16 needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, s
     port.to_u16()
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed } {
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, marrow.BuildRefused } {
     provide { std.sys.Host } {
         let command = std.os.args().get_cloned(0) ?? "serve"
         let port_text = marrow.setting("APP_PORT", "3000")
@@ -241,9 +284,15 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         if port == 0 || port > 65535 { fail std.Overflow {} }
         // Set APP_HTTPS=true behind HTTPS so the cookie is only sent there.
         let secure = marrow.setting("APP_HTTPS", "false") == "true"
+        // At deploy time, before there is a database.
+        if command == "build" {
+            for file in marrow.build_islands()? { std.sys.Stdio.eprintln("built $file") }
+            for file in marrow.prebuild(routes.table(), routes.fixed_pages)? { std.sys.Stdio.eprintln("built $file") }
+            return
+        }
         provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } {
             if command == "migrate" {
-                let count = sql.migrate(database.migrations())?
+                let count = marrow.migrate(database.migrations())?
                 std.sys.Stdio.eprintln("applied $count migration(s)")
             } else if command == "migrate:status" {
                 for line in marrow.migration_status(database.migrations())? { std.sys.Stdio.eprintln(line) }
@@ -257,7 +306,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                 let count = marrow.fresh(database.migrations())?
                 std.sys.Stdio.eprintln("dropped every table and applied $count migration(s)")
             } else if command == "user:admin" {
-                let _ = sql.migrate(database.migrations())?
+                let _ = marrow.migrate(database.migrations())?
                 let email = std.os.args().get_cloned(1) ?? ""
                 if marrow.set_role(email, "admin")? {
                     std.sys.Stdio.eprintln("$email is now an admin")
@@ -265,7 +314,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                     std.sys.Stdio.eprintln("no account has the email `$email`")
                 }
             } else if command == "token:create" || command == "token:revoke" {
-                let _ = sql.migrate(database.migrations())?
+                let _ = marrow.migrate(database.migrations())?
                 let email = std.os.args().get_cloned(1) ?? ""
                 match marrow.user_by_email(email)? {
                     .None => std.sys.Stdio.eprintln("no account has the email `$email`")
@@ -282,14 +331,14 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                     }
                 }
             } else if command == "db:seed" {
-                let _ = sql.migrate(database.migrations())?
+                let _ = marrow.migrate(database.migrations())?
                 // All of the sample data, or none of it.
                 sql.tx_write(|mut tx: sql.Tx| -> () {
                     provide { sql.InTx(tx.id()) } { database.seed()? }
                 })?
                 std.sys.Stdio.eprintln("seeded")
             } else if command == "queue:work" || command == "queue:drain" {
-                let _ = sql.migrate(database.migrations())?
+                let _ = marrow.migrate(database.migrations())?
                 loop {
                     if marrow.reserve_job()? is .Some(job) {
                         let outcome = if job.name == marrow.MAIL_JOB {
@@ -311,19 +360,19 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                     continue()
                 }
             } else if command == "schedule:run" {
-                let _ = sql.migrate(database.migrations())?
+                let _ = marrow.migrate(database.migrations())?
                 scheduled.run()?
             } else if command == "serve" {
                 let config = marrow.SessionConfig { key: app_key()?, secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: mail_port()? != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true" }
                 provide { App.Web(config) } {
-                    let _ = sql.migrate(database.migrations())?
+                    let _ = marrow.migrate(database.migrations())?
                     std.sys.Stdio.eprintln("App running on http://localhost:$port")
                     http.serve(port.to_u16())?
                 }
             } else if command == "migrate:rollback" {
                 std.sys.Stdio.eprintln(marrow.rollback(database.migrations())?)
             } else if command == "queue:failed" || command == "queue:retry" {
-                let _ = sql.migrate(database.migrations())?
+                let _ = marrow.migrate(database.migrations())?
                 if command == "queue:retry" {
                     let count = marrow.retry_failed()?
                     std.sys.Stdio.eprintln("$count job(s) queued again")
@@ -331,7 +380,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                     for line in marrow.failed_jobs()? { std.sys.Stdio.eprintln(line) }
                 }
             } else if command == "feature:on" || command == "feature:off" {
-                let _ = sql.migrate(database.migrations())?
+                let _ = marrow.migrate(database.migrations())?
                 let flag = std.os.args().get_cloned(1) ?? ""
                 if flag.is_empty() {
                     std.sys.Stdio.eprintln(USAGE)
@@ -340,7 +389,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                     std.sys.Stdio.eprintln("$command $flag")
                 }
             } else {
-                let _ = sql.migrate(database.migrations())?
+                let _ = marrow.migrate(database.migrations())?
                 if !commands.run(command)? { std.sys.Stdio.eprintln(USAGE) }
             }
         }
@@ -360,12 +409,31 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
     ]
 }
 "## },
+        File { path: "public/account.js", text: r##"// Prebuilt pages show the signed-out menu. This puts the visitor's own in its
+// place. Without JavaScript the "Sign in" link still works.
+fetch('/_account', { credentials: 'same-origin' })
+  .then(response => response.ok ? response.text() : null)
+  .then(menu => {
+    const place = document.querySelector('body > [data-account]');
+    if (place && menu) place.innerHTML = menu;
+  })
+  .catch(() => {});
+"## },
         File { path: "public/app.css", text: r##"/* Every page loads this after the built-in styles, so change them here.
 body { max-width: 60rem; }
 */
 "## },
         File { path: "public/robots.txt", text: r##"User-agent: *
 Disallow:
+"## },
+        File { path: "resources/views/about.blood", text: r##"namespace views.about
+
+pub fn show() -> html.Html {
+    html"""
+        <h1>About</h1>
+        <p>Built with Marrow. <a href="/">Home</a></p>
+        """
+}
 "## },
         File { path: "resources/views/home.blood", text: r##"namespace views.home
 
@@ -374,6 +442,7 @@ pub fn index(notice: str, account: html.Html) -> html.Html {
     html"""
         $flash<h1>Welcome to Marrow</h1>
         <p>Your app is running. Start in <code>routes/web.blood</code>.</p>
+        <p><a href="/about">About</a></p>
         $account
         """
 }
@@ -422,6 +491,7 @@ pub struct Me {
 const HOME: u32 = 0
 const HEALTH: u32 = 1
 pub const API_ME: u32 = 2
+const ABOUT: u32 = 3
 // marrow:ids
 
 /// Every URL the application answers, by name.
@@ -430,6 +500,10 @@ pub fn table() -> marrow.Routes {
     r.get("home", "/", HOME)
     r.get("health", "/up", HEALTH)
     r.get("api.me", "/api/me", API_ME)
+    // Public pages are opt-in. They are served from `fixed_pages` or
+    // `live_pages` below, never from `dispatch`.
+    r.get("about", "/about", ABOUT)
+    r.public_fixed("about")
     // marrow:routes
     r
 }
@@ -451,6 +525,46 @@ pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response
     if req.route_id() == HEALTH { return home.up()? }
     // marrow:dispatch
     fail marrow.Abort { status: 404 }
+}
+
+/// Public pages that depend only on their address. No `needs`: the compiler
+/// stops these from reading the database, the clock or anything else.
+pub fn fixed_pages(visit: marrow.Visit) -> Option<marrow.PublicPage> {
+    if visit.route == ABOUT { return .Some(about.show()) }
+    .None
+}
+
+/// Public pages that also read the database, marked with
+/// `r.public_live("name", ["q"])`. They get no session, so they cannot show
+/// anything that depends on who is asking. Kept until the database changes.
+pub fn live_pages(visit: marrow.Visit) -> Option<marrow.PublicPage> needs { sql.Db } fails { sql.Error } {
+    .None
+}
+"## },
+        File { path: "tests/assets_tests.blood", text: r##"namespace app
+
+test "assets are fingerprinted, kept for a year by that address, and revalidated otherwise" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+        let _ = sql.migrate(database.migrations())?
+        std.sys.Fs.make_dir_all("public")?
+        std.sys.write_text("public/app.css", "body { color: black }")?
+        let version = marrow.asset_version("app.css")
+        assert marrow.body_text(http.call(.Get, "/")).contains("href=\"/app.css?v=$version\"")
+
+        let fresh = http.call(.Get, "/app.css?v=$version")
+        assert fresh.status == 200
+        assert fresh.header("Cache-Control") is .Some(forever) && forever == "public, max-age=31536000, immutable"
+        let stale = http.call(.Get, "/app.css?v=0000000000000000")
+        assert stale.header("Cache-Control") is .Some(check) && check == "public, max-age=0, must-revalidate"
+        let tag = stale.header("ETag") ?? ""
+        assert !tag.is_empty()
+        let again = http.call(.Get, "/app.css", "if-none-match: $tag\r\n")
+        assert again.status == 304
+
+        // Pages are not to be kept.
+        assert http.call(.Get, "/").header("Cache-Control") is .Some(p) && p == "private, no-store"
+        assert http.call(.Get, "/nope").header("Cache-Control") is .Some(m) && m == "private, no-store"
+    }
 }
 "## },
         File { path: "tests/home_tests.blood", text: r##"namespace app
@@ -506,6 +620,44 @@ test "API clients get errors as JSON" {
         assert rejected.status == 422
         assert marrow.body_text(rejected).contains("\"email\":[\"is not an email address\"]")
         assert http.call(.Post, "/register", marrow.guest_headers(), form).status == 303
+    }
+}
+"## },
+        File { path: "tests/pages_tests.blood", text: r##"namespace app
+
+test "reading pages sets no cookie; only the public one may be kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+        let _ = sql.migrate(database.migrations())?
+        let home = http.call(.Get, "/")
+        assert home.header("Set-Cookie") is .None
+        assert home.header("Cache-Control") is .Some(h) && h == "private, no-store"
+
+        // The home page links to it, so the browser is told to fetch it ahead.
+        assert marrow.body_text(home).contains("<link rel=\"prefetch\" href=\"/about\">")
+        assert !marrow.body_text(home).contains("rel=\"prefetch\" href=\"/login\"")
+
+        let about = http.call(.Get, "/about")
+        assert about.status == 200
+        assert about.header("Set-Cookie") is .None
+        assert about.header("Cache-Control") is .Some(a) && a == "public, max-age=0, must-revalidate"
+
+        // A form needs a token, so its visitor gets a session.
+        let login = http.call(.Get, "/login")
+        assert login.header("Set-Cookie") is .Some(_)
+        assert login.header("Cache-Control") is .Some(l) && l == "private, no-store"
+        let token = marrow.body_token(marrow.body_text(login))
+        let signed = http.call(.Post, "/register", marrow.headers_after(login), "_token=$token&name=Ada&email=ada%40example.com&password=correct+horse&password_confirmation=correct+horse")
+        assert signed.status == 303
+
+        let mine = http.call(.Get, "/about", marrow.headers_after(signed))
+        assert marrow.body_text(mine).contains("Signed in as Ada.")
+        assert mine.header("Cache-Control") is .Some(m) && m == "private, no-store"
+        assert !marrow.body_text(http.call(.Get, "/about")).contains("Ada")
+
+        let menu = http.call(.Get, "/_account", marrow.headers_after(signed))
+        assert marrow.body_text(menu).contains("Signed in as Ada.")
+        assert menu.header("Cache-Control") is .Some(n) && n == "private, no-store"
+        assert http.call(.Get, "/_account").header("Set-Cookie") is .None
     }
 }
 "## },
@@ -1667,6 +1819,205 @@ fn client_limited(req: http.Request, config: SessionConfig, action: str, max: i6
     too_many("client:$action:$address", max, 60)?
 }
 "## },
+        File { path: "vendor/marrow/cache/pages.blood", text: r##"namespace marrow
+
+/// The most pages kept, the largest one kept, and the most memory all may take.
+const MAX_PAGES: u64 = 200
+const MAX_PAGE_BYTES: u64 = 200_000
+const MAX_CACHE_BYTES: u64 = 8_000_000
+const MAX_KEY_BYTES: u64 = 600
+/// A page built from the database is rebuilt after this long even when nothing
+/// was written, because a query can depend on the time.
+const LIVE_SECONDS: i64 = 60
+
+/// The shared part of one page. It is made only from a `PublicPage`, which has
+/// nowhere to put a name, a token or a message meant for one visitor.
+struct Kept {
+    version: str
+    expires: i64
+    title: str
+    description: str
+    canonical: str
+    body: str
+}
+
+struct Shelf {
+    pages: Map<str, Kept>
+    bytes: u64
+    /// The schema version at which every table was last seen to be watched.
+    watched: i64
+}
+
+/// The server's page cache: bounded, and the least recently used page goes first.
+pub struct PageCache {
+    priv shelf: std.sync.Mutex<Shelf>
+}
+
+pub fn PageCache.new() -> PageCache {
+    PageCache { shelf: std.sync.Mutex.new(Shelf { pages: Map.new(), bytes: 0, watched: -1 }) }
+}
+
+pub fn PageCache.close(move cache: PageCache) {
+    let PageCache { shelf } = move cache
+    let _ = std.sync.Mutex.into_inner(move shelf)
+}
+
+pub fn PageCache.len(cache: PageCache) -> u64 {
+    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| s.pages.len())
+}
+
+pub fn PageCache.bytes(cache: PageCache) -> u64 {
+    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| s.bytes)
+}
+
+fn Kept.size(k: Kept, key: str) -> u64 { key.len() + k.title.len() + k.description.len() + k.canonical.len() + k.body.len() }
+
+/// The page stored under `key`, if it was made at `version` and is not too old.
+priv fn PageCache.get(cache: PageCache, key: str, version: str, now: i64) -> Option<PublicPage> {
+    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| -> Option<PublicPage> {
+        match s.pages.shift_remove(key.clone()) {
+            .Some(kept) => {
+                if kept.version != version || kept.expires <= now {
+                    s.bytes -= kept.size(key)
+                    return .None
+                }
+                let page = PublicPage { title: kept.title.clone(), description: kept.description.clone(), canonical: kept.canonical.clone(), body: html.Html.raw_trusted(kept.body.clone()) }
+                // Put back at the young end.
+                s.pages.insert(key.clone(), kept)
+                .Some(page)
+            }
+            .None => .None
+        }
+    })
+}
+
+/// Keeps a page. One with a CSRF field in it, or too large, is not kept.
+priv fn PageCache.put(cache: PageCache, key: str, version: str, expires: i64, page: PublicPage) {
+    let body = html"${page.body}".into_str()
+    if key.len() > MAX_KEY_BYTES || body.contains("name=\"_token\"") { return }
+    let kept = Kept { version: version.clone(), expires, title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), body }
+    let size = kept.size(key)
+    if size > MAX_PAGE_BYTES { return }
+    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| {
+        if s.pages.shift_remove(key.clone()) is .Some(old) { s.bytes -= old.size(key) }
+        while s.pages.len() >= MAX_PAGES || s.bytes + size > MAX_CACHE_BYTES {
+            let oldest = s.pages.keys_view()[0].clone()
+            if s.pages.shift_remove(oldest.clone()) is .Some(gone) { s.bytes -= gone.size(oldest) }
+        }
+        s.bytes += size
+        s.pages.insert(key.clone(), kept)
+    })
+}
+
+priv fn cache_key(v: Visit) -> str {
+    let key = "${v.route}"
+    for p in v.params {
+        key.push("/")
+        key.push(escape_segment(p))
+    }
+    key.push("?")
+    for f in v.fields {
+        key.push(escape_segment(f.name))
+        key.push("=")
+        key.push(escape_segment(f.value))
+        key.push("&")
+    }
+    key
+}
+
+/// The shared part of a page: from the cache when it is current, else made now.
+///
+/// The only way into the cache: what it keeps was made by the application's
+/// `Pages` service from a `Visit`, so nothing from a session can reach it.
+fn PageCache.fetch(cache: PageCache, visit: Visit, kind: RouteKind) -> Option<PublicPage> needs { Pages, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = cache_key(visit)
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    // With no version (a busy database, say) the page is built and not kept.
+    let stamp: Option<str> = if kind == .Live { try cache.data_version() } else { .Some("fixed") }
+    let version = stamp ?? ""
+    if !version.is_empty() && cache.get(key, version, now) is .Some(page) { return .Some(page) }
+    let made = if kind == .Live { Pages.live(visit)? } else { Pages.fixed(visit) }
+    match made {
+        .Some(page) => {
+            // A page that wrote, or raced a write, is shown but not kept.
+            let after: Option<str> = if kind == .Live { try cache.data_version() } else { .Some("fixed") }
+            let steady = !version.is_empty() && (after ?? "") == version
+            let expires = if kind == .Live { now + LIVE_SECONDS } else { std.i64.MAX }
+            if steady { cache.put(key, version, expires, page) }
+            .Some(page)
+        }
+        .None => .None
+    }
+}
+
+@derive(sql.Row)
+struct TableName {
+    name: str
+}
+
+/// A stamp that changes with every write to the database, so a stored page is
+/// never older than the data.
+///
+/// The count lives in the database and is raised by triggers, so a write by any
+/// thread or process (another server, the queue worker, `db:seed`, the SQLite
+/// shell) is seen by every cache on its next lookup. Each cache keeps its own
+/// pages; none needs to be told. The schema version covers dropped tables.
+///
+/// Triggers are installed when a page is first built from the database, and for
+/// a table that has none. The tables that only record traffic (sign-in attempts,
+/// rate limits, sessions, jobs) are left out, so visitors cannot empty the cache
+/// by knocking.
+fn PageCache.data_version(cache: PageCache) -> str needs { sql.Db } fails { sql.Error } {
+    let schema = sql"PRAGMA schema_version".scalar<i64>()?
+    // Only a change of schema can leave a table without its triggers.
+    if std.sync.Mutex.with(cache.shelf, |mut s: Shelf| s.watched) != schema {
+        if unwatched()? > 0 {
+            watch_tables()?
+            schema = sql"PRAGMA schema_version".scalar<i64>()?
+        }
+        std.sync.Mutex.with(cache.shelf, |mut s: Shelf| { s.watched = schema })
+    }
+    let count = sql"SELECT version FROM marrow_versions".scalar<i64>()?
+    "$schema:$count"
+}
+
+/// How many tables still lack their three triggers; the version table itself
+/// counts as one while it is missing.
+fn unwatched() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT (SELECT COUNT(*) FROM sqlite_master t WHERE t.type = 'table' AND t.sql NOT LIKE 'CREATE VIRTUAL%' AND t.name NOT LIKE 'sqlite_%' AND t.name NOT IN ('marrow_versions', 'schema_migrations', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs') AND (SELECT COUNT(*) FROM sqlite_master g WHERE g.type = 'trigger' AND g.tbl_name = t.name AND g.name LIKE 'marrow_v_%') < 3) + (SELECT COUNT(*) = 0 FROM sqlite_master WHERE type = 'table' AND name = 'marrow_versions')".scalar<i64>()?
+}
+
+/// Removes the triggers that count writes; the page caches put them back on
+/// their next lookup. Blood 0.0.26 refuses `ALTER TABLE ... RENAME` and `DROP
+/// COLUMN` while a database holds triggers, so migrations run without them.
+pub fn unwatch() needs { sql.Db } fails { sql.Error } {
+    drop_triggers(sql"SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'marrow^_v^_%' ESCAPE '^'".query_as<TableName>()?)?
+}
+
+fn drop_triggers(triggers: Vec<TableName>) needs { sql.Db } fails { sql.Error } {
+    for trigger in triggers {
+        sql.Db.exec_script("DROP TRIGGER IF EXISTS \"${trigger.name.replace("\"", "\"\"")}\"")?
+    }
+}
+
+/// Safe to run from several processes at once: every step may be repeated.
+fn watch_tables() needs { sql.Db } fails { sql.Error } {
+    sql.Db.exec_script("CREATE TABLE IF NOT EXISTS marrow_versions(version INTEGER NOT NULL); INSERT INTO marrow_versions(version) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM marrow_versions)")?
+    // A renamed table keeps its triggers under the old name, which would stop a
+    // new table of that name from getting its own.
+    let stale = sql"SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'marrow^_v^_%' ESCAPE '^' AND name NOT IN ('marrow_v_' || tbl_name || '_INSERT', 'marrow_v_' || tbl_name || '_UPDATE', 'marrow_v_' || tbl_name || '_DELETE')".query_as<TableName>()?
+    drop_triggers(stale)?
+    let tables = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('marrow_versions', 'schema_migrations', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs')".query_as<TableName>()?
+    for table in tables {
+        let quoted = table.name.replace("\"", "\"\"")
+        for event in ["INSERT", "UPDATE", "DELETE"] {
+            sql.Db.exec_script("CREATE TRIGGER IF NOT EXISTS \"marrow_v_${quoted}_$event\" AFTER $event ON \"$quoted\" BEGIN UPDATE marrow_versions SET version = version + 1; END")?
+        }
+    }
+    // Whatever was written before the triggers were there.
+    let _ = sql"UPDATE marrow_versions SET version = version + 1".exec()?
+}
+"## },
         File { path: "vendor/marrow/cache/services.blood", text: r##"namespace marrow
 
 /// The tables the cache and queue need, using versions `first` and `first + 1`.
@@ -1719,6 +2070,86 @@ pub fn cache_flush() needs { sql.Db } fails { sql.Error } {
 @derive(sql.Row)
 pub struct CachedValue {
     pub value: str
+}
+"## },
+        File { path: "vendor/marrow/console/build.blood", text: r##"namespace marrow
+
+/// What was in `dist/` after the last build, so the next can clear it.
+const MANIFEST: str = "dist/pages.txt"
+
+@derive(Show)
+pub struct BuildRefused {
+    pub reason: str
+}
+
+/// Writes every fixed public page without `{...}` in its path to `dist/`, as
+/// the signed-out visitor sees it, for a proxy or CDN to serve. Fails, so the
+/// deploy does, when such a page has no content or holds anything personal.
+///
+/// `pages` is a plain function: it has no effects, so it can be run before the
+/// database exists. Pages that read the database are not prebuilt, because a
+/// file cannot be dropped when the data changes.
+pub fn prebuild(r: Routes, pages: fn(Visit) -> Option<PublicPage>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, BuildRefused } {
+    if std.sys.Fs.exists(MANIFEST)? {
+        let listed: Option<str> = try std.sys.Fs.read_text(MANIFEST)
+        let old = listed ?? ""
+        for file in old.lines() {
+            if file.starts_with("dist/") && !file.contains("..") && std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
+        }
+    }
+    std.sys.Fs.make_dir_all("dist")?
+    let script = if std.sys.Fs.exists("public/account.js")? {
+        "<script src=\"/account.js?v=${asset_version("account.js")}\" defer></script>\n"
+    } else {
+        ""
+    }
+    let written: Vec<str> = []
+    let manifest = ""
+    for route in r.list {
+        if route.method != .Get || r.kind(route.id) != .Fixed || route.pattern.contains("{") { continue }
+        let path = route.pattern.clone()
+        if path.contains("..") { fail BuildRefused { reason: "$path is not a usable file name" } }
+        let visit = Visit { route: route.id, params: [], fields: [] }
+        let page = match pages(visit) {
+            .Some(found) => found
+            .None => fail BuildRefused { reason: "$path is marked public but fixed_pages has no page for it" }
+        }
+        let response = stamped(public_document(page, account_links(.None, ""), html.Html.empty()))
+        if personal(response) { fail BuildRefused { reason: "$path holds something meant for one visitor" } }
+        let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+        let folder = if path == "/" { "dist" } else { "dist$path" }
+        let file = "$folder/index.html"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(file, text.replace("</head>", "$script</head>"))?
+        manifest.push("$file\n")
+        written.push(file)
+    }
+    std.sys.Fs.write_atomic(MANIFEST, manifest)?
+    written
+}
+
+/// Compiles each folder of `islands/` to `public/islands/<name>.wasm` with the
+/// `blood` on your PATH (or `BLOOD`). Needs `wasm-ld`; set `BLOOD_WASM_LD` to
+/// it when it is not found. An app without `islands/` needs neither.
+pub fn build_islands() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, BuildRefused } {
+    let built: Vec<str> = []
+    if !std.sys.Fs.exists("islands")? { return built }
+    let compiler = setting("BLOOD", "blood")
+    std.sys.Fs.make_dir_all("public/islands")?
+    for entry in std.sys.Fs.list("islands")? {
+        if !(entry.kind is .Dir) { continue }
+        let name = entry.name.clone()
+        let out = "public/islands/$name.wasm"
+        let command = std.sys.command(compiler)
+        for part in ["build", "island.main", "--target", "wasm32", "--emit", "cdylib", "-o", "../../$out"] { std.sys.arg(mut command, part) }
+        std.sys.in_dir(mut command, "islands/$name")
+        try { let _ = std.sys.Process.run(command)? } catch {
+            std.sys.Nonzero { output } => fail BuildRefused { reason: "island $name did not build:\n${output.stderr}${output.stdout}" }
+            _ => ?
+        }
+        built.push(out)
+    }
+    built
 }
 "## },
         File { path: "vendor/marrow/console/console.blood", text: r##"namespace marrow
@@ -2233,6 +2664,21 @@ pub fn down_of(up: str) -> Option<str> {
     .Some(std.text.join(down, "; "))
 }
 
+/// Runs the migrations not yet applied and returns how many ran. Use it in
+/// place of `sql.migrate`: it takes the page cache's triggers away first.
+pub fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
+    let tables = sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'".scalar<i64>()?
+    if tables != 0 {
+        let pending = false
+        for m in migrations {
+            let version = m.version
+            if sql"SELECT COUNT(*) FROM schema_migrations WHERE version = $version".scalar<i64>()? == 0 { pending = true }
+        }
+        if pending { unwatch()? }
+    }
+    sql.migrate(migrations)?
+}
+
 /// Undoes the highest-numbered migration that has run, **deleting what it
 /// holds**. Returns a line saying what happened.
 pub fn rollback(migrations: Vec<sql.Migration>) -> str needs { sql.Db } fails { sql.Error } {
@@ -2247,6 +2693,7 @@ pub fn rollback(migrations: Vec<sql.Migration>) -> str needs { sql.Db } fails { 
             .Some(found) => found
             .None => return "cannot undo ${m.name}: write its reverse yourself"
         }
+        unwatch()?
         sql.Db.exec_script("BEGIN; $down; DELETE FROM schema_migrations WHERE version = $last; COMMIT;")?
         return "rolled back ${m.version} ${m.name}"
     }
@@ -2601,6 +3048,200 @@ pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> O
     .Some(json_error(answer))
 }
 "## },
+        File { path: "vendor/marrow/http/assets.blood", text: r##"namespace marrow
+
+/// A year: a fingerprinted address always names the same bytes.
+const FOREVER: str = "public, max-age=31536000, immutable"
+/// Keep a copy, but ask whether it is still current before every use.
+const REVALIDATE: str = "public, max-age=0, must-revalidate"
+
+/// A short hash of some content.
+pub fn fingerprint(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let hex = std.enc.hex_str(digest)
+    let short: view str = hex[0..16]
+    short.to_owned()
+}
+
+/// The fingerprint of the file `public/<path>`, or empty when there is none.
+pub fn asset_version(path: str) -> str needs { std.sys.Fs } {
+    if path.contains("..") { return "" }
+    let bytes = try { std.sys.Fs.read("public/$path")? } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    fingerprint(bytes.view_of())
+}
+
+/// Cache headers for a response that served a file from `public/`.
+///
+/// An address carrying the file's current fingerprint (`/app.css?v=...`) may be
+/// kept for a year. Any other address has to be revalidated, which the file's
+/// `ETag` answers with `304 Not Modified`.
+pub fn asset_response(req: http.Request, move response: http.Response) -> http.Response needs { std.sys.Fs } {
+    if response.status != 200 && response.status != 206 && response.status != 304 { return response }
+    let path = std.text.from_utf8_slice(req.path()) ?? "/"
+    let wanted = query_value(req, "v")
+    let current = if wanted.is_empty() || path.len() < 2 { "" } else {
+        let rest: view str = path[1..]
+        asset_version(rest.to_owned())
+    }
+    let policy = if !wanted.is_empty() && wanted == current { FOREVER } else { REVALIDATE }
+    response.with_header("Cache-Control", policy)
+}
+
+/// `text` with every `href="/file"` and `src="/file"` that names a file in
+/// `public/` given that file's fingerprint.
+pub fn stamp_assets(text: str) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64)
+    let copied: u64 = 0
+    let from: u64 = 0
+    loop {
+        let at = try { text.find_from("=\"/", from)? } catch { NotFound { .. } => break }
+        let start = at + 3
+        let end = start
+        while end < text.len() && text.byte(end) != '"' { end += 1 }
+        from = start
+        if end >= text.len() { break }
+        let linked = (at >= 4 && named(text, at - 4, at, "href")) || (at >= 3 && named(text, at - 3, at, "src"))
+        let inner: view str = text[start..end]
+        let path = inner.to_owned()
+        if linked && !path.is_empty() && !path.contains("?") && !path.contains("#") {
+            let version = asset_version(path)
+            if !version.is_empty() {
+                let before: view str = text[copied..end]
+                out.push_str(before.to_owned())
+                out.push_str("?v=")
+                out.push_str(version)
+                copied = end
+            }
+        }
+        continue()
+    }
+    if copied == 0 { return text.clone() }
+    let rest: view str = text[copied..]
+    out.push_str(rest.to_owned())
+    std.text.from_utf8_slice(out.view_of()) ?? text.clone()
+}
+
+fn named(text: str, from: u64, to: u64, name: str) -> bool {
+    let part: view str = text[from..to]
+    part.to_owned() == name
+}
+
+/// Finishes an HTML page: loads its islands and fingerprints its asset links.
+pub fn stamped(move response: http.Response) -> http.Response needs { std.sys.Fs } {
+    if !is_html(response) { return response }
+    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+    if text.is_empty() { return response }
+    response.body = .Text(stamp_assets(load_islands(text)))
+    response
+}
+
+pub fn is_html(response: http.Response) -> bool {
+    let kind = response.header("content-type") ?? ""
+    kind.starts_with("text/html")
+}
+"## },
+        File { path: "vendor/marrow/http/hints.blood", text: r##"namespace marrow
+
+/// The most pages one page asks the browser to fetch ahead.
+const MAX_PREFETCH: u64 = 5
+
+/// The public pages with a fixed address: the only ones safe to fetch before
+/// anyone asks, since they change nothing and need no sign-in.
+fn Routes.prefetchable(r: Routes, path: str) -> bool {
+    for route in r.list {
+        if route.pattern == path && route.method == .Get && !route.pattern.contains("{") {
+            return r.kind(route.id) != .Private
+        }
+    }
+    false
+}
+
+/// Every `href` value that follows `tag` in `text`.
+fn linked(text: str, tag: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let from: u64 = 0
+    loop {
+        let at = try { text.find_from(tag, from)? } catch { NotFound { .. } => break }
+        let start = at + tag.len()
+        let end = start
+        while end < text.len() && text.byte(end) != '"' { end += 1 }
+        let value: view str = text[start..end]
+        found.push(value.to_owned())
+        from = end
+        continue()
+    }
+    found
+}
+
+/// Tells the browser what it will want next: the stylesheet, as a `Link` header,
+/// and the public pages this one links to.
+pub fn hinted(req: http.Request, r: Routes, move response: http.Response) -> http.Response {
+    if response.status != 200 || !is_html(response) { return response }
+    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+    for sheet in linked(text, "<link rel=\"stylesheet\" href=\"") {
+        response = response.with_added_header("Link", "<$sheet>; rel=preload; as=style")
+    }
+    let here = std.text.from_utf8_slice(req.path()) ?? ""
+    let ahead: Vec<str> = []
+    let tags = ""
+    for path in linked(text, "<a href=\"") {
+        if ahead.len() >= MAX_PREFETCH { break }
+        if path == here || ahead.contains(path) || !r.prefetchable(path) { continue }
+        tags.push("<link rel=\"prefetch\" href=\"$path\">\n")
+        ahead.push(path.clone())
+    }
+    if !tags.is_empty() { response.body = .Text(text.replace("</head>", "$tags</head>")) }
+    response
+}
+"## },
+        File { path: "vendor/marrow/http/islands.blood", text: r##"namespace marrow
+
+/// How an island's place in a page begins. User text cannot forge it: `<` and
+/// `"` are escaped.
+const ISLAND: str = "<div data-island=\""
+
+/// A part of the page that `islands/<name>/` brings to life in the browser.
+/// `props` is handed to it as text; `fallback` is what the server shows until
+/// then, and what stays without JavaScript. Make one with `marrow make:island`.
+pub fn island(name: str, props: str, fallback: html.Html) -> html.Html {
+    if !island_name(name) { return fallback.clone() }
+    html"""
+        <div data-island="$name" data-props="$props">$fallback</div>
+        """
+}
+
+fn island_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 40 { return false }
+    for c in name.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    true
+}
+
+pub fn has_islands(response: http.Response) -> bool {
+    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+    text.contains(ISLAND)
+}
+
+/// Adds the loader, and a preload of each island's module, to a page that has
+/// islands. A page without any loads no script at all.
+pub fn load_islands(text: str) -> str {
+    // A page may pass here twice; its modules must be loaded once.
+    if !text.contains(ISLAND) || text.contains("data-island-module=\"") { return text.clone() }
+    let seen: Vec<str> = []
+    let tags = ""
+    for name in linked(text, ISLAND) {
+        if !island_name(name) || seen.contains(name) { continue }
+        tags.push("<link rel=\"preload\" href=\"/islands/$name.wasm\" as=\"fetch\" crossorigin data-island-module=\"$name\">\n")
+        seen.push(name.clone())
+    }
+    if seen.is_empty() { return text.clone() }
+    tags.push("<script type=\"module\" src=\"/islands.js\"></script>\n")
+    text.replace("</head>", "$tags</head>")
+}
+"## },
         File { path: "vendor/marrow/http/middleware.blood", text: r##"namespace marrow
 
 /// The built-in middleware: "admin" lets only admins through, "auth" lets only signed-in users through,
@@ -2748,6 +3389,179 @@ pub fn Params.text(p: Params, key: str) -> str {
     ""
 }
 "## },
+        File { path: "vendor/marrow/http/public.blood", text: r##"namespace marrow
+
+/// Who may see a route's page. `Fixed` pages depend only on their address;
+/// `Live` pages also read the database. Everything else is `Private`.
+@derive(Copy, Eq, Show)
+pub enum RouteKind {
+    Private
+    Fixed
+    Live
+}
+
+/// All a public page is told about a request: which route, the parts of the
+/// path, and the query values the route declared. No headers, no cookie, no
+/// session, so the page cannot differ by who is asking, and these are the whole
+/// cache key.
+pub struct Visit {
+    pub route: u32
+    pub params: Vec<str>
+    pub fields: Vec<Field>
+}
+
+/// The `i`th `{...}` part of the path, or empty.
+pub fn Visit.param(v: Visit, i: u64) -> str { v.params.get_cloned(i) ?? "" }
+
+/// A declared query value, or empty. Undeclared names are always empty.
+pub fn Visit.query(v: Visit, name: str) -> str {
+    for field in v.fields {
+        if field.name == name { return field.value.clone() }
+    }
+    ""
+}
+
+/// The shared part of a public page: what goes under the account menu.
+pub struct PublicPage {
+    pub title: str
+    pub description: str = ""
+    pub canonical: str = ""
+    pub body: html.Html
+}
+
+/// Where an application's public pages come from. `fixed` has no effects, so
+/// the compiler proves those pages read nothing but their address.
+pub service Pages {
+    fn fixed(visit: Visit) -> Option<PublicPage>;
+    fn live(visit: Visit) -> Option<PublicPage> fails { sql.Error };
+}
+
+/// Marks the GET route `name` public: its page comes from the address alone.
+pub fn Routes.public_fixed(mut r: Routes, name: str) { r.publish(name, .Fixed, []) }
+
+/// Marks the GET route `name` public: its page comes from the address and the
+/// database. `vary` names the query values it reads.
+pub fn Routes.public_live(mut r: Routes, name: str, vary: [str] = []) { r.publish(name, .Live, vary) }
+
+fn Routes.publish(mut r: Routes, name: str, kind: RouteKind, vary: [str]) {
+    for i in 0..r.list.len() {
+        if r.list[i].name != name || r.list[i].method != .Get { continue }
+        r.list[i].kind = kind
+        r.list[i].vary = []
+        for v in vary { r.list[i].vary.push(v.clone()) }
+    }
+}
+
+/// Whether the route with this id is public. One with middleware, or whose id
+/// also answers another method, is private whatever it was marked.
+pub fn Routes.kind(r: Routes, id: u32) -> RouteKind {
+    let found: RouteKind = .Private
+    for route in r.list {
+        if route.id != id { continue }
+        if route.method != .Get || !route.middleware.is_empty() || route.kind == .Private { return .Private }
+        found = route.kind
+    }
+    found
+}
+
+/// The public visit a request makes, or `.None` when it needs the private path.
+pub fn Routes.visit(r: Routes, req: http.Request) -> Option<Visit> {
+    let method = req.method()
+    if method != .Get && method != .Head { return .None }
+    let id = req.route_id()
+    if r.kind(id) == .Private { return .None }
+    for route in r.list {
+        if route.id != id { continue }
+        let params: Vec<str> = []
+        loop (i: u64 = 0) {
+            match req.param(i) {
+                .Some(value) => {
+                    params.push(value)
+                    continue(i + 1)
+                }
+                .None => break
+            }
+        }
+        let fields: Vec<Field> = []
+        for name in route.vary { fields.push(Field { name: name.clone(), value: query_value(req, name) }) }
+        return .Some(Visit { route: id, params, fields })
+    }
+    .None
+}
+
+/// The whole document: the visitor's own parts, then the shared body. They are
+/// joined here rather than by replacing markers, so nothing a user typed can
+/// move or fake a part.
+pub fn public_document(page: PublicPage, account: html.Html, flash: html.Html) -> http.Response {
+    let body = page.body
+    let content = html"""
+        <div data-account>$account</div>$flash$body
+        """
+    page_with(200, Meta { title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone() }, content)
+}
+
+/// Whether a request carries anything that could make the answer its own.
+pub fn has_identity(req: http.Request) -> bool {
+    let header = req.header("cookie") ?? ""
+    http.Cookie.get(header, "marrow_session") is .Some(_) || req.header("authorization") is .Some(_)
+}
+
+/// Whether the browser is fetching ahead, before anyone asked to see the page.
+pub fn is_prefetch(req: http.Request) -> bool {
+    let purpose = req.header("sec-purpose") ?? req.header("purpose") ?? ""
+    purpose.starts_with("prefetch")
+}
+
+/// Whether an `If-None-Match` list names `tag`. Weak and strong forms match,
+/// as that header compares weakly.
+pub fn tag_matches(asked: str, tag: str) -> bool {
+    for entry in asked.split(",") {
+        let one = entry.trim_view().to_owned()
+        let strong = one.replace("W/", "")
+        if strong == "*" || strong == tag { return true }
+    }
+    false
+}
+
+/// Answers a public route.
+///
+/// Only the shared part is ever stored. A visitor with no session gets a public
+/// response that caches may keep and revalidate. A visitor with one gets the
+/// same shared part under their own menu and message, `private, no-store`.
+pub fn public_response(req: http.Request, visit: Visit, kind: RouteKind, cache: PageCache, config: SessionConfig) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    let page = match cache.fetch(visit, kind)? {
+        .Some(found) => found
+        .None => return not_found()
+    }
+    if !has_identity(req) {
+        let response = stamped(public_document(page, account_links(.None, ""), html.Html.empty()))
+        let tag = "\"${fingerprint(response.body.as_bytes())}\""
+        let asked = req.header("if-none-match") ?? ""
+        let answer = if tag_matches(asked, tag) { http.Response.empty(304) } else { response }
+        return answer.with_header("Cache-Control", "public, max-age=0, must-revalidate").with_header("ETag", tag).with_header("Vary", "Cookie")
+    }
+    let session = try { Session.open(req, config)? } catch {
+        std.os.Errno { .. } => return server_error()
+    }
+    let user = current_user(session)?
+    // A fetch ahead must not use up the message.
+    let ahead = is_prefetch(req)
+    let flash = if ahead { html.Html.empty() } else { notice(session.take_notice()) }
+    let response = stamped(public_document(page, account_links(user, session.token()), flash)).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie")
+    if ahead { response } else { session.save(response, config) }
+}
+
+/// The account menu on its own, for the script that fills it into prebuilt
+/// files. Never stored.
+pub fn account_fragment(req: http.Request, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let menu = match Session.load(req, config, now) {
+        .Some(session) => account_links(current_user(session)?, session.token())
+        .None => account_links(.None, "")
+    }
+    http.Response.html(200, menu).with_header("Cache-Control", "private, no-store")
+}
+"## },
         File { path: "vendor/marrow/http/responses.blood", text: r##"namespace marrow
 
 /// An HTML page inside the shared layout.
@@ -2798,13 +3612,38 @@ pub fn cross_site(req: http.Request) -> bool {
 }
 
 /// Headers every page should carry: no sniffing, no framing, and only this
-/// site's resources (inline styles allowed for the built-in layout).
+/// site's resources (inline styles allowed for the built-in layout). It also
+/// settles who may keep a copy (see `cache_policy`).
 pub fn secure(move response: http.Response) -> http.Response {
-    response
+    content_policy(cache_policy(response))
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("X-Frame-Options", "DENY")
         .with_header("Referrer-Policy", "strict-origin-when-cross-origin")
-        .with_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'self'")
+}
+
+/// The page policy. Only a page with islands may compile WebAssembly.
+///
+/// A `304` sends none, so the browser keeps the one it stored with the page.
+fn content_policy(move response: http.Response) -> http.Response {
+    if response.status == 304 { return response }
+    let scripts = if has_islands(response) { "script-src 'self' 'wasm-unsafe-eval'; " } else { "" }
+    response.with_header("Content-Security-Policy", "default-src 'self'; ${scripts}style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'self'")
+}
+
+/// Nothing is cached unless it was marked public on purpose, and a response that
+/// sets a cookie or carries a CSRF token is never public, whatever it says.
+pub fn cache_policy(move response: http.Response) -> http.Response {
+    let policy = response.header("Cache-Control") ?? ""
+    if policy.starts_with("public") && !personal(response) { return response }
+    if policy.starts_with("private") || policy.starts_with("no-store") { return response }
+    response.with_header("Cache-Control", "private, no-store")
+}
+
+/// Whether a response holds something meant for one visitor.
+pub fn personal(response: http.Response) -> bool {
+    if response.header("Set-Cookie") is .Some(_) { return true }
+    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+    text.contains("name=\"_token\"")
 }
 
 pub fn forbidden() -> http.Response {
@@ -2873,6 +3712,10 @@ pub struct Route {
     pub uploads: bool
     /// Take writes without a CSRF token. Only `without_csrf` sets it.
     pub csrf_exempt: bool = false
+    /// Set with `public_fixed` or `public_live`.
+    pub kind: RouteKind = .Private
+    /// The query values a public page reads.
+    pub vary: Vec<str> = []
 }
 
 /// An application's routes: registered with the router, and used to build URLs.
@@ -2949,7 +3792,7 @@ pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inne
         for m in middleware { chain.push(m.clone()) }
         for m in route.middleware { chain.push(m.clone()) }
         let pattern = if route.pattern == "/" && !path.is_empty() { path.clone() } else { "$path${route.pattern}" }
-        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, csrf_exempt: route.csrf_exempt })
+        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone() })
     }
 }
 
@@ -3179,6 +4022,8 @@ pub struct SessionData {
 /// but cannot change it, so never put a secret in it.
 pub struct Session {
     priv data: SessionData
+    /// Whether the browser already holds this session in a cookie.
+    priv stored: bool = false
 }
 
 /// What a form remembers from its last rejected submission.
@@ -3221,7 +4066,7 @@ pub fn Session.load(req: http.Request, config: SessionConfig, now: i64) -> Optio
     let payload = http.Cookie.verify(config.key, signed) ?? ""
     let data = try { std.json.decode<SessionData>(payload)? } catch { std.json.Bad { .. } => return .None }
     if data.expires < now { return .None }
-    .Some(Session { data })
+    .Some(Session { data, stored: true })
 }
 
 /// The request's session, or a new one with a fresh random token.
@@ -3251,12 +4096,22 @@ pub fn Session.cookie(s: Session, config: SessionConfig) -> Option<str> {
     http.Cookie.format(COOKIE, signed, http.CookieOptions { secure: config.secure, max_age: .Some(s.lifetime().to_u64()) })
 }
 
-/// Adds the session cookie to a response.
+/// Adds the session cookie to a response, when there is something to keep: a
+/// visitor who only reads gets no cookie.
 pub fn Session.save(s: Session, move response: http.Response, config: SessionConfig) -> http.Response {
+    if !s.worth_keeping(response) { return response }
     match s.cookie(config) {
         .Some(cookie) => response.with_added_header("Set-Cookie", cookie)
         .None => response
     }
+}
+
+fn Session.worth_keeping(s: Session, response: http.Response) -> bool {
+    let d = s.data
+    if s.stored || d.user != 0 || d.pending != 0 || !d.notice.is_empty() || !d.form.is_empty() || !d.sid.is_empty() || !d.intended.is_empty() || !d.values.is_empty() || !d.flashes.is_empty() { return true }
+    // The page shows the token, so the next request must be able to match it.
+    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+    !d.token.is_empty() && text.contains(d.token)
 }
 
 pub fn Session.token(s: Session) -> str { s.data.token.clone() }

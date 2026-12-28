@@ -45,7 +45,9 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
 | Views, Templates | Partial | `html"..."` functions, escaped; `public/app.css` restyles every page; the built-in pages' markup is fixed |
-| Head metadata | Partial | title, description and canonical link with `marrow.page_with` |
+| Head metadata | Partial | title, description and canonical link with `marrow.page_with`; prefetch and preload hints are added by themselves |
+| Cache headers middleware | Partial | no per-route directives; everything is `private, no-store` except assets and public pages |
+| Islands (not in Laravel Rust) | Partial | `marrow make:island`, Blood compiled to WebAssembly |
 | Inertia | No | skipped: needs your decision on a JavaScript framework and build tool |
 
 ## Digging deeper
@@ -53,11 +55,11 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
 | Console | Partial | your own commands in `console/commands.blood`, arguments read by hand; `marrow make:resource` |
-| Cache | Partial | database driver only: put, get, forget, increment, flush |
+| Cache | Partial | database driver: put, get, forget, increment, flush; an in-memory page cache for public routes; no remember, locks or stale-while-revalidate |
 | Queues | Partial | database queue, three tries, `queue:failed` and `queue:retry`, one handler file; a job dispatches the next itself, no batches |
 | Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC |
 | Rate limiting | Partial | atomic on SQLite; sign-in by email, API by account, `marrow.too_many` for your own; sign-in, register and forgot by client address behind a trusted proxy only |
-| Static files | Done | `public/` |
+| Static files | Done | `public/`, content-fingerprinted links, `ETag` and `304` |
 | File storage | Partial | local disk uploads up to 5 MB, several per field with `marrow.uploads` (6 MB a request), fixed types; call `marrow.remove_upload` when a record drops its file |
 | HTTP client | Blood | `pkg/http` |
 | WebSockets | Blood | `pkg/http` |
