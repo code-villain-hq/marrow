@@ -270,6 +270,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         let secure = marrow.setting("APP_HTTPS", "false") == "true"
         // At deploy time, before there is a database.
         if command == "build" {
+            for file in marrow.build_islands()? { std.sys.Stdio.eprintln("built $file") }
             for file in marrow.prebuild(routes.table(), routes.fixed_pages)? { std.sys.Stdio.eprintln("built $file") }
             return
         }
@@ -2057,12 +2058,36 @@ pub fn prebuild(r: Routes, pages: fn(Visit) -> Option<PublicPage>) -> Vec<str> n
         let folder = if path == "/" { "dist" } else { "dist$path" }
         let file = "$folder/index.html"
         std.sys.Fs.make_dir_all(folder)?
-        std.sys.write_text(file, text.replace("</head>", "$script</head>"))?
+        std.sys.Fs.write_atomic(file, text.replace("</head>", "$script</head>"))?
         manifest.push("$file\n")
         written.push(file)
     }
-    std.sys.write_text(MANIFEST, manifest)?
+    std.sys.Fs.write_atomic(MANIFEST, manifest)?
     written
+}
+
+/// Compiles each folder of `islands/` to `public/islands/<name>.wasm` with the
+/// `blood` on your PATH (or `BLOOD`). Needs `wasm-ld`; set `BLOOD_WASM_LD` to
+/// it when it is not found. An app without `islands/` needs neither.
+pub fn build_islands() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, BuildRefused } {
+    let built: Vec<str> = []
+    if !std.sys.Fs.exists("islands")? { return built }
+    let compiler = setting("BLOOD", "blood")
+    std.sys.Fs.make_dir_all("public/islands")?
+    for entry in std.sys.Fs.list("islands")? {
+        if !(entry.kind is .Dir) { continue }
+        let name = entry.name.clone()
+        let out = "public/islands/$name.wasm"
+        let command = std.sys.command(compiler)
+        for part in ["build", "island.main", "--target", "wasm32", "--emit", "cdylib", "-o", "../../$out"] { std.sys.arg(mut command, part) }
+        std.sys.in_dir(mut command, "islands/$name")
+        try { let _ = std.sys.Process.run(command)? } catch {
+            std.sys.Nonzero { output } => fail BuildRefused { reason: "island $name did not build:\n${output.stderr}${output.stdout}" }
+            _ => ?
+        }
+        built.push(out)
+    }
+    built
 }
 "## },
         File { path: "vendor/marrow/console/console.blood", text: r##"namespace marrow
@@ -2695,12 +2720,12 @@ fn named(text: str, from: u64, to: u64, name: str) -> bool {
     part.to_owned() == name
 }
 
-/// Fingerprints the asset links of an HTML page.
+/// Finishes an HTML page: loads its islands and fingerprints its asset links.
 pub fn stamped(move response: http.Response) -> http.Response needs { std.sys.Fs } {
     if !is_html(response) { return response }
     let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
     if text.is_empty() { return response }
-    response.body = .Text(stamp_assets(text))
+    response.body = .Text(stamp_assets(load_islands(text)))
     response
 }
 
@@ -2761,6 +2786,51 @@ pub fn hinted(req: http.Request, r: Routes, move response: http.Response) -> htt
     }
     if !tags.is_empty() { response.body = .Text(text.replace("</head>", "$tags</head>")) }
     response
+}
+"## },
+        File { path: "vendor/marrow/http/islands.blood", text: r##"namespace marrow
+
+/// How an island's place in a page begins. User text cannot forge it: `<` and
+/// `"` are escaped.
+const ISLAND: str = "<div data-island=\""
+
+/// A part of the page that `islands/<name>/` brings to life in the browser.
+/// `props` is handed to it as text; `fallback` is what the server shows until
+/// then, and what stays without JavaScript. Make one with `marrow make:island`.
+pub fn island(name: str, props: str, fallback: html.Html) -> html.Html {
+    if !island_name(name) { return fallback.clone() }
+    html"""
+        <div data-island="$name" data-props="$props">$fallback</div>
+        """
+}
+
+fn island_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 40 { return false }
+    for c in name.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    true
+}
+
+pub fn has_islands(response: http.Response) -> bool {
+    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+    text.contains(ISLAND)
+}
+
+/// Adds the loader, and a preload of each island's module, to a page that has
+/// islands. A page without any loads no script at all.
+pub fn load_islands(text: str) -> str {
+    if !text.contains(ISLAND) { return text.clone() }
+    let seen: Vec<str> = []
+    let tags = ""
+    for name in linked(text, ISLAND) {
+        if !island_name(name) || seen.contains(name) { continue }
+        tags.push("<link rel=\"preload\" href=\"/islands/$name.wasm\" as=\"fetch\" crossorigin data-island-module=\"$name\">\n")
+        seen.push(name.clone())
+    }
+    if seen.is_empty() { return text.clone() }
+    tags.push("<script type=\"module\" src=\"/islands.js\"></script>\n")
+    text.replace("</head>", "$tags</head>")
 }
 "## },
         File { path: "vendor/marrow/http/middleware.blood", text: r##"namespace marrow
@@ -3117,11 +3187,19 @@ pub fn cross_site(req: http.Request) -> bool {
 /// site's resources (inline styles allowed for the built-in layout). It also
 /// settles who may keep a copy (see `cache_policy`).
 pub fn secure(move response: http.Response) -> http.Response {
-    cache_policy(response)
+    content_policy(cache_policy(response))
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("X-Frame-Options", "DENY")
         .with_header("Referrer-Policy", "strict-origin-when-cross-origin")
-        .with_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'self'")
+}
+
+/// The page policy. Only a page with islands may compile WebAssembly.
+///
+/// A `304` sends none, so the browser keeps the one it stored with the page.
+fn content_policy(move response: http.Response) -> http.Response {
+    if response.status == 304 { return response }
+    let scripts = if has_islands(response) { "script-src 'self' 'wasm-unsafe-eval'; " } else { "" }
+    response.with_header("Content-Security-Policy", "default-src 'self'; ${scripts}style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'self'")
 }
 
 /// Nothing is cached unless it was marked public on purpose, and a response that
