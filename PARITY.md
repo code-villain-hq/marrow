@@ -33,7 +33,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Validation | Partial | presence, length, email, url, date, alpha-dash, accepted, confirmed, one of, integer, unique; written as calls |
 | Responses | Partial | pages, redirects, error pages, JSON under `/api/` |
 | URL generation | Partial | `routes.url(name, args)`; mistakes show up at run time, not compile time |
-| Session | Partial | signed cookie only: readable, about 1.8 KB, cannot be revoked on the server |
+| Session | Partial | signed cookie (readable, about 1.8 KB); sign-ins are recorded on the server and can be ended at `/sessions` |
 | Cookies | Blood | `http.Cookie` |
 | CSRF | Done | |
 | Error handling | Partial | your own 403, 404 and 500 pages in `errors.blood`; no custom error types |

@@ -149,6 +149,7 @@ pub fn migrations() -> Vec<sql.Migration> {
     all.append_move(marrow.feature_migrations(13))
     all.append_move(marrow.notification_migrations(14))
     all.append_move(marrow.two_factor_migrations(15))
+    all.append_move(marrow.sign_in_migrations(19))
     // marrow:migrations
     all
 }
@@ -654,6 +655,8 @@ pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/two-factor/disable", AUTH + 15)?
     b.add(.Get, "/two-factor/challenge", AUTH + 16)?
     b.add(.Post, "/two-factor/challenge", AUTH + 17)?
+    b.add(.Get, "/sessions", AUTH + 18)?
+    b.add(.Post, "/sessions", AUTH + 19)?
 }
 
 /// Answers a sign-in route, or `.None` when the request is for something else.
@@ -686,6 +689,14 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
     }
     if route == AUTH + 13 || route == AUTH + 14 || route == AUTH + 15 { return .Some(two_factor_route(req, mut session)?) }
     if route == AUTH + 16 || route == AUTH + 17 { return .Some(challenge_route(req, mut session)?) }
+    if route == AUTH + 18 || route == AUTH + 19 {
+        if current_user(session)? is .None { return .Some(redirect("/login")) }
+        if route == AUTH + 19 {
+            end_other_sign_ins(session)?
+            return .Some(redirect("/sessions"))
+        }
+        return .Some(sign_in_page(session, session.token())?)
+    }
     if route == AUTH + 9 { return .Some(verify(req, mut session, config)?) }
     if route == AUTH + 10 {
         if current_user(session)? is .Some(user) { send_verification(user, config)? }
@@ -697,12 +708,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
     if route == AUTH + 7 { return .Some(reset_form(req, mut session)) }
     if route == AUTH + 8 { return .Some(reset(req, mut session)?) }
     if route == AUTH + 4 {
-        // Signing out of a remembered session ends it everywhere, so a copy of
-        // its long-lived cookie stops working.
-        if session.remembered() {
-            let id = session.user_id()
-            let _ = sql"UPDATE users SET session_version = session_version + 1 WHERE id = $id".exec()?
-        }
+        end_sign_in(session)?
         session.logout()?
         session.flash("Signed out.")
         return .Some(redirect("/"))
@@ -713,7 +719,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
 /// The signed-in user, or `.None`.
 pub fn current_user(session: Session) -> Option<User> needs { sql.Db } fails { sql.Error } {
     let id = session.user_id()
-    if id == 0 { return .None }
+    if id == 0 || !sign_in_stands(session)? { return .None }
     match sql"SELECT id, name, email, password, role, session_version FROM users WHERE id = $id".query_opt<Account>()? {
         // A password reset raises the counter, which ends older sessions.
         .Some(a) => if a.session_version == session.version() { .Some(a.user()) } else { .None }
@@ -771,7 +777,7 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
     let hashed = hash_password(password)?
     sql"INSERT INTO users(name, email, password) VALUES($name, $email, $hashed)".exec()?
     let id = sql"SELECT id FROM users WHERE email = $email".scalar<i64>()?
-    session.login(id, 0)?
+    sign_in(req, mut session, id, 0)?
     send_verification(User { id, name: name.clone(), email: email.clone(), role: "user" }, config)?
     session.flash("Welcome. Check your email to verify your address.")
     redirect("/")
@@ -804,7 +810,7 @@ fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.D
                 session.challenge(found.id, found.session_version, form.text("remember") == "on", now + CHALLENGE_SECONDS)
                 return redirect("/two-factor/challenge")
             }
-            session.login(found.id, found.session_version, form.text("remember") == "on")?
+            sign_in(req, mut session, found.id, found.session_version, form.text("remember") == "on")?
             redirect("/")
         }
         .None => redirect("/login")
@@ -882,7 +888,7 @@ fn challenge_route(req: http.Request, mut session: Session) -> http.Response nee
         session.flash("That code is not right.")
         return redirect("/two-factor/challenge")
     }
-    session.login(id, session.version(), session.remembered())?
+    sign_in(req, mut session, id, session.version(), session.remembered())?
     redirect("/")
 }
 
@@ -970,7 +976,7 @@ pub fn account_links(user: Option<User>, token: str) -> html.Html {
         .Some(found) => {
             let csrf = csrf_field(token)
             html"""
-                <p>Signed in as ${found.name}. <a href="/notifications">Notifications</a> | <a href="/two-factor">Security</a></p>
+                <p>Signed in as ${found.name}. <a href="/notifications">Notifications</a> | <a href="/two-factor">Security</a> | <a href="/sessions">Sign-ins</a></p>
                 <form method="post" action="/logout">$csrf<button>Sign out</button></form>
                 """
         }
@@ -1949,6 +1955,8 @@ pub struct SessionData {
     /// Who has given a right password and still owes a second factor.
     pub pending: i64 = 0
     pub pending_until: i64 = 0
+    /// Names the server's record of this sign-in.
+    pub sid: str = ""
 }
 
 /// The visitor's session. It lives in a signed cookie: the visitor can read it
@@ -2034,6 +2042,7 @@ pub fn Session.assume_user(mut s: Session, user: i64) { s.data.user = user }
 pub fn Session.login(mut s: Session, user: i64, version: i64, remember: bool = false) needs { std.sys.Random } fails { std.os.Errno } {
     s.data.token = random_hex(32)?
     s.data.user = user
+    s.data.sid = ""
     s.data.pending = 0
     s.data.version = version
     s.data.remember = remember
@@ -2052,6 +2061,10 @@ pub fn Session.challenge(mut s: Session, user: i64, version: i64, remember: bool
 /// Who owes a second factor, or 0.
 pub fn Session.pending(s: Session, now: i64) -> i64 { if s.data.pending_until > now { s.data.pending } else { 0 } }
 
+pub fn Session.record(mut s: Session, sid: str) { s.data.sid = sid.clone() }
+
+pub fn Session.sid(s: Session) -> str { s.data.sid.clone() }
+
 pub fn Session.version(s: Session) -> i64 { s.data.version }
 
 pub fn Session.remembered(s: Session) -> bool { s.data.remember }
@@ -2060,6 +2073,7 @@ pub fn Session.remembered(s: Session) -> bool { s.data.remember }
 pub fn Session.logout(mut s: Session) needs { std.sys.Random } fails { std.os.Errno } {
     s.data.token = random_hex(32)?
     s.data.user = 0
+    s.data.sid = ""
     s.data.pending = 0
     s.data.version = 0
     s.data.remember = false
@@ -2135,6 +2149,71 @@ pub fn notice(message: str) -> html.Html {
     html"""
         <p class="notice">$message</p>
         """
+}
+"## },
+        File { path: "vendor/marrow/sign_ins.blood", text: r##"namespace marrow
+
+/// The longest a sign-in can last, however often it is used: 90 days.
+const SIGN_IN_SECONDS: i64 = 7_776_000
+
+/// The table that makes a sign-in revocable. One version.
+pub fn sign_in_migrations(first: i64) -> Vec<sql.Migration> {
+    [sql.Migration { version: first, name: "create_user_sessions", up: "CREATE TABLE user_sessions(sid TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, agent TEXT NOT NULL, created INTEGER NOT NULL)" }]
+}
+
+/// Signs a user in and records it, so it can be ended from the server.
+pub fn sign_in(req: http.Request, mut session: Session, user: i64, version: i64, remember: bool = false) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let oldest = now - SIGN_IN_SECONDS
+    let _ = sql"DELETE FROM user_sessions WHERE user_id = $user AND created < $oldest".exec()?
+    let sid = random_hex(16)?
+    let agent = req.header("user-agent") ?? "unknown device"
+    let _ = sql"INSERT INTO user_sessions(sid, user_id, agent, created) VALUES($sid, $user, $agent, $now)".exec()?
+    session.login(user, version, remember)?
+    session.record(sid)
+}
+
+/// Ends this sign-in only; other devices stay signed in.
+pub fn end_sign_in(session: Session) needs { sql.Db } fails { sql.Error } {
+    let sid = session.sid()
+    let _ = sql"DELETE FROM user_sessions WHERE sid = $sid".exec()?
+}
+
+/// Ends every sign-in of the user but this one.
+pub fn end_other_sign_ins(session: Session) needs { sql.Db } fails { sql.Error } {
+    let user = session.user_id()
+    let sid = session.sid()
+    let _ = sql"DELETE FROM user_sessions WHERE user_id = $user AND sid != $sid".exec()?
+}
+
+/// Whether the session's sign-in still stands. A session without a record was
+/// made by a test or before sign-ins were recorded.
+pub fn sign_in_stands(session: Session) -> bool needs { sql.Db } fails { sql.Error } {
+    let sid = session.sid()
+    if sid.is_empty() { return true }
+    let user = session.user_id()
+    sql"SELECT COUNT(*) FROM user_sessions WHERE sid = $sid AND user_id = $user".scalar<i64>()? > 0
+}
+
+@derive(sql.Row)
+pub struct SignIn {
+    pub sid: str
+    pub agent: str
+}
+
+fn sign_in_page(session: Session, token: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = session.user_id()
+    let current = session.sid()
+    let items: Vec<html.Html> = []
+    for s in sql"SELECT sid, agent FROM user_sessions WHERE user_id = $user ORDER BY created DESC".query_as<SignIn>()? {
+        let mark = if s.sid == current { " (this one)" } else { "" }
+        items.push(html"<li>${s.agent}$mark</li>")
+    }
+    let csrf = csrf_field(token)
+    let body = html"""
+        <h1>Where you are signed in</h1><ul>$items</ul><form method="post" action="/sessions">$csrf<button>Sign out everywhere else</button></form>
+        """
+    page(200, "Sign-ins", body)
 }
 "## },
         File { path: "vendor/marrow/testing.blood", text: r##"namespace marrow
