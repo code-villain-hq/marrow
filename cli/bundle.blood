@@ -202,7 +202,11 @@ pub fn handle(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
 "## },
         File { path: "main.blood", text: r##"namespace app
 
-const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, queue:failed, queue:retry, db:seed, queue:work, queue:drain, schedule:run, user:admin <email>, token:create <email> <name> [days], token:revoke <email>, feature:on <name>, feature:off <name>, and those in console/commands.blood"
+const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry, db:seed, queue:work, queue:drain, schedule:run, user:admin <email>, token:create <email> <name> [days], token:revoke <email>, feature:on <name>, feature:off <name>, and those in console/commands.blood"
+
+/// A destructive command was given without its confirmation flag.
+@derive(Copy, Show)
+pub struct Unconfirmed {}
 
 /// The signing key from `APP_KEY`, or a temporary one for development.
 fn app_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
@@ -219,7 +223,7 @@ fn mail_port() -> u16 needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, s
     port.to_u16()
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed } {
     provide { std.sys.Host } {
         let command = std.os.args().get_cloned(0) ?? "serve"
         let port_text = marrow.setting("APP_PORT", "3000")
@@ -233,6 +237,15 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                 std.sys.Stdio.eprintln("applied $count migration(s)")
             } else if command == "migrate:status" {
                 for line in marrow.migration_status(database.migrations())? { std.sys.Stdio.eprintln(line) }
+            } else if command == "migrate:fresh" {
+                // Deleting everything takes an explicit flag.
+                let flag = std.os.args().get_cloned(1) ?? ""
+                if flag != "--force" {
+                    std.sys.Stdio.eprintln("migrate:fresh deletes every table and all the data in it. Run `migrate:fresh --force` if you mean it.")
+                    fail Unconfirmed {}
+                }
+                let count = marrow.fresh(database.migrations())?
+                std.sys.Stdio.eprintln("dropped every table and applied $count migration(s)")
             } else if command == "user:admin" {
                 let _ = sql.migrate(database.migrations())?
                 let email = std.os.args().get_cloned(1) ?? ""
@@ -2039,18 +2052,56 @@ fn words(text: str) -> Vec<str> {
     out
 }
 
-/// The statement that undoes `up`, for the shapes Marrow writes: creating a
-/// table or index, and adding a column. `.None` for anything else.
-pub fn down_of(up: str) -> Option<str> {
-    // One statement only: undoing the first of several would leave the rest.
-    if up.contains(";") { return .None }
-    let w = words(up)
-    if w.len() >= 3 && w[0] == "CREATE" && w[1] == "TABLE" { return .Some("DROP TABLE ${w[2]}") }
-    if w.len() >= 3 && w[0] == "CREATE" && w[1] == "INDEX" { return .Some("DROP INDEX ${w[2]}") }
-    if w.len() >= 6 && w[0] == "ALTER" && w[1] == "TABLE" && w[3] == "ADD" && w[4] == "COLUMN" {
-        return .Some("ALTER TABLE ${w[2]} DROP COLUMN ${w[5]}")
+/// The statements of a script, split on `;` outside quotes.
+fn statements(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let inside = false
+    let from: u64 = 0
+    for i in 0..script.len() {
+        let c = script.byte(i)
+        if c == '\'' { inside = !inside }
+        if c == ';' && !inside {
+            let part: view str = script[from..i]
+            if !part.trim_view().is_empty() { out.push(part.trim_view().to_owned()) }
+            from = i + 1
+        }
     }
+    let rest: view str = script[from..script.len()]
+    if !rest.trim_view().is_empty() { out.push(rest.trim_view().to_owned()) }
+    out
+}
+
+/// The statement that undoes one statement, or `.None`.
+fn reverse(statement: str) -> Option<str> {
+    let w = words(statement)
+    if w.len() >= 3 && w[0] == "CREATE" && w[1] == "TABLE" && w[2] != "IF" { return .Some("DROP TABLE ${w[2]}") }
+    if w.len() >= 3 && w[0] == "CREATE" && w[1] == "INDEX" && w[2] != "IF" { return .Some("DROP INDEX ${w[2]}") }
+    if w.len() >= 4 && w[0] == "CREATE" && w[1] == "UNIQUE" && w[2] == "INDEX" && w[3] != "IF" { return .Some("DROP INDEX ${w[3]}") }
+    if w.len() < 6 || w[0] != "ALTER" || w[1] != "TABLE" { return .None }
+    if w[3] == "ADD" && w[4] == "COLUMN" { return .Some("ALTER TABLE ${w[2]} DROP COLUMN ${w[5]}") }
+    if w.len() == 8 && w[3] == "RENAME" && w[4] == "COLUMN" && w[6] == "TO" {
+        return .Some("ALTER TABLE ${w[2]} RENAME COLUMN ${w[7]} TO ${w[5]}")
+    }
+    if w.len() == 6 && w[3] == "RENAME" && w[4] == "TO" { return .Some("ALTER TABLE ${w[5]} RENAME TO ${w[2]}") }
     .None
+}
+
+/// The statements that undo `up`, last first, for the shapes Marrow writes:
+/// creating a table or index, adding a column and renaming. `.None` if any
+/// statement is something else, such as a drop, which cannot bring data back.
+pub fn down_of(up: str) -> Option<str> {
+    let all = statements(up)
+    if all.is_empty() { return .None }
+    let down: Vec<str> = []
+    loop (i: u64 = all.len()) {
+        if i == 0 { break }
+        match reverse(all[i - 1]) {
+            .Some(found) => down.push(found)
+            .None => return .None
+        }
+        continue(i - 1)
+    }
+    .Some(std.text.join(down, "; "))
 }
 
 /// Undoes the highest-numbered migration that has run, **deleting what it
@@ -2072,55 +2123,222 @@ pub fn rollback(migrations: Vec<sql.Migration>) -> str needs { sql.Db } fails { 
     }
     "version $last is not in the migration list"
 }
+
+@derive(sql.Row)
+struct Named {
+    name: str
+}
+
+/// A name quoted for a statement.
+fn quoted_name(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+/// Drops every table and view, with **all the data in them**, then runs every
+/// migration again. Returns how many ran. Only for SQLite.
+pub fn fresh(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
+    let views = sql"SELECT name FROM sqlite_master WHERE type = 'view'".query_as<Named>()?
+    let tables = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite^_%' ESCAPE '^'".query_as<Named>()?
+    // Tables that point at each other can only be dropped with checks off.
+    let script = "PRAGMA foreign_keys = OFF; BEGIN; "
+    for view_row in views { script.push("DROP VIEW IF EXISTS ${quoted_name(view_row.name)}; ") }
+    for table in tables { script.push("DROP TABLE IF EXISTS ${quoted_name(table.name)}; ") }
+    script.push("COMMIT; PRAGMA foreign_keys = ON;")
+    sql.Db.exec_script(script)?
+    sql.migrate(migrations)?
+}
 "## },
         File { path: "vendor/marrow/database/schema.blood", text: r##"namespace marrow
 
-// A builder for the `up` of a `sql.Migration`. Names go into the statement as
-// written, so give it only names from your own code, never from a request.
+// Builders for the `up` of a `sql.Migration`. Names and defaults go into the
+// statements as written, so give them only values from your own code, never
+// from a request.
 //
-//     marrow.create_table("notes").id().string("title").text("body").build()
+//     marrow.create_table("notes").id().string("title").date("due").nullable().timestamps().build()
+//     marrow.alter_table("notes").string("subtitle").nullable().rename_column("title", "heading").build()
+//
+// A migration that has run must not change, so do not edit one afterwards.
+
+/// One column or statement, in the order given.
+struct SchemaPart {
+    name: str
+    kind: str
+    nullable: bool = false
+    /// The SQL after `DEFAULT`, else empty.
+    fallback: str = ""
+    /// The SQL after the constraints, such as `REFERENCES`.
+    tail: str = ""
+    /// A whole constraint or statement; the fields above are then unused.
+    statement: str = ""
+    /// Whether `statement` belongs inside a new table's brackets.
+    inside: bool = false
+}
 
 pub struct TableSpec {
     pub name: str
-    pub columns: Vec<str>
+    priv altering: bool
+    priv parts: Vec<SchemaPart>
 }
 
-pub fn create_table(name: str) -> TableSpec { TableSpec { name: name.clone(), columns: [] } }
+pub fn create_table(name: str) -> TableSpec { TableSpec { name: name.clone(), altering: false, parts: [] } }
 
-fn TableSpec.column(move t: TableSpec, definition: str) -> TableSpec {
+/// Changes a table that exists. Each column method adds a column, which has to
+/// be `nullable` or have a default.
+pub fn alter_table(name: str) -> TableSpec { TableSpec { name: name.clone(), altering: true, parts: [] } }
+
+fn TableSpec.add(move t: TableSpec, move part: SchemaPart) -> TableSpec {
     let table = t
-    table.columns.push(definition.clone())
+    table.parts.push(part)
     table
 }
 
-pub fn TableSpec.id(move t: TableSpec) -> TableSpec { t.column("id INTEGER PRIMARY KEY") }
+fn TableSpec.column(move t: TableSpec, name: str, kind: str) -> TableSpec {
+    t.add(SchemaPart { name: name.clone(), kind: kind.clone() })
+}
 
-pub fn TableSpec.string(move t: TableSpec, name: str) -> TableSpec { t.column("$name TEXT NOT NULL") }
+fn TableSpec.statement(move t: TableSpec, text: str, inside: bool = false) -> TableSpec {
+    t.add(SchemaPart { name: "", kind: "", statement: text.clone(), inside })
+}
 
-pub fn TableSpec.text(move t: TableSpec, name: str) -> TableSpec { t.column("$name TEXT NOT NULL") }
+pub fn TableSpec.id(move t: TableSpec) -> TableSpec { t.statement("id INTEGER PRIMARY KEY", true) }
 
-pub fn TableSpec.integer(move t: TableSpec, name: str) -> TableSpec { t.column("$name INTEGER NOT NULL") }
+pub fn TableSpec.string(move t: TableSpec, name: str) -> TableSpec { t.column(name, "TEXT") }
 
-pub fn TableSpec.boolean(move t: TableSpec, name: str) -> TableSpec { t.column("$name INTEGER NOT NULL DEFAULT 0") }
+pub fn TableSpec.text(move t: TableSpec, name: str) -> TableSpec { t.column(name, "TEXT") }
 
-/// A column that may be empty.
-pub fn TableSpec.nullable(move t: TableSpec, name: str, kind: str = "TEXT") -> TableSpec { t.column("$name $kind") }
+pub fn TableSpec.integer(move t: TableSpec, name: str) -> TableSpec { t.column(name, "INTEGER") }
+
+/// Held as 0 or 1, and `false` unless another default is given.
+pub fn TableSpec.boolean(move t: TableSpec, name: str) -> TableSpec {
+    t.add(SchemaPart { name: name.clone(), kind: "INTEGER", fallback: "0" })
+}
+
+/// A day, held as `YYYY-MM-DD` text.
+pub fn TableSpec.date(move t: TableSpec, name: str) -> TableSpec { t.column(name, "TEXT") }
+
+/// A moment in UTC, held as `YYYY-MM-DD HH:MM:SS` text.
+pub fn TableSpec.timestamp(move t: TableSpec, name: str) -> TableSpec { t.column(name, "TEXT") }
+
+/// `created_at` and `updated_at`. A new table fills both in when a row is
+/// inserted; keeping `updated_at` current is up to your updates. Added to a
+/// table that exists they are nullable, as its rows have no such moments.
+pub fn TableSpec.timestamps(move t: TableSpec) -> TableSpec {
+    if t.altering { return t.timestamp("created_at").nullable().timestamp("updated_at").nullable() }
+    t.timestamp("created_at").default_now().timestamp("updated_at").default_now()
+}
 
 /// `name` holds the id of a row in `table`, and goes when that row does.
 pub fn TableSpec.references(move t: TableSpec, name: str, table: str) -> TableSpec {
-    t.column("$name INTEGER NOT NULL REFERENCES $table(id) ON DELETE CASCADE")
+    t.add(SchemaPart { name: name.clone(), kind: "INTEGER", tail: "REFERENCES $table(id) ON DELETE CASCADE" })
 }
 
-/// No two rows may hold the same values in these comma-separated columns.
-pub fn TableSpec.unique(move t: TableSpec, columns: str) -> TableSpec { t.column("UNIQUE($columns)") }
-
-pub fn TableSpec.build(move t: TableSpec) -> str {
-    let body = ""
-    for column in t.columns {
-        if !body.is_empty() { body.push(", ") }
-        body.push(column)
+/// Changes the column just added.
+fn TableSpec.last(move t: TableSpec, apply: (mut SchemaPart) -> ()) -> TableSpec {
+    let table = t
+    if !table.parts.is_empty() {
+        let part = table.parts.pop() ?? SchemaPart { name: "", kind: "" }
+        apply(mut part)
+        table.parts.push(part)
     }
-    "CREATE TABLE ${t.name}($body)"
+    table
+}
+
+/// Lets the column just added be empty. A nullable reference is emptied, not
+/// deleted, when the row it points at goes.
+pub fn TableSpec.nullable(move t: TableSpec) -> TableSpec {
+    t.last() { mut part =>
+        part.nullable = true
+        part.tail = part.tail.replace("ON DELETE CASCADE", "ON DELETE SET NULL")
+    }
+}
+
+fn TableSpec.defaulting(move t: TableSpec, value: str) -> TableSpec {
+    t.last() { mut part => part.fallback = value.clone() }
+}
+
+/// What the column just added holds when an insert leaves it out.
+pub fn TableSpec.default_text(move t: TableSpec, value: str) -> TableSpec {
+    t.defaulting("'${value.replace("'", "''")}'")
+}
+
+pub fn TableSpec.default_int(move t: TableSpec, value: i64) -> TableSpec { t.defaulting("$value") }
+
+pub fn TableSpec.default_bool(move t: TableSpec, value: bool) -> TableSpec { t.defaulting(if value { "1" } else { "0" }) }
+
+/// The moment of the insert, for a timestamp. SQLite allows it only in a new table.
+pub fn TableSpec.default_now(move t: TableSpec) -> TableSpec { t.defaulting("CURRENT_TIMESTAMP") }
+
+fn index_name(table: str, columns: str, suffix: str) -> str {
+    let joined = columns.replace(" ", "").replace(",", "_")
+    "${table}_${joined}_$suffix"
+}
+
+/// No two rows may hold the same values in these comma-separated columns. On a
+/// table that exists this makes an index named `<table>_<columns>_unique`.
+pub fn TableSpec.unique(move t: TableSpec, columns: str) -> TableSpec {
+    if !t.altering { return t.statement("UNIQUE($columns)", true) }
+    let name = index_name(t.name, columns, "unique")
+    let text = "CREATE UNIQUE INDEX $name ON ${t.name}($columns)"
+    t.statement(text)
+}
+
+/// An index named `<table>_<columns>_index` on these comma-separated columns.
+pub fn TableSpec.index(move t: TableSpec, columns: str) -> TableSpec {
+    let name = index_name(t.name, columns, "index")
+    let text = "CREATE INDEX $name ON ${t.name}($columns)"
+    t.statement(text)
+}
+
+pub fn TableSpec.drop_index(move t: TableSpec, name: str) -> TableSpec { t.statement("DROP INDEX $name") }
+
+pub fn TableSpec.rename_column(move t: TableSpec, from: str, to: str) -> TableSpec {
+    let text = "ALTER TABLE ${t.name} RENAME COLUMN $from TO $to"
+    t.statement(text)
+}
+
+/// Deletes the column and what it holds. SQLite refuses while an index or a
+/// constraint names it, so drop the index first.
+pub fn TableSpec.drop_column(move t: TableSpec, name: str) -> TableSpec {
+    let text = "ALTER TABLE ${t.name} DROP COLUMN $name"
+    t.statement(text)
+}
+
+/// Renames the table. Later steps of this builder use the new name.
+pub fn TableSpec.rename(move t: TableSpec, to: str) -> TableSpec {
+    let text = "ALTER TABLE ${t.name} RENAME TO $to"
+    let renamed = t.statement(text)
+    renamed.name = to.clone()
+    renamed
+}
+
+fn definition(part: SchemaPart) -> str {
+    let out = "${part.name} ${part.kind}"
+    if !part.nullable { out.push(" NOT NULL") }
+    if !part.fallback.is_empty() { out.push(" DEFAULT ${part.fallback}") }
+    if !part.tail.is_empty() { out.push(" ${part.tail}") }
+    out
+}
+
+/// The statements, separated by `; `.
+pub fn TableSpec.build(move t: TableSpec) -> str {
+    let body: Vec<str> = []
+    let after: Vec<str> = []
+    let table = t.name.clone()
+    for part in t.parts {
+        if part.statement.is_empty() {
+            if t.altering {
+                after.push("ALTER TABLE $table ADD COLUMN ${definition(part)}")
+            } else {
+                body.push(definition(part))
+            }
+        } else if part.inside && !t.altering {
+            body.push(part.statement.clone())
+        } else {
+            after.push(part.statement.clone())
+        }
+    }
+    let statements: Vec<str> = []
+    if !t.altering { statements.push("CREATE TABLE $table(${std.text.join(body, ", ")})") }
+    for item in after { statements.push(item.clone()) }
+    std.text.join(statements, "; ")
 }
 "## },
         File { path: "vendor/marrow/http/abort.blood", text: r##"namespace marrow
@@ -2300,6 +2518,12 @@ pub fn query_value(req: http.Request, name: str) -> str {
         if pair.0 == name { value = pair.1.clone() }
     }
     value
+}
+
+/// The value of `name` in the query string, or `fallback` when it has none.
+pub fn query_or(req: http.Request, name: str, fallback: str) -> str {
+    let value = query_value(req, name)
+    if value.is_empty() { fallback.clone() } else { value }
 }
 
 /// The page the request asks for with `?page=`, kept within range.
@@ -3079,9 +3303,33 @@ pub fn password_field(name: str, label: str) -> html.Html {
         """
 }
 
-pub fn check_field(name: str, label: str) -> html.Html {
+pub fn check_field(name: str, label: str, checked: bool = false) -> html.Html {
+    if checked {
+        return html"""
+            <label><input type="checkbox" name="$name" checked> $label</label>
+            """
+    }
     html"""
         <label><input type="checkbox" name="$name"> $label</label>
+        """
+}
+
+pub fn number_field(name: str, label: str, value: str) -> html.Html {
+    html"""
+        <label>$label<input type="number" name="$name" value="$value"></label>
+        """
+}
+
+pub fn date_field(name: str, label: str, value: str) -> html.Html {
+    html"""
+        <label>$label<input type="date" name="$name" value="$value"></label>
+        """
+}
+
+/// A date and time in UTC, to the second.
+pub fn datetime_field(name: str, label: str, value: str) -> html.Html {
+    html"""
+        <label>$label (UTC)<input type="datetime-local" step="1" name="$name" value="$value"></label>
         """
 }
 
@@ -3693,6 +3941,71 @@ pub fn Errors.alpha_dash(mut e: Errors, field: str, value: str) {
 /// Rejects a checkbox that was not ticked.
 pub fn Errors.accepted(mut e: Errors, field: str, value: str) {
     if value != "on" && value != "1" && value != "true" { e.reject(field, "accepted", "must be accepted") }
+}
+
+/// Whether a checkbox or a flag sent with a form is on.
+pub fn checked(value: str) -> bool { value == "on" || value == "1" || value == "true" }
+
+/// Rejects anything a checkbox or flag cannot mean. A box left unticked sends
+/// nothing, which is fine.
+pub fn Errors.boolean(mut e: Errors, field: str, value: str) {
+    if !value.is_empty() && !checked(value) && value != "0" && value != "false" { e.reject(field, "boolean", "must be true or false") }
+}
+
+/// Rejects text that is not a date and a time, `YYYY-MM-DDTHH:MM` with optional
+/// seconds, as `<input type="datetime-local">` sends. A space may stand for `T`.
+pub fn Errors.timestamp(mut e: Errors, field: str, value: str) {
+    if timestamp_parts(value) is .None { e.reject(field, "timestamp", "must be a date and time") }
+}
+
+/// The text as `YYYY-MM-DD HH:MM:SS`, the form timestamps are stored in.
+/// Anything `Errors.timestamp` rejects is returned unchanged.
+pub fn timestamp_value(value: str) -> str { timestamp_parts(value) ?? value.clone() }
+
+fn timestamp_parts(value: str) -> Option<str> {
+    if value.len() != 16 && value.len() != 19 { return .None }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let fits = if i == 4 || i == 7 { c == '-' } else if i == 10 { c == 'T' || c == ' ' } else if i == 13 || i == 16 { c == ':' } else { c >= '0' && c <= '9' }
+        if !fits { return .None }
+    }
+    // Every byte is ASCII by now, so these cuts are safe.
+    let day: view str = value[0..10]
+    let clock: view str = value[11..value.len()]
+    let date = day.to_owned()
+    let time = clock.to_owned()
+    let tens = time.byte(0)
+    let hours = tens < '2' || (tens == '2' && time.byte(1) <= '3')
+    if !valid_date(date) || !hours || time.byte(3) > '5' { return .None }
+    if time.len() == 8 && time.byte(6) > '5' { return .None }
+    let seconds = if time.len() == 5 { ":00" } else { "" }
+    .Some("$date $time$seconds")
+}
+
+/// `.None` for a field left blank, for a column that may be empty.
+pub fn blank_to_none(value: str) -> Option<str> {
+    if value.trim().is_empty() { .None } else { .Some(value.clone()) }
+}
+
+/// A whole number, or `.None` for anything else.
+pub fn optional_int(value: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(value)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// The text of a value that may be absent, empty when it is.
+pub fn or_blank<T: std.Show>(value: Option<T>) -> str {
+    match value {
+        .Some(found) => "$found"
+        .None => ""
+    }
+}
+
+/// A different made-up `YYYY-MM-DD` for each `n`, for factories.
+pub fn fake_date(n: i64) -> str {
+    std.time.format_date(std.time.civil_from_days(20819 + n % 100_000))
 }
 "## },
         File { path: "vendor/marrow/workflow/workflow.blood", text: r##"namespace marrow

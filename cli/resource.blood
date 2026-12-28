@@ -9,11 +9,19 @@ pub struct Column {
     /// The column of the target that names its records in a drop-down.
     pub label: str = "id"
     pub unique: bool = false
+    /// Whether the column may be empty.
+    pub nullable: bool = false
+    pub has_default: bool = false
+    /// The default as written on the command line, checked for its kind.
+    pub fallback: str = ""
 }
 
 /// Names a resource may not take: folders and namespaces an app already uses.
 const TAKEN: [str; 19] = ["api", "command", "lang", "error", "middleware", "job", "scheduled", "home", "user", "route", "model", "view", "migration", "database", "marrow", "http", "sql", "html", "app"]
 const RESERVED: [str; 15] = ["user_id", "id", "type", "fn", "let", "match", "move", "mut", "pub", "priv", "struct", "enum", "loop", "return", "test"]
+
+/// Words SQLite will not take as a column name in the statements written here.
+const SQL_WORDS: [str; 60] = ["add", "all", "alter", "and", "as", "autoincrement", "between", "by", "case", "check", "collate", "commit", "constraint", "create", "current_date", "current_time", "current_timestamp", "default", "deferrable", "delete", "distinct", "drop", "else", "escape", "except", "exists", "foreign", "from", "group", "having", "if", "in", "index", "insert", "intersect", "into", "is", "isnull", "join", "limit", "not", "nothing", "notnull", "null", "on", "or", "order", "primary", "references", "select", "set", "table", "then", "to", "transaction", "union", "unique", "update", "when", "where"]
 
 /// Lowercase letters, digits and `_`, starting with a letter.
 pub fn valid_identifier(name: str) -> bool {
@@ -56,32 +64,137 @@ pub fn type_name(one: str) -> str {
     out
 }
 
-/// Reads one `name:kind` argument. `post:references` makes a `post_id` column.
+const KINDS: [str; 6] = ["string", "text", "integer", "boolean", "date", "timestamp"]
+const SPEC: str = "write columns as name:type (string, text, integer, boolean, date or timestamp) or other:references, then :nullable, :unique or :default=value"
+
+/// Reads one argument, such as `due:date:nullable`. `post:references` makes a
+/// `post_id` column, and `:default=value` comes last.
 pub fn column(spec: str) -> Column fails { Refused } {
-    if spec.ends_with(":unique") {
-        let head: view str = spec[0..spec.len() - 7]
-        let found = column(head.to_owned())?
-        found.unique = true
-        return found
+    let head = spec.clone()
+    let fallback = ""
+    let has_default = false
+    if spec.contains(":default=") {
+        let at = spec.find(":default=") ?? 0
+        let before: view str = spec[0..at]
+        let after: view str = spec[at + 9..spec.len()]
+        head = before.to_owned()
+        fallback = after.to_owned()
+        has_default = true
     }
-    if spec.ends_with(":references") {
-        let head: view str = spec[0..spec.len() - 11]
-        let target = head.to_owned()
+    let parts = head.split(":")
+    let name = parts.get_cloned(0) ?? ""
+    let kind = parts.get_cloned(1) ?? ""
+    let found = Column { name, kind: "" }
+    if kind == "references" {
+        let target = found.name.clone()
         if !valid_identifier(target) || target == "user" { fail Refused { reason: "$target cannot be referenced" } }
-        return Column { name: "${target}_id", kind: "references", target }
+        found.name = "${target}_id"
+        found.target = target
+        found.kind = "references"
+    } else {
+        for known in KINDS {
+            if known == kind { found.kind = kind.clone() }
+        }
+        if found.kind.is_empty() { fail Refused { reason: "$SPEC, not $spec" } }
+        if !valid_identifier(found.name) { fail Refused { reason: "${found.name} cannot be a column name" } }
+        for word in SQL_WORDS {
+            if word == found.name { fail Refused { reason: "${found.name} is an SQL keyword: pick another column name" } }
+        }
     }
-    for kind in ["string", "text", "integer"] {
-        if !spec.ends_with(":$kind") { continue }
-        let head: view str = spec[0..spec.len() - kind.len() - 1]
-        let name = head.to_owned()
-        if !valid_identifier(name) { fail Refused { reason: "$name cannot be a column name" } }
-        return Column { name, kind: kind.clone() }
+    for i in 2..parts.len() {
+        let flag = parts[i].clone()
+        if flag == "nullable" {
+            found.nullable = true
+        } else if flag == "unique" {
+            found.unique = true
+        } else {
+            fail Refused { reason: "$SPEC, not $spec" }
+        }
     }
-    fail Refused { reason: "write columns as name:string, name:text, name:integer or other:references (add :unique to forbid repeats), not $spec" }
+    if found.kind == "boolean" && (found.nullable || found.unique) {
+        fail Refused { reason: "a boolean is true or false: it cannot be nullable or unique" }
+    }
+    if has_default {
+        found.has_default = true
+        found.fallback = checked_default(found.kind, fallback)?
+    }
+    found
 }
 
-/// The first column of a model's struct that is not its id, its owner or a
-/// reference, or `id` when there is none. Records are listed by it.
+/// A default goes into both SQL and Blood source, so only plain text is taken.
+fn checked_default(kind: str, value: str) -> str fails { Refused } {
+    for banned in ["\"", "\\", "$", "{", "}", ";", "?", "__", "\n", "\r"] {
+        if value.contains(banned) { fail Refused { reason: "a default may not hold quotes, backslashes, $$, braces, ;, ?, __ or new lines" } }
+    }
+    if kind == "references" { fail Refused { reason: "a reference cannot have a default" } }
+    if kind == "integer" {
+        let _ = try { std.num.parse_i64(value)? } catch {
+            std.Malformed { .. } => fail Refused { reason: "the default of an integer is a whole number" }
+            std.Overflow { .. } => fail Refused { reason: "the default is too large" }
+        }
+    } else if kind == "boolean" {
+        if value != "true" && value != "false" { fail Refused { reason: "the default of a boolean is true or false" } }
+    } else if kind == "date" {
+        check_date(value)?
+    } else if kind == "timestamp" {
+        let shaped = value.len() == 16 || value.len() == 19
+        if !shaped || !(value.contains("T") || value.contains(" ")) { fail Refused { reason: "the default of a timestamp is like 2027-01-31T09:30" } }
+        let day: view str = value[0..value.floor_char_boundary(10)]
+        check_date(day.to_owned())?
+        let clock: view str = value[value.floor_char_boundary(11)..value.len()]
+        let time = if clock.len() == 5 { "${clock.to_owned()}:00" } else { clock.to_owned() }
+        let moment = "${day.to_owned()} $time"
+        let _ = try { std.time.parse_rfc3339("${day.to_owned()}T${time}Z")? } catch {
+            std.Malformed { .. } => fail Refused { reason: "the default of a timestamp is like 2027-01-31T09:30" }
+        }
+        return moment
+    }
+    value.clone()
+}
+
+fn check_date(value: str) fails { Refused } {
+    let _ = try { std.time.parse_date(value)? } catch {
+        std.Malformed { .. } => fail Refused { reason: "a default date is written YYYY-MM-DD" }
+    }
+}
+
+/// Whether a column holds text, in the database and in the model.
+fn textual(c: Column) -> bool { c.kind == "string" || c.kind == "text" || c.kind == "date" || c.kind == "timestamp" }
+
+/// The type of a column's field in the model.
+fn field_type(c: Column) -> str {
+    let plain = if textual(c) { "str" } else if c.kind == "boolean" { "bool" } else { "i64" }
+    if c.nullable { "Option<$plain>" } else { plain.clone() }
+}
+
+/// A column as written inside `CREATE TABLE` or after `ADD COLUMN`.
+pub fn column_sql(c: Column) -> str {
+    let storage = if textual(c) { "TEXT" } else { "INTEGER" }
+    let out = "${c.name} $storage"
+    if !c.nullable { out.push(" NOT NULL") }
+    if c.has_default {
+        let value = if textual(c) {
+            "'${c.fallback.replace("'", "''")}'"
+        } else if c.kind == "boolean" {
+            if c.fallback == "true" { "1" } else { "0" }
+        } else {
+            c.fallback.clone()
+        }
+        out.push(" DEFAULT $value")
+    } else if c.kind == "boolean" {
+        out.push(" DEFAULT 0")
+    }
+    if c.unique { out.push(" UNIQUE") }
+    if c.kind == "references" {
+        let gone = if c.nullable { "SET NULL" } else { "CASCADE" }
+        out.push(" REFERENCES ${plural(c.target)}(id) ON DELETE $gone")
+    }
+    out
+}
+
+/// The first column of a model's struct that can name a record: not its id, its
+/// owner or a reference, and neither a boolean nor nullable. `id` when there is
+/// none.
 pub fn label_column(model: str, type_name: str) -> str {
     let inside = false
     for line in model.lines() {
@@ -96,7 +209,8 @@ pub fn label_column(model: str, type_name: str) -> str {
         let colon = text.find(":") ?? 0
         let name: view str = text[4..colon]
         let column = name.to_owned()
-        if column == "id" || column == "user_id" || (column.ends_with("_id") && text.ends_with("i64")) { continue }
+        if column == "id" || column == "user_id" || column == "created_at" || column == "updated_at" { continue }
+        if (column.ends_with("_id") && text.ends_with("i64")) || text.ends_with("bool") || text.contains("Option<") { continue }
         return column
     }
     "id"
@@ -135,35 +249,86 @@ fn each(columns: Vec<Column>, template: str, separator: str) -> str {
     out
 }
 
-fn model_file(columns: Vec<Column>, one: str, many: str) -> str {
+/// The rules a submitted value of `c` must pass.
+fn rules_for(c: Column) -> str {
+    let rules = ""
+    if c.kind == "references" {
+        // The handler checks that the record chosen exists.
+        if !c.nullable { rules.push(r#"    errors.presence("__c__", form.text("__c__"))
+"#) }
+    } else if c.kind == "integer" {
+        rules.push(r#"    errors.integer("__c__", form.text("__c__"), -1_000_000_000_000, 1_000_000_000_000)
+"#)
+    } else if c.kind == "boolean" {
+        rules.push(r#"    errors.boolean("__c__", form.text("__c__"))
+"#)
+    } else if c.kind == "date" || c.kind == "timestamp" {
+        rules.push(r#"    errors.__kind__("__c__", form.text("__c__"))
+"#.replace("__kind__", c.kind))
+    } else {
+        rules.push(r#"    errors.presence("__c__", form.text("__c__"))
+"#)
+        if c.kind == "string" {
+            rules.push(r#"    errors.max_length("__c__", form.text("__c__"), 255)
+"#)
+        }
+    }
+    // A column that may be empty is only checked when something was sent.
+    if c.nullable && !rules.is_empty() {
+        let inner = ""
+        for line in rules.lines() {
+            if !line.is_empty() { inner.push("    $line\n") }
+        }
+        rules = "    if !form.text(\"__c__\").trim().is_empty() {\n$inner    }\n"
+    }
+    rules.replace("__c__", c.name)
+}
+
+/// How `from_form` reads the value of `c`.
+fn read_for(c: Column) -> str {
+    let text = if c.kind == "boolean" {
+        r#"marrow.checked(form.text("__c__"))"#
+    } else if c.kind == "integer" || c.kind == "references" {
+        if c.nullable { r#"marrow.optional_int(form.text("__c__"))"# } else { r#"std.num.parse_i64(form.text("__c__")) ?? 0"# }
+    } else if c.kind == "timestamp" {
+        if c.nullable { r#"marrow.blank_to_none(marrow.timestamp_value(form.text("__c__")))"# } else { r#"marrow.timestamp_value(form.text("__c__"))"# }
+    } else {
+        if c.nullable { r#"marrow.blank_to_none(form.text("__c__"))"# } else { r#"form.text("__c__")"# }
+    }
+    ", ${c.name}: ${text.replace("__c__", c.name)}"
+}
+
+/// The made-up value of `c` in `fake`.
+fn fake_for(c: Column) -> str {
+    let value = if c.kind == "references" {
+        "1"
+    } else if c.kind == "integer" {
+        "n"
+    } else if c.kind == "boolean" {
+        "n % 2 == 1"
+    } else if c.kind == "date" {
+        "marrow.fake_date(n)"
+    } else if c.kind == "timestamp" {
+        r#""${marrow.fake_date(n)} 12:00:00""#
+    } else {
+        r#""__c__ $n""#
+    }
+    let wrapped = if c.nullable { ".Some($value)" } else { value.clone() }
+    ", ${c.name}: ${wrapped.replace("__c__", c.name)}"
+}
+
+fn model_file(columns: Vec<Column>, one: str, many: str, stamped: bool = false) -> str {
     let fields = ""
     let rules = ""
     let reads = ""
     for c in columns {
-        if c.kind == "references" {
-            fields.push(r#"    pub __c__: i64
-"#.replace("__c__", c.name))
-            // The handler checks that the record chosen exists.
-            rules.push(r#"    errors.presence("__c__", form.text("__c__"))
-"#.replace("__c__", c.name))
-            reads.push(r#", __c__: std.num.parse_i64(form.text("__c__")) ?? 0"#.replace("__c__", c.name))
-        } else if c.kind == "integer" {
-            fields.push(r#"    pub __c__: i64
-"#.replace("__c__", c.name))
-            rules.push(r#"    errors.integer("__c__", form.text("__c__"), -1_000_000_000_000, 1_000_000_000_000)
-"#.replace("__c__", c.name))
-            reads.push(r#", __c__: std.num.parse_i64(form.text("__c__")) ?? 0"#.replace("__c__", c.name))
-        } else {
-            fields.push(r#"    pub __c__: str
-"#.replace("__c__", c.name))
-            rules.push(r#"    errors.presence("__c__", form.text("__c__"))
-"#.replace("__c__", c.name))
-            if c.kind == "string" {
-                rules.push(r#"    errors.max_length("__c__", form.text("__c__"), 255)
-"#.replace("__c__", c.name))
-            }
-            reads.push(r#", __c__: form.text("__c__")"#.replace("__c__", c.name))
-        }
+        fields.push("    pub ${c.name}: ${field_type(c)}\n")
+        rules.push(rules_for(c))
+        reads.push(read_for(c))
+    }
+    if stamped {
+        fields.push("    /// When it was made and last changed, in UTC. The database sets both.\n    pub created_at: str\n    pub updated_at: str\n")
+        reads.push(r#", created_at: "", updated_at: """#)
     }
     let template = r##"namespace models
 
@@ -184,7 +349,7 @@ pub fn __Model__.count(q: str) -> i64 needs { sql.Db } fails { sql.Error } {
 pub fn __Model__.page(q: str, paging: marrow.Paging) -> Vec<__Model__> needs { sql.Db } fails { sql.Error } {
     let limit = paging.per_page
     let offset = paging.offset()
-    sql"SELECT id, user_id, __list__ FROM __many__ WHERE ($q = '' OR __match__) ORDER BY id DESC LIMIT $limit OFFSET $offset".query_as<__Model__>()?
+    sql"SELECT id, user_id, __selected__ FROM __many__ WHERE ($q = '' OR __match__) ORDER BY id DESC LIMIT $limit OFFSET $offset".query_as<__Model__>()?
 }
 
 /// Who may edit or delete one: its owner, or an admin.
@@ -195,7 +360,7 @@ pub fn __Model__.can_change(record: __Model__, user: Option<marrow.User>) -> boo
 /// Inserts a record and returns it with the id the database chose.
 pub fn __Model__.create(record: __Model__) -> __Model__ needs { sql.Db } fails { sql.Error } {
     let owner = record.user_id
-__locals__    sql"INSERT INTO __many__(user_id, __list__) VALUES($owner, __values__) RETURNING id, user_id, __list__".returning_one<__Model__>()?
+__locals__    sql"INSERT INTO __many__(user_id, __list__) VALUES($owner, __values__) RETURNING id, user_id, __selected__".returning_one<__Model__>()?
 }
 
 /// What is wrong with a submitted form.
@@ -219,7 +384,7 @@ pub fn __Model__.from_form(id: i64, user_id: i64, form: marrow.Params) -> __Mode
 /// The __many__ that belong to one __target__, oldest first.
 pub fn __Target__.__many__(parent: __Target__) -> Vec<__Model__> needs { sql.Db } fails { sql.Error } {
     let id = parent.id
-    sql"SELECT id, user_id, __list__ FROM __many__ WHERE __c__ = $id ORDER BY id".query_as<__Model__>()?
+    sql"SELECT id, user_id, __selected__ FROM __many__ WHERE __c__ = $id ORDER BY id".query_as<__Model__>()?
 }
 "##
         owned.push(children.replace("__Target__", type_name(c.target)).replace("__target__", c.target).replace("__c__", c.name))
@@ -234,14 +399,10 @@ pub fn __Model__.__target___choices() -> Vec<marrow.Choice> needs { sql.Db } fai
     let matching = ""
     let fakes = ""
     for c in columns {
+        fakes.push(fake_for(c))
         if c.kind == "string" || c.kind == "text" {
             if !matching.is_empty() { matching.push(" OR ") }
             matching.push("instr(lower(${c.name}), lower($$q)) > 0")
-            fakes.push(r#", __c__: "__c__ $n""#.replace("__c__", c.name))
-        } else if c.kind == "references" {
-            fakes.push(r#", __c__: 1"#.replace("__c__", c.name))
-        } else {
-            fakes.push(r#", __c__: n"#.replace("__c__", c.name))
         }
         if c.unique {
             let taken = r##"
@@ -250,9 +411,22 @@ pub fn __Model__.taken___c__(value: __type__, except: i64) -> bool needs { sql.D
     sql"SELECT COUNT(*) FROM __many__ WHERE __c__ = $value AND id != $except".scalar<i64>()? > 0
 }
 "##
-            let held = if c.kind == "string" || c.kind == "text" { "str" } else { "i64" }
+            let held = if textual(c) { "str" } else { "i64" }
             owned.push(taken.replace("__c__", c.name).replace("__type__", held))
         }
+    }
+    if stamped {
+        fakes.push(r#", created_at: "", updated_at: """#)
+        let sets = each(columns, r#"__c__ = $__c___value"#, ", ")
+        let revise = r##"
+/// Saves a changed record and moves `updated_at`; `created_at` is left alone.
+/// `update` would write both from the struct.
+pub fn __Model__.revise(record: __Model__) needs { sql.Db } fails { sql.Error } {
+    let id = record.id
+__locals__    let _ = sql"UPDATE __many__ SET __sets__, updated_at = CURRENT_TIMESTAMP WHERE id = $id".exec()?
+}
+"##
+        owned.push(revise.replace("__sets__", sets))
     }
     if matching.is_empty() { matching = "CAST(id AS TEXT) = $$q" }
     let factory = r##"
@@ -262,17 +436,14 @@ pub fn __Model__.fake(user_id: i64, n: i64) -> __Model__ {
 }
 "##
     owned.push(factory.replace("__fakes__", fakes))
-    fill("$template$owned", one, many).replace("__match__", matching).replace("__fields__", fields).replace("__locals__", locals).replace("__list__", list).replace("__values__", bound).replace("__rules__", rules).replace("__reads__", reads)
+    let selected = if stamped { "$list, created_at, updated_at" } else { list.clone() }
+    fill("$template$owned", one, many).replace("__match__", matching).replace("__fields__", fields).replace("__locals__", locals).replace("__selected__", selected).replace("__list__", list).replace("__values__", bound).replace("__rules__", rules).replace("__reads__", reads)
 }
 
-fn migration_file(columns: Vec<Column>, one: str, many: str, version: u64) -> str {
+fn migration_file(columns: Vec<Column>, one: str, many: str, version: u64, stamped: bool = false) -> str {
     let defined = ""
-    for c in columns {
-        let storage = if c.kind == "text" || c.kind == "string" { "TEXT" } else { "INTEGER" }
-        defined.push(", ${c.name} $storage NOT NULL")
-        if c.unique { defined.push(" UNIQUE") }
-        if c.kind == "references" { defined.push(" REFERENCES ${plural(c.target)}(id) ON DELETE CASCADE") }
-    }
+    for c in columns { defined.push(", ${column_sql(c)}") }
+    if stamped { defined.push(", created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP") }
     let template = r##"namespace migrations
 
 pub fn create___many__() -> sql.Migration {
@@ -286,11 +457,11 @@ pub fn create___many__() -> sql.Migration {
     fill(template, one, many).replace("__version__", "$version").replace("__columns__", defined)
 }
 
-fn views_file(columns: Vec<Column>, one: str, many: str) -> str {
-    // Label a record in a list by its first column that is not a reference.
+fn views_file(columns: Vec<Column>, one: str, many: str, stamped: bool = false) -> str {
+    // Label a record in a list by a column that always has something to show.
     let first = "id"
     for c in columns {
-        if c.kind != "references" {
+        if c.kind != "references" && c.kind != "boolean" && !c.nullable {
             first = c.name.clone()
             break
         }
@@ -304,21 +475,67 @@ fn views_file(columns: Vec<Column>, one: str, many: str) -> str {
 "#.replace("__target__", c.target).replace("__c__", c.name))
             continue
         }
-        let helper = if c.kind == "text" { "text_area" } else { "text_field" }
+        if c.kind == "boolean" {
+            inputs.push(r#"    let __c___input = marrow.check_field("__c__", "__c__", marrow.checked(__c__))
+"#.replace("__c__", c.name))
+            continue
+        }
+        let helper = if c.kind == "text" {
+            "text_area"
+        } else if c.kind == "integer" {
+            "number_field"
+        } else if c.kind == "date" {
+            "date_field"
+        } else if c.kind == "timestamp" {
+            "datetime_field"
+        } else {
+            "text_field"
+        }
         inputs.push(r#"    let __c___input = marrow.__helper__("__c__", "__c__", __c__)
 "#.replace("__helper__", helper).replace("__c__", c.name))
     }
     let slots = each(columns, r#"$__c___input"#, "")
-    let shown = each(columns, r#"        <p><strong>__c__</strong>: ${record.__c__}</p>
-"#, "")
+    let shown = ""
     let parents = ""
     let parent_lets = ""
     for c in columns {
+        let value = if c.kind == "boolean" {
+            parent_lets.push(r#"    let __c___shown = if record.__c__ { "yes" } else { "no" }
+"#.replace("__c__", c.name))
+            "$$__c___shown"
+        } else if c.nullable {
+            parent_lets.push(r#"    let __c___shown = marrow.or_blank(record.__c__)
+"#.replace("__c__", c.name))
+            "$$__c___shown"
+        } else {
+            "$${record.__c__}"
+        }
+        shown.push(r#"        <p><strong>__c__</strong>: __value__</p>
+"#.replace("__value__", value).replace("__c__", c.name))
         if c.kind != "references" { continue }
-        parent_lets.push(r#"    let __target___url = routes.url("__parents__.show", ["${record.__c__}"])
+        let link = r#"        <p><a href="$__target___url">View __target__</a></p>
+"#
+        if c.nullable {
+            // No link when the record points at nothing.
+            parent_lets.push(r#"    let __target___link = match record.__c__ {
+        .Some(id) => {
+            let __target___url = routes.url("__parents__.show", ["$id"])
+            html"""
+                <p><a href="$__target___url">View __target__</a></p>
+                """
+        }
+        .None => html.Html.empty()
+    }
 "#.replace("__parents__", plural(c.target)).replace("__target__", c.target).replace("__c__", c.name))
-        parents.push(r#"        <p><a href="$__target___url">View __target__</a></p>
+            parents.push("        $$${c.target}_link\n")
+        } else {
+            parent_lets.push(r#"    let __target___url = routes.url("__parents__.show", ["${record.__c__}"])
 "#.replace("__parents__", plural(c.target)).replace("__target__", c.target).replace("__c__", c.name))
+            parents.push(link.replace("__target__", c.target))
+        }
+    }
+    if stamped {
+        shown.push("        <p><small>Created $${record.created_at}, updated $${record.updated_at} (UTC)</small></p>\n")
     }
     let template = r##"namespace views.__many__
 
@@ -388,10 +605,37 @@ __inputs__    html"""
     fill(template, one, many).replace("__first__", first).replace("__shown__", shown).replace("__parents__", parents).replace("__lets__", parent_lets).replace("__params__", params).replace("__inputs__", inputs).replace("__slots__", slots)
 }
 
-fn handlers_file(columns: Vec<Column>, one: str, many: str) -> str {
+/// What the create form starts with: the query string, else the default.
+fn blank_for(c: Column) -> str {
+    if !c.has_default { return r#"old.text("__c__", marrow.query_value(req, "__c__"))"#.replace("__c__", c.name) }
+    let value = if c.kind == "boolean" { if c.fallback == "true" { "on" } else { "" } } else { c.fallback.clone() }
+    r#"old.text("__c__", marrow.query_or(req, "__c__", "__value__"))"#.replace("__c__", c.name).replace("__value__", value)
+}
+
+/// What the edit form starts with: the record's value as text.
+fn kept_for(c: Column) -> str {
+    let value = if c.kind == "boolean" {
+        r#"if record.__c__ { "on" } else { "" }"#
+    } else if c.nullable {
+        "marrow.or_blank(record.__c__)"
+    } else {
+        r#""${record.__c__}""#
+    }
+    r#"old.text("__c__", __value__)"#.replace("__value__", value).replace("__c__", c.name)
+}
+
+fn handlers_file(columns: Vec<Column>, one: str, many: str, stamped: bool = false) -> str {
     let names = each(columns, r#""__c__""#, ", ")
-    let blanks = each(columns, r#"old.text("__c__", marrow.query_value(req, "__c__"))"#, ", ")
-    let kept = each(columns, r#"old.text("__c__", "${record.__c__}")"#, ", ")
+    let blanks = ""
+    let kept = ""
+    for c in columns {
+        if !blanks.is_empty() {
+            blanks.push(", ")
+            kept.push(", ")
+        }
+        blanks.push(blank_for(c))
+        kept.push(kept_for(c))
+    }
     let checks = ""
     let choices = ""
     for c in columns {
@@ -405,9 +649,17 @@ fn handlers_file(columns: Vec<Column>, one: str, many: str) -> str {
     let uniques = ""
     for c in columns {
         if !c.unique { continue }
-        let value = if c.kind == "string" || c.kind == "text" { r#"form.text("__c__")"# } else { r#"std.num.parse_i64(form.text("__c__")) ?? 0"# }
-        uniques.push(r#"    if models.__Target__.taken___c__(__value__, __except__)? { errors.add("__c__", "is already taken") }
-"#.replace("__value__", value).replace("__Target__", type_name(one)).replace("__c__", c.name))
+        let value = if c.kind == "timestamp" {
+            r#"marrow.timestamp_value(form.text("__c__"))"#
+        } else if textual(c) {
+            r#"form.text("__c__")"#
+        } else {
+            r#"std.num.parse_i64(form.text("__c__")) ?? 0"#
+        }
+        // Any number of records may leave a nullable column empty.
+        let guard = if c.nullable { r#"!form.text("__c__").trim().is_empty() && "# } else { "" }
+        uniques.push(r#"    if __guard__models.__Target__.taken___c__(__value__, __except__)? { errors.add("__c__", "is already taken") }
+"#.replace("__guard__", guard).replace("__value__", value).replace("__Target__", type_name(one)).replace("__c__", c.name))
     }
     let template = r##"namespace __many__
 
@@ -469,7 +721,7 @@ pub fn update(id: i64, req: http.Request, mut session: marrow.Session) -> http.R
             let form = marrow.params(req)
             let errors = models.__Model__.validate(form)
 __update_checks__            if !errors.is_empty() { return marrow.back(req, mut session, routes.url("__many__.edit", ["$id"]), FIELDS, errors) }
-            let _ = models.__Model__.update(models.__Model__.from_form(id, record.user_id, form))?
+__save__
             session.flash("__Model__ updated.")
             marrow.redirect(routes.url("__many__.show", ["$id"]))
         }
@@ -490,7 +742,12 @@ pub fn destroy(id: i64, mut session: marrow.Session) -> http.Response needs { sq
 }
 "##
     let count = columns.len()
-    fill(template.replace("__reads__", reads).replace("__choices__", choices), one, many).replace("__store_checks__", "$checks${uniques.replace("__except__", "0")}").replace("__update_checks__", "$checks${uniques.replace("__except__", "id")}").replace("__count__", "$count").replace("__names__", names).replace("__blanks__", blanks).replace("__kept__", kept)
+    let save = if stamped {
+        "            models.__Model__.revise(models.__Model__.from_form(id, record.user_id, form))?"
+    } else {
+        "            let _ = models.__Model__.update(models.__Model__.from_form(id, record.user_id, form))?"
+    }
+    fill(template.replace("__save__", save).replace("__reads__", reads).replace("__choices__", choices), one, many).replace("__store_checks__", "$checks${uniques.replace("__except__", "0")}").replace("__update_checks__", "$checks${uniques.replace("__except__", "id")}").replace("__count__", "$count").replace("__names__", names).replace("__blanks__", blanks).replace("__kept__", kept)
 }
 
 fn tests_file(columns: Vec<Column>, one: str, many: str) -> str {
@@ -498,7 +755,8 @@ fn tests_file(columns: Vec<Column>, one: str, many: str) -> str {
     let references = false
     let unique = false
     for c in columns {
-        form.push("&${c.name}=1")
+        let value = if c.kind == "date" { "2027-01-02" } else if c.kind == "timestamp" { "2027-01-02T10:30" } else { "1" }
+        form.push("&${c.name}=$value")
         if c.kind == "references" { references = true }
         if c.unique { unique = true }
     }
@@ -577,6 +835,46 @@ fn occurrences(text: str, part: str) -> u64 {
     found
 }
 
+/// The columns of a command line, and whether `timestamps` was among them.
+fn read_columns(specs: Vec<str>) -> (Vec<Column>, bool) fails { Refused } {
+    let columns: Vec<Column> = []
+    let stamped = false
+    for spec in specs {
+        if spec == "timestamps" {
+            stamped = true
+            continue
+        }
+        let next = column(spec)?
+        for have in columns {
+            if have.name == next.name { fail Refused { reason: "the column ${next.name} is given twice" } }
+        }
+        columns.push(next)
+    }
+    if stamped {
+        for c in columns {
+            if c.name == "created_at" || c.name == "updated_at" { fail Refused { reason: "timestamps already adds ${c.name}" } }
+        }
+    }
+    (columns, stamped)
+}
+
+/// One more than the highest number at the start of a migration's file name.
+/// An app's own migrations start at 101.
+fn next_version() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let highest: u64 = 100
+    if !std.sys.Fs.exists("database/migrations")? { return highest + 1 }
+    for entry in std.sys.Fs.list("database/migrations")? {
+        let number: u64 = 0
+        for i in 0..entry.name.len() {
+            let c = entry.name.byte(i)
+            if c < '0' || c > '9' || number > 1_000_000_000 { break }
+            number = number * 10 + (c - '0').to_u64()
+        }
+        if number > highest { highest = number }
+    }
+    highest + 1
+}
+
 /// Adds a resource to the app in the working directory: model, migration,
 /// views, handlers, a test, and its routes.
 pub fn make_resource(one: str, specs: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Refused } {
@@ -584,15 +882,8 @@ pub fn make_resource(one: str, specs: Vec<str>) -> Vec<str> needs { std.sys.Fs }
     for word in TAKEN {
         if word == one { fail Refused { reason: "$one is already used by the app itself" } }
     }
-    if specs.is_empty() { fail Refused { reason: "give at least one column, like title:string" } }
-    let columns: Vec<Column> = []
-    for spec in specs {
-        let next = column(spec)?
-        for have in columns {
-            if have.name == next.name { fail Refused { reason: "the column ${next.name} is given twice" } }
-        }
-        columns.push(next)
-    }
+    let (columns, stamped) = read_columns(specs)?
+    if columns.is_empty() { fail Refused { reason: "give at least one column, like title:string" } }
     for c in mut columns {
         if c.kind != "references" { continue }
         let parent_model = "models/${c.target}.blood"
@@ -608,7 +899,7 @@ pub fn make_resource(one: str, specs: Vec<str>) -> Vec<str> needs { std.sys.Fs }
     let routes_text = std.sys.Fs.read_text("routes/web.blood")?
     let list_text = std.sys.Fs.read_text("database/migrations.blood")?
     std.sys.Fs.make_dir_all("database/migrations")?
-    let version = 101 + std.sys.Fs.list("database/migrations")?.len()
+    let version = next_version()?
     let base = 10 * (1 + occurrences(routes_text, "\nconst "))
     let upper = std.text.upper(many)
     let with_id = insert(routes_text, "ids", "const $upper: u32 = $base\n")?
@@ -617,10 +908,10 @@ pub fn make_resource(one: str, specs: Vec<str>) -> Vec<str> needs { std.sys.Fs }
     let listed = insert(list_text, "migrations", "    all.push(migrations.create_$many())\n")?
 
     let files = [
-        File { path: model.clone(), text: model_file(columns, one, many) },
-        File { path: "database/migrations/${version}_create_$many.blood", text: migration_file(columns, one, many, version) },
-        File { path: "resources/views/$many.blood", text: views_file(columns, one, many) },
-        File { path: "http/handlers/$many.blood", text: handlers_file(columns, one, many) },
+        File { path: model.clone(), text: model_file(columns, one, many, stamped) },
+        File { path: "database/migrations/${version}_create_$many.blood", text: migration_file(columns, one, many, version, stamped) },
+        File { path: "resources/views/$many.blood", text: views_file(columns, one, many, stamped) },
+        File { path: "http/handlers/$many.blood", text: handlers_file(columns, one, many, stamped) },
         File { path: "tests/${many}_tests.blood", text: tests_file(columns, one, many) },
     ]
     // List the new records on the page of each record they belong to. A page

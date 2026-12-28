@@ -48,7 +48,8 @@ The blog listens on http://localhost:3000 and keeps its data in `blog.db` in the
 
 ```bash
 blood run                        # serve
-blood run -- migrate             # also: migrate:status, db:seed
+blood run -- migrate             # also: migrate:status, migrate:rollback, db:seed
+blood run -- migrate:fresh --force   # delete every table and migrate again
 blood run -- queue:work          # or queue:drain
 blood run -- schedule:run        # from cron, once a minute
 marrow make:resource comment author:string body:text rating:integer
@@ -189,7 +190,9 @@ Names are checked and quoted and values are bound, so neither can inject SQL; a 
 
 ## Migrations and failed jobs
 
-- `blood run -- migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**.
+- `blood run -- migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**. It can reverse creating a table or index, adding a column and renaming; a migration that drops or changes anything else is left for you.
+- `blood run -- migrate:fresh --force` **drops every table and view, with all their data**, and runs every migration again. Without `--force` it refuses and exits with a failure. Apps made earlier copy that branch, and `Unconfirmed`, from `starter/main.blood`.
+- `marrow make:migration <name> [column...]` adds a numbered file to `database/migrations/` and lists it. `create_tags name:string:unique` makes a table; `add_slug_to_posts slug:string:nullable:unique` adds columns, each of which must be nullable or have a default. Without columns, any other name gives a blank file whose line in `database/migrations.blood` is commented out until you have written it. It does not change your models: add the fields yourself.
 - `queue:failed` lists jobs that used up their tries; `queue:retry` queues them again.
 
 Needs Blood 0.0.26 (`blood toolchain install 0.0.26`, then `blood toolchain default 0.0.26`).
@@ -198,7 +201,17 @@ See [DEPLOY.md](DEPLOY.md) to put an app online.
 
 ## Schema and workflows
 
-- `marrow.create_table("notes").id().string("title").references("user_id", "users").build()` writes a migration's `up`.
+```blood
+marrow.create_table("notes").id().string("title").date("due").nullable().boolean("done").timestamps().build()
+marrow.alter_table("notes").string("state").default_text("open").rename_column("title", "heading").index("due").build()
+```
+
+- Columns: `id`, `string`, `text`, `integer`, `boolean` (`false` unless told otherwise), `date`, `timestamp`, `references`, and `timestamps` for `created_at` and `updated_at`.
+- Change the column just added with `nullable`, `default_text`, `default_int`, `default_bool` or `default_now`. A nullable reference is emptied, not deleted, when its parent goes.
+- Table: `unique`, `index`, `drop_index`, `rename_column`, `drop_column`, `rename`. Indexes are named `<table>_<columns>_index` or `_unique`. Drop a column's index before the column.
+- On an existing table an added column must be `nullable` or have a default (`default_now` is refused by SQLite there), and `timestamps` adds two nullable columns. SQLite cannot change a column's type.
+- Do not edit a migration once it has run. `marrow.nullable(name, kind)` is gone: use `.string(name).nullable()`.
+
 - `marrow.step_result` and `marrow.finish_step` let a retried job skip finished steps. Needs `marrow.workflow_migrations(n)`.
 
 ## Account page and styles
@@ -207,6 +220,16 @@ See [DEPLOY.md](DEPLOY.md) to put an app online.
 - `public/app.css` is loaded by every page.
 
 ## Generated resources
+
+```bash
+marrow make:resource event title:string venue:references:nullable done:boolean due:date starts:timestamp seats:integer:nullable:default=10 timestamps
+```
+
+- A column is `name:type` (`string`, `text`, `integer`, `boolean`, `date`, `timestamp`) or `other:references`, followed by `:nullable`, `:unique` and, last, `:default=value`. `timestamps` adds `created_at` and `updated_at`.
+- Forms use number, checkbox, date and date-and-time inputs, and each value is validated. Nullable columns are `Option` fields in the model, and may be left blank. A default fills the new-record form and the database column.
+- Times are UTC, stored as `YYYY-MM-DD HH:MM:SS`; the form says so and does not convert from the visitor's time zone.
+- With `timestamps`, save changes with the model's `revise`, which moves `updated_at`. The derived `update` writes both fields as the struct holds them.
+- A boolean cannot be nullable or unique, and SQL keywords such as `order` or `on` cannot name columns. A default may not contain quotes, backslashes, `$`, braces, `;`, `?` or `__`.
 
 `marrow make:pivot post tag` links two resources many-to-many: `post.attach_tag(id)`, `post.detach_tag(id)`, `post.tags()` and `tag.posts()`. Forms for choosing are yours to write.
 
