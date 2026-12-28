@@ -17,13 +17,13 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 - [x] Emails are trimmed and lowercased
 - [x] Turning two-factor off ends other sessions
 - [x] Password reset removes `user_sessions` rows
-- [ ] Rate limiter and sign-in counter are atomic
-- [ ] Per-client limits on sign-in, register and forgot (first check whether `pkg/http` exposes the peer address)
+- [x] Rate limiter and sign-in counter are atomic
+- [x] Per-client limits on sign-in, register and forgot (`pkg/http` does not expose the peer address, so these need `APP_TRUST_PROXY=true` behind a proxy)
 
 ## 2. Database
 - [ ] Transactions: documented, used in multi-write paths and seeding
 - [ ] Column types (boolean, date, timestamps), nullable and default, in schema builder and generator
-- [ ] PostgreSQL through `sql.pg`
+- [ ] PostgreSQL through `sql.pg` (`too_many` and `take_login_attempt` need a lock or serializable transaction there)
 - [ ] Alter, index and drop in the schema builder; `make:migration`; `migrate:fresh`
 - [ ] `find_or_fail`, parent accessors (belongs-to), has-one
 - [ ] Eager loading and `with_count`
@@ -57,3 +57,22 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 - [ ] Account deletion; rehash passwords on sign-in; check a reset link before showing the form
 - [ ] Authentication events
 - [ ] Generator can create API routes for a resource
+
+## 5. Layout and ideas from laravel/rust-framework (MIT, studied at v0.7.0)
+
+Ideas and folder names need no notice. If code is copied or closely adapted, add their MIT notice as `marrow/LICENSE-laravel.md`.
+
+- [ ] After the parallel branches are merged, in its own commit: group `marrow/` into core, database, http, validation, auth, cache, queue, workflow, schedule, notifications, console, testing. One package and one namespace, so no code changes.
+- [ ] Same commit, `starter/`: routes/api, http/middleware/app, http/errors, console/commands, console/schedule, jobs/handle. Update the READMEs; upgrading apps must delete `vendor/marrow/` first.
+
+Take along when building the items above: an `Access` result for policies, one place that renders errors by status, a quota result from the rate limiter, explicit transaction handles, a token `Scopes` enum, typed schema columns per database.
+
+## 6. More missing features found there
+
+- [ ] Trusted proxies and hosts; body size limits and timeouts per route
+- [ ] App key rotation, encrypted columns, encrypted session cookie
+- [ ] Jobs sent after commit; retries with backoff, unique jobs, chains and batches
+- [ ] Scheduler overlap protection and cache locks
+- [ ] Request IDs, structured logging, debug error page, graceful shutdown
+- [ ] Mail and queue fakes for tests; typed console arguments and prompts
+- [ ] HTML mail layouts and attachments
