@@ -59,7 +59,7 @@ Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`
 
 Form fields are trimmed of leading and trailing whitespace, except `password`, `password_confirmation` and `current_password`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
 
-Sign-in is at `/register` and `/login`. Guests can read a resource but must sign in to change it. Every record has an owner (`user_id`). The model's `can_change` decides who may edit or delete it: by default the owner or an admin. Make an admin with `blood run -- user:admin ada@example.com`; the `admin` middleware limits a route to admins.
+Sign-in is at `/register` and `/login`. Guests can read a resource but must sign in to change it. Every record has an owner (`user_id`). The model's [policy](#policies) decides who may see, make, edit and delete it: by default anyone sees it, and the owner or an admin changes it. Make an admin with `blood run -- user:admin ada@example.com`; the `admin` middleware limits a route to admins.
 
 A `references` column also lists the new records on the parent's page. Generated lists show 20 records a page. Edit `http/errors.blood` to change the 403, 404 and 500 pages.
 
@@ -85,7 +85,8 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 - `routes.url("posts.show", ["5"])` builds a path. A wrong name or argument count gives `/missing-route/<name>`.
 - Middleware `auth` and `guest` are built in. Add your own in `http/middleware/app.blood`. A name nothing handles refuses the request.
 - A resource's writes get `auth` automatically.
-- Middleware runs on `/api/` routes too, after the token is checked and the request counted. It sees the token's account as signed in, and a refusal is 401 or 403 as JSON. The session it is given there is thrown away, so `flash` and `put` do nothing lasting.
+- Middleware runs on `/api/` routes too, where a refusal is 401 or 403 as JSON. The `token` middleware signs the request in (see [API](#api)); the ones after it see that account. The session there is thrown away, so `flash` and `put` do nothing lasting.
+- `r.get`, `r.post` and `r.delete` add one route.
 
 ### Webhooks and other writes without a CSRF token
 
@@ -107,7 +108,7 @@ HTML forms send only GET and POST. Add `marrow.method_field("DELETE")` (or `"PUT
 - Both follow only paths on this site: one leading `/`, no backslash, space or control character. `marrow.local_path` is that check, for any address you take from a request.
 - Sign-in's own paths (`/login`, `/register`, `/logout`) are fixed and not in the table.
 
-**Apps made earlier** get none of the following until edited, as in `starter/`: the middleware loop with `marrow.token_session(user)` in `api.blood` (**without it, route middleware is silently not applied to `/api/`**), and `marrow.spoof_method` and the `csrf_exempt` branch in `app.blood` (without them `_method` and `without_csrf` do nothing).
+**Apps made earlier** get none of the following until edited, as in `starter/`: the middleware loop in `api.blood` (**without it, route middleware is silently not applied to `/api/`**), and `marrow.spoof_method` and the `csrf_exempt` branch in `app.blood` (without them `_method` and `without_csrf` do nothing).
 
 ## Caching and public pages
 
@@ -171,7 +172,7 @@ Only a page with an island loads `/islands.js`, preloads the module and allows `
 
 ## Errors and validation
 
-A handler stops with a status by failing: give it `fails { sql.Error, marrow.Abort }` and write `marrow.abort(403)?`, `marrow.abort_if(condition, 409, "Already published")?` or `marrow.abort_unless(..)?`. The page shows the message; `http/errors.blood` still replaces the 403, 404 and 500 pages with yours.
+A handler stops with a status by failing: give it `fails { sql.Error, marrow.Abort }` and write `marrow.abort(403)?`, `marrow.abort_if(condition, 409, "Already published")?` or `marrow.abort_unless(..)?`. The page shows the message. `http/errors.blood` replaces the 403, 404 and 500 pages with yours, except a page that carries its own message (`marrow.explained(response)`); apps made earlier add that line to show messages.
 
 `errors.check()?` ends a request with 422 and every field's errors. `marrow.invalid(errors)` is the same JSON as a response:
 
@@ -196,6 +197,44 @@ errors.exists("team_id", team_id, "teams")?             // or "teams.slug"
 
 Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`. Replace a message before the rules run: `errors.message("title.presence", "Give it a title")` for one field, or `errors.message("presence", ":field is needed")` for every field. A message that starts with a capital or the field's name is shown on its own, and any other follows the name.
 
+## Policies
+
+A policy is a set of ordinary functions on a model that return `marrow.Access`: `.Allow`, `.Deny("why")` (403 with that message) or `.NotFound` (404, the same as a missing record). A misspelt ability does not compile. `make:resource` writes `can_view`, `can_create`, `can_change` and `can_delete` and calls them; an ability that belongs to no model is just another such function.
+
+```blood
+pub fn Post.can_view(post: Post, user: Option<marrow.User>) -> marrow.Access {
+    if post.published || marrow.owns_or_admin(user, post.user_id) { return .Allow }
+    .NotFound
+}
+```
+
+In your own handler write `post.can_view(user).authorize()?`; `marrow.access_if(condition)` turns a `bool` into an `Access`, and `marrow.owner_access(user, owner)` is the owner-or-admin rule.
+
+**Shared pages and policies.** A generated model also has `open()`, true at first: every guest may see every record, so its list and record pages are built once and shared. **When `can_view` refuses anyone, make `open()` return false.** The pages are then built for each visitor, sent `private, no-store`, and filtered by `can_view`; the list is filtered before it is split into pages, which reads every matching record, so for large tables put the rule into the model's `count` and `page` too. If you forget, nothing leaks into a shared page, because a shared page is built as a guest and leaves out what a guest may not see; but its owner cannot see it there either, and the page count still includes it.
+
+`can_view` also filters what other resources show of the record: the children on a parent's page, parent names in lists and reference drop-downs. Not covered: `make:pivot` accessors, your own queries, and "is already taken" on a unique column, which tells that a value exists. Pages you make public yourself with `public_live` are yours to check; a route with middleware is never public.
+
+Resources made earlier have `can_change` returning `bool` and keep working. Adding policies to one means editing it by hand, as a fresh resource shows; a child generated later filters it only if the parent has `can_view` (and then needs `open` and `visible` too).
+
+## API
+
+`routes/api.blood` answers `/api/`. There is no cookie and no CSRF token there, and nobody is signed in unless a route's middleware says so:
+
+```blood
+let api = marrow.Routes.new()
+api.get("me", "/me", API_ME)
+r.group("/api", "api.", ["token"], api)
+```
+
+- `token` asks for `Authorization: Bearer <token>` (make one with `blood run -- token:create <email> <name>`), answers 401 with `WWW-Authenticate: Bearer` otherwise, and allows each account 60 requests a minute. Put it before `admin` or `verified`. It works only under `/api/`. A route without it is open to anyone and not rate limited.
+- In the handler, `marrow.signed_in(session)?` is the user, or a 401.
+- `marrow.created(value, location)` is a 201 with the value as JSON, `marrow.no_content()` a 204.
+- `errors.check()?` is a 422 listing each field's errors (below), and `marrow.found(record)?` a 404.
+
+The blog's `api.blood` shows all of these.
+
+**Apps made earlier** (breaking): `marrow.route_middleware` now needs the clock, so add `std.sys.Clock` to the `needs` of `middleware.run` and `routes.dispatch`. Their `api.blood` keeps working as it is. To move to route middleware, copy `dispatch` from `starter/routes/api.blood` and put the `/api/` routes in a `token` group; a route left out of it then has no user.
+
 ## Accounts and API
 
 - "Remember me" keeps a visitor signed in for 30 days. Signing out ends that device's sign-in; `/sessions` lists them and signs out the others. A sign-in lasts at most 90 days. Apps made earlier need `marrow.sign_in_migrations(n)`.
@@ -203,12 +242,12 @@ Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`
 - Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
 - **Mail is printed to the terminal** until `MAIL_PORT` names a mail server on the same machine (for example a local relay). Then it is queued, and `blood run -- queue:work` delivers it. `MAIL_FROM` sets the sender. There is no TLS or sign-in, so remote providers go through your relay.
-- `routes/api.blood` answers `/api/`. Requests send `Authorization: Bearer <token>`; make one with `blood run -- token:create <email> <name>`. Cookies are ignored there, so no CSRF token is needed.
+- [API](#api) requests sign in with a bearer token.
 - Apps made earlier need `marrow.account_migrations(n)` and `marrow.verify_migrations(m)` in their migration list.
 
 ## Limits and schedules
 
-- `marrow.too_many(key, max, seconds)` limits anything; the API allows each account 60 requests a minute. Each use is counted in one statement, so requests arriving together cannot pass the limit on SQLite. A password try is counted before the password is checked.
+- `marrow.too_many(key, max, seconds)` limits anything; the `token` middleware allows each account 60 requests a minute. Each use is counted in one statement, so requests arriving together cannot pass the limit on SQLite. A password try is counted before the password is checked.
 - Behind your own proxy, set `APP_TRUST_PROXY=true` to also limit each client address: 20 sign-ins, 5 registrations and 5 reset requests a minute. The address is the last one in `X-Forwarded-For`, so the proxy must append or set that header. The server cannot see the connection's own address, so without the setting there is no per-client limit. Never set it if visitors can reach the server directly: they would choose their own address. Apps made earlier add `trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true"` to the `SessionConfig` in `main.blood`.
 - `token:create <email> <name> <days>` makes a token that expires.
 - In `console/schedule.blood`: `marrow.due(n)`, `hourly_at`, `daily_at`, `weekly_on`, all UTC.

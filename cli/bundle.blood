@@ -28,7 +28,7 @@ blood run
 Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep sessions across restarts.
 
 - `routes/web.blood`: named URL patterns and which handler answers each (`/up` is the health check); build paths with `routes.url(name, args)`
-- `routes/api.blood`: the JSON API under `/api/`; route middleware applies to it too
+- `routes/api.blood`: the JSON API under `/api/`; a route asks for a bearer token with the `token` middleware (see the `api` group in `routes/web.blood`)
 - `http/middleware/app.blood`: checks that run before a route
 - `http/errors.blood`: error pages
 - `http/handlers/`: one module per resource
@@ -46,7 +46,7 @@ Commands: `blood run -- migrate`, `migrate:status`, `db:seed`, `queue:work`, `qu
 
 Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource.
 
-Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `DB_PATH`. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`blood run -- user:admin <email>`).
+Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `DB_PATH`. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`blood run -- user:admin <email>`). Each generated model has a policy (`can_view`, `can_create`, `can_change`, `can_delete`); before `can_view` refuses anyone, make the model's `open()` return false so its pages are no longer shared.
 "## },
         File { path: "app.blood", text: r##"namespace app
 
@@ -203,6 +203,8 @@ pub fn respond(req: http.Request, move response: http.Response) -> http.Response
 
 /// Your error pages.
 pub fn render(move response: http.Response) -> http.Response {
+    // `abort(403, "...")` and a policy's `Deny` already say why.
+    if marrow.explained(response) { return response }
     if response.status == 403 { return page(403, "Not allowed", "You may not do that.") }
     if response.status == 404 { return page(404, "Not found", "There is nothing at this address.") }
     if response.status == 500 { return page(500, "Something went wrong", "The error has been logged.") }
@@ -240,8 +242,9 @@ pub fn up() -> http.Response needs { sql.Db } fails { sql.Error } {
         File { path: "http/middleware/app.blood", text: r##"namespace middleware
 
 /// The application's middleware, by the name routes use. Add your own names
-/// above the last line; it handles "auth" and "guest" and refuses the rest.
-pub fn run(name: str, req: http.Request, mut session: marrow.Session) -> Option<http.Response> needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+/// above the last line; it handles "auth", "admin", "verified", "guest" and, under /api/, "token",
+/// and refuses the rest.
+pub fn run(name: str, req: http.Request, mut session: marrow.Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     marrow.route_middleware(req, name, mut session)?
 }
 "## },
@@ -453,7 +456,9 @@ pub fn index() -> html.Html {
 "## },
         File { path: "routes/api.blood", text: r##"namespace api
 
-/// The JSON API under `/api/`. Requests sign in with `Authorization: Bearer <token>`.
+/// The JSON API under `/api/`. It has no session cookie and needs no CSRF
+/// token. A route asks for a signed-in user with the "token" middleware, which
+/// reads `Authorization: Bearer <token>`; see routes/web.blood.
 pub fn handle(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     if http.unmatched_response(req) is .Some(answer) { return marrow.api_error(answer.status, "not found") }
     try { dispatch(req)? } catch {
@@ -466,17 +471,13 @@ pub fn handle(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock,
 }
 
 fn dispatch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
-    let user = match marrow.token_user(req)? {
-        .Some(found) => found
-        .None => return marrow.api_error(401, "unauthenticated")
-    }
-    if marrow.too_many("api:${user.id}", 60, 60)? { return marrow.api_error(429, "too many requests") }
-    // The route's middleware, seeing the token's account as signed in.
-    let session = marrow.token_session(user)?
+    // Nobody is signed in until a middleware of the route says so.
+    let session = marrow.Session.guest()
     for name in routes.table().middleware(req.route_id()) {
         if middleware.run(name, req, mut session)? is .Some(answer) { return answer }
     }
     if req.route_id() == routes.API_ME {
+        let user = marrow.signed_in(session)?
         return http.Response.json(200, Me { id: user.id, name: user.name.clone(), email: user.email.clone() })
     }
     fail marrow.Abort { status: 404, message: "not found" }
@@ -503,7 +504,11 @@ pub fn table() -> marrow.Routes {
     let r = marrow.Routes.new()
     r.get("home", "/", HOME)
     r.get("health", "/up", HEALTH)
-    r.get("api.me", "/api/me", API_ME)
+    // The JSON API (routes/api.blood). "token" asks for a bearer token; a
+    // route left out of this group is open to anyone.
+    let api = marrow.Routes.new()
+    api.get("me", "/me", API_ME)
+    r.group("/api", "api.", ["token"], api)
     // Public pages are opt-in. They are served from `fixed_pages` or
     // `live_pages` below, never from `dispatch`: the part everyone sees is
     // kept, and each visitor's menu and message are added per request.
@@ -523,7 +528,7 @@ pub fn web(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 }
 
 /// Runs the route's middleware, then its handler.
-pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
+pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
     for name in table().middleware(req.route_id()) {
         if middleware.run(name, req, mut session)? is .Some(answer) { return answer }
     }
@@ -711,6 +716,43 @@ test "the home page is served from memory, with each visitor's own menu and mess
 *.exp
 *.o
 *.obj
+"## },
+        File { path: "vendor/marrow/auth/access.blood", text: r##"namespace marrow
+
+/// What a policy decided. A policy is an ordinary function returning this, so
+/// a misspelt ability does not compile.
+@derive(Eq, Show)
+pub enum Access {
+    Allow
+    /// A 403 that tells the visitor why.
+    Deny { message: str }
+    /// A 404, the same as for a record that does not exist.
+    NotFound
+}
+
+/// The message of a refusal that gives none.
+const UNAUTHORIZED: str = "This action is unauthorized."
+
+/// `Allow` when true, else a 403 with a general message.
+pub fn access_if(allowed: bool) -> Access {
+    if allowed { .Allow } else { .Deny(UNAUTHORIZED) }
+}
+
+pub fn Access.allowed(a: Access) -> bool { a == .Allow }
+
+/// Stops the request unless the action is allowed.
+pub fn Access.authorize(a: Access) fails { Abort } {
+    match a {
+        .Allow => {}
+        .Deny(message) => abort(403, message)?
+        .NotFound => abort(404)?
+    }
+}
+
+/// The default rule for changing a record: its owner or an admin.
+pub fn owner_access(user: Option<User>, owner: i64) -> Access {
+    if owns_or_admin(user, owner) { .Allow } else { .Deny("This belongs to someone else.") }
+}
 "## },
         File { path: "vendor/marrow/auth/account.blood", text: r##"namespace marrow
 
@@ -3007,6 +3049,13 @@ pub fn Errors.check(e: Errors) fails { Abort } {
 
 const INVALID: str = "The given data was invalid."
 
+/// Set on an error page that carries its own message.
+const EXPLAINED: str = "X-Marrow-Explained"
+
+/// Whether an error page says why, as `abort(403, "...")` and a policy's
+/// `Deny` do. An application's error pages should leave such a page alone.
+pub fn explained(response: http.Response) -> bool { response.header(EXPLAINED) is .Some(_) }
+
 /// The response for a caught `Abort`: JSON for API clients, a page otherwise.
 pub fn abort_response(req: http.Request, status: u16, message: str, errors: Vec<FieldError>) -> http.Response {
     let title = status_name(status)
@@ -3021,7 +3070,9 @@ pub fn abort_response(req: http.Request, status: u16, message: str, errors: Vec<
     let body = html"""
         <h1>$title</h1><p>$message</p>
         """
-    page(status, title, body)
+    let answer = page(status, title, body)
+    if message.is_empty() || status >= 500 { return answer }
+    answer.with_header(EXPLAINED, "1")
 }
 
 fn status_name(status: u16) -> str {
@@ -3072,9 +3123,10 @@ fn invalid_response(status: u16, errors: Vec<FieldError>) -> http.Response {
     http.Response.json(status, InvalidBody { message: INVALID, errors: fields })
 }
 
-/// `middleware`, but an API client that is refused gets 401 or 403 as JSON
-/// instead of being sent to a page.
-pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+/// `middleware` and the "token" middleware, but an API client that is refused
+/// gets 401 or 403 as JSON instead of being sent to a page.
+pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if name == TOKEN { return token_middleware(req, mut session)? }
     let answer = match middleware(name, mut session)? {
         .Some(found) => found
         .None => return .None
@@ -3090,6 +3142,55 @@ pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> O
     if answer.status < 400 { return .Some(api_error(403, "Forbidden")) }
     .Some(json_error(answer))
 }
+"## },
+        File { path: "vendor/marrow/http/api.blood", text: r##"namespace marrow
+
+/// The route middleware that signs an API request in by its bearer token.
+const TOKEN: str = "token"
+/// Requests a minute for each account that signs in with a token.
+const API_PER_MINUTE: i64 = 60
+
+/// A 401 for a request that needs a token and brought none that works.
+pub fn unauthenticated() -> http.Response {
+    api_error(401, "unauthenticated").with_header("WWW-Authenticate", "Bearer")
+}
+
+/// Signs `session` in as the account of the request's `Authorization: Bearer`
+/// token, for the middleware and handler that follow, and counts the request.
+/// Only under `/api/`: elsewhere the session is saved in a cookie, which a
+/// token must not turn into.
+fn token_middleware(req: http.Request, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if !(std.text.from_utf8_slice(req.path()) ?? "").starts_with("/api/") {
+        std.sys.Stdio.eprintln("the token middleware only works on routes under /api/")
+        return .Some(server_error())
+    }
+    let user = match token_user(req)? {
+        .Some(found) => found
+        .None => return .Some(unauthenticated())
+    }
+    if too_many("api:${user.id}", API_PER_MINUTE, 60)? { return .Some(api_error(429, "too many requests")) }
+    let signed = token_session(user)?
+    session.data = signed.data
+    .None
+}
+
+/// The signed-in user, or a 401. For a handler behind "token" or "auth".
+pub fn signed_in(session: Session) -> User needs { sql.Db } fails { sql.Error, Abort } {
+    match current_user(session)? {
+        .Some(found) => found
+        .None => fail Abort { status: 401, message: "unauthenticated" }
+    }
+}
+
+/// A 201 with the new record as JSON, and its address in `Location` when given.
+pub fn created<T: std.Json>(value: T, location: str = "") -> http.Response {
+    let response = http.Response.json(201, value)
+    if location.is_empty() { return response }
+    response.with_header("Location", location)
+}
+
+/// A 204: done, with nothing to say.
+pub fn no_content() -> http.Response { http.Response.empty(204) }
 "## },
         File { path: "vendor/marrow/http/assets.blood", text: r##"namespace marrow
 
@@ -3879,6 +3980,8 @@ fn Routes.add(mut r: Routes, method: http.Method, name: str, pattern: str, id: u
 pub fn Routes.get(mut r: Routes, name: str, pattern: str, id: u32) { r.add(.Get, name, pattern, id) }
 
 pub fn Routes.post(mut r: Routes, name: str, pattern: str, id: u32) { r.add(.Post, name, pattern, id) }
+
+pub fn Routes.delete(mut r: Routes, name: str, pattern: str, id: u32) { r.add(.Delete, name, pattern, id) }
 
 /// The conventional routes of a resource at `path`, named `name.index`,
 /// `name.show` and so on. Those that change data require sign-in ("auth").

@@ -31,7 +31,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Middleware | Partial | per-route and per-group, on web and `/api/` routes, run before the handler only; CSRF, security headers and log are fixed |
 | Requests | Partial | urlencoded and multipart forms, trimmed except passwords, one or several files per field |
 | Validation | Partial | presence, length, email, url, date, alpha-dash, accepted, confirmed, same, different, one of, integer, boolean, timestamp, numeric bounds, uuid, exists, required if/with, unique (generated); custom messages; written as calls, no nested or array rules |
-| Responses | Partial | pages, redirects (back and to the intended page), error pages, JSON under `/api/` and for clients that ask |
+| Responses | Partial | pages, redirects (back and to the intended page), error pages, JSON under `/api/` and for clients that ask, `created` and `no_content` |
 | URL generation | Partial | `routes.url(name, args)`; mistakes show up at run time, not compile time |
 | Session | Partial | signed cookie (readable, about 1.8 KB) with text values and flash; sign-ins are recorded on the server and can be ended at `/sessions` |
 | Cookies | Blood | `http.Cookie` |
@@ -94,8 +94,8 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 |---|---|---|
 | Authentication | Partial | register, sign in, sign out, remember me, `/account` to change name, email and password; no account deletion |
 | Hashing | Done | Argon2id |
-| Authorization | Partial | `user` and `admin` roles, a `can_change` policy per model; no other roles or abilities |
-| API authentication | Partial | bearer tokens under `/api/` with optional expiry, 60 requests a minute; no scopes |
+| Authorization | Partial | policies per model (view, create, change, delete) that allow, deny with a message or answer 404, and filter shared pages; `user` and `admin` roles only; no gate-wide `before` hook |
+| API authentication | Partial | `token` route middleware for bearer tokens with optional expiry, 60 requests a minute; no scopes |
 | Password reset | Partial | one-hour link, ends other sessions and API tokens, and turns two-factor off for a never-verified address |
 | Email verification | Partial | signed one-day link that only the signed-in account can use, resend once a minute, `verified` middleware; a changed address is verified again |
 | Two-factor | Partial | authenticator app codes and eight recovery codes; secrets encrypted with AES-256-GCM under a key derived from `APP_KEY`; no QR image, and no re-keying when `APP_KEY` changes |

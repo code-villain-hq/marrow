@@ -4,6 +4,7 @@ namespace api
 pub fn handle(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     if http.unmatched_response(req) is .Some(answer) { return marrow.api_error(answer.status, "not found") }
     try { dispatch(req)? } catch {
+        marrow.Abort { status, message, errors } => marrow.abort_response(req, status, message, errors)
         e => {
             std.sys.Stdio.eprintln("database error: $e")
             marrow.api_error(500, "server error")
@@ -11,25 +12,33 @@ pub fn handle(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock,
     }
 }
 
-fn dispatch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
-    let user = match marrow.token_user(req)? {
-        .Some(found) => found
-        .None => return marrow.api_error(401, "unauthenticated")
-    }
-    if marrow.too_many("api:${user.id}", 60, 60)? { return marrow.api_error(429, "too many requests") }
-    // The route's middleware, seeing the token's account as signed in.
-    let session = marrow.token_session(user)?
+fn dispatch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
+    // Nobody is signed in until a middleware of the route says so.
+    let session = marrow.Session.guest()
     for name in routes.table().middleware(req.route_id()) {
         if middleware.run(name, req, mut session)? is .Some(answer) { return answer }
     }
-    if req.route_id() == routes.API_ME {
+    let route = req.route_id()
+    let user = marrow.signed_in(session)?
+    if route == routes.API_ME {
         return http.Response.json(200, Me { id: user.id, name: user.name.clone(), email: user.email.clone() })
     }
-    if req.route_id() == routes.API_STATS {
+    if route == routes.API_STATS {
         return http.Response.json(200, Stats { posts: sql"SELECT COUNT(*) FROM posts".scalar<i64>()? })
     }
-    if req.route_id() == routes.API_POSTS { return index()? }
-    if req.route_id() == routes.API_POSTS_STORE { return store(req, user.id)? }
+    if route == routes.API_POSTS { return index()? }
+    if route == routes.API_POSTS_STORE { return store(req, user.id)? }
+    let id = std.num.parse_i64(req.param(0) ?? "") ?? 0
+    if route == routes.API_POSTS_SHOW {
+        let post = marrow.found(models.Post.find(id)?)?
+        return http.Response.json(200, shape(post))
+    }
+    if route == routes.API_POSTS_DESTROY {
+        let post = marrow.found(models.Post.find(id)?)?
+        marrow.abort_unless(post.can_change(.Some(user)), 403, "This post belongs to someone else.")?
+        let _ = models.Post.delete(id)?
+        return marrow.no_content()
+    }
     marrow.api_error(404, "not found")
 }
 
@@ -58,19 +67,23 @@ pub struct NewPost {
     pub body: str
 }
 
+fn shape(p: models.Post) -> PostJson { PostJson { id: p.id, title: p.title.clone(), body: p.body.clone() } }
+
 fn index() -> http.Response needs { sql.Db } fails { sql.Error } {
     let out: Vec<PostJson> = []
-    for p in models.Post.all()? { out.push(PostJson { id: p.id, title: p.title.clone(), body: p.body.clone() }) }
+    for p in models.Post.all()? { out.push(shape(p)) }
     http.Response.json(200, out)
 }
 
-fn store(req: http.Request, author: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+fn store(req: http.Request, author: i64) -> http.Response needs { sql.Db } fails { sql.Error, marrow.Abort } {
     let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
     let input = try { std.json.decode<NewPost>(text)? } catch {
-        std.json.Bad { .. } => return marrow.api_error(400, "send JSON with title and body")
+        std.json.Bad { .. } => fail marrow.Abort { status: 400, message: "send JSON with title and body" }
     }
     let draft = models.Post { id: 0, title: input.title.clone(), body: input.body.clone(), user_id: author, image: "" }
-    if !draft.validate().is_empty() { return marrow.api_error(422, "title and body are required, title up to 120 characters") }
+    // A 422 that lists what is wrong with each field.
+    draft.validate().check()?
     let made = models.Post.create(draft)?
-    http.Response.json(201, PostJson { id: made.id, title: made.title.clone(), body: made.body.clone() })
+    let location = routes.url("api.posts.show", ["${made.id}"])
+    marrow.created(shape(made), location)
 }
