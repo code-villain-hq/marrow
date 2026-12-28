@@ -68,9 +68,9 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
             if answer.status == 404 && req.method() == .Get {
                 let path = std.text.from_utf8_slice(req.path()) ?? "/"
                 let file = http.serve_file(std.path.OsPath.from_str("public"), path, req)
-                if file.status != 404 { return marrow.secure(errors.respond(req, file)) }
+                if file.status != 404 { return marrow.secure(errors.respond(req, marrow.asset_response(req, file))) }
             }
-            return marrow.secure(errors.respond(req, answer))
+            return marrow.secure(marrow.stamped(errors.respond(req, answer)))
         }
         let session = try { marrow.Session.open(req, config)? } catch {
             e => {
@@ -91,7 +91,7 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
         }
         let route = std.text.from_utf8_slice(req.path()) ?? "?"
         std.sys.Stdio.eprintln("${req.method().name()} $route ${response.status}")
-        marrow.secure(session.save(errors.respond(req, response), config))
+        marrow.secure(session.save(marrow.stamped(errors.respond(req, response)), config))
     }
 }
 "## },
@@ -423,6 +423,32 @@ pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response
     if req.route_id() == HEALTH { return home.up()? }
     // marrow:dispatch
     fail marrow.Abort { status: 404 }
+}
+"## },
+        File { path: "tests/assets_tests.blood", text: r##"namespace app
+
+test "assets are fingerprinted, kept for a year by that address, and revalidated otherwise" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+        let _ = sql.migrate(database.migrations())?
+        std.sys.Fs.make_dir_all("public")?
+        std.sys.write_text("public/app.css", "body { color: black }")?
+        let version = marrow.asset_version("app.css")
+        assert marrow.body_text(http.call(.Get, "/")).contains("href=\"/app.css?v=$version\"")
+
+        let fresh = http.call(.Get, "/app.css?v=$version")
+        assert fresh.status == 200
+        assert fresh.header("Cache-Control") is .Some(forever) && forever == "public, max-age=31536000, immutable"
+        let stale = http.call(.Get, "/app.css?v=0000000000000000")
+        assert stale.header("Cache-Control") is .Some(check) && check == "public, max-age=0, must-revalidate"
+        let tag = stale.header("ETag") ?? ""
+        assert !tag.is_empty()
+        let again = http.call(.Get, "/app.css", "if-none-match: $tag\r\n")
+        assert again.status == 304
+
+        // Pages are not to be kept.
+        assert http.call(.Get, "/").header("Cache-Control") is .Some(p) && p == "private, no-store"
+        assert http.call(.Get, "/nope").header("Cache-Control") is .Some(m) && m == "private, no-store"
+    }
 }
 "## },
         File { path: "tests/home_tests.blood", text: r##"namespace app
@@ -2237,6 +2263,100 @@ pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> O
     .Some(json_error(answer))
 }
 "## },
+        File { path: "vendor/marrow/http/assets.blood", text: r##"namespace marrow
+
+/// A year: a fingerprinted address always names the same bytes.
+const FOREVER: str = "public, max-age=31536000, immutable"
+/// Keep a copy, but ask whether it is still current before every use.
+const REVALIDATE: str = "public, max-age=0, must-revalidate"
+
+/// A short hash of some content.
+pub fn fingerprint(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let hex = std.enc.hex_str(digest)
+    let short: view str = hex[0..16]
+    short.to_owned()
+}
+
+/// The fingerprint of the file `public/<path>`, or empty when there is none.
+pub fn asset_version(path: str) -> str needs { std.sys.Fs } {
+    if path.contains("..") { return "" }
+    let bytes = try { std.sys.Fs.read("public/$path")? } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    fingerprint(bytes.view_of())
+}
+
+/// Cache headers for a response that served a file from `public/`.
+///
+/// An address carrying the file's current fingerprint (`/app.css?v=...`) may be
+/// kept for a year. Any other address has to be revalidated, which the file's
+/// `ETag` answers with `304 Not Modified`.
+pub fn asset_response(req: http.Request, move response: http.Response) -> http.Response needs { std.sys.Fs } {
+    if response.status != 200 && response.status != 206 && response.status != 304 { return response }
+    let path = std.text.from_utf8_slice(req.path()) ?? "/"
+    let wanted = query_value(req, "v")
+    let current = if wanted.is_empty() || path.len() < 2 { "" } else {
+        let rest: view str = path[1..]
+        asset_version(rest.to_owned())
+    }
+    let policy = if !wanted.is_empty() && wanted == current { FOREVER } else { REVALIDATE }
+    response.with_header("Cache-Control", policy)
+}
+
+/// `text` with every `href="/file"` and `src="/file"` that names a file in
+/// `public/` given that file's fingerprint.
+pub fn stamp_assets(text: str) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64)
+    let copied: u64 = 0
+    let from: u64 = 0
+    loop {
+        let at = try { text.find_from("=\"/", from)? } catch { NotFound { .. } => break }
+        let start = at + 3
+        let end = start
+        while end < text.len() && text.byte(end) != '"' { end += 1 }
+        from = start
+        if end >= text.len() { break }
+        let linked = (at >= 4 && named(text, at - 4, at, "href")) || (at >= 3 && named(text, at - 3, at, "src"))
+        let inner: view str = text[start..end]
+        let path = inner.to_owned()
+        if linked && !path.is_empty() && !path.contains("?") && !path.contains("#") {
+            let version = asset_version(path)
+            if !version.is_empty() {
+                let before: view str = text[copied..end]
+                out.push_str(before.to_owned())
+                out.push_str("?v=")
+                out.push_str(version)
+                copied = end
+            }
+        }
+        continue()
+    }
+    if copied == 0 { return text.clone() }
+    let rest: view str = text[copied..]
+    out.push_str(rest.to_owned())
+    std.text.from_utf8_slice(out.view_of()) ?? text.clone()
+}
+
+fn named(text: str, from: u64, to: u64, name: str) -> bool {
+    let part: view str = text[from..to]
+    part.to_owned() == name
+}
+
+/// Fingerprints the asset links of an HTML page.
+pub fn stamped(move response: http.Response) -> http.Response needs { std.sys.Fs } {
+    if !is_html(response) { return response }
+    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+    if text.is_empty() { return response }
+    response.body = .Text(stamp_assets(text))
+    response
+}
+
+pub fn is_html(response: http.Response) -> bool {
+    let kind = response.header("content-type") ?? ""
+    kind.starts_with("text/html")
+}
+"## },
         File { path: "vendor/marrow/http/middleware.blood", text: r##"namespace marrow
 
 /// The built-in middleware: "admin" lets only admins through, "auth" lets only signed-in users through,
@@ -2415,13 +2535,30 @@ pub fn cross_site(req: http.Request) -> bool {
 }
 
 /// Headers every page should carry: no sniffing, no framing, and only this
-/// site's resources (inline styles allowed for the built-in layout).
+/// site's resources (inline styles allowed for the built-in layout). It also
+/// settles who may keep a copy (see `cache_policy`).
 pub fn secure(move response: http.Response) -> http.Response {
-    response
+    cache_policy(response)
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("X-Frame-Options", "DENY")
         .with_header("Referrer-Policy", "strict-origin-when-cross-origin")
         .with_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'self'")
+}
+
+/// Nothing is cached unless it was marked public on purpose, and a response that
+/// sets a cookie or carries a CSRF token is never public, whatever it says.
+pub fn cache_policy(move response: http.Response) -> http.Response {
+    let policy = response.header("Cache-Control") ?? ""
+    if policy.starts_with("public") && !personal(response) { return response }
+    if policy.starts_with("private") || policy.starts_with("no-store") { return response }
+    response.with_header("Cache-Control", "private, no-store")
+}
+
+/// Whether a response holds something meant for one visitor.
+pub fn personal(response: http.Response) -> bool {
+    if response.header("Set-Cookie") is .Some(_) { return true }
+    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+    text.contains("name=\"_token\"")
 }
 
 pub fn forbidden() -> http.Response {
