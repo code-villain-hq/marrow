@@ -109,9 +109,10 @@ Check how laravel/rust-framework does it first (`src/foundation/connections.rs`,
 - [x] Connection limit, header and body time limits, clean shutdown
 First run (2026-12-29, provisional, `../bench`): ahead on the database page, level on writes, behind on sign-in (about half), JSON and no keep-alive.
 
-- [ ] Cap concurrent password hashes (sign-in peaked at 1.2 GB against 63 MB, and half the throughput)
-- [ ] No keep-alive: stop every thread waking per accept (cause guessed, confirm first)
-- [ ] Profile the JSON endpoint and write p99
+- [x] Cap concurrent password hashes (limits memory; did not raise sign-in throughput)
+- [ ] No keep-alive: every thread wakes per accept (confirmed) -- Blood cannot: the accept loop is in `pkg/http`. Tune `WEB_THREADS`.
+- [x] Profile the JSON endpoint and write p99 (no cheap fix in Marrow)
+- [ ] Rerun `../bench/run.sh dd699d3` on mains power (stopped at 2% battery on 2026-12-29)
 - [ ] Performance target (set 2026-12-28): match or beat Laravel Rust on the same app and data. Benchmark, profile, fix the biggest cost, repeat; where Blood cannot get there, record why and by how much
 - [ ] Benchmark against Laravel PHP and Laravel Rust (needs a go-ahead for the downloads)
 
