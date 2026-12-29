@@ -299,6 +299,16 @@ provide { marrow.CrossOrigin(marrow.Cors { origins, max_age: .Some(600) }) } { .
 
 `paths` are prefixes, `methods` and `headers` allow what is asked when empty, and `exposed` names response headers a script may read. `credentials: true` lets cookies through only for origins you listed or matched with `https://*.domain`, never for `*` (Laravel echoes any origin there; Marrow does not). Paths outside `/api/` use the session cookie, so add them only with care. **Apps made before this** send no CORS headers until they add the wrapper.
 
+## Trusted hosts
+
+With `APP_URL` set, only requests for its host or a subdomain of it are answered; others get a 400, as Laravel's `TrustHosts` does. Without `APP_URL` any host is served, which stands in for Laravel's `local` environment. Name hosts yourself with `marrow.TrustHosts(["example.com", "*.example.com"])`. `X-Forwarded-Host` is never read, so a proxy must pass `Host` through. **Apps made before this** check nothing until they add the wrapper in `serve_app`.
+
+## Body limits and proxies
+
+`r.max_body("hook", 4096)` sets the largest body, in bytes, a named route takes, instead of 1 MB (6 MB with uploads). A larger one gets a 413 before the application runs. Timeouts are for the whole server (`WEB_REQUEST_SECONDS`, `WEB_STALL_SECONDS`): Blood's `http.RoutePolicy` has no timeout.
+
+`APP_TRUST_PROXY=true` is the only way a forwarded header is read, and only `X-Forwarded-For`. There is no list of proxy addresses, since Blood's `http.Request` does not carry the peer's; the server listens on `127.0.0.1` only, so the peer is on the same machine.
+
 ## Caching and public pages
 
 Nothing is cached unless you say so. Every response is `Cache-Control: private, no-store` except files in `public/` and public pages.

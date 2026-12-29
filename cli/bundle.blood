@@ -371,14 +371,17 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
 }
 
 /// Serves the web application on the database already provided.
-fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs { sql.Db, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
     provide { App.Web(config) } {
         // Which other sites' scripts may call `/api/`: see README, "CORS".
         provide { marrow.CrossOrigin(marrow.Cors {}) } {
             // Build the public pages now, so nobody waits for it.
             let warmed = marrow.warm(routes.table())
             std.sys.Stdio.eprintln("warmed $warmed page(s)")
-            marrow.serve(options)?
+            // Only `APP_URL`'s host is answered: see README, "Trusted hosts".
+            provide { marrow.TrustHosts(marrow.app_hosts()) } {
+                marrow.serve(options)?
+            }
         }
     }
 }
@@ -5149,6 +5152,70 @@ pub fn hinted(req: http.Request, r: Routes, move response: http.Response) -> htt
     response
 }
 "## },
+        File { path: "vendor/marrow/http/hosts.blood", text: r##"namespace marrow
+
+// Trusted hosts, as Laravel's `TrustHosts`: a request whose `Host` is not one
+// of the application's is refused, so a made-up name never reaches it.
+// `X-Forwarded-Host` is never read, so a proxy must pass `Host` through.
+
+/// Refuses other hosts for the app in scope. Wrap the app with it:
+/// `provide { marrow.TrustHosts(marrow.app_hosts()) } { .. }`. Each entry is a
+/// name, `*.example.com` for every subdomain but not the name itself, or `*`.
+/// An empty list checks nothing.
+pub layer TrustHosts(hosts: Vec<str>): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !trusted_host(req.header("host") ?? "", hosts) {
+            return secure(http.Response.text(400, "Bad request."))
+        }
+        http.App.handle(mut req)
+    }
+}
+
+/// The host of `APP_URL` and its subdomains. Empty, so nothing is checked,
+/// while `APP_URL` is unset, as on a development machine.
+pub fn app_hosts() -> Vec<str> needs { std.sys.Env, std.sys.Fs } { hosts_of(setting("APP_URL", "")) }
+
+/// What `app_hosts` trusts when `APP_URL` is `url`.
+pub fn hosts_of(url: str) -> Vec<str> {
+    if url.is_empty() { return [] }
+    let parts = url.split("://")
+    let rest = parts.get_cloned(parts.len() - 1) ?? ""
+    let authority = rest.split("/").get_cloned(0) ?? ""
+    let host = host_name(authority)
+    let subdomains = "*.$host"
+    [host, subdomains]
+}
+
+/// `host:port` without the port, in lower case. `[::1]:80` gives `[::1]`.
+fn host_name(authority: str) -> str {
+    let lower = std.text.ascii_lower_str(authority)
+    if lower.starts_with("[") {
+        let inside = lower.split("]").get_cloned(0) ?? ""
+        return "$inside]"
+    }
+    lower.split(":").get_cloned(0) ?? ""
+}
+
+/// Whether a request's `Host` header is one of `hosts`.
+pub fn trusted_host(header: str, hosts: Vec<str>) -> bool {
+    if hosts.is_empty() { return true }
+    let host = host_name(header)
+    for entry in hosts {
+        if entry == "*" { return true }
+        let pattern = std.text.ascii_lower_str(entry)
+        if pattern.starts_with("*.") {
+            let parts = pattern.split("*")
+            let suffix = parts.get_cloned(1) ?? ""
+            if host.len() > suffix.len() && host.ends_with(suffix) { return true }
+        } else if host == pattern {
+            return true
+        }
+    }
+    false
+}
+"## },
         File { path: "vendor/marrow/http/input.blood", text: r##"namespace marrow
 
 // Reading what a request sent, besides the form fields of `params`.
@@ -6426,6 +6493,8 @@ pub struct Route {
     pub middleware: Vec<str>
     /// Allow a request large enough to carry a file.
     pub uploads: bool
+    /// The largest body taken, when set with `max_body`.
+    pub max_body: Option<u64> = .None
     /// Take writes without a CSRF token. Only `without_csrf` sets it.
     pub csrf_exempt: bool = false
     /// Set with `public_fixed` or `public_live`.
@@ -6664,6 +6733,15 @@ pub fn Routes.protect(mut r: Routes, name: str, middleware: str) {
     }
 }
 
+/// Sets the largest request body, in bytes, of every route with this name,
+/// instead of 1 MB (6 MB with uploads). A larger one gets a 413 before any of
+/// the application runs.
+pub fn Routes.max_body(mut r: Routes, name: str, bytes: u64) {
+    for i in 0..r.list.len() {
+        if r.list[i].name == name { r.list[i].max_body = .Some(bytes) }
+    }
+}
+
 /// Lets the route with this name take writes that carry no CSRF token, as a
 /// webhook from another server does. Such a request has no session: the cookie
 /// is neither read nor written, so nobody can be signed in on it. Check the
@@ -6696,7 +6774,7 @@ pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inne
         for m in middleware { chain.push(m.clone()) }
         for m in route.middleware { chain.push(m.clone()) }
         let pattern = if route.pattern == "/" && !prefix.is_empty() { prefix.clone() } else { "$prefix${route.pattern}" }
-        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone(), target: route.target.clone(), status: route.status, fallback: route.fallback, cache: route.cache, declared: if route.declared.is_empty() { "" } else { "$path${route.declared}" }, alias_of: route.alias_of, resource: if route.resource.is_empty() { "" } else { "$name${route.resource}" } })
+        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, max_body: route.max_body, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone(), target: route.target.clone(), status: route.status, fallback: route.fallback, cache: route.cache, declared: if route.declared.is_empty() { "" } else { "$path${route.declared}" }, alias_of: route.alias_of, resource: if route.resource.is_empty() { "" } else { "$name${route.resource}" } })
     }
 }
 
@@ -6714,7 +6792,8 @@ pub fn Routes.register(r: Routes, mut b: http.RouterBuilder) fails { http.RouteC
         let route = r.list.get_cloned(i) ?? continue
         if route.fallback { continue }
         // Room for one file of `store_upload`'s limit and the other fields.
-        let policy = if route.uploads { http.RoutePolicy { max_body: .Some(6_000_000) } } else { http.RoutePolicy {} }
+        let limit: Option<u64> = if route.max_body is .Some(bytes) { .Some(bytes) } else if route.uploads { .Some(6_000_000) } else { .None }
+        let policy = http.RoutePolicy { max_body: limit }
         b.add(route.method, route.pattern, route.id, policy)?
     }
 }
