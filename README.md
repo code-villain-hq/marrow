@@ -788,6 +788,28 @@ marrow.query("products").where_eq("id", id).filter(sql.ge(sql.ident("stock"), 1i
 
 They take conditions only: a query with a join, group, sort, `take` or `skip` fails. No hook runs, `updated_at` is left alone and a null stays null. The page cache sees them like any other write.
 
+**Bulk writes.** `update` sets columns in every matching row, `delete` removes the rows, and `insert_or_ignore` adds the rows that no unique index or primary key stands in the way of. Each is one statement and returns a count.
+
+```blood
+let _ = marrow.query("posts").where_eq("user_id", id).update([("published", sql.int(0))])?
+let _ = models.Post.query().where_eq("posts.user_id", id).delete()?
+let _ = marrow.insert_or_ignore("tags", [[("name", sql.text("news"))], [("name", sql.text("tips"))]])?
+```
+
+- `update` and `delete` keep to the query's conditions and global scopes, and refuse what `increment` refuses, as well as `select`, `distinct`, locks and unions: they never change more rows than the query reads. To narrow by another table, a sort or a limit, give `where_in_query` a second query. **A query with no conditions changes every row.**
+- `delete` sets `deleted_at` when the query knows the table is soft-deleting: it came from `soft_deleting` (a soft-deleting model's `query()`), or used `without_trashed`, `with_trashed` or `only_trashed`. A bare `marrow.query("posts")` removes the rows.
+- `force_delete` removes them either way. Unlike Laravel it keeps to every global scope, so trashed rows go only with `with_trashed()` or `only_trashed()`.
+- No hooks run and `updated_at` is left alone.
+
+**One value, one row.** `value<T>(column)` is the first row's value, `.None` without a row or for a null; `pluck<T>(column)` is that column of every row, read as `Option<T>` if it can be null. Both replace what the query selects. `sole<T>()` is the only matching row, and fails with `marrow.Abort`: 404 for none, 500 for more than one.
+
+**Conditions that depend.** `when` applies a change only if something holds, and `when_some` only if there is a value:
+
+```blood
+marrow.query("posts").when(mine, { move q => q.where_eq("user_id", id) })
+    .when_some(search, { move q, term => q.filter(sql.like(sql.ident("title"), "%$term%")) })
+```
+
 **Find or make.** `first_or_create` returns the row whose columns hold the first list, or inserts one with both lists. `update_or_create` also writes the second list to a row it finds (the lowest `id` of several). Both give `.record` and `.created`.
 
 ```blood
@@ -840,7 +862,7 @@ pub fn Post.global(move q: marrow.Select) -> marrow.Select {
 
 `without_global_scope("published")` and `without_global_scopes()` leave them out. Name the table in a condition, as pivot lists join another. `update(record)` saves a record whatever the global scopes say; `find`, `delete`, `restore` and `force_delete` keep to them. A `:unique` check looks at every row. There is no automatic scope on `marrow.query("posts")` or SQL of your own: Blood has no reflection to find a table's model by.
 
-Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no other bulk updates here (write `sql"..."` or use `sql.Update`) and no `where_<column>` methods made up from names.
+Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no `where_<column>` methods made up from names, and `update` sets values, not expressions (write `sql"..."` or use `sql.Update`).
 
 Joins and groups:
 
@@ -851,7 +873,7 @@ marrow.query("posts").select(["user_id"]).select_count("total").select_sum("view
     .group_by(["user_id"]).having(sql"COUNT(*) > $least").all<Totals>()?
 ```
 
-`left_join`, `join_on` and `left_join_on`, `select_as` and `select_min`, `_max` and `_avg` are there too. Unlike Laravel, a join without a `select` returns only the query's own table. Read counts as `i64` and sums as `marrow.Decimal`. `count()` of a grouped query counts the groups. `cursor_page` takes no joins or groups.
+`left_join`, `right_join`, `cross_join`, the `_on` forms, `select_as` and `select_min`, `_max` and `_avg` are there too. Unlike Laravel, a join without a `select` returns only the query's own table. Read counts as `i64` and sums as `marrow.Decimal`. `count()` of a grouped query counts the groups. `right_join` has to be the first join (Blood's SQLite has none, so it runs as a left join from the other side). `cursor_page` takes no joins or groups.
 
 ## Migrations and failed jobs
 
