@@ -1,0 +1,197 @@
+namespace marrow
+
+fn notes_table() needs { sql.Db } fails { sql.Error } {
+    sql.Db.exec_script("CREATE TABLE notes(body TEXT)")?
+}
+
+fn note(body: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO notes(body) VALUES($body)".exec()?
+}
+
+fn written_notes() -> str needs { sql.Db } fails { sql.Error } {
+    let found: Vec<str> = []
+    for row in sql"SELECT body AS name FROM notes ORDER BY body".query_as<Named>()? { found.push(row.name.clone()) }
+    std.text.join(found, ",")
+}
+
+test "a busy transaction is run again, and only the last attempt runs after commit" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        notes_table()?
+        let attempts: i64 = 0
+        let ran: Vec<str> = []
+        let out: i64 = transaction<i64>(3, { mut work => try {
+            provide { sql.InTx(work.tx) } {
+                attempts += 1
+                note("kept")?
+                work.after_commit("mail", "$attempts")
+                if attempts < 3 { fail sql.Error.Busy }
+                attempts
+            }
+        } }, { name, payload => ran.push("$name $payload") })?
+        assert out == 3
+        assert std.text.join(ran, ",") == "mail 3"
+        assert written_notes()? == "kept"
+    }
+}
+
+test "no after commit, and nothing written, once the attempts are used up or the error is not passing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        notes_table()?
+        let tries: [u64; 3] = [2, 0, 5]
+        for i in 0..3 {
+            let attempts = tries[i]
+            let error = if i == 2 { sql.Error.Constraint } else { sql.Error.Busy }
+            let expected: i64 = if i == 0 { 2 } else { 1 }
+            let runs: i64 = 0
+            let ran: i64 = 0
+            let out: Result<(), sql.Error> = try {
+                transaction<()>(attempts, { mut work => try {
+                    provide { sql.InTx(work.tx) } {
+                        runs += 1
+                        note("lost")?
+                        work.after_commit("mail")
+                        fail error
+                    }
+                } }, { _, _ => ran += 1 })?
+            }
+            assert out.is_err()
+            assert runs == expected
+            assert ran == 0
+            assert written_notes()? == ""
+        }
+    }
+}
+
+test "a nested part that fails is undone with what it named, and the rest commits" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        notes_table()?
+        let ran: Vec<str> = []
+        transaction<()>(1, { mut work => try {
+            provide { sql.InTx(work.tx) } {
+                note("a")?
+                work.after_commit("a")
+                let undone: Result<(), sql.Error> = try {
+                    nested<()>(mut work, { mut work =>
+                        note("b")?
+                        work.after_commit("b")
+                        nested<()>(mut work, { mut work =>
+                            note("c")?
+                            work.after_commit("c")
+                        })?
+                        fail sql.Error.NotFound
+                    })?
+                }
+                assert undone.is_err()
+                nested<()>(mut work, { mut work =>
+                    note("d")?
+                    work.after_commit("d")
+                })?
+            }
+        } }, { name, _ => ran.push(name.clone()) })?
+        assert std.text.join(ran, ",") == "a,d"
+        assert written_notes()? == "a,d"
+    }
+}
+
+test "a failure after commit keeps the data and does not repeat the body" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        notes_table()?
+        let runs: i64 = 0
+        let out: Result<(), sql.Error> = try {
+            transaction<()>(3, { mut work => try {
+                provide { sql.InTx(work.tx) } {
+                    runs += 1
+                    note("kept")?
+                    work.after_commit("mail")
+                }
+            } }, { _, _ => fail sql.Error.Busy })?
+        }
+        assert out.is_err()
+        assert runs == 1
+        assert written_notes()? == "kept"
+    }
+}
+
+test "PostgreSQL: deadlocks retry, spoiled transactions do not commit, nesting undoes its own part" {
+    provide { std.sys.Host } {
+        let schema = "marrow_dbsafe_tx"
+        let .Some(url) = scratch_schema(schema)? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            notes_table()?
+            for code in ["40P01", "40001"] {
+                let runs: i64 = 0
+                let ran: i64 = 0
+                transaction<()>(2, { mut work => try {
+                    provide { sql.InTx(work.tx) } {
+                        runs += 1
+                        note(code)?
+                        work.after_commit("mail")
+                        if runs < 2 { let _ = sql.frag("DO $$$$ BEGIN RAISE EXCEPTION USING ERRCODE = '$code'; END $$$$").exec()? }
+                    }
+                } }, { _, _ => ran += 1 })?
+                assert runs == 2
+                assert ran == 1
+            }
+            assert written_notes()? == "40001,40P01"
+
+            // A body that hides a failed statement must not count as committed.
+            let ran: i64 = 0
+            let out: Result<(), sql.Error> = try {
+                transaction<()>(1, { mut work => try {
+                    provide { sql.InTx(work.tx) } {
+                        note("spoiled")?
+                        work.after_commit("mail")
+                        assert (try sql"SELECT nothing FROM nowhere".scalar<i64>()).is_err()
+                    }
+                } }, { _, _ => ran += 1 })?
+            }
+            assert out.is_err()
+            assert ran == 0
+
+            transaction<()>(1, { mut work => try {
+                provide { sql.InTx(work.tx) } {
+                    let undone: Result<(), sql.Error> = try {
+                        nested<()>(mut work, { mut work =>
+                            note("inner")?
+                            let _ = sql"SELECT nothing FROM nowhere".scalar<i64>()?
+                        })?
+                    }
+                    assert undone.is_err()
+                    note("outer")?
+                }
+            } }, { _, _ => {} })?
+            assert written_notes()? == "40001,40P01,outer"
+            let within: Result<(), sql.Error> = try {
+                sql.tx_write(|mut tx: sql.Tx| -> () {
+                    provide { sql.InTx(tx.id()) } {
+                        transaction<()>(1, { mut _work => .Ok(()) }, { _, _ => {} })?
+                    }
+                })?
+            }
+            assert within.is_err()
+            transaction<()>(1, { mut _work => .Ok(()) }, { _, _ => {} })?
+            drop_schema(schema)?
+        }
+    }
+}
+
+test "a transaction inside a transaction is refused" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        notes_table()?
+        transaction<()>(1, { mut work => try {
+            provide { sql.InTx(work.tx) } {
+                note("outer")?
+                let inner: Result<(), sql.Error> = try {
+                    transaction<()>(1, { mut _work => .Ok(()) }, { _, _ => {} })?
+                }
+                assert inner.is_err()
+            }
+        } }, { _, _ => {} })?
+        assert written_notes()? == "outer"
+    }
+}
