@@ -52,6 +52,7 @@ blood run -- migrate             # also: migrate:status, migrate:rollback
 blood run -- db:seed             # or db:seed posts, one seeder
 blood run -- migrate:fresh --force   # delete every table and migrate again
 blood run -- queue:work          # or queue:drain
+blood run -- queue:restart       # after a deploy: workers stop, to be started again
 blood run -- schedule:run        # from cron, once a minute
 marrow make:resource comment author:string body:text rating:integer
 ```
@@ -721,6 +722,8 @@ marrow.query("posts").select(["user_id"]).select_count("total").select_sum("view
 ### The worker
 
 `queue:work` runs jobs until it is told to stop; `queue:drain` stops once nothing is ready. SIGINT (Ctrl+C) and SIGTERM let the job in hand finish first; `kill -9` does not. Both take `--stop-when-empty`, `--sleep=3` (seconds between looks, 1 unless given), `--max-jobs=500` and `--max-time=3600`; a worker under a supervisor that restarts it can use the last two to start afresh now and then. Apps made earlier copy `work` and `run_job` from `starter/main.blood`.
+
+**After a deploy**, `queue:restart` tells every worker on the database to stop once its job is done, so that the supervisor starts it on the new code. It does not start anything itself. A worker started after the command is not affected.
 
 **Named queues.** `marrow.dispatch_with(name, payload, marrow.JobOptions { queue: "high" })` puts a job on the queue `high`; `dispatch_unique(name, payload, id, 0, 0, "high")`, `dispatch_chain(jobs, "high")` and `BatchOptions { queue: "high" }` do the same, and a chain's later jobs and a batch's callbacks stay there. `queue:work --queue=high,default` takes everything ready on `high` before anything on `default`. Without `--queue` a worker works only `default`, where `dispatch` and queued mail and notifications go, so name every queue you use in some worker. Apps made earlier add `all.append_move(marrow.queue_name_migrations(n))` and `all.append_move(marrow.job_timeout_migrations(n + 1))` to their migrations before they use this worker.
 
