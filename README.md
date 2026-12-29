@@ -429,6 +429,15 @@ Run migrations with `marrow.migrate`, not `sql.migrate`. Blood 0.0.26 refuses `A
 
 A guest gets no session cookie until there is something to keep: a form with a CSRF token, a message, or a sign-in.
 
+### Head metadata
+
+```blood
+let head = marrow.Head { og_type: "article", image: "https://example.com/cover.png", twitter_card: "summary_large_image", json_ld: [std.json.encode(article)] }
+.Some(marrow.PublicPage { title: post.title, description: post.summary, canonical: url, head, body })
+```
+
+`Meta` (for `marrow.page_with`) and `PublicPage` take the same `head`. Fields are the `og_*` and `twitter_*` tags, `image` and `image_alt`, `robots` and `json_ld`; an empty one writes nothing. Once an Open Graph field or `image` is set, `og:title` and `og:description` default to the page's; once a Twitter field is set, its title, description and image default to the Open Graph ones. Everything is escaped. A JSON-LD document goes in a `<script type="application/ld+json">` with `<`, `>` and `&` written as `\u003c` and the like, so a value cannot end the element; make it with `std.json.encode`, not by joining text. Give addresses in full: paths are not resolved. A public page's head is shared and cached like its body, so put nothing personal there. There are no site-wide defaults, title template, or icon and feed tags.
+
 ## Prebuild and prefetch
 
 `./app build` writes every `public_fixed` page without `{...}` in its path to `dist/`, as a signed-out visitor sees it, and fails if one holds anything personal. It also compiles `islands/`. The server does not read `dist/`; it is for a proxy or CDN (see [DEPLOY.md](DEPLOY.md)).
@@ -706,7 +715,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - `marrow.feature_enabled("name")`, switched with `blood run -- feature:on name`. Needs `marrow.feature_migrations(n)`.
 - Per user or other scope: `marrow.feature_value("button", marrow.user_scope(id), || -> str { "blue" })` asks the closure once and keeps the answer (`feature_active` for on/off; `"false"` is inactive). Change it with `activate_feature`, `deactivate_feature`, `forget_feature`, `set_feature_everyone` (stored scopes only) or `feature:purge name`. Needs `marrow.feature_scope_migrations(n)`.
 - Add your own commands in `console/commands.blood`, or with `marrow make:command`; `list()` there names them for `blood run -- list`. An app made earlier needs that `list()`, and the `// marrow:commands`, `// marrow:run` and `// marrow:jobs` markers, before the generators work.
-- `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`.
+- `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`. `Meta` and `PublicPage` also take `head: marrow.Head { .. }` for Open Graph, Twitter cards, `robots` and JSON-LD; see [head metadata](#head-metadata).
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
 - Set `SessionConfig { .., languages: marrow.languages(["en", "pl"]) }` and rejected forms and flash messages follow `Accept-Language`. In `lang/pl.txt`, a rule's line is `validation.min_length=:Attribute: co najmniej :min` (or `validation.field.rule`), an upload's rules are `file_type` (`:values`) and `file_size` (`:max`, in bytes), a name is `validation.attributes.email=adres`, and any other message is keyed by its English text (`Signed out.=Wylogowano.`). Start translated messages with a capital. `session.t(key, values)` and `session.t_choice(key, count)` (`plik|pliki|plików`, `{0}`, `[5,*]`) translate your own pages. Headings and labels of the built-in pages stay English.
 
@@ -829,7 +838,17 @@ pub fn Post.titled(move q: marrow.Select) -> marrow.Select { q.filter(sql.ne(mod
 marrow.query("posts").scope(models.Post.titled).scope({ move q => models.Post.by(q, id) }).count()?
 ```
 
-Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no other bulk updates here (write `sql"..."` or use `sql.Update`), no `where_<column>` methods made up from names, and no scopes applied to every query by themselves.
+**Global scopes** are conditions every query of a model has. A generated model starts all its reads at `models.Post.query()` (the pages, lists, counts, relationships, drop-downs and pivot lists), which applies its `global` method:
+
+```blood
+pub fn Post.global(move q: marrow.Select) -> marrow.Select {
+    q.global_scope("published", sql.eq(sql.ident("posts.published"), 1i64))
+}
+```
+
+`without_global_scope("published")` and `without_global_scopes()` leave them out. Name the table in a condition, as pivot lists join another. `update(record)` saves a record whatever the global scopes say; `find`, `delete`, `restore` and `force_delete` keep to them. A `:unique` check looks at every row. There is no automatic scope on `marrow.query("posts")` or SQL of your own: Blood has no reflection to find a table's model by.
+
+Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no other bulk updates here (write `sql"..."` or use `sql.Update`) and no `where_<column>` methods made up from names.
 
 Joins and groups:
 
@@ -955,7 +974,7 @@ marrow make:pivot post tag note:string:nullable position:integer:default=0 times
 
 ### Model hooks
 
-Each generated model has `creating`, `created`, `updating`, `updated`, `deleting` and `deleted`, empty until you write them. `create`, `update` and `delete` run them in one transaction with the write.
+Each generated model has `creating`, `created`, `updating`, `updated`, `deleting` and `deleted` (soft-deleted ones also `restoring` and `restored`), empty until you write them. `create`, `update` and `delete` run them in one transaction with the write.
 
 ```blood
 pub fn Post.creating(move record: Post) -> Post fails { sql.Error } {
@@ -981,11 +1000,11 @@ marrow make:resource post title:string body:text soft_deletes
 
 `delete` then sets `deleted_at` and keeps the row. A deleted record is gone from `find`, the list, search and counts, its own pages (404), parents' lists and counts, `post()` accessors and drop-downs of parents, pivot lists, and the cached public pages.
 
-- `models.Post.restore(id)` brings it back, `trashed()` and `find_trashed(id)` read deleted records, `force_delete(id)` removes the row. None has a route or page; add your own.
-- **Your own SQL still sees deleted rows.** Start from `models.Post.live()` (or `marrow.query("posts").without_trashed()`), or add `deleted_at IS NULL`. This includes API routes you write.
+- `models.Post.restore(id)` brings it back, running the `restoring` (may refuse) and `restored` hooks. `trashed()` and `find_trashed(id)` read deleted records, `force_delete(id)` removes the row. None has a route or page; add your own.
+- `models.Post.query()` leaves deleted rows out by itself; `.with_trashed()` and `.only_trashed()` bring them back. **`marrow.query("posts")` and your own SQL still see them.** This includes API routes you write. (`marrow.query("posts").without_trashed()` works too.)
 - Records that belong to a deleted one stay, without the link to it. The database's cascade happens only on `force_delete`.
 - A deleted record still holds its `:unique` values.
-- A resource made with `references` or `make:pivot` after this one knows it is soft-deleted. To add soft deletes to an existing resource, edit its model and every query of it by hand.
+- A resource made with `references` or `make:pivot` after this one knows it is soft-deleted. To add soft deletes to an existing model that has `query`, add `.soft_deleting()` there, the `deleted_at` column, and change `delete` to set it.
 
 A list page gets counts from resources added after it, through the `// marrow:tallies` comment in its `index` handler. Resources and pivots made before this keep their code as it was.
 

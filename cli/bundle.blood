@@ -3571,6 +3571,7 @@ struct Kept {
     title: str
     description: str
     canonical: str
+    head: Head
     body: str
     tail: str
 }
@@ -3613,7 +3614,14 @@ pub fn PageCache.stamped(cache: PageCache, move response: http.Response) -> http
 /// `asset_response` for a server, with the same memory of file hashes.
 pub fn PageCache.asset_response(cache: PageCache, req: http.Request, move response: http.Response) -> http.Response needs { std.sys.Fs } { asset_headers(cache.assets, req, response) }
 
-fn Kept.size(k: Kept, key: str) -> u64 { key.len() + k.title.len() + k.description.len() + k.canonical.len() + k.body.len() + k.tail.len() }
+fn Kept.size(k: Kept, key: str) -> u64 { key.len() + k.title.len() + k.description.len() + k.canonical.len() + k.head.size() + k.body.len() + k.tail.len() }
+
+fn Head.size(h: Head) -> u64 {
+    let total = h.og_type.len() + h.og_title.len() + h.og_description.len() + h.og_url.len() + h.og_site_name.len() + h.og_locale.len() + h.image.len() + h.image_alt.len()
+    total += h.twitter_card.len() + h.twitter_site.len() + h.twitter_creator.len() + h.twitter_title.len() + h.twitter_description.len() + h.twitter_image.len() + h.twitter_image_alt.len() + h.robots.len()
+    for json in h.json_ld { total += json.len() }
+    total
+}
 
 /// The page stored under `key`, if it was made at `version` and is not too old.
 priv fn PageCache.get(cache: PageCache, key: str, version: str, now: i64) -> Option<PublicPage> {
@@ -3624,7 +3632,7 @@ priv fn PageCache.get(cache: PageCache, key: str, version: str, now: i64) -> Opt
                     s.bytes -= kept.size(key)
                     return .None
                 }
-                let page = PublicPage { title: kept.title.clone(), description: kept.description.clone(), canonical: kept.canonical.clone(), body: html.Html.raw_trusted(kept.body.clone()), tail: html.Html.raw_trusted(kept.tail.clone()) }
+                let page = PublicPage { title: kept.title.clone(), description: kept.description.clone(), canonical: kept.canonical.clone(), head: kept.head.clone(), body: html.Html.raw_trusted(kept.body.clone()), tail: html.Html.raw_trusted(kept.tail.clone()) }
                 // Put back at the young end.
                 s.pages.insert(key.clone(), kept)
                 .Some(page)
@@ -3639,7 +3647,7 @@ priv fn PageCache.put(cache: PageCache, key: str, version: str, expires: i64, pa
     let body = html"${page.body}".into_str()
     let tail = html"${page.tail}".into_str()
     if key.len() > MAX_KEY_BYTES || body.contains("name=\"_token\"") || tail.contains("name=\"_token\"") { return }
-    let kept = Kept { version: version.clone(), expires, title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), body, tail }
+    let kept = Kept { version: version.clone(), expires, title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), head: page.head.clone(), body, tail }
     let size = kept.size(key)
     if size > MAX_PAGE_BYTES { return }
     std.sync.Mutex.with(cache.shelf, |mut s: Shelf| {
@@ -6205,13 +6213,23 @@ pub struct Select {
     priv from: Option<sql.Query>
     priv lock: RowLock
     priv skips_locked: bool
+    /// Conditions that hold until the query leaves them out by name.
+    priv scoped: Vec<Scoped>
 }
+
+struct Scoped {
+    name: str
+    condition: sql.Query
+}
+
+/// The global scope of `soft_deleting`.
+const SOFT_DELETES: str = "soft_deletes"
 
 @derive(Copy)
 enum RowLock { Open, Update, Share }
 
 pub fn query(table: str) -> Select {
-    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false }
+    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false, scoped: [] }
 }
 
 /// The rows of any of these queries, without repeats. What follows applies to
@@ -6500,6 +6518,79 @@ pub fn Select.without_trashed(move q: Select) -> Select {
     q.filter(sql"$deleted IS NULL")
 }
 
+/// A condition the query has until `without_global_scope(name)`: what a model
+/// gives all its queries, in its `global` method. A second one of the same name
+/// takes the first one's place.
+///
+///     q.global_scope("published", sql.eq(sql.ident("published"), 1i64))
+pub fn Select.global_scope(move q: Select, name: str, condition: sql.Query) -> Select {
+    let next = q.without_global_scope(name)
+    next.scoped.push(Scoped { name: name.clone(), condition: condition.clone() })
+    next
+}
+
+pub fn Select.without_global_scope(move q: Select, name: str) -> Select {
+    let next = q
+    let kept: Vec<Scoped> = []
+    for scope in next.scoped {
+        if scope.name != name { kept.push(Scoped { name: scope.name.clone(), condition: scope.condition.clone() }) }
+    }
+    next.scoped = kept
+    next
+}
+
+pub fn Select.without_global_scopes(move q: Select) -> Select {
+    let next = q
+    next.scoped = []
+    next
+}
+
+/// Leaves out soft-deleted rows as a global scope, so that `with_trashed` or
+/// `only_trashed` can bring them back.
+pub fn Select.soft_deleting(move q: Select) -> Select {
+    let deleted = column_ref("${q.table}.deleted_at")
+    q.global_scope(SOFT_DELETES, sql"$deleted IS NULL")
+}
+
+/// Soft-deleted rows too, of a query made with `soft_deleting`.
+pub fn Select.with_trashed(move q: Select) -> Select { q.without_global_scope(SOFT_DELETES) }
+
+/// Only the soft-deleted rows.
+pub fn Select.only_trashed(move q: Select) -> Select {
+    let deleted = column_ref("${q.table}.deleted_at")
+    q.with_trashed().filter(sql"$deleted IS NOT NULL")
+}
+
+/// A column read as text, under another name.
+pub fn Select.select_text(move q: Select, column: str, alias: str) -> Select {
+    let name = column_ref(column)
+    let other = sql.ident(alias)
+    q.selecting(sql"CAST($name AS TEXT) AS $other")
+}
+
+/// The query's conditions, those of its global scopes last.
+fn Select.conditions(q: Select) -> Vec<sql.Query> {
+    let every: Vec<sql.Query> = []
+    for part in q.filters { every.push(part.clone()) }
+    for scope in q.scoped { every.push(scope.condition.clone()) }
+    every
+}
+
+/// How many matching rows hold each of `ids` in `column`, in one query. Ids no
+/// row holds are left out, and no ids ask nothing. Group and limit are ignored.
+pub fn Select.count_by(move q: Select, column: str, ids: [i64]) -> Map<i64, i64> needs { sql.Db } fails { sql.Error } {
+    let counts: Map<i64, i64> = Map.new()
+    if ids.is_empty() { return counts }
+    let narrowed = q.where_in(column, ids)
+    let name = column_ref(column)
+    let source = narrowed.source()
+    let group = column_ref(column)
+    for row in sql"SELECT $name AS parent, COUNT(*) AS total $source GROUP BY $group".query_as<Counted>()? {
+        counts.insert(row.parent, row.total)
+    }
+    counts
+}
+
 /// Applies a scope, or any other change to the query.
 pub fn Select.scope(move q: Select, apply: (move Select) -> Select from { apply }) -> Select {
     apply(move q)
@@ -6549,7 +6640,7 @@ fn Select.from_part(q: Select) -> sql.Query {
 fn Select.source(q: Select) -> sql.Query {
     let table = q.from_part()
     let joins = sql.join_queries(q.joins, " ")
-    let filter = sql.where_all(q.filters)
+    let filter = sql.where_all(q.conditions())
     sql"FROM $table $joins $filter"
 }
 
@@ -6674,7 +6765,7 @@ fn Select.change(move q: Select, column: str, value: sql.Query) -> i64 needs { s
     if !q.only_filters() { fail sql.Error.Usage }
     let table = sql.ident(q.table)
     let name = sql.ident(column)
-    let filter = sql.where_all(q.filters)
+    let filter = sql.where_all(q.conditions())
     sql"UPDATE $table SET $name = $value $filter".exec()?
 }
 
@@ -6701,7 +6792,7 @@ pub fn Select.cursor_page<T: sql.Row + Clone>(move q: Select, asked: str, per_pa
         let id = c.id
         // Only a cursor naming a row of this list is worth keeping a page for.
         let filters: Vec<sql.Query> = []
-        for part in narrowed.filters { filters.push(part.clone()) }
+        for part in narrowed.conditions() { filters.push(part.clone()) }
         filters.push(sql"id = $id")
         let filter = sql.where_all(filters)
         let from = narrowed.from_part()
@@ -9034,6 +9125,8 @@ pub struct PublicPage {
     pub title: str
     pub description: str = ""
     pub canonical: str = ""
+    /// See `Meta.head`. Shared like the body, so nothing personal.
+    pub head: Head = Head {}
     pub body: html.Html
     /// Shared too, and shown after the visitor's own controls.
     pub tail: html.Html = html.Html.empty()
@@ -9132,7 +9225,7 @@ pub fn public_document(page: PublicPage, account: html.Html, flash: html.Html, o
     let content = html"""
         <div data-account>$account</div>$flash$body$own$tail
         """
-    page_with(200, Meta { title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone() }, content)
+    page_with(200, Meta { title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), head: page.head.clone() }, content)
 }
 
 /// A shared page built for this request alone, for a route that is not public
@@ -9549,6 +9642,43 @@ pub struct Meta {
     pub description: str = ""
     /// The page's one true address, when several lead to it.
     pub canonical: str = ""
+    /// Link previews, robots and structured data.
+    pub head: Head = Head {}
+}
+
+/// Open Graph, Twitter card, robots and JSON-LD tags. An empty field writes
+/// nothing. Every value is escaped. Give images and addresses in full
+/// (`https://...`): crawlers do not resolve a path.
+///
+/// As in Laravel, once any `og_` field or `image` is set, `og:title` and
+/// `og:description` fall back to the page's. Once any `twitter_` field is set,
+/// the Twitter title, description and image fall back to the Open Graph ones.
+pub struct Head {
+    /// Such as `website` or `article`.
+    pub og_type: str = ""
+    pub og_title: str = ""
+    pub og_description: str = ""
+    pub og_url: str = ""
+    pub og_site_name: str = ""
+    /// Such as `en_US`.
+    pub og_locale: str = ""
+    /// The preview picture, and what it shows.
+    pub image: str = ""
+    pub image_alt: str = ""
+    /// `summary`, `summary_large_image`, `app` or `player`.
+    pub twitter_card: str = ""
+    /// The site's and the author's handles, such as `@marrow`.
+    pub twitter_site: str = ""
+    pub twitter_creator: str = ""
+    pub twitter_title: str = ""
+    pub twitter_description: str = ""
+    pub twitter_image: str = ""
+    pub twitter_image_alt: str = ""
+    /// Directives for search engines, such as `noindex, nofollow`.
+    pub robots: str = ""
+    /// Structured data, a JSON document each, usually from `std.json.encode` of
+    /// a struct with `@derive(std.Json)`. Never build one by joining text.
+    pub json_ld: Vec<str> = []
 }
 
 /// A page with more in its head than a title.
@@ -11738,6 +11868,7 @@ pub fn layout_with(meta: Meta, body: html.Html) -> html.Html {
             <link rel="canonical" href="${meta.canonical}">
             """
     }
+    let extra = head_tags(meta)
     let style = html.Html.raw_trusted(STYLE.clone())
     html"""
     <!DOCTYPE html>
@@ -11746,7 +11877,7 @@ pub fn layout_with(meta: Meta, body: html.Html) -> html.Html {
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>${meta.title}</title>
-    $description$canonical
+    $description$canonical$extra
     $style
     <link rel="stylesheet" href="/app.css">
     </head>
@@ -11755,6 +11886,65 @@ pub fn layout_with(meta: Meta, body: html.Html) -> html.Html {
     </body>
     </html>
     """
+}
+
+fn head_tags(meta: Meta) -> html.Html {
+    let head = meta.head
+    let tags: Vec<html.Html> = []
+    named_tag(mut tags, "robots", head.robots)
+    let title = first_of(head.og_title, meta.title)
+    let description = first_of(head.og_description, meta.description)
+    let shares = !head.og_type.is_empty() || !head.og_title.is_empty() || !head.og_description.is_empty() || !head.og_url.is_empty() || !head.og_site_name.is_empty() || !head.og_locale.is_empty() || !head.image.is_empty() || !head.image_alt.is_empty()
+    if shares {
+        property_tag(mut tags, "og:type", head.og_type)
+        property_tag(mut tags, "og:title", title)
+        property_tag(mut tags, "og:description", description)
+        property_tag(mut tags, "og:url", head.og_url)
+        property_tag(mut tags, "og:site_name", head.og_site_name)
+        property_tag(mut tags, "og:locale", head.og_locale)
+        property_tag(mut tags, "og:image", head.image)
+        property_tag(mut tags, "og:image:alt", head.image_alt)
+    }
+    let tweets = !head.twitter_card.is_empty() || !head.twitter_site.is_empty() || !head.twitter_creator.is_empty() || !head.twitter_title.is_empty() || !head.twitter_description.is_empty() || !head.twitter_image.is_empty() || !head.twitter_image_alt.is_empty()
+    if tweets {
+        named_tag(mut tags, "twitter:card", head.twitter_card)
+        named_tag(mut tags, "twitter:site", head.twitter_site)
+        named_tag(mut tags, "twitter:creator", head.twitter_creator)
+        named_tag(mut tags, "twitter:title", first_of(head.twitter_title, title))
+        named_tag(mut tags, "twitter:description", first_of(head.twitter_description, description))
+        let own = !head.twitter_image.is_empty()
+        named_tag(mut tags, "twitter:image", first_of(head.twitter_image, head.image))
+        named_tag(mut tags, "twitter:image:alt", if own { head.twitter_image_alt } else { first_of(head.twitter_image_alt, head.image_alt) })
+    }
+    for json in head.json_ld { tags.push(json_ld(json)) }
+    html.Html.concat(tags.view_of())
+}
+
+fn first_of(value: str, fallback: str) -> str {
+    if value.is_empty() { fallback.clone() } else { value.clone() }
+}
+
+fn named_tag(mut tags: Vec<html.Html>, name: str, content: str) {
+    if content.is_empty() { return }
+    tags.push(html"""
+        <meta name="$name" content="$content">
+        """)
+}
+
+fn property_tag(mut tags: Vec<html.Html>, property: str, content: str) {
+    if content.is_empty() { return }
+    tags.push(html"""
+        <meta property="$property" content="$content">
+        """)
+}
+
+/// JSON in a script element, which HTML escaping would spoil. `<`, `>` and `&`
+/// occur only inside JSON strings, where these escapes mean the same, so no
+/// value can close the element. A browser does not run this type, so the page's
+/// script policy does not apply to it.
+fn json_ld(json: str) -> html.Html {
+    let safe = json.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    html.Html.raw_trusted("<script type=\"application/ld+json\">$safe</script>\n")
 }
 
 /// The list of validation errors shown above a form.
