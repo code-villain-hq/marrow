@@ -41,7 +41,7 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 - [ ] Optional and wildcard parameters, route model binding
 - [ ] Partial and nested resources, redirect and fallback routes, `route:list`
 - [ ] After-response middleware and middleware parameters
-- [ ] Absolute URLs, query strings, signed URLs, typed URL functions from the generator
+- [ ] Absolute URLs, query strings, signed URLs, typed URL functions from the generator (all but the typed URL functions done 2026-12-29; `signed` refuses everything under `/api/`)
 - [ ] Request helpers (query, JSON), downloads, cache headers, CORS
 - [ ] Prototype a typed input derive; adopt it only if it works
 
