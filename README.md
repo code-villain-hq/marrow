@@ -1141,6 +1141,27 @@ marrow.alter_table("notes").string("state").default_text("open").rename_column("
 
 - `marrow.step_result` and `marrow.finish_step` let a retried job skip finished steps. Needs `marrow.workflow_migrations(n)`.
 
+### Running workflows
+
+A workflow is a function that is run from its top each time the run moves on. Finished steps return their recorded result instead of running again, so it must take the same steps in the same order. Where it has to stop, a call answers `.None` or `false` and the function returns.
+
+```blood
+pub fn order(mut flow: marrow.Flow) -> str needs { sql.Db, std.sys.Clock } {
+    let .Some(receipt) = flow.step("charge", { => charge(flow.input) }) else { return "" }
+    if !flow.sleep("cooling off", 3600) { return "" }
+    let .Some(answer) = flow.wait_for("approval", 86400) else { return "" }
+    let .Some(_) = flow.transaction("ship", { tx => provide { sql.InTx(tx.id()) } { ship(flow.input) } }) else { return "" }
+    receipt
+}
+```
+
+- Opt in: add `all.append_move(marrow.workflow_run_migrations(n))` (two versions; also `workflow_migrations` and `queue_migrations`) and, in `jobs/handle.blood`, `if job.name == marrow.WORKFLOW_JOB { return marrow.run_workflow(job, { flow => if flow.name == "order" { workflows.order(mut flow) } else { flow.unknown() } }) }`, adding `sql.Db` and `std.sys.Clock` to `handle`'s `needs`. A queue worker moves runs along.
+- `marrow.start_workflow("order", input, marrow.WorkflowOptions { tries: 3, lease: 300 })` returns the run's id. `find_workflow`, `list_workflows`, `cancel_workflow`, `signal_workflow(id, "approval", payload)`, `retry_workflow`, `recover_workflows` and `prune_workflows` manage runs. For commands, call `marrow.workflow_command(std.os.args())` for `workflow:list [status]`, `show`, `cancel`, `retry`, `signal <id> <name> [payload]`, `recover` and `prune [hours]`.
+- A step returns `.Ok(result)` or `.Err(reason)`. `.Err` is tried again after 10 seconds, then 20 and so on; after `tries` the run is `failed`, and `retry_workflow` carries on from that step.
+- What runs more than once: the code between steps runs on every pass, so keep effects inside steps. A `step` runs at least once: if its worker stops after it acted and before it was recorded, or it takes longer than `lease` seconds and another worker takes over, it runs again, so give outside services a key such as `"${flow.id}:charge"`. A `transaction` step's database writes are committed with its record, so they happen exactly once.
+- A signal sent before the run waits for it is kept; one that arrives after a wait timed out goes to the next wait of that name. A cancelled run finishes the step in hand without recording it.
+- State is in the database and survives restarts. A lost worker's run is taken up again after its lease. Schedule `recover_workflows` to queue runs again whose job was deleted, as by `queue:flush`.
+
 ### Column types and changes
 
 Besides `string`, `text`, `integer`, `boolean`, `date` and `timestamp` there are `decimal(name, total, places)`, `json`, `jsonb`, `uuid` and `enumeration(name, ["draft", "live"])`. Read a decimal into `marrow.Decimal` (its `text` holds the digits; Blood has no decimal number to compute with) and the others into `str`. SQLite holds a decimal as a number that is exact to about 15 digits.
