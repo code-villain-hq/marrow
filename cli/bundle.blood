@@ -214,6 +214,23 @@ pub fn seed(name: str) needs { sql.Db } fails { sql.Error } {
     // marrow:seeds
 }
 "## },
+        File { path: "http/abilities.blood", text: r##"namespace abilities
+
+/// The roles your app has besides "user" and "admin", as `["editor"]`. Give one
+/// to an account with `blood run -- user:role <email> <role>`, and ask for it
+/// with the "role:editor" middleware or `user.has_role(["editor"])`.
+pub fn roles() -> Vec<str> { [] }
+
+/// Your abilities that belong to no model, for the "can:<name>" middleware and
+/// `abilities.gate().check(user, name)`. Add them with
+/// `gate.define("reports.view", reports_view)`, where `reports_view` is a
+/// function from a `marrow.User` to a `marrow.Access`, and hooks that run first
+/// with `gate.before(..)`.
+pub fn gate() -> marrow.Gate {
+    let gate = marrow.Gate.new()
+    gate
+}
+"## },
         File { path: "http/errors.blood", text: r##"namespace errors
 
 /// Every response passes through here on its way out: API clients get errors as
@@ -265,12 +282,15 @@ pub fn up() -> http.Response needs { sql.Db } fails { sql.Error } {
 
 /// The application's middleware, by the name routes use. Add your own names
 /// above the last line; it handles "auth", "admin", "verified", "guest",
-/// "password.confirm", "throttle:<max>[,<minutes>]" and, under /api/, "token",
-/// and refuses the rest.
+/// "password.confirm", "throttle:<max>[,<minutes>]", "role:<names>" and, under
+/// /api/, "token". "can:<names>" asks http/abilities.blood. The rest are refused.
 ///
 /// A name may carry parameters, as "role:editor,admin":
 /// `if marrow.parameters(name, "role") is .Some(roles) { .. }`.
 pub fn run(name: str, req: http.Request, mut session: marrow.Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if marrow.parameters(name, "can") is .Some(wanted) {
+        return abilities.gate().middleware(req, wanted.view_of(), mut session)?
+    }
     marrow.route_middleware(req, name, mut session)?
 }
 
@@ -295,7 +315,7 @@ pub fn handle(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
 "## },
         File { path: "main.blood", text: r##"namespace app
 
-const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry [ids], queue:forget <id>, queue:flush [--hours=N], queue:prune-failed [--hours=N], db:seed [name], queue:work, queue:drain, queue:restart, schedule:run, build, route:list [-v] [--json] [--path=, --name=, --method=], user:admin <email>, token:create <email> <name> [days] [scopes], token:revoke <email>, token:prune, feature:on <name>, feature:off <name>, feature:purge <name>, and those in console/commands.blood"
+const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry [ids], queue:forget <id>, queue:flush [--hours=N], queue:prune-failed [--hours=N], db:seed [name], queue:work, queue:drain, queue:restart, schedule:run, build, route:list [-v] [--json] [--path=, --name=, --method=], user:admin <email>, user:role <email> <role>, token:create <email> <name> [days] [scopes], token:revoke <email>, token:prune, feature:on <name>, feature:off <name>, feature:purge <name>, and those in console/commands.blood"
 
 /// A destructive command was given without its confirmation flag.
 @derive(Copy, Show)
@@ -417,6 +437,16 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
             std.sys.Stdio.eprintln("$email is now an admin")
         } else {
             std.sys.Stdio.eprintln("no account has the email `$email`")
+        }
+    } else if command == "user:role" {
+        let _ = marrow.migrate(database.migrations())?
+        let email = std.os.args().get_cloned(1) ?? ""
+        let role = std.os.args().get_cloned(2) ?? ""
+        let own = abilities.roles()
+        if marrow.set_role(email, role, own.view_of())? {
+            std.sys.Stdio.eprintln("$email now has the role $role")
+        } else {
+            std.sys.Stdio.eprintln("nothing changed: no account has the email `$email`, or `$role` is not user, admin or one of those in http/abilities.blood")
         }
     } else if command == "token:create" || command == "token:revoke" {
         let _ = marrow.migrate(database.migrations())?
@@ -915,6 +945,128 @@ test "the home page is served from memory, with each visitor's own menu and mess
 *.o
 *.obj
 "## },
+        File { path: "vendor/marrow/auth/abilities.blood", text: r##"namespace marrow
+
+// Abilities that are not a model's: each has a name a route or a handler asks
+// by. A policy on a model stays an ordinary function (see access.blood).
+
+/// An application's named abilities and its `before` hook, built in code:
+///
+///     pub fn gate() -> marrow.Gate {
+///         let gate = marrow.Gate.new()
+///         gate.define("reports.view", reports_view)
+///         gate.before(super_admin)
+///         gate
+///     }
+///
+/// Abilities and hooks are functions that capture nothing and need no
+/// database. A decision that does goes through `Gate.decide`.
+pub struct Gate {
+    priv abilities: Vec<Ability>
+    priv hooks: Vec<fn(User, str) -> Option<bool>>
+}
+
+struct Ability {
+    name: str
+    decide: fn(User) -> Access
+}
+
+pub fn Gate.new() -> Gate { Gate { abilities: [], hooks: [] } }
+
+/// Names an ability and says who has it. Guests have none. Defining a name
+/// again replaces it.
+pub fn Gate.define(mut g: Gate, name: str, decide: fn(User) -> Access) {
+    for i in 0..g.abilities.len() {
+        if g.abilities[i].name == name {
+            g.abilities[i].decide = decide
+            return
+        }
+    }
+    g.abilities.push(Ability { name: name.clone(), decide })
+}
+
+/// Runs before every decision for a signed-in user, as Laravel's `before`:
+/// `.Some(true)` allows, `.Some(false)` denies and `.None` leaves the ability
+/// to decide. Hooks run in the order added, and the first to answer wins.
+pub fn Gate.before(mut g: Gate, hook: fn(User, str) -> Option<bool>) {
+    g.hooks.push(hook)
+}
+
+fn Gate.hooked(g: Gate, user: User, name: str) -> Option<bool> {
+    for hook in g.hooks {
+        let run = hook
+        if run(user, name) is .Some(allowed) { return .Some(allowed) }
+    }
+    .None
+}
+
+pub fn Gate.has(g: Gate, name: str) -> bool {
+    for ability in g.abilities {
+        if ability.name == name { return true }
+    }
+    false
+}
+
+/// What the named ability says of `user`. A guest is denied, and so is
+/// everyone for a name nothing defines, whatever `before` says.
+pub fn Gate.check(g: Gate, user: Option<User>, name: str) -> Access {
+    let .Some(found) = user else { return access_if(false) }
+    for ability in g.abilities {
+        if ability.name != name { continue }
+        if g.hooked(found, name) is .Some(allowed) { return access_if(allowed) }
+        let decide = ability.decide
+        return decide(found).clone()
+    }
+    access_if(false)
+}
+
+/// `before`, then `otherwise`: for a policy of a model, or a decision that
+/// asked the database. A guest gets `otherwise`.
+///
+///     pub fn Post.can_change(post: Post, user: Option<marrow.User>) -> marrow.Access {
+///         abilities.gate().decide(user, "posts.change", marrow.owner_access(user, post.user_id))
+///     }
+pub fn Gate.decide(g: Gate, user: Option<User>, name: str, otherwise: Access) -> Access {
+    if user is .Some(found) {
+        if g.hooked(found, name) is .Some(allowed) { return access_if(allowed) }
+    }
+    otherwise.clone()
+}
+
+/// The "can:<name>" middleware, for the `run` of the application's middleware:
+///
+///     if marrow.parameters(name, "can") is .Some(wanted) {
+///         return abilities.gate().middleware(req, wanted.view_of(), mut session)?
+///     }
+///
+/// Every name listed must be allowed. A guest is refused as by "auth". A name
+/// the gate does not define refuses with a 500, as an unknown middleware does.
+pub fn Gate.middleware(g: Gate, req: http.Request, names: [str], mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    if names.is_empty() {
+        std.sys.Stdio.eprintln("\"can:\" names no ability")
+        return .Some(server_error())
+    }
+    for name in names {
+        if !g.has(name) {
+            std.sys.Stdio.eprintln("unknown ability: $name")
+            return .Some(server_error())
+        }
+    }
+    let user = current_user(session)?
+    if user is .None {
+        session.flash("Sign in first.")
+        return .Some(refusal(req, mut session, redirect("/login")))
+    }
+    for name in names {
+        match g.check(user, name) {
+            .Allow => {}
+            .Deny(message) => return .Some(abort_response(req, 403, message, []))
+            .NotFound => return .Some(abort_response(req, 404, "", []))
+        }
+    }
+    .None
+}
+"## },
         File { path: "vendor/marrow/auth/access.blood", text: r##"namespace marrow
 
 /// What a policy decided. A policy is an ordinary function returning this, so
@@ -1263,11 +1415,20 @@ pub struct User {
     pub id: i64
     pub name: str
     pub email: str
-    /// "user" or "admin". Registration never sets it.
+    /// "user", "admin" or a role of the app's own. Registration never sets it.
     pub role: str
 }
 
 pub fn User.is_admin(u: User) -> bool { u.role == "admin" }
+
+/// Whether the account's role is one of `roles`. An account has one role, and
+/// an admin has only "admin".
+pub fn User.has_role(u: User, roles: [str]) -> bool {
+    for role in roles {
+        if u.role == role { return true }
+    }
+    false
+}
 
 /// The default policy: a record may be changed by its owner or an admin.
 pub fn owns_or_admin(user: Option<User>, owner: i64) -> bool {
@@ -1284,10 +1445,15 @@ pub fn role_migrations(version: i64) -> Vec<sql.Migration> {
     ]
 }
 
-/// Sets an account's role. False when no account has that email or the role
-/// is not one Marrow knows.
-pub fn set_role(email: str, role: str) -> bool needs { sql.Db } fails { sql.Error } {
-    if role != "user" && role != "admin" { return false }
+/// Sets an account's role: "user", "admin" or one of the app's own `roles`.
+/// False when no account has that email or the role is none of those, so a
+/// mistyped role is not saved.
+pub fn set_role(email: str, role: str, roles: [str] = []) -> bool needs { sql.Db } fails { sql.Error } {
+    let known = role == "user" || role == "admin"
+    for own in roles {
+        if !role.is_empty() && own == role { known = true }
+    }
+    if !known { return false }
     let stored = match stored_email(email)? {
         .Some(found) => found
         .None => return false
@@ -6583,16 +6749,22 @@ pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> O
         .Some(found) => found
         .None => return .None
     }
+    .Some(refusal(req, mut session, answer))
+}
+
+/// A middleware's refusal as this client should get it: a browser keeps the
+/// page it asked for, to return to, and an API client gets JSON.
+fn refusal(req: http.Request, mut session: Session, move answer: http.Response) -> http.Response {
     let location = answer.header("Location") ?? ""
     if !wants_json(req) {
         // Only a page can be returned to: a form's submission cannot be replayed.
         if (location == "/login" || location == "/verify") && req.method() == .Get { session.intend(current_path(req)) }
-        return .Some(answer)
+        return answer
     }
-    if location == "/login" { return .Some(api_error(401, "unauthenticated")) }
-    if location == "/verify" { return .Some(api_error(403, "your email address is not verified")) }
-    if answer.status < 400 { return .Some(api_error(403, "Forbidden")) }
-    .Some(json_error(answer))
+    if location == "/login" { return api_error(401, "unauthenticated") }
+    if location == "/verify" { return api_error(403, "your email address is not verified") }
+    if answer.status < 400 { return api_error(403, "Forbidden") }
+    json_error(answer)
 }
 "## },
         File { path: "vendor/marrow/http/api.blood", text: r##"namespace marrow
@@ -7504,7 +7676,8 @@ pub fn load_islands(text: str) -> str {
 "## },
         File { path: "vendor/marrow/http/middleware.blood", text: r##"namespace marrow
 
-/// The built-in middleware: "admin" lets only admins through, "auth" lets only signed-in users through,
+/// The built-in middleware: "admin" lets only admins through, "role:editor,writer"
+/// only accounts with one of those roles, "auth" lets only signed-in users through,
 /// "verified" only those who have also verified their email, and
 /// "guest" only visitors who are not. `.None` lets the request continue.
 ///
@@ -7519,6 +7692,18 @@ pub fn middleware(name: str, mut session: Session) -> Option<http.Response> need
         match current_user(session)? {
             .Some(user) => {
                 if user.is_admin() { return .None }
+                return .Some(forbidden())
+            }
+            .None => {
+                session.flash("Sign in first.")
+                return .Some(redirect("/login"))
+            }
+        }
+    }
+    if parameters(name, "role") is .Some(roles) {
+        match current_user(session)? {
+            .Some(user) => {
+                if user.has_role(roles.view_of()) { return .None }
                 return .Some(forbidden())
             }
             .None => {
@@ -12884,6 +13069,7 @@ pub fn Params.list(p: Params, key: str) -> Vec<Params> {
 /// register, reset and account pages ask for.
 ///
 ///     let rule = marrow.PasswordRule { min: 12, mixed_case: true, numbers: true }
+@derive(Copy)
 pub struct PasswordRule {
     pub min: u64 = 8
     pub max: u64 = 200
