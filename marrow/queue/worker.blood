@@ -13,14 +13,16 @@ pub struct Worker {
     pub max_jobs: i64 = 0
     /// Stop after this many seconds, once the job in hand ends; 0 is no limit.
     pub max_time: i64 = 0
+    /// Seconds a job without its own timeout may run; 0 is no limit.
+    pub timeout: i64 = 0
     /// Jobs taken so far.
     pub taken: i64 = 0
     pub started: i64 = 0
 }
 
 /// The worker asked for by `queue:work` or `queue:drain` and its flags:
-/// `--queue=high,default`, `--stop-when-empty`, `--sleep=N`, `--max-jobs=N` and
-/// `--max-time=N`. Any other argument, an empty queue name, or a number that is
+/// `--queue=high,default`, `--stop-when-empty`, `--sleep=N`, `--max-jobs=N`,
+/// `--max-time=N` and `--timeout=N`. Any other argument, an empty queue name, or a number that is
 /// not one, is refused.
 pub fn worker(args: Vec<str>) -> Worker needs { std.sys.Clock } fails { std.Malformed } {
     let drain = (args.get_cloned(0) ?? "") == "queue:drain"
@@ -53,6 +55,8 @@ pub fn worker(args: Vec<str>) -> Worker needs { std.sys.Clock } fails { std.Malf
             made.sleep = number
         } else if flag == "--max-jobs" {
             made.max_jobs = number
+        } else if flag == "--timeout" {
+            made.timeout = number
         } else if flag == "--max-time" {
             made.max_time = number
         } else {
@@ -65,6 +69,71 @@ pub fn worker(args: Vec<str>) -> Worker needs { std.sys.Clock } fails { std.Malf
 /// Whether the worker has taken as many jobs, or run as long, as it was told to.
 pub fn Worker.is_spent(w: Worker) -> bool needs { std.sys.Clock } {
     (w.max_jobs > 0 && w.taken >= w.max_jobs) || (w.max_time > 0 && now_seconds() - w.started >= w.max_time)
+}
+
+/// The seconds `job` may run: its own limit, else the worker's; 0 is none.
+pub fn Worker.timeout_of(w: Worker, job: Job) -> i64 {
+    if job.timeout > 0 { job.timeout } else { w.timeout }
+}
+
+/// What a job's row says while a worker has it.
+@derive(sql.Row)
+struct Held {
+    attempts: i64
+    available: i64
+    error: str
+}
+
+fn held(id: i64) -> Option<Held> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT attempts, available, error FROM jobs WHERE id = $id".query_opt<Held>()?
+}
+
+/// Fails the job unless its row has changed since `before`: a job that was
+/// finished or failed by its own process is left as that process left it.
+fn fail_unsettled(job: Job, before: Held, reason: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let .Some(now) = held(job.id)? else { return }
+    if now.attempts != before.attempts || now.available != before.available || now.error != before.error { return }
+    std.sys.Stdio.eprintln("job ${job.id} failed: $reason")
+    fail_job(job, reason)?
+}
+
+/// Runs a reserved job as `queue:run <id>` in a process of its own, which is
+/// killed after `seconds`. That process records how the job ended; a job it
+/// could not record, because it was killed or crashed, is failed here.
+///
+/// A process is what makes the limit hold: Blood cannot stop a task that is
+/// running, only one that is waiting, so a query or a loop would run on.
+pub fn run_isolated(job: Job, seconds: i64) needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { sql.Error } {
+    let id = job.id
+    // The reservation has to outlast the job, or a second worker takes it.
+    if seconds + 60 > RESERVE_SECONDS {
+        let until = now_seconds() + seconds + 60
+        let attempts = job.attempts
+        let _ = sql"UPDATE jobs SET available = $until WHERE id = $id AND attempts = $attempts".exec()?
+    }
+    let .Some(before) = held(id)? else { return }
+    let ended: str = try {
+        let command = std.sys.command(std.sys.Process.self_path()?)
+        std.sys.arg(mut command, "queue:run")
+        std.sys.arg(mut command, "$id")
+        command.stdout = .Inherit
+        command.stderr = .Inherit
+        std.sys.timeout(mut command, seconds.to_u64() * 1_000_000_000)
+        match std.sys.Process.run_status(command)?.status {
+            .Code { code } => if code == 0 { "its process did not record an outcome: does main.blood have `queue:run`?" } else { "its process ended with code $code" }
+            .Signal { number } => "its process was ended by signal $number"
+            .Unknown => "its process ended without a status"
+        }
+    } catch {
+        e => if e.kind is .TimedOut { "ran longer than its timeout of ${seconds}s" } else { "could not run in its own process: $e" }
+    }
+    fail_unsettled(job, before, ended)?
+}
+
+/// The job `queue:run` was started for, if a worker has it reserved.
+pub fn reserved_job(id: i64) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_seconds()
+    sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout FROM jobs WHERE id = $id AND attempts > 0 AND available > $now".query_opt<Job>()?
 }
 
 /// How long an idle worker waits before it looks again, in nanoseconds. At

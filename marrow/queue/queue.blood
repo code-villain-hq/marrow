@@ -17,6 +17,8 @@ pub struct Job {
     pub batch: i64
     /// The queue the job waits on.
     pub queue: str = "default"
+    /// Seconds the job may run, or 0 for the worker's own limit.
+    pub timeout: i64 = 0
 }
 
 /// How a job is to be run.
@@ -29,6 +31,9 @@ pub struct JobOptions {
     pub backoff: Vec<i64> = []
     /// The named queue to wait on: see `queue_name_migrations`.
     pub queue: str = "default"
+    /// Seconds the job may run before it is killed, or 0 for the worker's own
+    /// limit. Needs `queue_name_migrations` and `job_timeout_migrations`.
+    pub timeout: i64 = 0
 }
 
 /// What a batch queues as it goes, by job name, and whether it survives failures.
@@ -97,6 +102,16 @@ pub fn queue_name_migrations(first: i64) -> Vec<sql.Migration> {
     }]
 }
 
+/// The column a job's own timeout needs. Uses version `first`, after
+/// `queue_name_migrations`.
+pub fn job_timeout_migrations(first: i64) -> Vec<sql.Migration> {
+    [sql.Migration {
+        version: first,
+        name: "add_job_timeout",
+        up: alter_table("jobs").integer("timeout").default_int(0).build(),
+    }]
+}
+
 /// Queues a job to run after `delay` seconds. Inside a transaction the job is
 /// seen by workers only once it commits, and is dropped if it rolls back.
 pub fn dispatch(name: str, payload: str, delay: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -111,8 +126,11 @@ fn push_job(name: str, payload: str, options: JobOptions, unique_key: str, chain
     for wait in options.backoff { waits.push("$wait") }
     let backoff = std.text.join(waits, ",")
     let queue = options.queue.clone()
-    // The default queue is the column's default, so that it needs no column.
-    let add = if queue == "default" {
+    // A default is left to the column's own, so that it needs no column.
+    let timeout = options.timeout
+    let add = if timeout > 0 {
+        sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout)"
+    } else if queue == "default" {
         sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch)"
     } else {
         sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue)"
@@ -195,9 +213,9 @@ pub fn cancel_batch(id: i64) needs { sql.Db } fails { sql.Error } {
 fn fail_lost_jobs(named: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let look = if named {
-        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue FROM jobs WHERE attempts >= max_tries AND available <= $now AND available <> 0 AND error = ''"
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout FROM jobs WHERE attempts >= max_tries AND available <= $now AND available <> 0 AND error = ''"
     } else {
-        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue FROM jobs WHERE attempts >= max_tries AND available <= $now AND available <> 0 AND error = ''"
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout FROM jobs WHERE attempts >= max_tries AND available <= $now AND available <> 0 AND error = ''"
     }
     let lost = look.query_as<Job>()?
     for job in lost { fail_job(job, "its worker stopped before it finished")? }
@@ -211,25 +229,25 @@ pub fn reserve_job() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.
     // PostgreSQL has to be told that workers skip each other's job, or two
     // would take the same one.
     let take = if on_postgres() {
-        sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE available <= $now AND attempts < max_tries ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue"
+        sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE available <= $now AND attempts < max_tries ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout"
     } else {
-        sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE available <= $now AND attempts < max_tries ORDER BY id LIMIT 1) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue"
+        sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE available <= $now AND attempts < max_tries ORDER BY id LIMIT 1) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout"
     }
     take.returning_opt<Job>()?
 }
 
 /// `reserve_job` for named queues, the first named first: a later queue is
 /// looked at only when those before it have nothing ready. Needs
-/// `queue_name_migrations`.
+/// `queue_name_migrations` and `job_timeout_migrations`.
 pub fn reserve_from(queues: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     fail_lost_jobs(true)?
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let until = now + RESERVE_SECONDS
     for queue in queues {
         let take = if on_postgres() {
-            sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE queue = $queue AND available <= $now AND attempts < max_tries ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue"
+            sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE queue = $queue AND available <= $now AND attempts < max_tries ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout"
         } else {
-            sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE queue = $queue AND available <= $now AND attempts < max_tries ORDER BY id LIMIT 1) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue"
+            sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE queue = $queue AND available <= $now AND attempts < max_tries ORDER BY id LIMIT 1) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout"
         }
         if take.returning_opt<Job>()? is .Some(job) { return .Some(job) }
     }
@@ -319,7 +337,7 @@ fn record_failure(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails {
 pub fn failed_jobs() -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let lines: Vec<str> = []
-    for job in sql"SELECT id, name, error AS payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue FROM jobs WHERE attempts >= max_tries AND available <= $now ORDER BY id".query_as<Job>()? {
+    for job in sql"SELECT id, name, error AS payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout FROM jobs WHERE attempts >= max_tries AND available <= $now ORDER BY id".query_as<Job>()? {
         lines.push("${job.id}  ${job.name}  ${job.payload}")
     }
     lines
