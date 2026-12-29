@@ -276,6 +276,14 @@ marrow.download_file(req, "storage/reports", name, "Report.pdf")  // a file on d
 
 Check first that the visitor may have the file. `download_file`'s path may come from a visitor: `..`, a leading `/`, a backslash, control characters, names starting with a dot and symbolic links all answer 404. The download name is safe in the header whatever it holds. Downloads are `private, no-store`.
 
+## File storage
+
+`marrow.disk("storage/app")` is a folder of the app's own files: `put`, `get`, `exists`, `delete`, `list` and `download`. Paths are relative; `..`, absolute paths, backslashes and symbolic links are refused with `BadPath`. There is no cloud driver.
+
+`marrow.UploadRules { max_bytes, types }` sets your own upload limits: check with `errors.file_within(field, file, rules)`, then `disk.store(dir, file, rules)`. The request body limit still applies.
+
+`marrow.temporary_download_url(config, "/files", path, expires)` signs a link to a route such as `/files/*path` with the `signed` middleware, whose handler answers `disk.download(req, path)`.
+
 ## Cache headers
 
 Responses are `private, no-store` unless you say otherwise. Let a route be cached in `routes.table`:

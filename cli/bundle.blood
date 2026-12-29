@@ -8650,18 +8650,33 @@ pub fn uploads(req: http.Request, name: str) -> Vec<Upload> {
 }
 
 /// The allowed extension a file name ends in, or empty.
-fn extension(filename: str) -> str {
+fn allowed_extension(filename: str, types: [str]) -> str {
     let lower = std.text.lower(filename)
-    for kind in SAFE_TYPES {
+    for kind in types {
         if lower.ends_with(kind) { return kind.clone() }
     }
     ""
 }
 
+fn extension(filename: str) -> str { allowed_extension(filename, SAFE_TYPES) }
+
 /// What is wrong with an upload, if anything.
 pub fn Errors.file(mut e: Errors, field: str, file: Upload) {
     if extension(file.filename).is_empty() { e.reject(field, "file", "must be a png, jpg, gif, webp, pdf or txt file") }
     if file.bytes.len() > MAX_UPLOAD_BYTES { e.reject(field, "file", "is larger than 5 MB") }
+}
+
+/// `file` with your own size limit and types.
+pub fn Errors.file_within(mut e: Errors, field: str, file: Upload, rules: UploadRules) {
+    if allowed_extension(file.filename, rules.types).is_empty() {
+        let names = ""
+        for i in 0..rules.types.len() {
+            if i > 0 { names.push(if i + 1 == rules.types.len() { " or " } else { ", " }) }
+            names.push(rules.types[i].replace(".", ""))
+        }
+        e.reject(field, "file", "must be a $names file")
+    }
+    if file.bytes.len() > rules.max_bytes { e.reject(field, "file", "is larger than ${rules.max_bytes} bytes") }
 }
 
 /// Saves an upload that passed `Errors.file` in `storage/uploads` under a random
@@ -9657,6 +9672,124 @@ pub fn due(every: i64) -> bool needs { std.sys.Clock } {
 pub fn on_one_server(name: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let minute = std.sys.Clock.wall().ns / 1_000_000_000 / 60
     take_lock("schedule:$name:$minute", "", 3600)?
+}
+"## },
+        File { path: "vendor/marrow/storage/disk.blood", text: r##"namespace marrow
+
+// A disk is a folder of the app's own files, after Laravel's local disk. Paths
+// are relative to its root and may come from a visitor: absolute paths, `.` and
+// `..` segments, backslashes, control characters and symbolic links are refused.
+// There is no cloud driver.
+//
+//     let reports = marrow.disk("storage/app")
+//     reports.put("invoices/1.txt", std.bytes.of_str("Paid"))?
+
+/// The path leaves the disk, or goes through a symbolic link.
+@derive(Copy, Show)
+pub struct BadPath {}
+
+pub struct Disk {
+    priv root: str
+}
+
+/// The disk kept in the folder `root`, which is made when first written to.
+pub fn disk(root: str) -> Disk { Disk { root: trim_slashes(root) } }
+
+/// What an upload may be. Extensions are written with their dot, in lower case.
+/// A request's body limit still applies, whatever `max_bytes` says.
+pub struct UploadRules {
+    pub max_bytes: u64
+    pub types: Vec<str>
+}
+
+/// The file at `path` on the disk, refusing anything that could leave it.
+fn Disk.place(d: Disk, path: str) -> str needs { std.sys.Fs } fails { BadPath } {
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c < 32 || c == 127 || c == '\\' { fail BadPath {} }
+    }
+    let full = d.root.clone()
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { fail BadPath {} }
+        full.push("/")
+        full.push(part)
+        // What is not there yet is no link.
+        let link = try { std.sys.Fs.lstat(full)?.kind is .Symlink } catch {
+            std.sys.IoError { .. } => false
+        }
+        if link { fail BadPath {} }
+    }
+    full
+}
+
+/// Writes a file, making its folders. The old file stays until the new one is
+/// whole.
+pub fn Disk.put(d: Disk, path: str, bytes: [u8]) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    let full = d.place(path)?
+    let cut = full.len()
+    while cut > 0 && full.byte(cut - 1) != '/' { cut -= 1 }
+    if cut > 1 {
+        let folder: view str = full[0..cut - 1]
+        std.sys.Fs.make_dir_all(folder.to_owned())?
+    }
+    std.sys.Fs.write_atomic(full, bytes)?
+}
+
+/// A file's bytes, or `.None` when there is no such file.
+pub fn Disk.get(d: Disk, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    if !d.exists(path)? { return .None }
+    .Some(std.sys.Fs.read(d.place(path)?)?)
+}
+
+/// Whether `path` is a file on the disk. A folder is not.
+pub fn Disk.exists(d: Disk, path: str) -> bool needs { std.sys.Fs } fails { BadPath } {
+    let full = d.place(path)?
+    try { std.sys.Fs.lstat(full)?.kind is .File } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Removes a file. One that is not there is not a failure.
+pub fn Disk.delete(d: Disk, path: str) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    if d.exists(path)? { std.sys.Fs.remove(d.place(path)?)? }
+}
+
+/// The paths of the files directly in `dir` (the root when empty), sorted.
+pub fn Disk.list(d: Disk, dir: str = "") -> Vec<str> needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    let full = if dir.is_empty() { d.root.clone() } else { d.place(dir)? }
+    let found: Vec<str> = []
+    if !std.sys.Fs.exists(full)? { return found }
+    for entry in std.sys.Fs.list(full)? {
+        if !(entry.kind is .File) { continue }
+        found.push(if dir.is_empty() { entry.name.clone() } else { "$dir/${entry.name}" })
+    }
+    found.sort()
+    found
+}
+
+/// Saves an upload in `dir` under a random name with its allowed extension and
+/// gives its path on the disk. A type the rules do not allow, or a file over
+/// their size, is `BadPath`: check with `Errors.file_within` first.
+pub fn Disk.store(d: Disk, dir: str, file: Upload, rules: UploadRules) -> str needs { std.sys.Fs, std.sys.Random } fails { BadPath, std.sys.IoError, std.os.Errno } {
+    let kind = allowed_extension(file.filename, rules.types)
+    if kind.is_empty() || file.bytes.len() > rules.max_bytes { fail BadPath {} }
+    let name = "${random_hex(16)?}$kind"
+    let path = if dir.is_empty() { name } else { "$dir/$name" }
+    d.put(path, file.bytes.view_of())?
+    path
+}
+
+/// A file as a download named `name` (its own name when empty), or a 404. Check
+/// first that this visitor may have it.
+pub fn Disk.download(d: Disk, req: http.Request, path: str, name: str = "") -> http.Response needs { std.sys.Fs } {
+    download_file(req, d.root, path, name)
+}
+
+/// A link to `route` followed by `path` that works until `expires`, in Unix
+/// seconds. The route, ending in `*path`, must have the "signed" middleware and
+/// answer with `download`.
+pub fn temporary_download_url(config: SessionConfig, route: str, path: str, expires: i64) -> str fails { UnsignableUrl } {
+    temporary_signed_url(config, "${trim_slashes(route)}/${escape_rest(path)}", expires)?
 }
 "## },
         File { path: "vendor/marrow/testing/fakes.blood", text: r##"namespace marrow
