@@ -279,6 +279,10 @@ HTML forms send only GET and POST. Add `marrow.method_field("DELETE")` (or `"PUT
 - Both follow only paths on this site: one leading `/`, no backslash, space or control character. `marrow.local_path` is that check, for any address you take from a request.
 - Sign-in's own paths (`/login`, `/register`, `/logout`) are fixed and not in the table.
 
+### The current route
+
+`routes.table().current_name(req)` is the matched route's name, such as `posts.show`, or `.None` for a 404, a file or a sign-in page. `routes.table().is_current(req, "posts.*")` matches it, with `*` for any text.
+
 ### Password confirmation
 
 `r.protect("settings", "password.confirm")` asks a signed-in user for their password again before the page, unless they gave it in the last three hours; `password.confirm:900` asks after 15 minutes. A guest is sent to sign in. The form is `/confirm-password` (5 tries a minute), which then returns to the page asked for. A refused form submission is not replayed: it returns to the page it was sent from, when the `Referer` names one on this site, and to `/` otherwise. A client that wants JSON gets 423. Signing in or out forgets the confirmation. It works with `marrow.route_middleware`, and `session.password_confirmed(now, seconds)` asks in your own code.
@@ -289,14 +293,14 @@ HTML forms send only GET and POST. Add `marrow.method_field("DELETE")` (or `"PUT
 
 ## Query strings and JSON bodies
 
-`marrow.query_params(req)` reads the query string, trimmed like form fields. It and `marrow.params(req)` share `text`, `text_or`, `has`, `filled`, `number`, `boolean` and `all` (for a repeated field):
+`marrow.query_params(req)` reads the query string, trimmed like form fields. It and `marrow.params(req)` share `text`, `text_or`, `optional` (`.None` for a missing or empty field), `has`, `filled`, `number`, `boolean` and `all` (for a repeated field):
 
 ```blood
 let filters = marrow.query_params(req)
 let page = filters.number("page") ?? 1
 ```
 
-`marrow.json_body<NewNote>(req)?` decodes a JSON body into a `@derive(std.Json)` struct. A body that is not JSON answers 400, and one that does not fit the struct 422, naming the field. It trims nothing.
+`marrow.json_body<NewNote>(req)?` decodes a JSON body into a `@derive(std.Json)` struct. A body that is not JSON answers 400, and one that does not fit the struct 422, naming the field. It trims nothing, and an empty string stays one: it is not turned into `null`.
 
 ## Downloads
 
@@ -448,6 +452,8 @@ const stream = new EventSource("/broadcasting?channel=news,private-orders.7");
 stream.addEventListener("shipped", (e) => { const { channel, data } = JSON.parse(e.data); });
 ```
 
+The request's log line shows what was sent: 200 for a stream that opened, or the refusal's status. Apps that only call `marrow.serve` answer 501.
+
 `data` is the text that was sent, so parse it again if it is JSON. If one channel of a stream is refused, the whole stream is (403), and the browser stops trying. Requests from another origin are refused. A private stream needs a signed-in browser session: it is checked before each message and every 5 seconds, and signing out, "sign out everywhere else" or a password change ends it. Every stream ends after an hour and the browser opens a new one. Messages sent while a page is not connected are not sent again. Channel and event names are 1 to 100 letters, digits, `_`, `-`, `.`, `:` or `|`; data is at most 16 KiB.
 
 A stream holds a connection, not a thread, so other requests carry on. `BROADCAST_CONNECTIONS` (1000) bounds the streams in all, never more than half of `WEB_MAX_CONNECTIONS`; guests may fill half of them, and one user `BROADCAST_PER_USER` (10). Past a bound the answer is 503. Blood does not give the client's address, so one visitor can fill the guests' half. A reader more than 64 KiB behind is dropped.
@@ -494,6 +500,8 @@ Nothing is cached unless you say so. Every response is `Cache-Control: private, 
 The home page of a new app and the list and record pages of generated resources are public pages.
 
 **Assets.** `href="/file"` and `src="/file"` links to files in `public/` get `?v=<content hash>`. The server remembers each hash and reads a file again only when its size, times or inode change. That address is kept for a year (`immutable`); any other address is revalidated with its `ETag` (`304`).
+
+**Asset host.** Set `ASSET_URL=https://cdn.example.com` (a path may follow) and pages' fingerprinted links point there; the content security policy then allows that host for styles, scripts, images and fonts. The host must serve your `public/`, for example as a CDN that pulls from the app. Pages with islands are left on the app's own host. `marrow.asset_url(base, "/logo.png")` builds one address, for example for mail. Apps made earlier add `marrow.AssetHost(marrow.setting("ASSET_URL", ""))` to the `provide` of `TrustHosts` in `main.blood`.
 
 **Public pages** are opt-in, per route, in `routes/web.blood`:
 
@@ -1388,8 +1396,10 @@ assert marrow.database_count("posts")? == 3
 
 - Sessions live in a cookie encrypted with `APP_KEY` (at least 32 bytes). Without it the app uses a temporary key and sessions end on restart. The cookie is encrypted (AES-256-GCM), so the visitor can neither read nor change it. Cookies that earlier versions only signed still work and are encrypted when next saved.
 - `session.flash("Saved.")` shows a message on the next page that calls `session.take_notice()`.
-- `session.put("cart", "3")` keeps a value; `get`, `pull` and `forget` read and remove it. `session.flash_value("status", "sent")` keeps one until `session.take_flash("status")` reads it (it does not expire after one request, as Laravel's does).
-- Values are text, the visitor can read them, and the whole session must stay under 1.8 KB: `put` and `flash_value` return false, and keep nothing new, when there is no room. Signing out forgets them, as does signing in as a different account.
+- `session.put("cart", "3")` keeps a value; `get`, `pull` and `forget` read and remove it. `session.flash_value("status", "sent")` keeps one until `session.take_flash("status")` reads it (it does not expire after one request, as Laravel's does). `session.reflash()` puts back what this request has read (flashed values, the notice, old input) for another read, and `keep_flash(["status"])` only those values.
+- Lists, numbers and `@derive(std.Json)` types are kept as JSON: `put_json("ids", ids)`, `get_json<Vec<i64>>("ids")`, `push("seen", id)` and `increment("visits")`. A value of another type is left as it is and reads as `.None`.
+- The whole session must stay under 1.8 KB: `put` and the others return false (`increment` `.None`), and keep nothing new, when there is no room. Signing out forgets everything, as does signing in as a different account.
+- `login` and `logout` (also `invalidate`) change the CSRF token. `session.regenerate()` changes it and keeps everything. A copy of an earlier cookie keeps its old token until it expires; ending its sign-in at `/sessions` ends it. A handler that calls it needs `std.sys.Random` in its `needs` and in those of `dispatch`.
 - After a rejected form, `session.remember(..)` keeps the errors and input and `session.old(..)` brings them back.
 - Every write needs the session's token: add `marrow.csrf_field(session.token())` to each form, or send an `X-CSRF-Token` header.
 - The blog sends the cookie over plain HTTP for localhost. Set `secure: true` in `SessionConfig` behind HTTPS.
