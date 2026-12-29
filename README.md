@@ -411,6 +411,22 @@ errors.required_with("city", city, postcode)
 errors.exists("team_id", team_id, "teams")?             // or "teams.slug"
 ```
 
+Lists and nested input name their fields by dot paths, as `items.0.name`. A form sends them as `tags[]` (read with `p.all("tags")`), `items[0][name]` (`p.list("items")`, one `Params` per entry) or `address[city]` (`p.nested("address")`):
+
+```blood
+let tags = p.all("tags")
+errors.min_items("tags", tags, 1)                      // and `max_items`, `distinct`
+for i in 0..tags.len() { errors.max_length("tags.$i", tags[i], 20) }
+let lines = p.list("items")
+for i in 0..lines.len() {
+    errors.within("items.$i")                          // errors are named items.0.name
+    errors.presence("name", lines[i].text("name"))
+    errors.leave()
+}
+```
+
+A custom message may use `*` for any index, as `items.*.name.presence`.
+
 Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`. Replace a message before the rules run: `errors.message("title.presence", "Give it a title")` for one field, or `errors.message("presence", ":field is needed")` for every field. A message that starts with a capital or the field's name is shown on its own, and any other follows the name.
 
 ## Serving
