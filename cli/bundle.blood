@@ -212,6 +212,11 @@ pub fn run(name: str) -> bool needs { sql.Db, std.sys.Stdio } fails { sql.Error 
 
 /// What runs on a schedule, as `schedule:list` shows it. Have cron run
 /// `schedule:run` once a minute, or keep `schedule:work` running.
+///
+/// A task may also say: `zone: "Europe/Berlin"`, `every_seconds: 10`,
+/// `between: "08:00-17:00"`, `environments: ["production"]`, `job: "log"` with
+/// `payload`, `command: ["cache:prune"]`, `exec: ["/usr/bin/env", "date"]`,
+/// `shell: "date >> storage/dates.log"` and `ping_success: "https://.."`.
 pub fn tasks() -> Vec<marrow.Task> {
     [
         marrow.Task { name: "hourly-check", cron: "0 * * * *" },
@@ -231,6 +236,11 @@ pub fn run_task(name: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails 
         return .None
     }
     .Some("no task is named $name")
+}
+
+/// Asked before each run of a task. `false` skips it, which is not a failure.
+pub fn wanted(name: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    true
 }
 
 /// Before a task. `.Some` stops it and counts as its failure.
@@ -18707,6 +18717,201 @@ pub fn close_signals(move watcher: std.sys.SignalWatcher) needs { std.sys.Signal
     try { std.sys.Signals.close(move watcher)? } catch { e => std.sys.Stdio.eprintln("closing the signal watcher: $e") }
 }
 "## },
+        File { path: "vendor/marrow/schedule/run.blood", text: r##"namespace marrow
+
+/// One `schedule:run`: the tasks due in the minute it started, then the repeats
+/// of those with `every_seconds` until that minute ends.
+///
+///     let run = marrow.schedule_run(scheduled.tasks())
+///     while run.next_due() is .Some(task) {
+///         let .Some(started) = run.start(task)? else { continue }
+///         let error = if task.runs_itself() { marrow.run_declared(task) } else { .. }
+///         let result = run.finish(started, error)?
+///     }
+///
+/// Tasks run one after another, so a slow one delays the repeats of the rest.
+/// A turn that was missed is not made up for.
+pub struct ScheduleRun {
+    tasks: Vec<Task>
+    /// When each task's next repeat may start, in nanoseconds.
+    next_at: Vec<i64>
+    /// Whether this server has this minute of a `one_server` task: 0 unasked,
+    /// 1 it has, 2 another does.
+    elected: Vec<i64>
+    position: u64
+    /// The minute, counted from 1970, that the run is for.
+    minute: i64
+}
+
+const NEVER: i64 = 9_000_000_000_000_000_000
+const SECOND: i64 = 1_000_000_000
+
+/// The environment the app runs in: `APP_ENV`, or `production` if unset.
+fn app_environment() -> str needs { std.sys.Env, std.sys.Fs } {
+    let name = setting("APP_ENV", "")
+    if name.is_empty() { "production" } else { name }
+}
+
+/// Picks out what is due now: by expression and windows, on each task's own
+/// clock, in this environment. A task that can never be judged is named on
+/// stderr.
+pub fn schedule_run(tasks: Vec<Task>) -> ScheduleRun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let now = std.sys.Clock.wall().ns / SECOND
+    let env = app_environment()
+    let run = ScheduleRun { tasks: [], next_at: [], elected: [], position: 0, minute: now / 60 }
+    for task in tasks {
+        if !task.environments.is_empty() && !task.environments.contains(env) { continue }
+        if !valid_repeat(task.every_seconds) {
+            std.sys.Stdio.eprintln("task ${task.name} never runs: every_seconds must divide 60")
+            continue
+        }
+        let due = if task.zone.is_empty() {
+            task.is_due(now)
+        } else if load_zone(task.zone) is .Some(zone) {
+            zoned_due(task, zone, now)
+        } else {
+            std.sys.Stdio.eprintln("task ${task.name} never runs: unknown time zone `${task.zone}`")
+            false
+        }
+        if due {
+            run.tasks.push(task.clone())
+            run.next_at.push(NEVER)
+            run.elected.push(0)
+        }
+    }
+    run
+}
+
+/// The next task to try: each due one in turn, then whichever repeats next,
+/// after waiting for its time. `.None` ends the run.
+pub fn ScheduleRun.next_due(mut run: ScheduleRun) -> Option<Task> needs { std.sys.Clock } {
+    let chosen = run.position
+    if chosen < run.tasks.len() {
+        run.position += 1
+    } else {
+        let soonest = NEVER
+        for i in 0..run.tasks.len() {
+            if run.next_at[i] < soonest {
+                soonest = run.next_at[i]
+                chosen = i
+            }
+        }
+        if soonest == NEVER { return .None }
+        let now = std.sys.Clock.wall().ns
+        let at = if soonest > now { soonest } else { now }
+        // The next minute's run has the turns from there on.
+        let end = (run.minute + 1) * 60 * SECOND
+        if at >= end { return .None }
+        if at > now { std.sys.Clock.sleep(std.time.nanos((at - now).to_u64())) }
+        if std.sys.Clock.wall().ns >= end { return .None }
+    }
+    let every = run.tasks[chosen].every_seconds
+    run.next_at[chosen] = if every == 0 { NEVER } else { std.sys.Clock.wall().ns + every * SECOND }
+    .Some(run.tasks[chosen].clone())
+}
+
+/// `start_task` for a run: a `one_server` task's minute is asked for once, for
+/// the minute the run is for, and its repeats stay with the server that got it.
+/// Then `ping_before` is asked for. `.None` means skip it.
+pub fn ScheduleRun.start(mut run: ScheduleRun, task: Task) -> Option<Started> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll } fails { sql.Error, std.os.Errno } {
+    let at = run.tasks.len()
+    for i in 0..run.tasks.len() {
+        if run.tasks[i].name == task.name { at = i }
+    }
+    if at == run.tasks.len() { return .None }
+    if task.one_server && run.elected[at] == 2 { return .None }
+    let owner = ""
+    if task.overlap > 0 {
+        let .Some(taken) = lock(overlap_name(task.name), task.overlap)? else { return .None }
+        owner = taken
+    }
+    if task.one_server && run.elected[at] == 0 {
+        let won = take_lock("schedule:${task.name}:${run.minute}", "", 3600)?
+        run.elected[at] = if won { 1 } else { 2 }
+        if !won {
+            run.next_at[at] = NEVER
+            if !owner.is_empty() { let _ = release_lock(overlap_name(task.name), owner)? }
+            return .None
+        }
+    }
+    ping(task.ping_before, task.name, "ping_before")
+    .Some(started_task(task, owner))
+}
+
+/// `finish_task`, then the task's pings.
+pub fn ScheduleRun.finish(mut run: ScheduleRun, started: Started, error: Option<str>) -> TaskResult needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll } fails { sql.Error } {
+    let after = started.ping_after.clone()
+    let success = started.ping_success.clone()
+    let failure = started.ping_failure.clone()
+    let result = finish_task(started, error)?
+    ping(after, result.name, "ping_after")
+    if result.failed() { ping(failure, result.name, "ping_failure") } else { ping(success, result.name, "ping_success") }
+    result
+}
+
+/// Asks for `url`, giving up after ten seconds. The address is the app's own
+/// choice, so plain HTTP and private hosts are allowed. It may carry a secret,
+/// so it is never printed.
+fn ping(url: str, task: str, kind: str) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll } {
+    if url.is_empty() { return }
+    provide { http.DnsLookup } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            send_ping(url, task, kind)
+        }
+    }
+}
+
+fn send_ping(url: str, task: str, kind: str) needs { http.Client, std.sys.Stdio } {
+    let limit = http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 10_000, idle_ms: 10_000 }
+    try {
+        let response = http.Client.get(url, http.RequestOptions { timeout: .Some(limit) })?
+        if response.status >= 400 { std.sys.Stdio.eprintln("task $task: $kind was answered ${response.status}") }
+    } catch {
+        _ => std.sys.Stdio.eprintln("task $task: $kind could not be sent")
+    }
+}
+
+/// Whether the task is run by `run_declared` rather than by `run_task`: it has
+/// a declared action, or an `output` file.
+pub fn Task.runs_itself(t: Task) -> bool { t.declared() > 0 || !t.output.is_empty() }
+
+fn Task.declared(t: Task) -> i64 {
+    let count: i64 = 0
+    if !t.job.is_empty() { count += 1 }
+    if !t.command.is_empty() { count += 1 }
+    if !t.exec.is_empty() { count += 1 }
+    if !t.shell.is_empty() { count += 1 }
+    count
+}
+
+/// Does a task that `runs_itself`: queues its `job`, or runs its `command`,
+/// `exec` or `shell` in a process of its own, or else `run_captured`. `.Some`
+/// says why it failed.
+pub fn run_declared(task: Task) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Process } {
+    if task.declared() > 1 { return .Some("declares more than one of job, command, exec and shell") }
+    if !task.job.is_empty() {
+        return try {
+            dispatch_with(task.job, task.payload, JobOptions { queue: task.queue.clone() })?
+            .None
+        } catch {
+            e => .Some("could not queue ${task.job}: $e")
+        }
+    }
+    if !task.command.is_empty() {
+        let name = task.command[0].clone()
+        // Either would start the scheduler again from inside itself.
+        if name == "schedule:run" || name == "schedule:work" { return .Some("cannot schedule $name") }
+        return run_program(task, "", task.command)
+    }
+    if !task.exec.is_empty() {
+        let args: Vec<str> = []
+        for i in 1..task.exec.len() { args.push(task.exec[i].clone()) }
+        return run_program(task, task.exec[0], args)
+    }
+    if !task.shell.is_empty() { return run_program(task, "/bin/sh", ["-c", task.shell.clone()]) }
+    run_captured(task)
+}
+"## },
         File { path: "vendor/marrow/schedule/schedule.blood", text: r##"namespace marrow
 
 // Times are UTC, and each answer is true for the one minute that matches, so
@@ -18920,6 +19125,9 @@ fn month_day(days: i64) -> (i64, i64) {
 /// A scheduled task, as `console/schedule.blood` lists it:
 ///
 ///     marrow.Task { name: "report", cron: "0 8 * * 1", overlap: 3600, one_server: true }
+///
+/// `zone`, `environments`, `every_seconds`, pings and the declared actions
+/// work through `schedule_run`.
 pub struct Task {
     /// What `run_task` is given, and what its locks are kept under.
     pub name: str
@@ -18938,6 +19146,36 @@ pub struct Task {
     pub output: str = ""
     /// Add to `output` rather than replace it.
     pub append: bool = false
+    /// A time zone such as `Europe/Berlin`, read from the server's
+    /// `/usr/share/zoneinfo`. It follows daylight saving and replaces `offset`.
+    pub zone: str = ""
+    /// Repeat every so many seconds in each minute `cron` names: a number that
+    /// divides 60, or 0 for once a minute.
+    pub every_seconds: i64 = 0
+    /// Only from and to these times, as `"08:00-17:00"`, on the task's clock.
+    pub between: str = ""
+    /// Never from and to these times.
+    pub unless_between: str = ""
+    /// Run only where `APP_ENV` is one of these; unset counts as `production`.
+    /// Empty means everywhere.
+    pub environments: Vec<str> = []
+    /// Queue this job, with `payload`, instead of calling `run_task`.
+    pub job: str = ""
+    pub payload: str = ""
+    pub queue: str = "default"
+    /// Run this command of the app, such as `["cache:prune"]`.
+    pub command: Vec<str> = []
+    /// Run this program with these arguments, without a shell.
+    pub exec: Vec<str> = []
+    /// Run this line with `/bin/sh -c`.
+    pub shell: str = ""
+    /// Addresses asked for with GET: ahead of the task, after it, and after it
+    /// only if it worked or failed. A ping that fails is noted on stderr and
+    /// changes nothing else.
+    pub ping_before: str = ""
+    pub ping_after: str = ""
+    pub ping_success: str = ""
+    pub ping_failure: str = ""
 }
 
 /// A task that `start_task` let through. `finish_task` releases its lock.
@@ -18945,6 +19183,9 @@ pub struct Started {
     name: str
     output: str
     owner: str
+    ping_after: str
+    ping_success: str
+    ping_failure: str
 }
 
 /// How a task ended.
@@ -18958,12 +19199,38 @@ pub struct TaskResult {
 
 pub fn TaskResult.failed(r: TaskResult) -> bool { r.error is .Some(_) }
 
-/// Whether the task's expression names the minute of the Unix time `now`.
-pub fn Task.is_due(t: Task, now: i64) -> bool { cron_matches(t.cron, now + t.offset * 60) }
+/// Whether the task is due at the Unix time `now`. Always false for a task with
+/// a `zone`, whose clock only `schedule_run` can read.
+pub fn Task.is_due(t: Task, now: i64) -> bool {
+    t.zone.is_empty() && t.due_on_clock(now + t.offset * 60)
+}
+
+/// Whether the task is due when its own clock reads `local`.
+fn Task.due_on_clock(t: Task, local: i64) -> bool {
+    valid_repeat(t.every_seconds) && cron_matches(t.cron, local) && t.inside_windows(local)
+}
+
+/// A window that cannot be read lets nothing run.
+fn Task.inside_windows(t: Task, local: i64) -> bool {
+    if !t.between.is_empty() && !(span(local, t.between) ?? false) { return false }
+    if t.unless_between.is_empty() { return true }
+    if span(local, t.unless_between) is .Some(inside) { !inside } else { false }
+}
+
+/// `window` of one `HH:MM-HH:MM` text.
+fn span(now: i64, text: str) -> Option<bool> {
+    let ends = text.split("-")
+    if ends.len() != 2 { return .None }
+    window(now, ends[0], ends[1])
+}
+
+fn valid_repeat(seconds: i64) -> bool { seconds == 0 || (seconds > 0 && seconds < 60 && 60 % seconds == 0) }
 
 /// The Unix time of the next minute after `now`'s that the task is due, within
-/// four years. `.None` if there is none or the expression cannot be read.
+/// four years, by `cron` and `offset`. `.None` if there is none, the expression
+/// cannot be read or the task has a `zone`.
 pub fn Task.next_run(t: Task, now: i64) -> Option<i64> {
+    if !t.zone.is_empty() { return .None }
     let cron = cron_parse(t.cron)?
     let start = ((now + t.offset * 60) / 60 + 1) * 60
     let first = start / 86400
@@ -18973,21 +19240,21 @@ pub fn Task.next_run(t: Task, now: i64) -> Option<i64> {
             if !has(cron.hours, hour) { continue }
             for minute in 0i64..60 {
                 let at = day * 86400 + hour * 3600 + minute * 60
-                if at >= start && has(cron.minutes, minute) { return .Some(at - t.offset * 60) }
+                if at >= start && has(cron.minutes, minute) && t.inside_windows(at) { return .Some(at - t.offset * 60) }
             }
         }
     }
     .None
 }
 
-/// The tasks due this minute, in their order.
+/// The tasks due this minute, in their order, for a loop of your own. It leaves
+/// out tasks with a `zone` or `environments`, which only `schedule_run` can
+/// judge.
 pub fn due_tasks(tasks: Vec<Task>) -> Vec<Task> needs { std.sys.Clock } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let out: Vec<Task> = []
     for task in tasks {
-        if task.is_due(now) {
-            out.push(Task { name: task.name.clone(), cron: task.cron.clone(), offset: task.offset, overlap: task.overlap, one_server: task.one_server, output: task.output.clone(), append: task.append })
-        }
+        if task.environments.is_empty() && task.is_due(now) { out.push(task.clone()) }
     }
     out
 }
@@ -19004,7 +19271,11 @@ pub fn start_task(task: Task) -> Option<Started> needs { sql.Db, std.sys.Clock, 
         if !owner.is_empty() { let _ = release_lock(overlap_name(task.name), owner)? }
         return .None
     }
-    .Some(Started { name: task.name.clone(), output: task.output.clone(), owner })
+    .Some(started_task(task, owner))
+}
+
+fn started_task(task: Task, owner: str) -> Started {
+    Started { name: task.name.clone(), output: task.output.clone(), owner: owner.clone(), ping_after: task.ping_after.clone(), ping_success: task.ping_success.clone(), ping_failure: task.ping_failure.clone() }
 }
 
 /// Releases the task's lock, reports a failure on stderr and returns how it
@@ -19026,15 +19297,27 @@ fn overlap_name(name: str) -> str { "task:$name" }
 /// stdout and stderr going to the task's `output`. `.Some` says why it failed:
 /// an error, a crash, or an output file that cannot be opened.
 pub fn run_captured(task: Task) -> Option<str> needs { std.sys.Process } {
+    run_program(task, "", ["schedule:task", task.name.clone()])
+}
+
+/// Runs `program`, or this app if it is empty, with `args`. What it writes goes
+/// to the task's `output` if it has one, and otherwise where the scheduler's goes.
+fn run_program(task: Task, program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let note = if task.output.is_empty() { "" } else { "; see ${task.output}" }
     try {
-        let command = std.sys.command(std.sys.Process.self_path()?)
-        std.sys.arg(mut command, "schedule:task")
-        std.sys.arg(mut command, task.name)
-        command.stdout = .File { path: task.output.clone(), append: task.append }
-        command.stderr = .MergeStdout
+        let path = if program.is_empty() { std.sys.Process.self_path()? } else { program.clone() }
+        let command = std.sys.command(path)
+        for arg in args { std.sys.arg(mut command, arg) }
+        if task.output.is_empty() {
+            command.stdout = .Inherit
+            command.stderr = .Inherit
+        } else {
+            command.stdout = .File { path: task.output.clone(), append: task.append }
+            command.stderr = .MergeStdout
+        }
         match std.sys.Process.run_status(command)?.status {
-            .Code { code } => if code == 0 { .None } else { .Some("ended with code $code; see ${task.output}") }
-            .Signal { number } => .Some("was ended by signal $number; see ${task.output}")
+            .Code { code } => if code == 0 { .None } else { .Some("ended with code $code$note") }
+            .Signal { number } => .Some("was ended by signal $number$note")
             .Unknown => .Some("ended without a status")
         }
     } catch {
@@ -19044,31 +19327,43 @@ pub fn run_captured(task: Task) -> Option<str> needs { std.sys.Process } {
 
 /// What `schedule:list` prints: each task, its expression and its next run in
 /// UTC. A task whose overlap lock is held is marked `[locked]`.
-pub fn schedule_list(tasks: Vec<Task>) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn schedule_list(tasks: Vec<Task>) -> str needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error } {
     if tasks.is_empty() { return "No scheduled tasks found.\n" }
     let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let shifted = false
+    let env = app_environment()
+    let zoned = false
+    let limited = false
     for task in tasks {
-        if task.offset != 0 { shifted = true }
+        if task.offset != 0 || !task.zone.is_empty() { zoned = true }
+        if !task.environments.is_empty() { limited = true }
     }
     let headers: Vec<str> = ["Task", "Schedule"]
-    if shifted { headers.push("UTC offset") }
+    if zoned { headers.push("Zone") }
+    if limited { headers.push("Environments") }
     headers.push("Next run (UTC)")
     let rows: Vec<Vec<str>> = []
     for task in tasks {
         let held = task.overlap > 0 && cache_has("marrow_lock:${overlap_name(task.name)}")?
-        let row: Vec<str> = [if held { "${task.name} [locked]" } else { task.name.clone() }, task.cron.clone()]
-        if shifted { row.push(offset_text(task.offset)) }
-        row.push(if !cron_valid(task.cron) {
-            "Unreadable expression"
-        } else if task.next_run(now) is .Some(at) {
-            utc_text(at)
-        } else {
-            "No run within four years"
-        })
+        let repeat = if task.every_seconds == 0 { "" } else { " every ${task.every_seconds}s" }
+        let row: Vec<str> = [if held { "${task.name} [locked]" } else { task.name.clone() }, "${task.cron}$repeat"]
+        if zoned { row.push(if task.zone.is_empty() { offset_text(task.offset) } else { task.zone.clone() }) }
+        if limited { row.push(if task.environments.is_empty() { "all" } else if task.environments.contains(env) { "${std.text.join(task.environments, ", ")} (here)" } else { "${std.text.join(task.environments, ", ")} (not here)" }) }
+        row.push(next_run_text(task, now))
         rows.push(row)
     }
     text_table(headers, rows)
+}
+
+fn next_run_text(task: Task, now: i64) -> str needs { std.sys.Fs } {
+    if !cron_valid(task.cron) { return "Unreadable expression" }
+    if !valid_repeat(task.every_seconds) { return "every_seconds must divide 60" }
+    let next: Option<i64> = if task.zone.is_empty() {
+        task.next_run(now)
+    } else {
+        let .Some(zone) = load_zone(task.zone) else { return "Unknown time zone" }
+        zoned_next_run(task, zone, now)
+    }
+    if next is .Some(at) { utc_text(at) } else { "No run within four years" }
 }
 
 fn offset_text(minutes: i64) -> str {
@@ -19141,6 +19436,283 @@ fn wait_for(move run: std.sys.IoChild) needs { std.sys.Process, std.sys.Stdio } 
     try { let _ = run.wait()? } catch {
         e => std.sys.Stdio.eprintln("waiting for schedule:run: $e")
     }
+}
+"## },
+        File { path: "vendor/marrow/schedule/zones.blood", text: r##"namespace marrow
+
+// Time zones from the server's compiled zone files (TZif, RFC 8536): the listed
+// transitions, then the rule in the footer for the times after the last one.
+
+struct Zone {
+    /// When the offset changes, in Unix time, oldest first.
+    times: Vec<i64>
+    /// Seconds ahead of UTC from each of those on.
+    offsets: Vec<i64>
+    /// Before the first of them.
+    first: i64
+    rule: Option<ZoneRule>
+}
+
+/// A footer such as `CET-1CEST,M3.5.0,M10.5.0/3`, offsets in seconds ahead.
+struct ZoneRule {
+    standard: i64
+    saving: i64
+    has_saving: bool
+    start: ZoneDay
+    end: ZoneDay
+}
+
+/// Week `week` (5 is the last) and weekday (0 is Sunday) of a month, at `time`
+/// seconds after that day's midnight.
+@derive(Copy)
+struct ZoneDay {
+    month: i64
+    week: i64
+    weekday: i64
+    time: i64
+}
+
+/// `.None` if the server has no such zone, or its file cannot be read.
+fn load_zone(name: str) -> Option<Zone> needs { std.sys.Fs } {
+    if !zone_name_ok(name) { return .None }
+    let data = try { std.sys.Fs.read("/usr/share/zoneinfo/$name")? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    parse_zone(data)
+}
+
+/// Letters, digits, `_`, `+` and `-` in parts joined by `/`, so that a name
+/// stays inside the zone folder.
+fn zone_name_ok(name: str) -> bool {
+    if name.len() > 64 { return false }
+    for part in name.split("/") {
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            let byte = part.byte(i)
+            let letter = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+            if !letter && !(byte >= '0' && byte <= '9') && byte != '_' && byte != '+' && byte != '-' { return false }
+        }
+    }
+    true
+}
+
+/// The big-endian signed number of `size` bytes at `at`.
+fn zone_number(data: Vec<u8>, at: u64, size: u64) -> i64 {
+    let out: i64 = 0
+    for i in at..at + size {
+        let byte = data[i].to_i64()
+        out = if i == at && byte > 127 { byte - 256 } else { out * 256 + byte }
+    }
+    out
+}
+
+fn zone_count(data: Vec<u8>, at: u64) -> Option<u64> {
+    let n = zone_number(data, at, 4)
+    if n < 0 || n > 100_000 { return .None }
+    .Some(n.to_u64())
+}
+
+fn parse_zone(data: Vec<u8>) -> Option<Zone> {
+    // A version 1 file has no footer and only 32-bit times; none is written now.
+    if data.len() < 44 || data[0] != 'T' || data[1] != 'Z' || data[2] != 'i' || data[3] != 'f' || data[4] < '2' { return .None }
+    let skip = 44 + zone_count(data, 32)? * 5 + zone_count(data, 36)? * 6 + zone_count(data, 40)? + zone_count(data, 28)? * 8 + zone_count(data, 24)? + zone_count(data, 20)?
+    if data.len() < skip + 44 { return .None }
+    let isut = zone_count(data, skip + 20)?
+    let isstd = zone_count(data, skip + 24)?
+    let leaps = zone_count(data, skip + 28)?
+    let transitions = zone_count(data, skip + 32)?
+    let types = zone_count(data, skip + 36)?
+    let chars = zone_count(data, skip + 40)?
+    let times_at = skip + 44
+    let which_at = times_at + transitions * 8
+    let types_at = which_at + transitions
+    let footer = types_at + types * 6 + chars + leaps * 12 + isstd + isut
+    if types == 0 || data.len() < footer + 2 { return .None }
+    let times: Vec<i64> = []
+    let offsets: Vec<i64> = []
+    for i in 0..transitions {
+        let kind = data[which_at + i].to_u64()
+        if kind >= types { return .None }
+        times.push(zone_number(data, times_at + i * 8, 8))
+        offsets.push(zone_number(data, types_at + kind * 6, 4))
+    }
+    let line: Vec<u8> = []
+    for i in footer + 1..data.len() {
+        if data[i] == '\n' { break }
+        line.push(data[i])
+    }
+    .Some(Zone { times, offsets, first: zone_number(data, types_at, 4), rule: parse_rule(line) })
+}
+
+/// Reads a footer, moving `at` along as it goes.
+struct RuleText {
+    bytes: Vec<u8>
+    at: u64
+}
+
+fn RuleText.peek(t: RuleText) -> u8 { if t.at < t.bytes.len() { t.bytes[t.at] } else { 0 } }
+
+fn RuleText.take(mut t: RuleText, byte: u8) -> bool {
+    if t.peek() != byte { return false }
+    t.at += 1
+    true
+}
+
+fn RuleText.digits(mut t: RuleText) -> Option<i64> {
+    let out: i64 = 0
+    let any = false
+    while t.peek() >= '0' && t.peek() <= '9' && out < 10_000 {
+        out = out * 10 + (t.peek() - '0').to_i64()
+        t.at += 1
+        any = true
+    }
+    if any { .Some(out) } else { .None }
+}
+
+/// Past a zone's short name: letters, or anything in `<..>`.
+fn RuleText.name(mut t: RuleText) -> bool {
+    let from = t.at
+    if t.take('<') {
+        while t.at < t.bytes.len() && t.peek() != '>' { t.at += 1 }
+        return t.take('>')
+    }
+    while (t.peek() >= 'a' && t.peek() <= 'z') || (t.peek() >= 'A' && t.peek() <= 'Z') { t.at += 1 }
+    t.at > from
+}
+
+/// `[+-]hh[:mm[:ss]]` in seconds.
+fn RuleText.clock(mut t: RuleText) -> Option<i64> {
+    let sign: i64 = if t.take('-') { -1 } else { 1 }
+    if sign == 1 { let _ = t.take('+') }
+    let out = t.digits()? * 3600
+    if t.take(':') {
+        out += t.digits()? * 60
+        if t.take(':') { out += t.digits()? }
+    }
+    .Some(sign * out)
+}
+
+/// `Mm.w.d[/time]`, the only form zone files are written with today.
+fn RuleText.day(mut t: RuleText) -> Option<ZoneDay> {
+    if !t.take(',') || !t.take('M') { return .None }
+    let month = t.digits()?
+    if !t.take('.') { return .None }
+    let week = t.digits()?
+    if !t.take('.') { return .None }
+    let weekday = t.digits()?
+    let time: i64 = 7200
+    if t.take('/') { time = t.clock()? }
+    if month < 1 || month > 12 || week < 1 || week > 5 || weekday > 6 { return .None }
+    .Some(ZoneDay { month, week, weekday, time })
+}
+
+fn parse_rule(move line: Vec<u8>) -> Option<ZoneRule> {
+    let text = RuleText { bytes: line, at: 0 }
+    if !text.name() { return .None }
+    // Written as hours behind UTC, so the sign turns over.
+    let standard = 0 - text.clock()?
+    let none = ZoneDay { month: 1, week: 1, weekday: 0, time: 0 }
+    if text.at == text.bytes.len() { return .Some(ZoneRule { standard, saving: standard, has_saving: false, start: none, end: none }) }
+    if !text.name() { return .None }
+    let saving = standard + 3600
+    if text.peek() != ',' { saving = 0 - text.clock()? }
+    let start = text.day()?
+    let end = text.day()?
+    if text.at != text.bytes.len() { return .None }
+    .Some(ZoneRule { standard, saving, has_saving: true, start, end })
+}
+
+/// The day counted from 1970-01-01 of a date, for years from 1970 on.
+fn days_of(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let of_era = y % 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let of_year = (153 * shifted + 2) / 5 + day - 1
+    y / 400 * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+fn ZoneDay.on(d: ZoneDay, year: i64) -> i64 {
+    let first = days_of(year, d.month, 1)
+    let next = if d.month == 12 { days_of(year + 1, 1, 1) } else { days_of(year, d.month + 1, 1) }
+    let day = first + (d.weekday - (first + 4) % 7 + 7) % 7 + (d.week - 1) * 7
+    (if day >= next { day - 7 } else { day }) * 86400 + d.time
+}
+
+fn year_of(at: i64) -> i64 {
+    let year = 1970 + at / 31_556_952
+    if at < days_of(year, 1, 1) * 86400 { year - 1 } else if at >= days_of(year + 1, 1, 1) * 86400 { year + 1 } else { year }
+}
+
+fn ZoneRule.offset_at(r: ZoneRule, at: i64) -> i64 {
+    if !r.has_saving { return r.standard }
+    let year = year_of(at + r.standard)
+    // Each change is written on the clock in force before it.
+    let start = r.start.on(year) - r.standard
+    let end = r.end.on(year) - r.saving
+    let saving = if start < end { at >= start && at < end } else { at >= start || at < end }
+    if saving { r.saving } else { r.standard }
+}
+
+/// Seconds the zone is ahead of UTC at the Unix time `at`.
+fn Zone.offset_at(z: Zone, at: i64) -> i64 {
+    let n = z.times.len()
+    if n == 0 || at >= z.times[n - 1] {
+        if z.rule is .Some(rule) { return rule.offset_at(at) }
+        return if n == 0 { z.first } else { z.offsets[n - 1] }
+    }
+    let low: u64 = 0
+    let high = n
+    while low < high {
+        let middle = (low + high) / 2
+        if z.times[middle] <= at { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { z.first } else { z.offsets[low - 1] }
+}
+
+/// Whether the clock at `at` shows a time it has shown before, having been put
+/// back since.
+fn Zone.is_repeat(z: Zone, at: i64) -> bool {
+    let now = z.offset_at(at)
+    let before = z.offset_at(at - 86400)
+    before > now && z.offset_at(at - (before - now)) == before
+}
+
+/// A task tied to some hours must not run again when the clock is put back and
+/// shows them twice. One that runs every hour goes on as the hours pass.
+fn every_hour(expression: str) -> bool { cron_parse(expression) is .Some(cron) && cron.hours == 16_777_215 }
+
+/// A time the clock jumps over is not made up for.
+fn zoned_due(task: Task, zone: Zone, at: i64) -> bool {
+    task.due_on_clock(at + zone.offset_at(at)) && (every_hour(task.cron) || !zone.is_repeat(at))
+}
+
+/// `next_run` on a zone's clock.
+fn zoned_next_run(task: Task, zone: Zone, now: i64) -> Option<i64> {
+    let cron = cron_parse(task.cron)?
+    let hourly = every_hour(task.cron)
+    let first = (now + zone.offset_at(now)) / 86400
+    for day in first..first + 1462 {
+        if !day_matches(cron, day) { continue }
+        let best: Option<i64> = .None
+        for hour in 0i64..24 {
+            if !has(cron.hours, hour) { continue }
+            for minute in 0i64..60 {
+                if !has(cron.minutes, minute) { continue }
+                let local = day * 86400 + hour * 3600 + minute * 60
+                if !task.inside_windows(local) { continue }
+                // Read by the offsets either side of a change: none, one or two
+                // instants show this time.
+                for offset in [zone.offset_at(local - 86400), zone.offset_at(local + 86400)] {
+                    let at = local - offset
+                    if at / 60 <= now / 60 || zone.offset_at(at) != offset { continue }
+                    if !hourly && zone.is_repeat(at) { continue }
+                    if (best ?? at) >= at { best = .Some(at) }
+                }
+            }
+        }
+        if best is .Some(at) { return .Some(at) }
+    }
+    .None
 }
 "## },
         File { path: "vendor/marrow/storage/disk.blood", text: r##"namespace marrow

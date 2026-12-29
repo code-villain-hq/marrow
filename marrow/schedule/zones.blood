@@ -1,0 +1,276 @@
+namespace marrow
+
+// Time zones from the server's compiled zone files (TZif, RFC 8536): the listed
+// transitions, then the rule in the footer for the times after the last one.
+
+struct Zone {
+    /// When the offset changes, in Unix time, oldest first.
+    times: Vec<i64>
+    /// Seconds ahead of UTC from each of those on.
+    offsets: Vec<i64>
+    /// Before the first of them.
+    first: i64
+    rule: Option<ZoneRule>
+}
+
+/// A footer such as `CET-1CEST,M3.5.0,M10.5.0/3`, offsets in seconds ahead.
+struct ZoneRule {
+    standard: i64
+    saving: i64
+    has_saving: bool
+    start: ZoneDay
+    end: ZoneDay
+}
+
+/// Week `week` (5 is the last) and weekday (0 is Sunday) of a month, at `time`
+/// seconds after that day's midnight.
+@derive(Copy)
+struct ZoneDay {
+    month: i64
+    week: i64
+    weekday: i64
+    time: i64
+}
+
+/// `.None` if the server has no such zone, or its file cannot be read.
+fn load_zone(name: str) -> Option<Zone> needs { std.sys.Fs } {
+    if !zone_name_ok(name) { return .None }
+    let data = try { std.sys.Fs.read("/usr/share/zoneinfo/$name")? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    parse_zone(data)
+}
+
+/// Letters, digits, `_`, `+` and `-` in parts joined by `/`, so that a name
+/// stays inside the zone folder.
+fn zone_name_ok(name: str) -> bool {
+    if name.len() > 64 { return false }
+    for part in name.split("/") {
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            let byte = part.byte(i)
+            let letter = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+            if !letter && !(byte >= '0' && byte <= '9') && byte != '_' && byte != '+' && byte != '-' { return false }
+        }
+    }
+    true
+}
+
+/// The big-endian signed number of `size` bytes at `at`.
+fn zone_number(data: Vec<u8>, at: u64, size: u64) -> i64 {
+    let out: i64 = 0
+    for i in at..at + size {
+        let byte = data[i].to_i64()
+        out = if i == at && byte > 127 { byte - 256 } else { out * 256 + byte }
+    }
+    out
+}
+
+fn zone_count(data: Vec<u8>, at: u64) -> Option<u64> {
+    let n = zone_number(data, at, 4)
+    if n < 0 || n > 100_000 { return .None }
+    .Some(n.to_u64())
+}
+
+fn parse_zone(data: Vec<u8>) -> Option<Zone> {
+    // A version 1 file has no footer and only 32-bit times; none is written now.
+    if data.len() < 44 || data[0] != 'T' || data[1] != 'Z' || data[2] != 'i' || data[3] != 'f' || data[4] < '2' { return .None }
+    let skip = 44 + zone_count(data, 32)? * 5 + zone_count(data, 36)? * 6 + zone_count(data, 40)? + zone_count(data, 28)? * 8 + zone_count(data, 24)? + zone_count(data, 20)?
+    if data.len() < skip + 44 { return .None }
+    let isut = zone_count(data, skip + 20)?
+    let isstd = zone_count(data, skip + 24)?
+    let leaps = zone_count(data, skip + 28)?
+    let transitions = zone_count(data, skip + 32)?
+    let types = zone_count(data, skip + 36)?
+    let chars = zone_count(data, skip + 40)?
+    let times_at = skip + 44
+    let which_at = times_at + transitions * 8
+    let types_at = which_at + transitions
+    let footer = types_at + types * 6 + chars + leaps * 12 + isstd + isut
+    if types == 0 || data.len() < footer + 2 { return .None }
+    let times: Vec<i64> = []
+    let offsets: Vec<i64> = []
+    for i in 0..transitions {
+        let kind = data[which_at + i].to_u64()
+        if kind >= types { return .None }
+        times.push(zone_number(data, times_at + i * 8, 8))
+        offsets.push(zone_number(data, types_at + kind * 6, 4))
+    }
+    let line: Vec<u8> = []
+    for i in footer + 1..data.len() {
+        if data[i] == '\n' { break }
+        line.push(data[i])
+    }
+    .Some(Zone { times, offsets, first: zone_number(data, types_at, 4), rule: parse_rule(line) })
+}
+
+/// Reads a footer, moving `at` along as it goes.
+struct RuleText {
+    bytes: Vec<u8>
+    at: u64
+}
+
+fn RuleText.peek(t: RuleText) -> u8 { if t.at < t.bytes.len() { t.bytes[t.at] } else { 0 } }
+
+fn RuleText.take(mut t: RuleText, byte: u8) -> bool {
+    if t.peek() != byte { return false }
+    t.at += 1
+    true
+}
+
+fn RuleText.digits(mut t: RuleText) -> Option<i64> {
+    let out: i64 = 0
+    let any = false
+    while t.peek() >= '0' && t.peek() <= '9' && out < 10_000 {
+        out = out * 10 + (t.peek() - '0').to_i64()
+        t.at += 1
+        any = true
+    }
+    if any { .Some(out) } else { .None }
+}
+
+/// Past a zone's short name: letters, or anything in `<..>`.
+fn RuleText.name(mut t: RuleText) -> bool {
+    let from = t.at
+    if t.take('<') {
+        while t.at < t.bytes.len() && t.peek() != '>' { t.at += 1 }
+        return t.take('>')
+    }
+    while (t.peek() >= 'a' && t.peek() <= 'z') || (t.peek() >= 'A' && t.peek() <= 'Z') { t.at += 1 }
+    t.at > from
+}
+
+/// `[+-]hh[:mm[:ss]]` in seconds.
+fn RuleText.clock(mut t: RuleText) -> Option<i64> {
+    let sign: i64 = if t.take('-') { -1 } else { 1 }
+    if sign == 1 { let _ = t.take('+') }
+    let out = t.digits()? * 3600
+    if t.take(':') {
+        out += t.digits()? * 60
+        if t.take(':') { out += t.digits()? }
+    }
+    .Some(sign * out)
+}
+
+/// `Mm.w.d[/time]`, the only form zone files are written with today.
+fn RuleText.day(mut t: RuleText) -> Option<ZoneDay> {
+    if !t.take(',') || !t.take('M') { return .None }
+    let month = t.digits()?
+    if !t.take('.') { return .None }
+    let week = t.digits()?
+    if !t.take('.') { return .None }
+    let weekday = t.digits()?
+    let time: i64 = 7200
+    if t.take('/') { time = t.clock()? }
+    if month < 1 || month > 12 || week < 1 || week > 5 || weekday > 6 { return .None }
+    .Some(ZoneDay { month, week, weekday, time })
+}
+
+fn parse_rule(move line: Vec<u8>) -> Option<ZoneRule> {
+    let text = RuleText { bytes: line, at: 0 }
+    if !text.name() { return .None }
+    // Written as hours behind UTC, so the sign turns over.
+    let standard = 0 - text.clock()?
+    let none = ZoneDay { month: 1, week: 1, weekday: 0, time: 0 }
+    if text.at == text.bytes.len() { return .Some(ZoneRule { standard, saving: standard, has_saving: false, start: none, end: none }) }
+    if !text.name() { return .None }
+    let saving = standard + 3600
+    if text.peek() != ',' { saving = 0 - text.clock()? }
+    let start = text.day()?
+    let end = text.day()?
+    if text.at != text.bytes.len() { return .None }
+    .Some(ZoneRule { standard, saving, has_saving: true, start, end })
+}
+
+/// The day counted from 1970-01-01 of a date, for years from 1970 on.
+fn days_of(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let of_era = y % 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let of_year = (153 * shifted + 2) / 5 + day - 1
+    y / 400 * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+fn ZoneDay.on(d: ZoneDay, year: i64) -> i64 {
+    let first = days_of(year, d.month, 1)
+    let next = if d.month == 12 { days_of(year + 1, 1, 1) } else { days_of(year, d.month + 1, 1) }
+    let day = first + (d.weekday - (first + 4) % 7 + 7) % 7 + (d.week - 1) * 7
+    (if day >= next { day - 7 } else { day }) * 86400 + d.time
+}
+
+fn year_of(at: i64) -> i64 {
+    let year = 1970 + at / 31_556_952
+    if at < days_of(year, 1, 1) * 86400 { year - 1 } else if at >= days_of(year + 1, 1, 1) * 86400 { year + 1 } else { year }
+}
+
+fn ZoneRule.offset_at(r: ZoneRule, at: i64) -> i64 {
+    if !r.has_saving { return r.standard }
+    let year = year_of(at + r.standard)
+    // Each change is written on the clock in force before it.
+    let start = r.start.on(year) - r.standard
+    let end = r.end.on(year) - r.saving
+    let saving = if start < end { at >= start && at < end } else { at >= start || at < end }
+    if saving { r.saving } else { r.standard }
+}
+
+/// Seconds the zone is ahead of UTC at the Unix time `at`.
+fn Zone.offset_at(z: Zone, at: i64) -> i64 {
+    let n = z.times.len()
+    if n == 0 || at >= z.times[n - 1] {
+        if z.rule is .Some(rule) { return rule.offset_at(at) }
+        return if n == 0 { z.first } else { z.offsets[n - 1] }
+    }
+    let low: u64 = 0
+    let high = n
+    while low < high {
+        let middle = (low + high) / 2
+        if z.times[middle] <= at { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { z.first } else { z.offsets[low - 1] }
+}
+
+/// Whether the clock at `at` shows a time it has shown before, having been put
+/// back since.
+fn Zone.is_repeat(z: Zone, at: i64) -> bool {
+    let now = z.offset_at(at)
+    let before = z.offset_at(at - 86400)
+    before > now && z.offset_at(at - (before - now)) == before
+}
+
+/// A task tied to some hours must not run again when the clock is put back and
+/// shows them twice. One that runs every hour goes on as the hours pass.
+fn every_hour(expression: str) -> bool { cron_parse(expression) is .Some(cron) && cron.hours == 16_777_215 }
+
+/// A time the clock jumps over is not made up for.
+fn zoned_due(task: Task, zone: Zone, at: i64) -> bool {
+    task.due_on_clock(at + zone.offset_at(at)) && (every_hour(task.cron) || !zone.is_repeat(at))
+}
+
+/// `next_run` on a zone's clock.
+fn zoned_next_run(task: Task, zone: Zone, now: i64) -> Option<i64> {
+    let cron = cron_parse(task.cron)?
+    let hourly = every_hour(task.cron)
+    let first = (now + zone.offset_at(now)) / 86400
+    for day in first..first + 1462 {
+        if !day_matches(cron, day) { continue }
+        let best: Option<i64> = .None
+        for hour in 0i64..24 {
+            if !has(cron.hours, hour) { continue }
+            for minute in 0i64..60 {
+                if !has(cron.minutes, minute) { continue }
+                let local = day * 86400 + hour * 3600 + minute * 60
+                if !task.inside_windows(local) { continue }
+                // Read by the offsets either side of a change: none, one or two
+                // instants show this time.
+                for offset in [zone.offset_at(local - 86400), zone.offset_at(local + 86400)] {
+                    let at = local - offset
+                    if at / 60 <= now / 60 || zone.offset_at(at) != offset { continue }
+                    if !hourly && zone.is_repeat(at) { continue }
+                    if (best ?? at) >= at { best = .Some(at) }
+                }
+            }
+        }
+        if best is .Some(at) { return .Some(at) }
+    }
+    .None
+}

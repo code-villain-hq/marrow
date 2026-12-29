@@ -1,0 +1,109 @@
+namespace marrow
+
+test "a run takes the tasks of its environment, and an unset one is production" {
+    let tasks: Vec<Task> = [
+        Task { name: "everywhere", cron: "* * * * *" },
+        Task { name: "live", cron: "* * * * *", environments: ["production"] },
+        Task { name: "dev", cron: "* * * * *", environments: ["local", "staging"] },
+    ]
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let live = schedule_run([tasks[0].clone(), tasks[1].clone(), tasks[2].clone()])
+        assert task_names(live.tasks) == "everywhere live"
+        std.sys.Env.Test.set("APP_ENV", "staging")
+        let staging = schedule_run([tasks[0].clone(), tasks[1].clone(), tasks[2].clone()])
+        assert task_names(staging.tasks) == "everywhere dev"
+    }
+    provide { std.sys.Clock.Fixed } {
+        // A loop of the app's own cannot tell, so it leaves them alone.
+        assert task_names(due_tasks(tasks)) == "everywhere"
+    }
+}
+
+fn task_names(tasks: Vec<Task>) -> str {
+    let out: Vec<str> = []
+    for task in tasks { out.push(task.name.clone()) }
+    std.text.join(out, " ")
+}
+
+test "a sub-minute task repeats until its minute ends, and never runs into the next" {
+    provide { std.sys.Clock.Test, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let start = std.sys.Clock.wall().ns
+        let end = (start / 60_000_000_000 + 1) * 60_000_000_000
+        let run = schedule_run([Task { name: "fast", cron: "* * * * *", every_seconds: 15 }, Task { name: "slow", cron: "* * * * *" }])
+        let names: Vec<str> = []
+        let times: Vec<i64> = []
+        while run.next_due() is .Some(task) {
+            names.push(task.name.clone())
+            if task.name == "fast" { times.push(std.sys.Clock.wall().ns) }
+        }
+        assert names.len() == times.len() + 1
+        assert names[0] == "fast" && names[1] == "slow"
+        assert times.len().to_i64() == 1 + (end - start - 1) / 15_000_000_000
+        for i in 1..times.len() {
+            assert times[i] - times[i - 1] >= 15_000_000_000
+            assert times[i] < end
+        }
+        assert std.sys.Clock.wall().ns < end
+    }
+}
+
+test "a repeat that fell behind runs once, not once for each turn missed" {
+    provide { std.sys.Clock.Test, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let run = schedule_run([Task { name: "fast", cron: "* * * * *", every_seconds: 5 }])
+        assert run.next_due() is .Some(_)
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        assert run.next_due() is .None
+    }
+}
+
+test "one server keeps a minute's repeats, and another server gets none" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Net.Live, std.sys.Dns.Live, sql.sqlite.Memory } {
+        let _ = sql.migrate(service_migrations(1))?
+        let task = Task { name: "fast", cron: "* * * * *", every_seconds: 10, overlap: 60, one_server: true }
+        let first = schedule_run([task.clone()])
+        let second = schedule_run([task.clone()])
+        let ran: i64 = 0
+        while first.next_due() is .Some(due) {
+            let .Some(started) = first.start(due)? else { break }
+            let _ = first.finish(started, .None)?
+            ran += 1
+        }
+        assert ran > 0
+        assert second.next_due() is .Some(_)
+        assert second.start(task)? is .None
+        assert !cache_has("marrow_lock:task:fast")?
+    }
+}
+
+test "every_seconds divides a minute" {
+    for seconds in [0i64, 1, 2, 5, 10, 15, 20, 30] { assert valid_repeat(seconds) }
+    for seconds in [-1i64, 7, 45, 60, 120] { assert !valid_repeat(seconds) }
+    assert !Task { name: "a", cron: "* * * * *", every_seconds: 7 }.is_due(0)
+}
+
+test "a task's own windows are read on its clock" {
+    // Monday 2027-01-04 08:30 UTC.
+    let monday = 1_799_051_400
+    assert Task { name: "a", cron: "* * * * *", between: "10:00-11:00", offset: 120 }.is_due(monday)
+    assert !Task { name: "a", cron: "* * * * *", between: "10:00-11:00" }.is_due(monday)
+    assert !Task { name: "a", cron: "* * * * *", unless_between: "08:00-09:00" }.is_due(monday)
+    assert !Task { name: "a", cron: "* * * * *", between: "8-9" }.is_due(monday)
+    assert !Task { name: "a", cron: "* * * * *", unless_between: "nonsense" }.is_due(monday)
+    assert Task { name: "a", cron: "* * * * *", between: "09:00-10:00" }.next_run(monday) == .Some(monday + 1800)
+}
+
+test "a task says when the scheduler runs it itself" {
+    assert !Task { name: "a", cron: "* * * * *" }.runs_itself()
+    assert Task { name: "a", cron: "* * * * *", job: "log" }.runs_itself()
+    assert Task { name: "a", cron: "* * * * *", output: "a.log" }.runs_itself()
+}
+
+test "a declared job is queued on its queue, and two actions are refused" {
+    provide { std.sys.Clock.Fixed, std.sys.Process.Test, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        assert run_declared(Task { name: "a", cron: "* * * * *", job: "log", queue: "slow" }) is .None
+        assert sql"SELECT COUNT(*) FROM jobs WHERE name = 'log' AND queue = 'slow'".scalar<i64>()? == 1
+        assert run_declared(Task { name: "a", cron: "* * * * *", job: "log", command: ["x"] }) is .Some(_)
+        assert run_declared(Task { name: "a", cron: "* * * * *", command: ["schedule:run"] }) is .Some(_)
+    }
+}
