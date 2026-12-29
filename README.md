@@ -391,6 +391,15 @@ Run migrations with `marrow.migrate`, not `sql.migrate`. Blood 0.0.26 refuses `A
 
 A guest gets no session cookie until there is something to keep: a form with a CSRF token, a message, or a sign-in.
 
+### Head metadata
+
+```blood
+let head = marrow.Head { og_type: "article", image: "https://example.com/cover.png", twitter_card: "summary_large_image", json_ld: [std.json.encode(article)] }
+.Some(marrow.PublicPage { title: post.title, description: post.summary, canonical: url, head, body })
+```
+
+`Meta` (for `marrow.page_with`) and `PublicPage` take the same `head`. Fields are the `og_*` and `twitter_*` tags, `image` and `image_alt`, `robots` and `json_ld`; an empty one writes nothing. Once an Open Graph field or `image` is set, `og:title` and `og:description` default to the page's; once a Twitter field is set, its title, description and image default to the Open Graph ones. Everything is escaped. A JSON-LD document goes in a `<script type="application/ld+json">` with `<`, `>` and `&` written as `\u003c` and the like, so a value cannot end the element; make it with `std.json.encode`, not by joining text. Give addresses in full: paths are not resolved. A public page's head is shared and cached like its body, so put nothing personal there. There are no site-wide defaults, title template, or icon and feed tags.
+
 ## Prebuild and prefetch
 
 `./app build` writes every `public_fixed` page without `{...}` in its path to `dist/`, as a signed-out visitor sees it, and fails if one holds anything personal. It also compiles `islands/`. The server does not read `dist/`; it is for a proxy or CDN (see [DEPLOY.md](DEPLOY.md)).
@@ -631,7 +640,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - `marrow.feature_enabled("name")`, switched with `blood run -- feature:on name`. Needs `marrow.feature_migrations(n)`.
 - Per user or other scope: `marrow.feature_value("button", marrow.user_scope(id), || -> str { "blue" })` asks the closure once and keeps the answer (`feature_active` for on/off; `"false"` is inactive). Change it with `activate_feature`, `deactivate_feature`, `forget_feature`, `set_feature_everyone` (stored scopes only) or `feature:purge name`. Needs `marrow.feature_scope_migrations(n)`.
 - Add your own commands in `console/commands.blood`.
-- `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`.
+- `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`. `Meta` and `PublicPage` also take `head: marrow.Head { .. }` for Open Graph, Twitter cards, `robots` and JSON-LD; see [head metadata](#head-metadata).
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
 - Set `SessionConfig { .., languages: marrow.languages(["en", "pl"]) }` and rejected forms and flash messages follow `Accept-Language`. In `lang/pl.txt`, a rule's line is `validation.min_length=:Attribute: co najmniej :min` (or `validation.field.rule`), an upload's rules are `file_type` (`:values`) and `file_size` (`:max`, in bytes), a name is `validation.attributes.email=adres`, and any other message is keyed by its English text (`Signed out.=Wylogowano.`). Start translated messages with a capital. `session.t(key, values)` and `session.t_choice(key, count)` (`plik|pliki|plików`, `{0}`, `[5,*]`) translate your own pages. Headings and labels of the built-in pages stay English.
 
