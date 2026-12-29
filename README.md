@@ -731,6 +731,7 @@ Needs `marrow.queue_migrations(n)` (two versions); apps made earlier must add it
 - `marrow.dispatch_chain([marrow.QueuedJob { name, payload }, ...])` runs jobs one after another.
 - `marrow.dispatch_batch(jobs, marrow.BatchOptions { then_job: "report" })` counts jobs together; `find_batch`, `cancel_batch`. A cancelled batch's jobs still run unless they check.
 - A job dispatched inside a transaction is queued only if it commits.
+- A worker has a job for 5 minutes. A job whose worker dies is taken again after that; if that was its last try, the next worker to look fails it, which frees its unique claim and counts it against its batch.
 - `marrow.lock(name, seconds)` returns an owner token or `.None`; `release_lock(name, owner)`, `force_release_lock(name)`.
 
 Needs Blood 0.0.26 (`blood toolchain install 0.0.26`, then `blood toolchain default 0.0.26`).
