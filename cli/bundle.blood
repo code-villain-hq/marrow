@@ -75,10 +75,32 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
         let context = marrow.log_context(req)
         let id = context.id.clone()
         let response = provide { marrow.Logger(config.log, context), errors.Reporter } {
-            answer(mut req, config, pages)
+            through_global(mut req, config, pages)
         }
         response.with_header(marrow.REQUEST_ID, id)
     }
+}
+
+/// `answer` inside the global middleware of http/middleware.
+fn through_global(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache) -> http.Response needs { sql.Db, std.Log, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let names = middleware.global()
+    let passed: u64 = 0
+    let refused: Option<http.Response> = .None
+    for name in names {
+        refused = middleware.run_global(name, req)
+        if refused is .Some(_) { break }
+        passed += 1
+    }
+    let response = match refused {
+        .Some(refusal) => marrow.secure(refusal)
+        .None => answer(mut req, config, pages)
+    }
+    let public = marrow.is_public(response)
+    while passed > 0 {
+        passed -= 1
+        response = middleware.after_global(names[passed], req, response)
+    }
+    marrow.after_global(public, response)
 }
 
 fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache) -> http.Response needs { sql.Db, std.Log, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
@@ -361,6 +383,25 @@ pub fn run(name: str, req: http.Request, mut session: marrow.Session) -> Option<
 pub fn after(name: str, req: http.Request, mut session: marrow.Session, move response: http.Response) -> http.Response fails { sql.Error } {
     marrow.route_after(name, mut session, response)
 }
+
+/// The global middleware, first to last. Every request goes through them before
+/// its route is looked at: pages, public ones too, the API, sign-in, files in
+/// public/ and the 404 page. Add names to the list and handle them below.
+pub fn global() -> Vec<str> {
+    let names: Vec<str> = []
+    names
+}
+
+/// Runs before the request is handled; an answer here ends it. There is no
+/// session yet, so anything about who is asking belongs on a route or a group.
+/// A name this does not handle refuses every request.
+pub fn run_global(name: str, req: http.Request) -> Option<http.Response> needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("unknown global middleware: $name")
+    .Some(marrow.server_error())
+}
+
+/// Runs on the response, last first, for each that let the request through.
+pub fn after_global(name: str, req: http.Request, move response: http.Response) -> http.Response { response }
 "## },
         File { path: "jobs/handle.blood", text: r##"namespace jobs
 
@@ -8803,7 +8844,7 @@ pub fn Routes.public_live(mut r: Routes, name: str, vary: [str] = []) { r.publis
 
 fn Routes.publish(mut r: Routes, name: str, kind: RouteKind, vary: [str]) {
     for i in 0..r.list.len() {
-        if r.list[i].name != name || r.list[i].method != .Get || r.list[i].fallback || r.list[i].status != 0 { continue }
+        if r.list[i].name != name || r.list[i].method != .Get || r.list[i].fallback || r.list[i].status != 0 || r.list[i].any_method { continue }
         r.list[i].kind = kind
         r.list[i].vary = []
         for v in vary { r.list[i].vary.push(v.clone()) }
@@ -9423,7 +9464,7 @@ pub fn Routes.describe(r: Routes) -> Vec<RouteInfo> {
     let rows: Vec<RouteInfo> = []
     for route in r.list {
         // One line for an optional pattern, as declared.
-        if route.alias_of is .Some(_) { continue }
+        if route.alias_of is .Some(_) && !route.any_method { continue }
         let uri = if route.fallback { "${route.pattern}/{fallback}" } else if !route.declared.is_empty() { route.declared.clone() } else { route.pattern.clone() }
         let name = if route.status == 0 { route.name.clone() } else { "redirect ${route.status} to ${route.target}" }
         let method = if route.fallback { "GET" } else { route.method.name() }
@@ -9525,6 +9566,157 @@ fn padded(text: str, width: u64) -> str {
     out
 }
 "## },
+        File { path: "vendor/marrow/http/route_options.blood", text: r##"namespace marrow
+
+// OPTIONS and any-method routes, parameter constraints and leaving middleware
+// off a route, as Laravel's `any`, `where` and `without_middleware`.
+
+/// The ids of an `any` route's methods other than GET. The router wants one id
+/// for each method and path; `restore` turns them back into the route's own.
+const ANY_IDS: u32 = 0x68000000
+
+pub fn Routes.patch(mut r: Routes, name: str, pattern: str, id: u32) { r.add(.Patch, name, pattern, id) }
+
+/// A route for `OPTIONS`. The CORS layer answers preflights under its paths
+/// before this is reached.
+pub fn Routes.options(mut r: Routes, name: str, pattern: str, id: u32) { r.add(.Options, name, pattern, id) }
+
+/// One route for `GET` (and `HEAD`), `POST`, `PUT`, `PATCH`, `DELETE` and
+/// `OPTIONS`. Writes need the CSRF token as on any route, but `GET` does not,
+/// so **a handler that changes data must first check `req.method()`**. It is
+/// never a public page, and takes no optional parameters. `id` must be below
+/// 1,000,000.
+pub fn Routes.any(mut r: Routes, name: str, pattern: str, id: u32) {
+    if id >= MAX_OPTIONAL_ID { r.refused.push("`any` needs an id below 1,000,000: $name") }
+    let written = encode_literal(pattern)
+    r.list.push(Route { method: .Get, pattern: written.clone(), id, name: name.clone(), middleware: [], uploads: false, any_method: true })
+    let others: [http.Method; 5] = [http.Method.Post, http.Method.Put, http.Method.Patch, http.Method.Delete, http.Method.Options]
+    let k: u32 = 0
+    for method in others {
+        let own = ANY_IDS + (id % MAX_OPTIONAL_ID) * 8 + k
+        r.list.push(Route { method, pattern: written.clone(), id: own, name: name.clone(), middleware: [], uploads: false, any_method: true, alias_of: .Some(id) })
+        k += 1
+    }
+}
+
+/// Leaves `middleware` off every route with this name, including what its group
+/// or resource added. Call it after `group` and `protect`, with the full name.
+/// It takes the exact name (`"role:admin"`, not `"role"`), and `register`
+/// fails when no such route has it, so a typo is noticed. It cannot turn off
+/// the CSRF check, which is not middleware: only `without_csrf` does that.
+pub fn Routes.without_middleware(mut r: Routes, name: str, middleware: str) {
+    let found = false
+    for i in 0..r.list.len() {
+        if r.list[i].name != name { continue }
+        let kept: Vec<str> = []
+        for m in r.list[i].middleware {
+            if m == middleware { found = true } else { kept.push(m.clone()) }
+        }
+        r.list[i].middleware = kept
+    }
+    if !found { r.refused.push("`without_middleware` found no \"$middleware\" on a route named $name") }
+}
+
+/// What a route parameter may hold.
+pub struct Constraint {
+    pub param: str
+    /// Must match the whole value. Empty when `choices` are used.
+    pub pattern: str = ""
+    pub choices: Vec<str> = []
+}
+
+fn Constraint.duplicate(c: Constraint) -> Constraint {
+    let choices: Vec<str> = []
+    for one in c.choices { choices.push(one.clone()) }
+    Constraint { param: c.param.clone(), pattern: c.pattern.clone(), choices }
+}
+
+fn Constraint.compiled(c: Constraint) -> regex.Matcher fails { regex.Refused } {
+    let options = regex.CompileOptions { budget: regex.BudgetMode.Runtime }
+    // On its own first, so `a)|(b` cannot escape the anchors.
+    let _ = regex.Matcher.compile(c.pattern, options)?
+    regex.Matcher.compile("^(?:${c.pattern})$", options)?
+}
+
+fn Constraint.allows(c: Constraint, value: str) -> bool {
+    if c.pattern.is_empty() {
+        for one in c.choices {
+            if one == value { return true }
+        }
+        return false
+    }
+    // `register` refused a pattern that does not compile.
+    try { regex.is_match(c.compiled()?, value) } catch { regex.Refused { .. } => false }
+}
+
+fn Routes.constrained(mut r: Routes, name: str, constraint: Constraint) {
+    let found = false
+    for i in 0..r.list.len() {
+        if r.list[i].name != name { continue }
+        // The shorter forms of an optional pattern lack its later parameters.
+        let written = if r.list[i].declared.is_empty() { r.list[i].pattern.clone() } else { r.list[i].declared.replace("?}", "}") }
+        if !param_names(written).contains(constraint.param) { continue }
+        found = true
+        r.list[i].constraints.push(constraint.duplicate())
+    }
+    if !found { r.refused.push("no route named $name has a parameter {${constraint.param}} to constrain") }
+}
+
+/// Makes the route `name` a 404 unless its `{param}` matches `pattern` as a
+/// whole (Laravel's `where`). A fallback may still take the request. `register`
+/// fails on a pattern the engine does not support. Write it as a raw string,
+/// `r"\d{4}"`. `spoof_method`, `fall_back` and `restore` apply it, so an
+/// application must call one of them before reading the route.
+pub fn Routes.constrain(mut r: Routes, name: str, param: str, pattern: str) {
+    if pattern.is_empty() { r.refused.push("an empty constraint on {$param} of $name") }
+    r.constrained(name, Constraint { param: param.clone(), pattern: pattern.clone() })
+}
+
+pub fn Routes.where_number(mut r: Routes, name: str, param: str) { r.constrain(name, param, "[0-9]+") }
+
+pub fn Routes.where_alpha(mut r: Routes, name: str, param: str) { r.constrain(name, param, "[a-zA-Z]+") }
+
+pub fn Routes.where_alpha_numeric(mut r: Routes, name: str, param: str) { r.constrain(name, param, "[a-zA-Z0-9]+") }
+
+pub fn Routes.where_uuid(mut r: Routes, name: str, param: str) {
+    r.constrain(name, param, r"[\da-fA-F]{8}-[\da-fA-F]{4}-[\da-fA-F]{4}-[\da-fA-F]{4}-[\da-fA-F]{12}")
+}
+
+pub fn Routes.where_ulid(mut r: Routes, name: str, param: str) {
+    r.constrain(name, param, "[0-7][0-9a-hjkmnp-tv-zA-HJKMNP-TV-Z]{25}")
+}
+
+/// `constrain` to exactly one of `choices`.
+pub fn Routes.where_in(mut r: Routes, name: str, param: str, choices: [str]) {
+    let kept: Vec<str> = []
+    for one in choices { kept.push(one.clone()) }
+    r.constrained(name, Constraint { param: param.clone(), choices: kept })
+}
+
+/// Whether the parameters of a matched request meet its route's constraints.
+fn Routes.meets(r: Routes, req: http.Request) -> bool {
+    let id = req.route_id()
+    for route in r.list {
+        if route.id != id || route.constraints.is_empty() { continue }
+        let names = param_names(route.pattern)
+        for constraint in route.constraints {
+            for i in 0..names.len() {
+                // A parameter the optional pattern left out has nothing to check.
+                if names[i] == constraint.param && req.param(i) is .Some(value) && !constraint.allows(value) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// A response that global middleware changed. It may not have become public,
+/// and one that now sets a cookie is for this visitor alone.
+pub fn after_global(was_public: bool, move response: http.Response) -> http.Response {
+    let kept = no_wider_cache(was_public, response)
+    if !is_public(kept) || kept.header("Set-Cookie") is .None { return kept }
+    kept.with_header("Cache-Control", "private, no-store")
+}
+"## },
         File { path: "vendor/marrow/http/routing.blood", text: r##"namespace marrow
 
 /// The seven conventional actions of a resource.
@@ -9571,6 +9763,10 @@ pub struct Route {
     /// On the route for a shorter form of an optional pattern, the id the
     /// application knows: the router wants an id of its own for each pattern.
     pub alias_of: Option<u32> = .None
+    /// Set on a route added with `any`.
+    pub any_method: bool = false
+    /// Set with `constrain` and the `where_` functions.
+    pub constraints: Vec<Constraint> = []
 }
 
 /// An application's routes: registered with the router, and used to build URLs.
@@ -9579,6 +9775,8 @@ pub struct Routes {
     /// Resource names given to `only` or `except` that no resource has.
     /// `register` refuses the table, so a typo cannot leave a route open.
     pub unknown: Vec<str> = []
+    /// Other mistakes in the table, which `register` refuses it for.
+    pub refused: Vec<str> = []
 }
 
 pub fn Routes.new() -> Routes { Routes { list: [] } }
@@ -9658,10 +9856,19 @@ fn last_slash(text: str) -> u64 {
     at
 }
 
-/// Gives a request matched by a shorter form of an optional pattern its
-/// route's own id. `spoof_method` and `fall_back` call it, so an application
-/// that calls those need not.
+/// Gives a request matched by a shorter form of an optional pattern, or by a
+/// method of an `any` route, its route's own id, and unmatches one whose
+/// parameters break a constraint. `spoof_method` and `fall_back` call it, so an
+/// application that calls those need not.
 pub fn Routes.restore(r: Routes, mut req: http.Request) {
+    r.own_id(mut req)
+    if r.meets(req) { return }
+    req.route_id = http.NO_ROUTE
+    req.match_status = 404
+    req.param_count = 0
+}
+
+fn Routes.own_id(r: Routes, mut req: http.Request) {
     let id = req.route_id()
     for route in r.list {
         if route.id == id && route.alias_of is .Some(own) {
@@ -9825,13 +10032,16 @@ pub fn Routes.csrf_exempt(r: Routes, id: u32) -> bool {
 /// runs before each route's own. Use `""` for no prefix.
 pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inner: Routes) {
     for missing in inner.unknown { r.unknown.push(missing.clone()) }
+    for why in inner.refused { r.refused.push(why.clone()) }
     let prefix = encode_literal(path)
     for route in inner.list {
         let chain: Vec<str> = []
         for m in middleware { chain.push(m.clone()) }
         for m in route.middleware { chain.push(m.clone()) }
+        let constraints: Vec<Constraint> = []
+        for c in route.constraints { constraints.push(c.duplicate()) }
         let pattern = if route.pattern == "/" && !prefix.is_empty() { prefix.clone() } else { "$prefix${route.pattern}" }
-        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, max_body: route.max_body, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone(), target: route.target.clone(), status: route.status, fallback: route.fallback, cache: route.cache, declared: if route.declared.is_empty() { "" } else { "$path${route.declared}" }, alias_of: route.alias_of, resource: if route.resource.is_empty() { "" } else { "$name${route.resource}" } })
+        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, max_body: route.max_body, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone(), target: route.target.clone(), status: route.status, fallback: route.fallback, cache: route.cache, declared: if route.declared.is_empty() { "" } else { "$path${route.declared}" }, alias_of: route.alias_of, resource: if route.resource.is_empty() { "" } else { "$name${route.resource}" }, any_method: route.any_method, constraints })
     }
 }
 
@@ -9841,10 +10051,19 @@ pub fn Routes.register(r: Routes, mut b: http.RouterBuilder) fails { http.RouteC
     if r.unknown.get_cloned(0) is .Some(name) {
         fail http.RouteConflict.InvalidPattern { index: 0, path: name, reason: "`only` or `except` names no resource" }
     }
+    if r.refused.get_cloned(0) is .Some(why) {
+        fail http.RouteConflict.InvalidPattern { index: 0, path: why, reason: "the route table has a mistake" }
+    }
     for i in 0..r.list.len() {
+        for constraint in r.list[i].constraints {
+            if constraint.pattern.is_empty() { continue }
+            try { let _ = constraint.compiled()? } catch {
+                regex.Refused { why, .. } => fail http.RouteConflict.InvalidPattern { index: i, path: r.list[i].pattern.clone(), reason: "unsupported constraint pattern: $why" }
+            }
+        }
         r.check(i)?
         if r.list[i].pattern.contains("?}") {
-            fail http.RouteConflict.InvalidPattern { index: i, path: r.list[i].pattern.clone(), reason: "optional parameters must end the path of a get, post or delete route" }
+            fail http.RouteConflict.InvalidPattern { index: i, path: r.list[i].pattern.clone(), reason: "optional parameters must end the path of a get, post, put, patch or delete route" }
         }
         let route = r.list.get_cloned(i) ?? continue
         if route.fallback { continue }
@@ -10629,10 +10848,12 @@ pub fn Session.logout(mut s: Session) needs { std.sys.Random } fails { std.os.Er
 }
 
 /// Whether this request may change data: reads always, writes only with the
-/// session's token in the `_token` field or the `X-CSRF-Token` header.
+/// session's token in the `_token` field or the `X-CSRF-Token` header. An
+/// `OPTIONS` request that carries a session or `Authorization` counts as a
+/// write, since an app may handle it; a browser's preflight carries neither.
 pub fn Session.allows(s: Session, req: http.Request) -> bool {
     let method = req.method()
-    if method == .Get || method == .Head || method == .Options { return true }
+    if method == .Get || method == .Head || (method == .Options && !has_identity(req)) { return true }
     if cross_site(req) { return false }
     let header = req.header("x-csrf-token") ?? ""
     let sent = if header.is_empty() { params(req).text("_token") } else { header }
