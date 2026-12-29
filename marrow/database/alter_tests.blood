@@ -1,0 +1,244 @@
+namespace marrow
+
+fn migration(version: i64, up: str) -> sql.Migration { sql.Migration { version, name: "step_$version", up: up.clone() } }
+
+/// A table with everything a rebuild has to carry across, and rows in it.
+fn shop_migrations() -> Vec<sql.Migration> {
+    [
+        migration(1, create_table("shops").id().string("name").unique("name").build()),
+        migration(2, "CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, shop_id INTEGER NOT NULL, title TEXT NOT NULL, price INTEGER NOT NULL DEFAULT 1); CREATE INDEX items_title_index ON items(title)"),
+        migration(3, create_table("notes").id().references("item_id", "items").build()),
+    ]
+}
+
+fn stock_shop() needs { sql.Db } fails { sql.Error } {
+    sql.Db.exec_script("CREATE TABLE audit(line TEXT); CREATE TRIGGER items_audit AFTER INSERT ON items BEGIN INSERT INTO audit(line) VALUES(NEW.title); END; CREATE VIEW titles AS SELECT title FROM items; INSERT INTO shops(id, name) VALUES(1, 'a'); INSERT INTO items(shop_id, title) VALUES(1, 'one'); INSERT INTO items(shop_id, title) VALUES(1, 'two'); INSERT INTO items(shop_id, title) VALUES(1, 'gone'); DELETE FROM items WHERE title = 'gone'; INSERT INTO notes(item_id) VALUES(1)")?
+}
+
+fn with_step(up: str) -> Vec<sql.Migration> {
+    let all = shop_migrations()
+    all.push(migration(4, up))
+    all
+}
+
+/// The rows, the child rows, the index, the trigger, the view and the id
+/// counter are all still there.
+fn shop_is_whole(audited: i64) needs { sql.Db } fails { sql.Error } {
+    assert sql"SELECT COUNT(*) FROM items".scalar<i64>()? == 2
+    assert sql"SELECT COUNT(*) FROM notes".scalar<i64>()? == 1
+    assert has_index("items", "items_title_index")?
+    assert sql"SELECT COUNT(*) FROM titles".scalar<i64>()? == 2
+    let _ = sql"INSERT INTO items(shop_id, title) VALUES(1, 'new')".exec()?
+    assert sql"SELECT MAX(id) FROM items".scalar<i64>()? == 4
+    assert sql"SELECT COUNT(*) FROM audit".scalar<i64>()? == audited
+    let _ = sql"DELETE FROM items WHERE id = 4".exec()?
+    // Foreign keys are enforced again, and the children still follow.
+    assert (try sql"INSERT INTO notes(item_id) VALUES(99)".exec()).is_err()
+}
+
+test "a foreign key and a check are added and dropped without losing anything" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate(shop_migrations())?
+        stock_shop()?
+        let add = with_step(alter_table("items").foreign("shop_id", "shops").restrict_on_delete().cascade_on_update().check("items_price_positive", "price > 0").build())
+        assert migrate(add)? == 1
+        shop_is_whole(4)?
+        let keys = foreign_keys("items")?
+        assert keys.len() == 1 && keys[0].foreign_table == "shops" && keys[0].on_delete == "RESTRICT" && keys[0].on_update == "CASCADE"
+        assert (try sql"DELETE FROM shops".exec()).is_err()
+        assert (try sql"UPDATE items SET price = 0".exec()).is_err()
+        assert migrate(add)? == 0
+        add.push(migration(5, alter_table("items").drop_check("items_price_positive").drop_foreign("shop_id").build()))
+        assert migrate(add)? == 1
+        assert foreign_keys("items")?.is_empty()
+        let _ = sql"UPDATE items SET price = 0".exec()?
+        let _ = sql"DELETE FROM shops".exec()?
+    }
+}
+
+test "a constraint the rows break is refused and changes nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate(shop_migrations())?
+        stock_shop()?
+        assert (try migrate(with_step(alter_table("items").check("cheap", "price < 1").build()))).is_err()
+        let _ = sql"UPDATE items SET shop_id = 7 WHERE id = 1".exec()?
+        assert (try migrate(with_step(alter_table("items").foreign("shop_id", "shops").build()))).is_err()
+        assert (try migrate(with_step(alter_table("items").drop_foreign("title").build()))).is_err()
+        assert foreign_keys("items")?.is_empty()
+        assert sql"SELECT COUNT(*) FROM schema_migrations".scalar<i64>()? == 3
+        shop_is_whole(4)?
+    }
+}
+
+test "change keeps the column's place, its indexes and its key" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate(shop_migrations())?
+        stock_shop()?
+        assert migrate(with_step(alter_table("items").string("title").nullable().change().decimal("price", 8, 2).default_int(2).change().build()))? == 1
+        let found = columns("items")?
+        assert found.len() == 4 && found[2].name == "title" && found[2].nullable && found[3].name == "price"
+        assert has_column("items", "title")? && !has_column("items", "title__new")?
+        shop_is_whole(4)?
+    }
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate(shop_migrations())?
+        assert migrate(with_step(alter_table("notes").references("item_id", "items").nullable().change().build()))? == 1
+        let keys = foreign_keys("notes")?
+        assert keys.len() == 1 && keys[0].on_delete == "SET NULL"
+    }
+}
+
+test "unique and primary keys are dropped from an existing table" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let all: Vec<sql.Migration> = [
+            migration(1, create_table("tags").string("code").string("name").primary("code").unique("name").build()),
+            migration(2, "CREATE TABLE seen(code TEXT)"),
+        ]
+        let _ = migrate(all)?
+        let _ = sql"INSERT INTO tags(code, name) VALUES('a', 'A')".exec()?
+        all.push(migration(3, alter_table("tags").drop_unique("name").drop_primary().build()))
+        assert migrate(all)? == 1
+        let _ = sql"INSERT INTO tags(code, name) VALUES('a', 'A')".exec()?
+        all.push(migration(4, alter_table("seen").primary("code").index("code").build()))
+        assert migrate(all)? == 1
+        let found = indexes("seen")?
+        assert found.len() == 2 && has_index("seen", "seen_code_index")?
+        // A unique index made on the table later is dropped the same way.
+        all.push(migration(5, alter_table("seen").unique("code").build()))
+        all.push(migration(6, alter_table("seen").drop_unique("code").build()))
+        assert migrate(all)? == 2
+        assert !has_index("seen", "seen_code_unique")? && has_index("seen", "seen_code_index")?
+    }
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate(shop_migrations())?
+        // Its rows would get no new ids.
+        assert (try migrate(with_step(alter_table("items").drop_primary().build()))).is_err()
+    }
+}
+
+test "a directive is refused by plain sql.migrate, not skipped" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate(shop_migrations())?
+        assert (try sql.migrate(with_step(alter_table("items").drop_foreign("shop_id").build()))).is_err()
+        assert sql"SELECT COUNT(*) FROM schema_migrations".scalar<i64>()? == 3
+    }
+}
+
+test "new column types and foreign key actions are written" {
+    let up = create_table("files").id().float("score").binary("body").char("code", 3).big_integer("size").references("shop_id", "shops").restrict_on_delete().references("by_id", "users").cascade_on_delete().nullable().check("big", "size > 0").foreign("code", "codes").null_on_delete().time("at").build()
+    assert up == "CREATE TABLE files(id INTEGER PRIMARY KEY, score REAL NOT NULL, body BLOB NOT NULL, code CHAR(3) NOT NULL, size INTEGER NOT NULL, shop_id INTEGER NOT NULL REFERENCES shops(id) ON DELETE RESTRICT, by_id INTEGER REFERENCES users(id) ON DELETE CASCADE, at TEXT NOT NULL, CONSTRAINT big CHECK (size > 0), CONSTRAINT files_code_foreign FOREIGN KEY (code) REFERENCES codes(id) ON DELETE SET NULL)"
+}
+
+test "steps are rolled back together or not at all" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Stdio.Null } {
+        let all = shop_migrations()
+        all.push(migration(4, alter_table("items").string("sku").nullable().foreign("shop_id", "shops").build()))
+        let _ = migrate(all)?
+        stock_shop()?
+        // Refused without --force, for an unknown option, and for nothing kept.
+        assert !migration_command(["migrate:reset"], all)?
+        assert !migration_command(["migrate:refresh", "--step=1"], all)?
+        assert !migration_command(["migrate:rollback", "--stpe=2"], all)?
+        assert !migration_command(["migrate:rollback", "--step=0"], all)?
+        assert sql"SELECT COUNT(*) FROM schema_migrations".scalar<i64>()? == 4
+        // Step 4 adds a column and a key: the key cannot be undone alone.
+        all.push(migration(5, "UPDATE items SET price = 3"))
+        assert migrate(all)? == 1
+        assert !migration_command(["migrate:rollback", "--step", "2"], all)?
+        assert sql"SELECT COUNT(*) FROM schema_migrations".scalar<i64>()? == 5
+    }
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Stdio.Null } {
+        let all = shop_migrations()
+        let _ = migrate(all)?
+        stock_shop()?
+        assert migration_command(["migrate:rollback", "--step=2"], all)?
+        assert has_table("shops")? && !has_table("notes")? && !has_table("items")?
+        let _ = migrate(all)?
+        assert migration_command(["migrate:refresh", "--force"], all)?
+        assert sql"SELECT COUNT(*) FROM shops".scalar<i64>()? == 0 && has_table("notes")?
+        assert migration_command(["migrate:reset", "--force"], all)?
+        assert !has_table("shops")?
+        assert sql"SELECT COUNT(*) FROM schema_migrations".scalar<i64>()? == 0
+    }
+}
+
+test "PostgreSQL: the same changes, keeping rows, indexes and the page cache's triggers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("wtschema_alter")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let all = shop_migrations()
+            let _ = migrate(all)?
+            let _ = sql"INSERT INTO shops(id, name) VALUES(1, 'a')".exec()?
+            let _ = sql"INSERT INTO items(shop_id, title) VALUES(1, 'one')".exec()?
+            let _ = sql"INSERT INTO notes(item_id) VALUES(1)".exec()?
+            sql.Db.exec_script("CREATE FUNCTION kept() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER kept BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION kept()")?
+
+            all.push(migration(4, alter_table("items").foreign("shop_id", "shops").restrict_on_delete().cascade_on_update().check("items_price_positive", "price > 0").unique("title").build()))
+            assert migrate(all)? == 1
+            let keys = foreign_keys("items")?
+            assert keys.len() == 1 && keys[0].name == "items_shop_id_foreign" && keys[0].foreign_table == "shops" && keys[0].on_delete == "RESTRICT" && keys[0].on_update == "CASCADE"
+            assert (try sql"UPDATE items SET price = 0".exec()).is_err()
+
+            all.push(migration(5, alter_table("items").string("title").nullable().change().decimal("price", 8, 2).default_int(2).change().integer("shop_id").change().build()))
+            assert migrate(all)? == 1
+            let found = columns("items")?
+            assert found.len() == 4 && found[2].name == "title" && found[2].nullable
+            assert has_index("items", "items_title_index")? && has_index("items", "title")? && has_index("items", "id")?
+            assert foreign_keys("items")?.len() == 1
+            assert (try sql"UPDATE items SET price = 0".exec()).is_err()
+            assert sql"SELECT COUNT(*) FROM pg_trigger WHERE tgname = 'kept' AND tgrelid = to_regclass('items')".scalar<i64>()? == 1
+
+            // A column an index covers is not dropped, as on SQLite.
+            let drop = all.clone()
+            drop.push(migration(6, alter_table("items").drop_column("title").build()))
+            assert (try migrate(drop)).is_err()
+            assert has_column("items", "title")?
+            all.push(migration(6, alter_table("items").drop_index("items_title_index").drop_unique("title").drop_column("title").drop_check("items_price_positive").drop_foreign("shop_id").build()))
+            assert migrate(all)? == 1
+            assert !has_column("items", "title")? && foreign_keys("items")?.is_empty()
+            assert sql"SELECT COUNT(*) FROM items".scalar<i64>()? == 1 && sql"SELECT COUNT(*) FROM notes".scalar<i64>()? == 1
+            let _ = sql"UPDATE items SET price = 0".exec()?
+
+            all.push(migration(7, create_table("tags").string("code").float("score").binary("raw").nullable().unique("code").build()))
+            all.push(migration(8, alter_table("tags").drop_unique("code").primary("code").build()))
+            assert migrate(all)? == 2
+            assert has_index("tags", "code")? && has_table("tags")? && tables()?.contains("tags")
+            all.push(migration(9, alter_table("tags").drop_primary().build()))
+            assert migrate(all)? == 1
+            assert indexes("tags")?.is_empty()
+            assert migration_command(["migrate:rollback", "--step=1"], all)? == false
+            assert migration_command(["migrate:rollback"], all)? == false
+            drop_schema("wtschema_alter")?
+        }
+    } }
+}
+
+test "every migration of Marrow's own can be undone" {
+    let all = auth_migrations(1)
+    all.append_move(service_migrations(3))
+    all.append_move(role_migrations(5))
+    all.append_move(account_migrations(6))
+    all.append_move(verify_migrations(9))
+    all.append_move(limit_migrations(11))
+    all.append_move(feature_migrations(13))
+    all.append_move(notification_migrations(14))
+    all.append_move(two_factor_migrations(15))
+    all.append_move(sign_in_migrations(19))
+    all.append_move(workflow_migrations(20))
+    all.append_move(token_migrations(21))
+    all.append_move(queue_migrations(24))
+    all.append_move(feature_scope_migrations(26))
+    all.append_move(queue_name_migrations(27))
+    all.append_move(job_timeout_migrations(28))
+    all.append_move(failed_time_migrations(29))
+    let kept: Vec<str> = []
+    for m in all {
+        if down_of(m.up) is .None { kept.push(m.name.clone()) }
+    }
+    assert kept.is_empty()
+}

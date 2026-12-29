@@ -1,0 +1,224 @@
+namespace marrow
+
+// Reads the schema of the database in use, for migrations, tests and tools.
+// Names match as the database matches them: SQLite ignores case, PostgreSQL
+// folds an unquoted name to lower case.
+
+/// A column of a table. `type_name` is the database's own word for its type,
+/// and `default` the SQL after `DEFAULT`.
+pub struct ColumnInfo {
+    pub name: str
+    pub type_name: str
+    pub nullable: bool
+    pub default: Option<str>
+}
+
+/// An index of a table, or its primary key. `columns` is empty for an index on
+/// an expression.
+pub struct IndexInfo {
+    pub name: str
+    pub columns: Vec<str>
+    pub unique: bool
+    pub primary: bool
+}
+
+/// A foreign key. SQLite keeps no name that it can report, so `name` is empty
+/// there. The actions are written as SQL writes them, such as `SET NULL`.
+pub struct ForeignKeyInfo {
+    pub name: str
+    pub columns: Vec<str>
+    pub foreign_table: str
+    pub foreign_columns: Vec<str>
+    pub on_update: str
+    pub on_delete: str
+}
+
+/// The names of the tables.
+pub fn tables() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let found = if on_postgres() {
+        sql"SELECT CAST(tablename AS TEXT) AS name FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename".query_as<Named>()?
+    } else {
+        sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite^_%' ESCAPE '^' ORDER BY name".query_as<Named>()?
+    }
+    let out: Vec<str> = []
+    for t in found { out.push(t.name.clone()) }
+    out
+}
+
+pub fn has_table(table: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let count = if on_postgres() {
+        sql"SELECT COUNT(*) FROM pg_class WHERE oid = to_regclass(CAST($table AS TEXT)) AND relkind IN ('r', 'p')".scalar<i64>()?
+    } else {
+        sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = $table COLLATE NOCASE".scalar<i64>()?
+    }
+    count != 0
+}
+
+@derive(sql.Row)
+struct SqliteColumn {
+    name: str
+    type: str
+    notnull: i64
+    dflt_value: Option<str>
+}
+
+@derive(sql.Row)
+struct PostgresColumn {
+    name: str
+    type_name: str
+    nullable: i64
+    fallback: Option<str>
+}
+
+/// The columns of a table, in order; none when there is no such table.
+pub fn columns(table: str) -> Vec<ColumnInfo> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<ColumnInfo> = []
+    if on_postgres() {
+        let found = sql"SELECT CAST(a.attname AS TEXT) AS name, format_type(a.atttypid, a.atttypmod) AS type_name, CASE WHEN a.attnotnull THEN 0 ELSE 1 END AS nullable, pg_get_expr(d.adbin, d.adrelid) AS fallback FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = to_regclass(CAST($table AS TEXT)) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum".query_as<PostgresColumn>()?
+        for c in found { out.push(ColumnInfo { name: c.name.clone(), type_name: c.type_name.clone(), nullable: c.nullable != 0, default: c.fallback.clone() }) }
+    } else {
+        for c in sql.frag("PRAGMA table_info(${quoted_id(table)})").query_as<SqliteColumn>()? {
+            out.push(ColumnInfo { name: c.name.clone(), type_name: c.type.clone(), nullable: c.notnull == 0, default: c.dflt_value.clone() })
+        }
+    }
+    out
+}
+
+pub fn has_column(table: str, column: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let wanted = std.text.ascii_lower_str(column)
+    for c in columns(table)? {
+        if std.text.ascii_lower_str(c.name) == wanted { return true }
+    }
+    false
+}
+
+@derive(sql.Row)
+struct ListedIndex {
+    name: str
+    unique: i64
+    origin: str
+}
+
+@derive(sql.Row)
+struct IndexedColumn {
+    name: Option<str>
+}
+
+@derive(sql.Row)
+struct KeyColumn {
+    name: str
+    pk: i64
+}
+
+@derive(sql.Row)
+struct PostgresIndex {
+    name: str
+    columns: Option<str>
+    is_unique: i64
+    is_primary: i64
+}
+
+fn split_columns(joined: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if joined.is_empty() { return out }
+    for part in joined.split(",") { out.push(part.clone()) }
+    out
+}
+
+/// The indexes of a table, its primary key among them.
+pub fn indexes(table: str) -> Vec<IndexInfo> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<IndexInfo> = []
+    if on_postgres() {
+        let found = sql"SELECT CAST(ic.relname AS TEXT) AS name, (SELECT string_agg(CAST(a.attname AS TEXT), ',' ORDER BY k.position) FROM unnest(CAST(i.indkey AS int2[])) WITH ORDINALITY AS k(attnum, position) JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum) AS columns, CASE WHEN i.indisunique THEN 1 ELSE 0 END AS is_unique, CASE WHEN i.indisprimary THEN 1 ELSE 0 END AS is_primary FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid WHERE i.indrelid = to_regclass(CAST($table AS TEXT)) ORDER BY ic.relname".query_as<PostgresIndex>()?
+        for i in found { out.push(IndexInfo { name: i.name.clone(), columns: split_columns(i.columns ?? ""), unique: i.is_unique != 0, primary: i.is_primary != 0 }) }
+        return out
+    }
+    let keyed = false
+    for index in sql.frag("PRAGMA index_list(${quoted_id(table)})").query_as<ListedIndex>()? {
+        let parts: Vec<str> = []
+        for c in sql.frag("PRAGMA index_info(${quoted_id(index.name)})").query_as<IndexedColumn>()? {
+            if c.name is .Some(name) { parts.push(name.clone()) }
+        }
+        if index.origin == "pk" { keyed = true }
+        out.push(IndexInfo { name: index.name.clone(), columns: parts, unique: index.unique != 0, primary: index.origin == "pk" })
+    }
+    // A primary key that is the rowid has no index of its own.
+    if !keyed {
+        let parts: Vec<str> = []
+        for c in sql.frag("PRAGMA table_info(${quoted_id(table)})").query_as<KeyColumn>()? {
+            if c.pk > 0 { parts.push(c.name.clone()) }
+        }
+        if !parts.is_empty() { out.push(IndexInfo { name: "primary", columns: parts, unique: true, primary: true }) }
+    }
+    out
+}
+
+/// Whether the table has an index or primary key of this name, or on exactly
+/// these comma-separated columns.
+pub fn has_index(table: str, index: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let wanted = column_list(index)
+    for found in indexes(table)? {
+        if std.text.ascii_lower_str(found.name) == wanted || column_list(std.text.join(found.columns, ",")) == wanted { return true }
+    }
+    false
+}
+
+@derive(sql.Row)
+struct SqliteKey {
+    id: i64
+    seq: i64
+    table: str
+    from: str
+    to: Option<str>
+    on_update: str
+    on_delete: str
+}
+
+@derive(sql.Row)
+struct PostgresKey {
+    name: str
+    columns: str
+    foreign_table: str
+    foreign_columns: Option<str>
+    on_update: str
+    on_delete: str
+}
+
+/// PostgreSQL's constraints of one kind: `f`oreign, `u`nique or `p`rimary.
+fn postgres_constraints(table: str, kind: str) -> Vec<PostgresKey> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT CAST(c.conname AS TEXT) AS name, (SELECT string_agg(CAST(a.attname AS TEXT), ',' ORDER BY k.position) FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, position) JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum) AS columns, COALESCE(CAST(f.relname AS TEXT), '') AS foreign_table, (SELECT string_agg(CAST(a.attname AS TEXT), ',' ORDER BY k.position) FROM unnest(c.confkey) WITH ORDINALITY AS k(attnum, position) JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.attnum) AS foreign_columns, CASE c.confupdtype WHEN 'c' THEN 'CASCADE' WHEN 'r' THEN 'RESTRICT' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END AS on_update, CASE c.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'r' THEN 'RESTRICT' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END AS on_delete FROM pg_constraint c LEFT JOIN pg_class f ON f.oid = c.confrelid WHERE c.conrelid = to_regclass(CAST($table AS TEXT)) AND CAST(c.contype AS TEXT) = $kind ORDER BY c.conname".query_as<PostgresKey>()?
+}
+
+/// The foreign keys of a table.
+pub fn foreign_keys(table: str) -> Vec<ForeignKeyInfo> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<ForeignKeyInfo> = []
+    if on_postgres() {
+        for k in postgres_constraints(table, "f")? {
+            out.push(ForeignKeyInfo { name: k.name.clone(), columns: split_columns(k.columns), foreign_table: k.foreign_table.clone(), foreign_columns: split_columns(k.foreign_columns ?? ""), on_update: k.on_update.clone(), on_delete: k.on_delete.clone() })
+        }
+        return out
+    }
+    // One row for each column, and `id` tells the keys apart.
+    let ids: Vec<i64> = []
+    let found = sql.frag("PRAGMA foreign_key_list(${quoted_id(table)})").query_as<SqliteKey>()?
+    for k in found {
+        if !ids.contains(k.id) { ids.push(k.id) }
+    }
+    for id in ids {
+        let from: Vec<str> = []
+        let to: Vec<str> = []
+        let parent = ""
+        let on_update = ""
+        let on_delete = ""
+        for k in found {
+            if k.id != id { continue }
+            from.push(k.from.clone())
+            if k.to is .Some(column) { to.push(column.clone()) }
+            parent = k.table.clone()
+            on_update = k.on_update.clone()
+            on_delete = k.on_delete.clone()
+        }
+        out.push(ForeignKeyInfo { name: "", columns: from, foreign_table: parent, foreign_columns: to, on_update, on_delete })
+    }
+    out
+}
