@@ -342,16 +342,16 @@ Neither the browser's content type nor the file name is trusted: types are read 
 
 `errors.file(field, file)` allows png, jpg, gif, webp, pdf and txt up to 5 MB; `marrow.UploadRules { max_bytes, types }` with `errors.file_within(field, file, rules)` sets your own. Both refuse content that does not fit its type, such as a page renamed to `.png`. Further rules: `errors.image`, `errors.mimes(field, file, ["pdf", "image/*"])`, `errors.extensions` (the sender's file name) and `errors.dimensions(field, file, marrow.Dimensions { min_width: 200, ratio_width: 1, ratio_height: 1 })`. The request body limit still applies.
 
-`disk.store(dir, file, rules)` saves under a random name with the extension of the content; `disk.store_as(dir, "${user.id}.png", file, rules)` under a name you choose (one segment, never the sender's).
+`disk.store(dir, file, rules)` saves under a random name with the sender's extension when it is allowed and the content fits it, otherwise that of the content; `disk.store_as(dir, "${user.id}.png", file, rules)` under a name you choose (one segment, never the sender's).
 
-A public disk has `disk.url(path)`; a private one fails with `NoPublicUrl`. Nothing is served until a route does it:
+A public disk has `disk.url(path)`, which percent-encodes the path; a private one fails with `NoPublicUrl`. Nothing is served until a route does it:
 
 ```blood
 // r.get("storage", "/storage/*path", STORAGE), and in the handler:
 return marrow.public_disk().response(req, req.param(0) ?? "")
 ```
 
-The handler and the functions above it need `std.sys.Fs`. `response` shows images, PDF, plain text, audio and video; everything else, HTML and SVG among it, is downloaded. Each response has `nosniff` and a `sandbox` content policy, which `marrow.secure` keeps (some browsers will not show a sandboxed PDF inside the page). Visibility belongs to a disk, not to single files: move a file between disks to change it. Answer for a private disk only after checking the visitor.
+The handler and the functions above it need `std.sys.Fs`. `response`, `download` and `download_file` take the path as the route gives it and decode it once (a `%` in a file's own name is written `%25`). `response` shows images, PDF, plain text, audio and video; everything else, HTML and SVG among it, is downloaded. Each response has `nosniff` and a `sandbox` content policy, which `marrow.secure` keeps (some browsers will not show a sandboxed PDF inside the page). Visibility belongs to a disk, not to single files: move a file between disks to change it. Answer for a private disk only after checking the visitor.
 
 `marrow.temporary_download_url(config, "/files", path, expires)` signs a link to a route such as `/files/*path` with the `signed` middleware, whose handler answers `disk.download(req, path)`.
 
@@ -859,7 +859,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
 - **Mail is printed to the terminal** until `MAIL_PORT` names a mail server. Then it is queued, and `blood run -- queue:work` delivers it. See [Sending mail](#sending-mail).
-- For HTML mail set `html` on the `Mail`, usually `marrow.mail_layout(title, html"<p>$text</p>", footer)`; `body` stays the plain-text version. Attach files with `attachments: [marrow.attach("invoice.pdf", bytes, "application/pdf")]`, at most 25 MiB together. File names must be plain ASCII.
+- For HTML mail set `html` on the `Mail`, usually `marrow.mail_layout(title, html"<p>$text</p>", footer)`; `body` stays the plain-text version. Attach files with `attachments: [marrow.attach("invoice.pdf", bytes, "application/pdf")]`, at most 25 MiB together. More is refused when the mail is sent, with `mail_fault` saying so. A file name may hold any text but quotes, slashes, backslashes and control characters; an inline image's name is plain ASCII without spaces.
 - In tests nothing is sent: with `queue_mail: true`, `marrow.queued_mail(config.key)?` reads back the messages waiting (they are encrypted; the `assert_mail_*` helpers take the key as their last argument), and `marrow.queued_jobs(name)?` the jobs.
 - [API](#api) requests sign in with a bearer token.
 - Apps made earlier need `marrow.account_migrations(n)` and `marrow.verify_migrations(m)` in their migration list.
