@@ -948,6 +948,32 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - `session.set_locale("pl")?` in a handler keeps a visitor's choice from the next request on, and returns false for a language not in `languages`. A signed-in user's choice is stored on the account (`marrow.locale_migrations(n)` adds the column), follows them to other devices, and `marrow.user_locale(id)?` reads it outside a request. Signing out forgets it in the browser. Public pages are built without a visitor, so they are not translated: give each language its own address.
 - A page made without a session takes `marrow.visitor_phrases(req, config)`, with `.t(key)` and `.locale`, as `http/errors.blood` does. In an app made earlier, copy that file and pass `req, config` to `errors.respond` in `app.blood`, and add the migration.
 
+### Console commands
+
+```
+let report = marrow.signature("report:send", "Mails a report", [("user", "Who")], [("d|days=", "How far back"), ("w|weekly", "By week"), ("tag=*", "Only these")])
+let out = marrow.output(std.os.args())
+out.info("Sending")          // coloured on a terminal
+out.verbose("3 rows")        // only with -v
+```
+
+- Options: `--days=7`, `--days 7`, `-d 7`, `-d7`; flags join as `-wx`; `tag=*` is read into a `Vec<str>` field. `-h` is always help.
+- `marrow.output` gives `line`, `info`, `success`, `warn`, `error` (shown even with `-q`), `verbose` (`-v`), `very_verbose` (`-vv`), `debug` (`-vvv`) and `paint`. `NO_COLOR`, `TERM=dumb`, `--ansi` and `--no-ansi` are honoured. It needs `std.sys.Env`.
+- Prompts: `ask`, `secret`, `confirm` and `choice` also read a line from a pipe. `multiline`, `multiselect`, `search` and `autocomplete` (Tab completes; needs `std.sys.Tty`) give their default at once when input is not a terminal. Menus are numbered; there are no arrow keys.
+- `marrow.progress_bar(total)`, and `marrow.spinner("Importing")` for work of unknown length; the spinner turns when you call `tick()`.
+- `marrow.trap()` catches Ctrl+C and SIGTERM so the command can stop between steps (`trap.caught()`); needs `std.sys.Signals`.
+- `marrow.isolate("report:send")` returns `.None` while another run holds the command's cache lock (`service_migrations`).
+- `event:list [--event=text] [--json]` prints `events.list()`. `lang:publish <locale>` adds to `lang/<locale>.txt` a commented line for every built-in text and validation rule it lacks; nothing changes until you remove a `#` and translate.
+- An app made earlier needs these lines in `main.blood`, after the `key:generate` command, and `list()` from a new app's `events/listeners.blood`:
+
+```
+if command == "lang:publish" { marrow.lang_publish(std.os.args())?; return }
+if command == "event:list" {
+    std.sys.Stdio.write_out(std.bytes.of_str(marrow.event_list(events.list(), std.os.args())))?
+    return
+}
+```
+
 ## Your own markup for the built-in pages
 
 Before `marrow.auth` in `app.blood`, give the session your own markup for the sign-in, account, token, two-factor, sign-ins, notification and refusal pages:
