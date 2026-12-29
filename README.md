@@ -516,7 +516,7 @@ The blog's `api.blood` shows all of these.
 
 A token is shown once, when it is made; only its digest is stored. There are three ways to make one:
 
-- Signed-in users make, list and revoke their own at `/tokens`. Making and revoking asks for the current password, and five wrong ones a minute is the limit. The list shows when each was last used, to the minute.
+- Signed-in users make, list and revoke their own at `/tokens`. Making and revoking asks for the current password. Five wrong ones a minute is the limit for an account, shared with `/confirm-password`, `/account` and `/two-factor`; right ones are not counted. The list shows when each was last used, to the minute.
 - A mobile app, which has no browser session, sends `POST /api/tokens` with JSON:
 
   ```json
