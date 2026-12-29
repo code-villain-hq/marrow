@@ -792,6 +792,17 @@ pub fn Post.closed(move post: Post) -> Post {
 
 A required reference the state leaves alone gets a new parent from the parent's factory, one for the whole call, or one each when the reference is `:unique`. A nullable reference stays empty. `Model.fake(user_id, n)` builds one record without saving it; edit it to change what every factory makes.
 
+For a sequence, `factory_each` also gives the state the number of the record, from 0. A model with a reference gives its parent a way to make children, and `factory_created` in the model is run for each record a factory saves (Laravel's `afterCreating`):
+
+```blood
+let posts = models.Post.factory_each(3, user.id, { move post, n =>
+    let next = post
+    next.title = "Post ${n + 1}"
+    next
+})?
+let replies = posts[0].has_replies(3)?
+```
+
 `database/seeders.blood` lists seeders by name, one per resource, each saving ten records. `db:seed` runs all of them in order and `db:seed comments` just one, in one transaction. Add your own name to `seeders` and a branch to `seed`. Apps made earlier keep their `seed()` and its lines.
 
 ## Database assertions

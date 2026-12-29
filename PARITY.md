@@ -86,7 +86,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Models | Partial | structs with generated `find`, `find_or_fail` (404), `create`, `update`, `delete`; `creating`, `created`, `updating`, `updated`, `deleting`, `deleted` hooks (`creating` cannot refuse); soft deletes with `restore`, `force_delete` and `trashed`, but not applied to your own SQL; scopes are functions given to `Select.scope`, none applied by themselves; no observers, events, restore hooks or soft-delete routes |
 | Relationships | Partial | `post:references` gives a cascading foreign key, a parent accessor, has-many (has-one when `:unique`), a list on the parent page and a drop-down of parents in forms (every record, named by its first column that is not a reference); index pages load parents and child counts in one query each; `marrow make:pivot` gives many-to-many with attach, detach, sync and toggle, and extra pivot columns (nullable or defaulted) with update and read. No nested or constrained eager loading, has-through, custom pivot models, values passed to `sync`, or pivot forms |
 | Search | Partial | generated lists search their text columns |
-| Factories | Partial | generated `Model.factory(count, owner)` and `factory_with(.., state)`, parents made for required references; no sequences, `has` for children, factory-only after-creating hooks or fake-data library |
+| Factories | Partial | generated `Model.factory(count, owner)` and `factory_with(.., state)`, parents made for required references; sequences (`factory_each`), `has_<children>` on parents and a `factory_created` hook; no fake-data library, after-making hooks or pivot factories |
 
 ## Security
 
