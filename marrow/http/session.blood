@@ -100,6 +100,12 @@ pub struct Session {
     priv counted: Vec<RouteCount> = []
     /// What the sign-in pages did in this request, until the app takes it. Never saved.
     priv events: Vec<AuthEvent> = []
+    /// What this request read and so removed, for `reflash` and `keep_flash`. Never saved.
+    priv taken: Vec<Field> = []
+    priv taken_notice: str = ""
+    priv taken_form: str = ""
+    priv taken_input: Vec<Field> = []
+    priv taken_errors: Vec<FieldError> = []
 }
 
 /// The authentication events of this request, oldest first. Each is given once.
@@ -316,6 +322,18 @@ pub fn Session.logout(mut s: Session) needs { std.sys.Random } fails { std.os.Er
     s.forget_values()
 }
 
+/// `logout` under its Laravel name: all data goes and the token changes.
+pub fn Session.invalidate(mut s: Session) needs { std.sys.Random } fails { std.os.Errno } { s.logout()? }
+
+/// Gives the session a new CSRF token and keeps everything it holds, so a
+/// token seen before stops working. Call it when what the visitor may do
+/// changes; `login` and `logout` already do. A copy of an earlier cookie keeps
+/// its own token until it expires or its sign-in is ended.
+pub fn Session.regenerate(mut s: Session) needs { std.sys.Random } fails { std.os.Errno } {
+    // A throwaway session has no token and gets none.
+    if !s.data.token.is_empty() { s.data.token = random_hex(32)? }
+}
+
 /// Whether this request may change data: reads always, writes only with the
 /// session's token in the `_token` field or the `X-CSRF-Token` header. An
 /// `OPTIONS` request that carries a session or `Authorization` counts as a
@@ -336,11 +354,12 @@ pub fn Session.flash(mut s: Session, message: str) { s.data.notice = message.clo
 pub fn Session.take_notice(mut s: Session) -> str {
     let notice = s.data.notice.clone()
     s.data.notice = ""
+    if !notice.is_empty() { s.taken_notice = notice.clone() }
     if notice.is_empty() { notice } else { s.t(notice) }
 }
 
 /// Keeps a value across requests. False when the cookie has no room for it, in
-/// which case the old value stays. The visitor can read it.
+/// which case the old value stays.
 pub fn Session.put(mut s: Session, key: str, value: str) -> bool {
     let next = with_field(s.data.values, key, value)
     let previous = std.mem.replace(mut s.data.values, next)
@@ -375,7 +394,70 @@ pub fn Session.flash_value(mut s: Session, key: str, value: str) -> bool {
 pub fn Session.take_flash(mut s: Session, key: str) -> Option<str> {
     let found = field_value(s.data.flashes, key)
     s.data.flashes = without_field(s.data.flashes, key)
+    if found is .Some(value) { s.taken = with_field(s.taken, key, value) }
     found
+}
+
+/// Keeps for another read what this request has read: flashed values, the
+/// message of `take_notice` and the input of `old`. What was flashed since
+/// wins. What was not read yet stays anyway.
+pub fn Session.reflash(mut s: Session) {
+    for f in s.taken {
+        if field_value(s.data.flashes, f.name) is .None { let _ = s.flash_value(f.name, f.value) }
+    }
+    if s.data.notice.is_empty() { s.data.notice = s.taken_notice.clone() }
+    if !s.data.form.is_empty() || s.taken_form.is_empty() { return }
+    s.data.form = s.taken_form.clone()
+    for f in s.taken_input { s.data.input.push(Field { name: f.name.clone(), value: f.value.clone() }) }
+    for e in s.taken_errors { s.data.errors.push(FieldError { field: e.field.clone(), message: e.message.clone() }) }
+    if !s.fits() { s.forget_form() }
+}
+
+/// `reflash` for these flashed values only.
+pub fn Session.keep_flash(mut s: Session, keys: [str]) {
+    for key in keys {
+        if field_value(s.data.flashes, key) is .Some(_) { continue }
+        if field_value(s.taken, key) is .Some(value) { let _ = s.flash_value(key, value) }
+    }
+}
+
+/// `put` for a value of a type with `@derive(std.Json)`, a list or a number,
+/// kept as JSON.
+pub fn Session.put_json<T: std.Json>(mut s: Session, key: str, value: T) -> bool {
+    s.put(key, std.json.encode(value))
+}
+
+/// The value `put_json` kept under `key`, or `.None` when there is none or it
+/// is not a `T`.
+pub fn Session.get_json<T: std.Json>(s: Session, key: str) -> Option<T> {
+    let .Some(text) = s.get(key) else { return .None }
+    try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Adds `item` to the list kept under `key`, starting one when there is none.
+/// False, changing nothing, when what is there is not such a list or the
+/// cookie has no room.
+pub fn Session.push<T: std.Json>(mut s: Session, key: str, move item: T) -> bool {
+    let list: Vec<T> = []
+    if s.get(key) is .Some(text) {
+        list = try { std.json.decode<Vec<T>>(text)? } catch { std.json.Bad { .. } => return false }
+    }
+    list.push(move item)
+    s.put(key, std.json.encode(list))
+}
+
+/// Adds `by` to the number kept under `key`, 0 when there is none, and gives
+/// the new one. `.None`, changing nothing, when what is there is not a number,
+/// the sum does not fit or the cookie has no room.
+pub fn Session.increment(mut s: Session, key: str, by: i64 = 1) -> Option<i64> {
+    let text = s.get(key) ?? "0"
+    let held = try { std.num.parse_i64(text)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if (by > 0 && held > 9223372036854775807 - by) || (by < 0 && held < -9223372036854775807 - by) { return .None }
+    let next = held + by
+    if s.put(key, "$next") { .Some(next) } else { .None }
 }
 
 /// Remembers the page to return to after sign-in. Anything that could leave the
@@ -404,6 +486,11 @@ priv fn Session.forget_values(mut s: Session) {
     s.data.values = []
     s.data.flashes = []
     s.data.intended = ""
+    s.taken = []
+    s.taken_notice = ""
+    s.taken_form = ""
+    s.taken_input = []
+    s.taken_errors = []
 }
 
 fn field_value(fields: Vec<Field>, name: str) -> Option<str> {
@@ -451,6 +538,9 @@ pub fn Session.old(mut s: Session, form: str) -> Old {
     if s.data.form != form { return old }
     for f in s.data.input { old.input.push(Field { name: f.name.clone(), value: f.value.clone() }) }
     for e in s.data.errors { old.errors.add(e.field, e.message) }
+    s.taken_form = form.clone()
+    s.taken_input = std.mem.take(mut s.data.input)
+    s.taken_errors = std.mem.take(mut s.data.errors)
     s.forget_form()
     old
 }

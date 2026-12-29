@@ -303,29 +303,45 @@ layer Streams.Here(places: view std.sync.Mutex<StreamPlaces>, most: u64): Stream
     }
 }
 
-/// The app in scope, with `GET /broadcasting` answered by a stream.
-layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlaces>, most: u64, per_user: u64): http.Exchange needs { http.App, Streams, Channels, sql.Db, std.sys.Clock, std.sys.Stdio } {
+/// The app in scope, with `GET /broadcasting` answered by a stream. It logs the
+/// request when `options` says to, with the status sent: `RequestLog` below it
+/// saw only the mark.
+layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlaces>, most: u64, per_user: u64, options: ServerOptions): http.Exchange needs { http.App, Streams, Channels, sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        let wanted = req.method() == .Get && (std.text.from_utf8_slice(req.path()) ?? "") == BROADCAST_PATH
+        let started = std.sys.Clock.now()
+        let method = "${req.method().name()}"
+        let path = std.text.from_utf8_slice(req.path()) ?? "?"
+        let wanted = req.method() == .Get && path == BROADCAST_PATH
         // The app answers first, so that its host check, logging and global
         // middleware apply. `auth_routes` says 501 to a stream they let by.
         let answer = http.App.handle(mut req)
-        if !wanted || answer.status != 501 || answer.header(BROADCAST_MARK) is .None { return http.Outcome.Reply(answer) }
-        let stream = match try { stream_request(meta.conn_id, req, config)? } catch {
-            e => {
-                std.sys.Stdio.eprintln("broadcasting: cannot open a stream: $e")
-                StreamRequest.Refused(500)
+        if answer.status != 501 || answer.header(BROADCAST_MARK) is .None { return http.Outcome.Reply(answer) }
+        let id = answer.header(REQUEST_ID) ?? ""
+        // The status that refuses the stream, or `.None` once it is added.
+        let refused: Option<u16> = if !wanted { .Some(501) } else {
+            match try { stream_request(meta.conn_id, req, config)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("broadcasting: cannot open a stream: $e")
+                    StreamRequest.Refused(500)
+                }
+            } {
+                .Opened(stream) => {
+                    if !Streams.room() || !take_place(places, stream.user, most, per_user) { .Some(503) } else {
+                        Streams.add(move stream)
+                        .None
+                    }
+                }
+                .Refused(status) => .Some(status)
             }
-        } {
-            .Opened(found) => found
-            .Refused(status) => return http.Outcome.Reply(refused_stream(status))
         }
-        if !Streams.room() || !take_place(places, stream.user, most, per_user) { return http.Outcome.Reply(refused_stream(503)) }
-        Streams.add(move stream)
+        if options.log_requests { log_request(options.log, id, method, path, refused ?? 200, started) }
+        if !wanted { return http.Outcome.Reply(answer) }
+        if refused is .Some(status) { return http.Outcome.Reply(refused_stream(status).with_header(REQUEST_ID, id)) }
+        let head = http.ResponseHead.sse()
         http.Outcome.Sse {
-            head: http.ResponseHead.sse(),
+            head: try { head.with_header(REQUEST_ID, id)? } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ResponseHead.sse() },
             config: http.SseConfig { max_queue_bytes: STREAM_QUEUE_BYTES, heartbeat_ms: STREAM_HEARTBEAT_MS, write_timeout_ms: STREAM_WRITE_MS },
         }
     }

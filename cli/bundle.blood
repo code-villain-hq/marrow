@@ -571,7 +571,8 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
             let warmed = marrow.warm(routes.table())
             std.sys.Stdio.eprintln("warmed $warmed page(s)")
             // Only `APP_URL`'s host is answered: see README, "Trusted hosts".
-            provide { marrow.TrustHosts(marrow.app_hosts()) } {
+            // `ASSET_URL` puts pages' styles, scripts and images on another host.
+            provide { marrow.AssetHost(marrow.setting("ASSET_URL", "")), marrow.TrustHosts(marrow.app_hosts()) } {
                 marrow.serve(options)?
             }
         }
@@ -4078,29 +4079,45 @@ layer Streams.Here(places: view std.sync.Mutex<StreamPlaces>, most: u64): Stream
     }
 }
 
-/// The app in scope, with `GET /broadcasting` answered by a stream.
-layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlaces>, most: u64, per_user: u64): http.Exchange needs { http.App, Streams, Channels, sql.Db, std.sys.Clock, std.sys.Stdio } {
+/// The app in scope, with `GET /broadcasting` answered by a stream. It logs the
+/// request when `options` says to, with the status sent: `RequestLog` below it
+/// saw only the mark.
+layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlaces>, most: u64, per_user: u64, options: ServerOptions): http.Exchange needs { http.App, Streams, Channels, sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        let wanted = req.method() == .Get && (std.text.from_utf8_slice(req.path()) ?? "") == BROADCAST_PATH
+        let started = std.sys.Clock.now()
+        let method = "${req.method().name()}"
+        let path = std.text.from_utf8_slice(req.path()) ?? "?"
+        let wanted = req.method() == .Get && path == BROADCAST_PATH
         // The app answers first, so that its host check, logging and global
         // middleware apply. `auth_routes` says 501 to a stream they let by.
         let answer = http.App.handle(mut req)
-        if !wanted || answer.status != 501 || answer.header(BROADCAST_MARK) is .None { return http.Outcome.Reply(answer) }
-        let stream = match try { stream_request(meta.conn_id, req, config)? } catch {
-            e => {
-                std.sys.Stdio.eprintln("broadcasting: cannot open a stream: $e")
-                StreamRequest.Refused(500)
+        if answer.status != 501 || answer.header(BROADCAST_MARK) is .None { return http.Outcome.Reply(answer) }
+        let id = answer.header(REQUEST_ID) ?? ""
+        // The status that refuses the stream, or `.None` once it is added.
+        let refused: Option<u16> = if !wanted { .Some(501) } else {
+            match try { stream_request(meta.conn_id, req, config)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("broadcasting: cannot open a stream: $e")
+                    StreamRequest.Refused(500)
+                }
+            } {
+                .Opened(stream) => {
+                    if !Streams.room() || !take_place(places, stream.user, most, per_user) { .Some(503) } else {
+                        Streams.add(move stream)
+                        .None
+                    }
+                }
+                .Refused(status) => .Some(status)
             }
-        } {
-            .Opened(found) => found
-            .Refused(status) => return http.Outcome.Reply(refused_stream(status))
         }
-        if !Streams.room() || !take_place(places, stream.user, most, per_user) { return http.Outcome.Reply(refused_stream(503)) }
-        Streams.add(move stream)
+        if options.log_requests { log_request(options.log, id, method, path, refused ?? 200, started) }
+        if !wanted { return http.Outcome.Reply(answer) }
+        if refused is .Some(status) { return http.Outcome.Reply(refused_stream(status).with_header(REQUEST_ID, id)) }
+        let head = http.ResponseHead.sse()
         http.Outcome.Sse {
-            head: http.ResponseHead.sse(),
+            head: try { head.with_header(REQUEST_ID, id)? } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ResponseHead.sse() },
             config: http.SseConfig { max_queue_bytes: STREAM_QUEUE_BYTES, heartbeat_ms: STREAM_HEARTBEAT_MS, write_timeout_ms: STREAM_WRITE_MS },
         }
     }
@@ -10404,6 +10421,99 @@ pub fn is_html(response: http.Response) -> bool {
     let kind = response.header("content-type") ?? ""
     kind.starts_with("text/html")
 }
+
+/// The address of the file `public/<path>` on `base`, an asset host or `""`
+/// for this site, with its fingerprint: `asset_url(base, "/app.css")`.
+pub fn asset_url(base: str, path: str) -> str needs { std.sys.Fs } {
+    let from: u64 = if path.starts_with("/") { 1 } else { 0 }
+    let rest: view str = path[from..]
+    let file = rest.to_owned()
+    let version = asset_version(file)
+    let query = if version.is_empty() { "" } else { "?v=$version" }
+    "${trim_slashes(base)}/$file$query"
+}
+
+/// The app in scope, with its pages' links to files in `public/` on the host of
+/// `base` (`ASSET_URL`), which the content security policy then allows. Only
+/// links `stamped` gave a fingerprint move. A page with islands is left as it
+/// is, and `""` or anything but `http(s)://host[/path]` changes nothing.
+pub layer AssetHost(base: str): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let answer = http.App.handle(mut req)
+        on_asset_host(base, answer)
+    }
+}
+
+/// `scheme://host[:port]` of an asset host, or `.None` when it is not one. Its
+/// characters can end neither an attribute nor a policy.
+fn asset_origin(base: str) -> Option<str> {
+    let start: u64 = if base.starts_with("https://") { 8 } else if base.starts_with("http://") { 7 } else { return .None }
+    let end = base.len()
+    for i in start..base.len() {
+        let c = base.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == ':' || c == '/'
+        if !plain { return .None }
+        if c == '/' && end == base.len() { end = i }
+    }
+    if end == start { return .None }
+    let origin: view str = base[0..end]
+    .Some(origin.to_owned())
+}
+
+/// Whether `value` ends in the `?v=` and 16 hex digits that `stamped` adds.
+fn fingerprinted(value: str) -> bool {
+    if value.len() < 20 { return false }
+    let at = value.len() - 19
+    if value.byte(at) != '?' || value.byte(at + 1) != 'v' || value.byte(at + 2) != '=' { return false }
+    for i in at + 3..value.len() {
+        let c = value.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+fn moved_links(base: str, text: str) -> str {
+    let out = ""
+    let copied: u64 = 0
+    let from: u64 = 0
+    loop {
+        let at = try { text.find_from("=\"/", from)? } catch { NotFound { .. } => break }
+        let start = at + 2
+        let end = start
+        while end < text.len() && text.byte(end) != '"' { end += 1 }
+        from = start
+        if end >= text.len() { break }
+        let linked = (at >= 4 && named(text, at - 4, at, "href")) || (at >= 3 && named(text, at - 3, at, "src"))
+        let inner: view str = text[start..end]
+        let value = inner.to_owned()
+        if linked && !value.starts_with("//") && fingerprinted(value) {
+            let before: view str = text[copied..start]
+            out.push(before.to_owned())
+            out.push(base)
+            copied = start
+        }
+        continue()
+    }
+    if copied == 0 { return text.clone() }
+    let rest: view str = text[copied..]
+    out.push(rest.to_owned())
+    out
+}
+
+fn on_asset_host(base: str, move response: http.Response) -> http.Response {
+    let .Some(origin) = asset_origin(base) else { return response }
+    if !is_html(response) || has_islands(response) { return response }
+    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+    let moved = moved_links(trim_slashes(base), text)
+    if moved == text { return response }
+    response.body = .Text(moved)
+    let policy = response.header("Content-Security-Policy") ?? ""
+    if policy.is_empty() { return response }
+    let allowed = policy.replace("style-src 'self'", "style-src 'self' $origin")
+    response.with_header("Content-Security-Policy", "$allowed; script-src 'self' $origin; img-src 'self' $origin; font-src 'self' $origin")
+}
 "## },
         File { path: "vendor/marrow/http/cache_headers.blood", text: r##"namespace marrow
 
@@ -11130,6 +11240,13 @@ pub fn Params.has(p: Params, key: str) -> bool {
 
 /// Whether the field was sent and is not empty.
 pub fn Params.filled(p: Params, key: str) -> bool { !p.text(key).is_empty() }
+
+/// The value of `key`, or `.None` when it is missing, empty or only spaces (a
+/// password keeps its spaces): an empty box of a form read as no value.
+pub fn Params.optional(p: Params, key: str) -> Option<str> {
+    let found = p.text(key)
+    if found.is_empty() { .None } else { .Some(found) }
+}
 
 /// The value of `key`, or `fallback` when it is missing or empty.
 pub fn Params.text_or(p: Params, key: str, fallback: str) -> str {
@@ -12275,9 +12392,20 @@ pub fn log_context(req: http.Request) -> LogContext needs { std.sys.Random, std.
     }
 }
 
+/// Writes a finished request's line to `log`'s channels, when its level is
+/// high enough.
+fn log_request(log: LogOptions, id: str, method: str, path: str, status: u16, started: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let level: std.log.Level = if status >= 500 { .Error } else { .Info }
+    if level.severity() < log.min.severity() { return }
+    let time = std.time.format_rfc3339(std.sys.Clock.wall())
+    let ms = (std.sys.Clock.now() - started) / 1_000_000
+    write_log(log, request_line(log.json, time, id, method, path, status, ms))
+}
+
 /// The app in scope, giving each response its request's ID and, when `write`,
-/// logging a line for it to `log`'s channels.
-pub layer RequestLog(write: bool, log: LogOptions): http.App needs { http.App, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+/// logging a line for it to `log`'s channels. With `streams`, an answer marked
+/// for the broadcast layer is not logged here: that layer logs what it sends.
+pub layer RequestLog(write: bool, log: LogOptions, streams: bool): http.App needs { http.App, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -12287,12 +12415,8 @@ pub layer RequestLog(write: bool, log: LogOptions): http.App needs { http.App, s
         let answer = http.App.handle(mut req)
         // The app's lines named the ID it answered with.
         let id = answer.header(REQUEST_ID) ?? context.id.clone()
-        let level: std.log.Level = if answer.status >= 500 { .Error } else { .Info }
-        if write && level.severity() >= log.min.severity() {
-            let time = std.time.format_rfc3339(std.sys.Clock.wall())
-            let ms = (std.sys.Clock.now() - started) / 1_000_000
-            write_log(log, request_line(log.json, time, id, context.method, context.path, answer.status, ms))
-        }
+        let marked = streams && answer.status == 501 && answer.header(BROADCAST_MARK) is .Some(_)
+        if write && !marked { log_request(log, id, context.method, context.path, answer.status, started) }
         if answer.header(REQUEST_ID) is .Some(_) { return answer }
         answer.with_header(REQUEST_ID, id)
     }
@@ -13110,6 +13234,53 @@ pub fn Routes.middleware(r: Routes, id: u32) -> Vec<str> {
     names
 }
 
+/// The name of the route with this id, as `posts.show`.
+pub fn Routes.name_of(r: Routes, id: u32) -> Option<str> {
+    for route in r.list {
+        if route.id == id && !route.name.is_empty() { return .Some(route.name.clone()) }
+    }
+    .None
+}
+
+/// The name of the route this request matched, or `.None` when no route of
+/// this table did: a 404, a file, or one of the sign-in pages.
+pub fn Routes.current_name(r: Routes, req: http.Request) -> Option<str> { r.name_of(req.route_id()) }
+
+/// Whether the request's route has this name. A `*` stands for any text, as in
+/// `posts.*`.
+pub fn Routes.is_current(r: Routes, req: http.Request, pattern: str) -> bool {
+    match r.current_name(req) {
+        .Some(name) => name_matches(pattern, name)
+        .None => false
+    }
+}
+
+fn name_matches(pattern: str, name: str) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    // Where to try again after the last `*`, which then takes one byte more.
+    let star: Option<u64> = .None
+    let taken: u64 = 0
+    while n < name.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            star = .Some(p)
+            taken = n
+            p += 1
+        } else if p < pattern.len() && pattern.byte(p) == name.byte(n) {
+            p += 1
+            n += 1
+        } else if star is .Some(at) {
+            p = at + 1
+            taken += 1
+            n = taken
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
 /// The path of the named route, its `{...}` segments filled from `args` in
 /// order. A last segment written `*name` takes the rest of the path, and its
 /// argument keeps its `/`. A wrong name or number of arguments gives `/missing-route/<name>`,
@@ -13852,7 +14023,7 @@ pub fn serve(options: ServerOptions) needs { http.App, std.sys.Net, std.sys.Poll
     let stop = std.sync.Atomic.new<bool>(false)
     std.sys.Stdio.eprintln("serving on http://localhost:${options.port} with ${options.threads} thread(s)")
     provide { PasswordGate(options.password_hashes) } {
-        provide { RequestLog(options.log_requests, options.log) } {
+        provide { RequestLog(options.log_requests, options.log, false) } {
             serve_threads(listener, options, 0, stop, watcher)
         }
     }
@@ -13886,7 +14057,7 @@ pub fn serve_broadcasting(options: ServerOptions, config: SessionConfig) needs {
     let places = std.sync.Mutex.new(StreamPlaces {})
     std.sys.Stdio.eprintln("serving on http://localhost:${options.port} with ${options.threads} thread(s), broadcasting")
     provide { PasswordGate(options.password_hashes) } {
-        provide { RequestLog(options.log_requests, options.log) } {
+        provide { RequestLog(options.log_requests, options.log, true) } {
             broadcast_threads(listener, options, config, 0, stop, places, watcher)
         }
     }
@@ -13907,14 +14078,14 @@ fn broadcast_threads(listener: std.os.Fd, options: ServerOptions, config: Sessio
     }
 }
 
-fn broadcast_thread(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, stop: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+fn broadcast_thread(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, stop: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
     let most = std.num.min(options.broadcast_connections, std.num.max(options.max_connections / 2, 1))
     // Never all of a thread's connections: it would stop accepting requests.
     let here = std.num.min(most, std.num.max(options.per_thread() / 2, 1))
     try {
         provide {
             Streams.Here(places, here),
-            Broadcasting(config, places, most, options.broadcast_per_user),
+            Broadcasting(config, places, most, options.broadcast_per_user, options),
             BroadcastTicks(stop),
             http.SseHub.Memory(http.SseHubConfig {}),
             http.WorkerLane.None,
@@ -14073,6 +14244,12 @@ pub struct Session {
     priv counted: Vec<RouteCount> = []
     /// What the sign-in pages did in this request, until the app takes it. Never saved.
     priv events: Vec<AuthEvent> = []
+    /// What this request read and so removed, for `reflash` and `keep_flash`. Never saved.
+    priv taken: Vec<Field> = []
+    priv taken_notice: str = ""
+    priv taken_form: str = ""
+    priv taken_input: Vec<Field> = []
+    priv taken_errors: Vec<FieldError> = []
 }
 
 /// The authentication events of this request, oldest first. Each is given once.
@@ -14289,6 +14466,18 @@ pub fn Session.logout(mut s: Session) needs { std.sys.Random } fails { std.os.Er
     s.forget_values()
 }
 
+/// `logout` under its Laravel name: all data goes and the token changes.
+pub fn Session.invalidate(mut s: Session) needs { std.sys.Random } fails { std.os.Errno } { s.logout()? }
+
+/// Gives the session a new CSRF token and keeps everything it holds, so a
+/// token seen before stops working. Call it when what the visitor may do
+/// changes; `login` and `logout` already do. A copy of an earlier cookie keeps
+/// its own token until it expires or its sign-in is ended.
+pub fn Session.regenerate(mut s: Session) needs { std.sys.Random } fails { std.os.Errno } {
+    // A throwaway session has no token and gets none.
+    if !s.data.token.is_empty() { s.data.token = random_hex(32)? }
+}
+
 /// Whether this request may change data: reads always, writes only with the
 /// session's token in the `_token` field or the `X-CSRF-Token` header. An
 /// `OPTIONS` request that carries a session or `Authorization` counts as a
@@ -14309,11 +14498,12 @@ pub fn Session.flash(mut s: Session, message: str) { s.data.notice = message.clo
 pub fn Session.take_notice(mut s: Session) -> str {
     let notice = s.data.notice.clone()
     s.data.notice = ""
+    if !notice.is_empty() { s.taken_notice = notice.clone() }
     if notice.is_empty() { notice } else { s.t(notice) }
 }
 
 /// Keeps a value across requests. False when the cookie has no room for it, in
-/// which case the old value stays. The visitor can read it.
+/// which case the old value stays.
 pub fn Session.put(mut s: Session, key: str, value: str) -> bool {
     let next = with_field(s.data.values, key, value)
     let previous = std.mem.replace(mut s.data.values, next)
@@ -14348,7 +14538,70 @@ pub fn Session.flash_value(mut s: Session, key: str, value: str) -> bool {
 pub fn Session.take_flash(mut s: Session, key: str) -> Option<str> {
     let found = field_value(s.data.flashes, key)
     s.data.flashes = without_field(s.data.flashes, key)
+    if found is .Some(value) { s.taken = with_field(s.taken, key, value) }
     found
+}
+
+/// Keeps for another read what this request has read: flashed values, the
+/// message of `take_notice` and the input of `old`. What was flashed since
+/// wins. What was not read yet stays anyway.
+pub fn Session.reflash(mut s: Session) {
+    for f in s.taken {
+        if field_value(s.data.flashes, f.name) is .None { let _ = s.flash_value(f.name, f.value) }
+    }
+    if s.data.notice.is_empty() { s.data.notice = s.taken_notice.clone() }
+    if !s.data.form.is_empty() || s.taken_form.is_empty() { return }
+    s.data.form = s.taken_form.clone()
+    for f in s.taken_input { s.data.input.push(Field { name: f.name.clone(), value: f.value.clone() }) }
+    for e in s.taken_errors { s.data.errors.push(FieldError { field: e.field.clone(), message: e.message.clone() }) }
+    if !s.fits() { s.forget_form() }
+}
+
+/// `reflash` for these flashed values only.
+pub fn Session.keep_flash(mut s: Session, keys: [str]) {
+    for key in keys {
+        if field_value(s.data.flashes, key) is .Some(_) { continue }
+        if field_value(s.taken, key) is .Some(value) { let _ = s.flash_value(key, value) }
+    }
+}
+
+/// `put` for a value of a type with `@derive(std.Json)`, a list or a number,
+/// kept as JSON.
+pub fn Session.put_json<T: std.Json>(mut s: Session, key: str, value: T) -> bool {
+    s.put(key, std.json.encode(value))
+}
+
+/// The value `put_json` kept under `key`, or `.None` when there is none or it
+/// is not a `T`.
+pub fn Session.get_json<T: std.Json>(s: Session, key: str) -> Option<T> {
+    let .Some(text) = s.get(key) else { return .None }
+    try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Adds `item` to the list kept under `key`, starting one when there is none.
+/// False, changing nothing, when what is there is not such a list or the
+/// cookie has no room.
+pub fn Session.push<T: std.Json>(mut s: Session, key: str, move item: T) -> bool {
+    let list: Vec<T> = []
+    if s.get(key) is .Some(text) {
+        list = try { std.json.decode<Vec<T>>(text)? } catch { std.json.Bad { .. } => return false }
+    }
+    list.push(move item)
+    s.put(key, std.json.encode(list))
+}
+
+/// Adds `by` to the number kept under `key`, 0 when there is none, and gives
+/// the new one. `.None`, changing nothing, when what is there is not a number,
+/// the sum does not fit or the cookie has no room.
+pub fn Session.increment(mut s: Session, key: str, by: i64 = 1) -> Option<i64> {
+    let text = s.get(key) ?? "0"
+    let held = try { std.num.parse_i64(text)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if (by > 0 && held > 9223372036854775807 - by) || (by < 0 && held < -9223372036854775807 - by) { return .None }
+    let next = held + by
+    if s.put(key, "$next") { .Some(next) } else { .None }
 }
 
 /// Remembers the page to return to after sign-in. Anything that could leave the
@@ -14377,6 +14630,11 @@ priv fn Session.forget_values(mut s: Session) {
     s.data.values = []
     s.data.flashes = []
     s.data.intended = ""
+    s.taken = []
+    s.taken_notice = ""
+    s.taken_form = ""
+    s.taken_input = []
+    s.taken_errors = []
 }
 
 fn field_value(fields: Vec<Field>, name: str) -> Option<str> {
@@ -14424,6 +14682,9 @@ pub fn Session.old(mut s: Session, form: str) -> Old {
     if s.data.form != form { return old }
     for f in s.data.input { old.input.push(Field { name: f.name.clone(), value: f.value.clone() }) }
     for e in s.data.errors { old.errors.add(e.field, e.message) }
+    s.taken_form = form.clone()
+    s.taken_input = std.mem.take(mut s.data.input)
+    s.taken_errors = std.mem.take(mut s.data.errors)
     s.forget_form()
     old
 }
