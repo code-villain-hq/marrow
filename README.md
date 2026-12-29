@@ -1054,6 +1054,8 @@ models.Post.query().where_eq("user_id", me).where_group({ move g => g.where_eq("
 
 What follows an `or_where` holds for both sides, so `a.or_where(b).where_eq(c)` is `(a OR b) AND c`, unlike Laravel's `a OR (b AND c)`. Global scopes, soft deletes and the key of a relationship (`rel.of(id)`) are never inside the OR, in bulk updates and deletes too. A scope written with `where_eq` or `filter` rather than `global_scope` is an ordinary condition. A group takes conditions only; anything else in it fails the query.
 
+Inside `scope`, `when` and `when_some`, an `or_where` reaches only the conditions added there, so those from before always hold: `where_eq(a).when(x, ..)` with `where_eq(b).or_where_eq(c)` inside reads as `a AND (b OR c)`. A lone `or_where` there is therefore an ordinary condition. To widen the whole query, call `or_where` on it directly.
+
 **Dates.** `where_date(column, "2026-03-04")`, `where_year`, `where_month` and `where_day` take an optional comparison (`"<="`); `where_past`, `where_future` and `where_today` compare with now. They read date and timestamp columns, held as text in UTC.
 
 **JSON.** `where_json("meta->tags->0", "news")` matches a value inside a `json` or `jsonb` column, of the same type: the number 1 is neither `true` nor `"1"`. It takes `!=`, and `<`, `<=`, `>`, `>=` for numbers and text. `where_json_null` (missing or `null`) and `where_json_not_null` go with it. Keys are letters, digits, `_` and `-`; all digits are a place in a list.
