@@ -1022,7 +1022,7 @@ marrow.query("posts").scope(models.Post.titled).scope({ move q => models.Post.by
 
 ```blood
 pub fn Post.global(move q: marrow.Select) -> marrow.Select {
-    q.global_scope("published", sql.eq(sql.ident("posts.published"), 1i64))
+    q.global_scope("published", sql"posts.published = 1")
 }
 ```
 
@@ -1174,7 +1174,22 @@ models.Comment.query().has_count(replies, ">=", 3)
 
 `doesnt_have` and `where_doesnt_have` are the opposites. `with_count`, `with_exists`, `with_sum`, `with_min`, `with_max` and `with_avg` add a column under the name you give: `with_count(replies, "replies_count")`, read into a struct of your own that has it. `replies.of(comment.id)` is one parent's query and `replies.load<models.Reply>(ids, { r => r.comment_id })` loads many parents' at once. `.latest_of_many()` and `.oldest_of_many()`, on a column if you give one, keep one row per parent. A relationship applies no policy. SQLite here lets a subquery of your own (`where_exists`, `sql"..."`) read the outer query only when it reads one table and is not nested deeper; the methods above stay within that.
 
-**Saving through a relationship.** A generated child model has `comment.save_reply(record)` and `comment.save_replies(records)`, which set the reference and create (id 0) or update through the model, hooks and all, the list in one transaction. `record.associate_comment(comment)` only sets the reference, and `dissociate_comment()` clears a nullable one. To touch a parent, call `.touch()` on its query from the child's `created`, `updated` and `deleted` hooks; the table needs `updated_at`.
+**Declared relationships and nesting.** Models generated with a reference declare both sides, `models.Story.comments_relation()` and `models.Comment.story_relation()`, and `make:pivot` declares `post.tags_relation()`'s pair, `models.Post.tags_relation()` and `models.Tag.posts_relation()`. `models.Story.load_comments(stories, user)` loads them for a whole list, filtered by `can_view`. To nest, load a relationship below a loaded level, one query per level (two for pivot and through ones), with the soft deletes and global scopes of each model. `load_below` applies no policy:
+
+```
+let comments = models.Story.load_comments(stories, user)?
+let replies = models.Comment.replies_relation().load_below<models.Comment, models.Reply>(comments, { c => c.id }, { r => r.comment_id })?
+```
+
+**Pivot filtering and ordering.** On a `belongs_to_many` relationship, `.where_pivot("pinned", true)`, `.where_pivot_in`, `.where_pivot_null`, `.where_pivot_not_null` and `.filter_pivot(sql"post_tag.position > $least")` keep links, in `of`, `load`, `has`, `where_has` and the counts; `.order_by_pivot("position")` and `.order_by_pivot_desc` order `of` and `load`, ahead of the related query's own order. Writes (`attach`, `sync`) ignore them.
+
+```
+models.Post.tags_relation().order_by_pivot("position").of(post.id).all<models.Tag>()?
+```
+
+**Touching parents.** `marrow make:resource comment post:references:touch body:text` moves the post's `updated_at` whenever a comment is created, updated, changed, deleted or restored, in the same transaction, and then whatever the post touches. The parent needs `timestamps`. A parent that its `query()` leaves out (soft-deleted or outside a global scope) stays as it was. It is one line in the child's `touch_parents`, so add more there; bulk writes, SQL of your own and pivot links touch nothing. Do not declare a circle.
+
+**Saving through a relationship.** A generated child model has `comment.save_reply(record)` and `comment.save_replies(records)`, which set the reference and create (id 0) or update through the model, hooks and all, the list in one transaction. `record.associate_comment(comment)` only sets the reference, and `dissociate_comment()` clears a nullable one. To touch a parent another way, call `.touch()` on its query from the child's hooks.
 
 `marrow make:pivot post tag` links two resources many-to-many: `post.attach_tag(id)`, `post.detach_tag(id)`, `post.tags()` and `tag.posts()`. `post.sync_tags(ids)` links exactly those, and `post.toggle_tags(ids)` flips each; both run in a transaction and return the ids `attached` and `detached`. With extra columns (below), `post.sync_tags_with([(tag_id, [("note", sql.text("x"))])])` also sets them, on new and existing links, and returns the `updated` ids too. Forms for choosing are yours to write.
 

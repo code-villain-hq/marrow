@@ -9,6 +9,13 @@ namespace marrow
 //
 // Names are checked and quoted and values bound. A relationship of a table to
 // itself works too; there, name columns in `where_has` without the table.
+//
+// Nesting is declared by loading one relationship below another, one query for
+// each level however many rows there are:
+//
+//     let comments = marrow.has_many(models.Comment.query(), "story_id").load<models.Comment>(ids, { c => c.story_id })?
+//     let replies = marrow.has_many(models.Reply.query(), "comment_id")
+//         .load_below<models.Comment, models.Reply>(comments, { c => c.id }, { r => r.comment_id })?
 
 enum RelationLink {
     Has { foreign_key: str, local_key: str }
@@ -27,10 +34,25 @@ pub struct Relation {
     priv related: Select
     priv link: RelationLink
     priv pick: Option<Pick>
+    /// What the rows of a join table have to meet.
+    priv pivot_filters: Vec<sql.Query>
+    priv pivot_orders: Vec<PivotOrder>
+}
+
+struct PivotOrder {
+    column: str
+    descending: bool
+}
+
+@derive(Copy, sql.Row)
+struct PivotLink {
+    parent: i64
+    total: i64
+    place: i64
 }
 
 fn relation(related: Select, move link: RelationLink) -> Relation {
-    Relation { related: related.clone(), link, pick: .None }
+    Relation { related: related.clone(), link, pick: .None, pivot_filters: [], pivot_orders: [] }
 }
 
 /// Rows of `related` whose `foreign_key` holds the parent's `local_key`.
@@ -85,6 +107,95 @@ pub fn Relation.latest_of_many(move r: Relation, column: str = "id") -> Relation
 /// As `latest_of_many`, with the smallest value and id.
 pub fn Relation.oldest_of_many(move r: Relation, column: str = "id") -> Relation { r.picking(column, false) }
 
+/// The join table of a many-to-many relationship, and `column` of it quoted.
+/// `.None` for the other kinds, which have none.
+fn Relation.pivot_column(r: Relation, column: str) -> Option<sql.Query> {
+    let .Pivot { table, .. } = r.link else { return .None }
+    .Some(column_ref("$table.$column"))
+}
+
+fn Relation.pivot_filter(move r: Relation, move condition: Option<sql.Query>) -> Relation {
+    let next = r
+    match condition {
+        .Some(holds) => next.pivot_filters.push(holds.clone())
+        // No join table: the query fails.
+        .None => next.related = next.related.clone().filter(unusable())
+    }
+    next
+}
+
+/// Of a `belongs_to_many` relationship, only the rows whose link holds `value`
+/// in `column` of the join table. It applies to every way the relationship is
+/// read: `of`, `load`, `has`, `where_has` and the counts and totals. Writes such
+/// as `sync` know nothing of it. On another kind of relationship the query
+/// fails.
+///
+///     post.tags_relation().where_pivot("pinned", true).of(post.id)
+pub fn Relation.where_pivot<T: sql.ToVal>(move r: Relation, column: str, value: T) -> Relation {
+    let condition: Option<sql.Query> = match r.pivot_column(column) {
+        .Some(name) => .Some(sql.eq(name, value))
+        .None => .None
+    }
+    r.pivot_filter(condition)
+}
+
+/// As `where_pivot`, any of `values`; none when the list is empty.
+pub fn Relation.where_pivot_in<T: sql.ToVal>(move r: Relation, column: str, values: [T]) -> Relation {
+    let condition: Option<sql.Query> = match r.pivot_column(column) {
+        .Some(name) => .Some(if values.is_empty() { sql.frag("1 = 0") } else { sql.in_list(name, values) })
+        .None => .None
+    }
+    r.pivot_filter(condition)
+}
+
+/// As `where_pivot`, links where the column is null.
+pub fn Relation.where_pivot_null(move r: Relation, column: str) -> Relation {
+    let condition: Option<sql.Query> = match r.pivot_column(column) {
+        .Some(name) => .Some(sql"$name IS NULL")
+        .None => .None
+    }
+    r.pivot_filter(condition)
+}
+
+/// As `where_pivot`, links where the column is not null.
+pub fn Relation.where_pivot_not_null(move r: Relation, column: str) -> Relation {
+    let condition: Option<sql.Query> = match r.pivot_column(column) {
+        .Some(name) => .Some(sql"$name IS NOT NULL")
+        .None => .None
+    }
+    r.pivot_filter(condition)
+}
+
+/// As `where_pivot` with a condition of your own, such as
+/// `sql"story_tag.position > $least"`. Name the join table in it.
+pub fn Relation.filter_pivot(move r: Relation, condition: sql.Query) -> Relation {
+    let holds: Option<sql.Query> = if r.link is .Pivot { .. } { .Some(condition.clone()) } else { .None }
+    r.pivot_filter(holds)
+}
+
+fn Relation.pivot_ordered(move r: Relation, column: str, descending: bool) -> Relation {
+    if !(r.link is .Pivot { .. }) { return r.pivot_filter(.None) }
+    let next = r
+    next.pivot_orders.push(PivotOrder { column: column.clone(), descending })
+    next
+}
+
+/// Reads the rows of a `belongs_to_many` relationship in the order of `column`
+/// of the join table, smallest first. It goes before the related query's own
+/// order, which decides between links that are equal; call again for a further
+/// column. For `of` and `load`.
+pub fn Relation.order_by_pivot(move r: Relation, column: str) -> Relation { r.pivot_ordered(column, false) }
+
+/// As `order_by_pivot`, largest first.
+pub fn Relation.order_by_pivot_desc(move r: Relation, column: str) -> Relation { r.pivot_ordered(column, true) }
+
+/// The join table's rows that the pivot conditions keep.
+fn Relation.links(r: Relation, table: str) -> Select {
+    let rows = query(table)
+    for condition in r.pivot_filters { rows = rows.filter(condition) }
+    rows
+}
+
 /// The `middle` rows under names of their own, joined to `related`, so that a
 /// column of theirs never gets in the way of one of `related`.
 fn Select.joined_through(move q: Select, middle: Select, far_key: str, near_key: str) -> Select {
@@ -100,13 +211,46 @@ fn Select.joined_through(move q: Select, middle: Select, far_key: str, near_key:
 }
 
 /// The join table's rows, joined to `related` as `joined_through` does.
-fn Select.joined_links(move q: Select, table: str, own_key: str, related_key: str) -> Select {
+fn Select.joined_links(move q: Select, links: Select, table: str, own_key: str, related_key: str) -> Select {
     let own = column_ref("$table.$own_key")
     let other = column_ref("$table.$related_key")
-    let from = sql.ident(table)
+    let rows = links.clone()
+    rows.selects = [sql"$other AS marrow_other", sql"$own AS marrow_near"]
+    let inner = rows.inner()
     let id = column_ref("${q.table}.id")
     let next = q
-    next.joins.push(sql"INNER JOIN (SELECT $other AS marrow_other, $own AS marrow_near FROM $from) AS marrow_through ON marrow_through.marrow_other = $id")
+    next.joins.push(sql"INNER JOIN ($inner) AS marrow_through ON marrow_through.marrow_other = $id")
+    next
+}
+
+/// The rows linked to one parent in the order of the join table's columns, ahead
+/// of the query's own. A row linked twice comes once.
+fn Relation.of_ordered(r: Relation, key: i64, table: str, own_key: str, related_key: str) -> Select {
+    let other = column_ref("$table.$related_key")
+    let links = r.links(table).where_eq("$table.$own_key", key)
+    let selected: Vec<sql.Query> = [sql"$other AS marrow_other"]
+    let orders: Vec<sql.Query> = []
+    let at = 0u64
+    for order in r.pivot_orders {
+        let value = column_ref("$table.${order.column}")
+        let alias = sql.ident("marrow_order_$at")
+        let pick = sql.frag(if order.descending { "MAX" } else { "MIN" })
+        selected.push(sql"$pick($value) AS $alias")
+        let by = column_ref("marrow_through.marrow_order_$at")
+        orders.push(if order.descending { sql.desc(by) } else { sql.asc(by) })
+        at += 1
+    }
+    links.selects = selected
+    links.groups = [column_ref("$table.$related_key")]
+    let inner = links.inner()
+    let next = r.related.clone()
+    let id = column_ref("${next.table}.id")
+    let last = column_ref("${next.table}.id")
+    next.joins.push(sql"INNER JOIN ($inner) AS marrow_through ON marrow_through.marrow_other = $id")
+    for part in next.orders { orders.push(part.clone()) }
+    // Rows that are still equal come by id, as `load` reads them.
+    orders.push(sql.asc(last))
+    next.orders = orders
     next
 }
 
@@ -145,7 +289,7 @@ fn Relation.keyed(r: Relation, parent: str, apply: (move Select) -> Select from 
     let (rows, near, own) = match r.link {
         .Has { foreign_key, local_key } => (q, "$name.$foreign_key", "$parent.$local_key")
         .Owner { foreign_key, owner_key } => (q, "$name.$owner_key", "$parent.$foreign_key")
-        .Pivot { table, own_key, related_key } => (q.joined_links(table, own_key, related_key), "marrow_through.marrow_near", "$parent.id")
+        .Pivot { table, own_key, related_key } => (q.joined_links(r.links(table), table, own_key, related_key), "marrow_through.marrow_near", "$parent.id")
         .Through { middle, far_key, near_key } => (q.joined_through(middle, far_key, near_key), "marrow_through.marrow_near", "$parent.id")
     }
     let kept = column_ref(near)
@@ -168,7 +312,8 @@ pub fn Relation.of(r: Relation, key: i64) -> Select {
         .Has { foreign_key, .. } => r.picked(q.where_eq("$name.$foreign_key", key))
         .Owner { owner_key, .. } => q.where_eq("$name.$owner_key", key)
         .Pivot { table, own_key, related_key } => {
-            let links = query(table).where_eq("$table.$own_key", key).select(["$table.$related_key"])
+            if !r.pivot_orders.is_empty() { return r.of_ordered(key, table, own_key, related_key) }
+            let links = r.links(table).where_eq("$table.$own_key", key).select(["$table.$related_key"])
             r.picked(q.where_in_query("$name.id", links))
         }
         .Through { middle, far_key, near_key } => {
@@ -211,11 +356,20 @@ pub fn Relation.load<T: sql.Row + Clone>(r: Relation, ids: [i64], key: (T) -> i6
             q.joined_through(middle, far_key, near_key).load_by<T>("marrow_through.marrow_near", ids, { row => parents.lookup(key(row)) ?? 0 })?
         }
         .Pivot { table, own_key, related_key } => {
-            let links = query(table).where_in("$table.$own_key", ids)
+            let links = r.links(table).where_in("$table.$own_key", ids)
             let own = column_ref("$table.$own_key")
             let other = column_ref("$table.$related_key")
-            links.selects = [sql"$own AS parent", sql"$other AS total"]
-            let pairs = links.all<Counted>()?
+            let ordering: Vec<sql.Query> = []
+            for order in r.pivot_orders {
+                let by = column_ref("$table.${order.column}")
+                ordering.push(if order.descending { sql.desc(by) } else { sql.asc(by) })
+            }
+            let place = if ordering.is_empty() { sql.frag("0") } else {
+                let sorted = sql.order_by(ordering)
+                sql"DENSE_RANK() OVER ($sorted)"
+            }
+            links.selects = [sql"$own AS parent", sql"$other AS total", sql"$place AS place"]
+            let pairs = links.all<PivotLink>()?
             if pairs.is_empty() { return found }
             let wanted: Vec<i64> = []
             for pair in pairs { wanted.push(pair.total) }
@@ -226,26 +380,65 @@ pub fn Relation.load<T: sql.Row + Clone>(r: Relation, ids: [i64], key: (T) -> i6
             let id = column_ref("$name.id")
             q.orders.push(sql.asc(id))
             let rows = q.where_in("$name.id", wanted).all<T>()?
-            for parent in ids {
-                let linked: Set<i64> = Set.new()
-                for pair in pairs {
-                    if pair.parent == parent { let _ = linked.insert(pair.total) }
-                }
-                let held: Vec<T> = []
-                let passed: i64 = 0
-                for row in rows {
-                    if !linked.contains(key(row.clone())) { continue }
-                    if passed < skipped {
-                        passed += 1
-                    } else if held.len().to_i64() < most {
-                        held.push(row.clone())
-                    }
-                }
-                if !held.is_empty() { found.insert(parent, held) }
+            let positions: Map<i64, i64> = Map.new()
+            let at: i64 = 0
+            for row in rows {
+                positions.insert(key(row.clone()), at)
+                at += 1
             }
+            // By parent, then place in the join table, then the query's order.
+            let sorted: Vec<(i64, i64, i64)> = []
+            for pair in pairs {
+                if positions.lookup(pair.total) is .Some(position) { sorted.push((pair.parent, pair.place, position)) }
+            }
+            sorted.sort_by { a, b =>
+                let (a_parent, a_place, a_position) = a
+                let (b_parent, b_place, b_position) = b
+                if a_parent != b_parent { a_parent.cmp(b_parent) } else if a_place != b_place { a_place.cmp(b_place) } else { a_position.cmp(b_position) }
+            }
+            let seen: Set<i64> = Set.new()
+            let held: Vec<T> = []
+            let parent: i64 = 0
+            let passed: i64 = 0
+            let started = false
+            for entry in sorted {
+                let (next_parent, _, position) = entry
+                if !started || next_parent != parent {
+                    if !held.is_empty() { found.insert(parent, held) }
+                    held = []
+                    seen = Set.new()
+                    passed = 0
+                    parent = next_parent
+                    started = true
+                }
+                // A row linked twice comes once.
+                if !seen.insert(position) { continue }
+                if passed < skipped {
+                    passed += 1
+                } else if held.len().to_i64() < most {
+                    if rows.get_cloned(position.to_u64()) is .Some(row) { held.push(row) }
+                }
+            }
+            if !held.is_empty() { found.insert(parent, held) }
             found
         }
     }
+}
+
+/// Loads the relationship of every row of a level loaded before, in the same
+/// few queries as `load`: how relationships nest to any depth without a query
+/// for each row. `id_of` gives what `load` takes for each row above: its id, or
+/// for `belongs_to` its foreign key (0 where there is none).
+///
+///     let replies = replies_of.load_below<models.Comment, models.Reply>(comments, { c => c.id }, { r => r.comment_id })?
+pub fn Relation.load_below<P: Clone, T: sql.Row + Clone>(r: Relation, above: Map<i64, Vec<P>>, id_of: (P) -> i64, key: (T) -> i64) -> Map<i64, Vec<T>> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<i64> = []
+    let seen: Set<i64> = Set.new()
+    for row in loaded(above) {
+        let id = id_of(row.clone())
+        if seen.insert(id) { ids.push(id) }
+    }
+    r.load<T>(ids, key)?
 }
 
 fn unchanged(move q: Select) -> Select { q }
