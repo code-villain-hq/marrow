@@ -1,0 +1,210 @@
+namespace marrow
+
+priv fn broadcast_setup() needs { sql.Db } fails { sql.Error } {
+    let all = auth_migrations(1)
+    all.append_move(role_migrations(3))
+    all.append_move(account_migrations(4))
+    all.append_move(sign_in_migrations(10))
+    all.append_move(broadcast_migrations(20))
+    all.append_move(feature_migrations(30))
+    let _ = sql.migrate(all)?
+    let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', '')".exec()?
+    let _ = sql"INSERT INTO user_sessions(sid, user_id, agent, created) VALUES('s1', 1, 'test', 0)".exec()?
+}
+
+priv fn config() -> SessionConfig { SessionConfig { key: "0123456789abcdef0123456789abcdef", secure: false } }
+
+/// The headers of user 1, signed in with the recorded sign-in `sid`.
+priv fn listener_headers(sid: str) -> str {
+    let session = Session.new("t", 4_000_000_000)
+    session.assume_user(1)
+    session.record(sid)
+    let cookie = session.signed_cookie(config()) ?? ""
+    "host: localhost\r\ncookie: marrow_session=${http.Cookie.get(cookie, "marrow_session") ?? ""}\r\n"
+}
+
+/// Allows user 1 their own orders, until the flag `closed` is on.
+layer OwnOrders: Channels needs { sql.Db } {
+    fn allows(user: User, channel: str) -> bool fails { sql.Error } {
+        if channel_params("orders.{user}.{order}", channel) is .Some(found) {
+            return found[0] == "${user.id}" && !feature_enabled("closed")?
+        }
+        false
+    }
+}
+
+/// Answers what `stream_request` decides.
+layer Probe: http.App needs { sql.Db, Channels, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/broadcasting", 1, http.RoutePolicy {})?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        try {
+            match stream_request(http.ConnId { slot: 0, gen: 0 }, req, config())? {
+                .Opened(stream) => http.Response.text(200, "${stream.user} ${stream.channels.len()}")
+                .Refused(status) => http.Response.empty(status)
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("$e")
+                server_error()
+            }
+        }
+    }
+}
+
+priv fn status(channels: str, headers: str) -> u16 needs { http.App } {
+    http.call(.Get, "/broadcasting?channel=$channels", headers, "").status
+}
+
+test "a pattern fills its parameters from a whole channel name" {
+    assert channel_params("orders.{order}", "orders.42") is .Some(found) && found[0] == "42"
+    assert channel_params("orders.{order}", "orders.") is .None
+    assert channel_params("orders.{order}", "orders.42.extra") is .None
+    assert channel_params("orders.{order}", "carts.42") is .None
+}
+
+priv fn published(channel: str, event: str, data: str) -> bool needs { sql.Db, std.sys.Clock } {
+    try {
+        broadcast(channel, event, data)?
+        true
+    } catch {
+        BroadcastRefused { .. } => false
+        _ => ?
+    }
+}
+
+test "a broadcast is stored under its wire name, and unfit ones are refused" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        broadcast_setup()?
+        broadcast("news", "posted", "{}")?
+        broadcast_private("orders.1.2", "shipped", "{}")?
+        let sent = sent_broadcasts()?
+        assert sent.len() == 2
+        assert sent[0].channel == "news" && sent[1].channel == "private-orders.1.2"
+        let long = "x".repeat(MAX_BROADCAST_BYTES + 1)
+        assert !published("news", "posted", long)
+        assert !published("private-orders.1.2", "shipped", "{}")
+        assert !published("presence-room", "joined", "{}")
+        assert !published("news", "two\nlines", "{}")
+        assert !published("a,b", "posted", "{}")
+        assert sent_broadcasts()?.len() == 2
+    }
+}
+
+test "private channels refuse guests, strangers and ended sign-ins" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, OwnOrders, Probe } {
+        broadcast_setup()?
+        let mine = listener_headers("s1")
+        let guest = "host: localhost\r\n"
+        assert status("news", guest) == 200
+        assert status("private-orders.1.2", guest) == 403
+        assert status("news,private-orders.1.2", guest) == 403
+        assert status("private-orders.1.2", mine) == 200
+        assert status("private-orders.2.9", mine) == 403
+        assert status("private-unknown", mine) == 403
+        // A sign-in with no record, and one that was ended.
+        assert status("private-orders.1.2", listener_headers("")) == 403
+        assert status("private-orders.1.2", listener_headers("gone")) == 403
+    }
+}
+
+test "the default rule refuses every private channel" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, Channels.Refuse, Probe } {
+        broadcast_setup()?
+        assert status("private-orders.1.2", listener_headers("s1")) == 403
+        assert status("news", listener_headers("s1")) == 200
+    }
+}
+
+test "another site and malformed names are refused" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, OwnOrders, Probe } {
+        broadcast_setup()?
+        let guest = "host: localhost\r\n"
+        assert status("news", "${guest}origin: http://localhost\r\n") == 200
+        assert status("news", "${guest}origin: http://evil.example\r\n") == 403
+        assert status("news", "${guest}sec-fetch-site: cross-site\r\n") == 403
+        assert status("news", "${guest}sec-fetch-site: same-site\r\n") == 403
+        assert status("", guest) == 400
+        assert status("a%20b", guest) == 400
+        assert status("presence-room", guest) == 400
+        assert status("a,b,c,d,e,f,g,h,i", guest) == 400
+    }
+}
+
+priv fn listening(user: i64, move channels: Vec<str>, after: i64) -> Listening {
+    Listening { id: http.ConnId { slot: 0, gen: 0 }, channels, user, version: 0, sid: "s1", after, until: 4_000_000_000 }
+}
+
+test "a stream gets what its channels are sent after it opened" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, OwnOrders } {
+        broadcast_setup()?
+        broadcast("news", "old", "1")?
+        let open: Vec<Listening> = [listening(0, ["news"], last_broadcast()?)]
+        broadcast("news", "posted", "2")?
+        broadcast("other", "posted", "3")?
+        broadcast_private("news", "secret", "4")?
+        let cursor = BroadcastCursor {}
+        let sends = broadcast_due(mut cursor, mut open, 1000)
+        assert sends.len() == 1
+        assert sends[0].event == "posted" && sends[0].data == "{\"channel\":\"news\",\"data\":\"2\"}"
+        assert broadcast_due(mut cursor, mut open, 2000).is_empty()
+    }
+}
+
+test "signing out or losing permission ends a private stream without the message" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, OwnOrders } {
+        broadcast_setup()?
+        let open: Vec<Listening> = [listening(1, ["private-orders.1.2"], 0)]
+        let cursor = BroadcastCursor {}
+        broadcast_private("orders.1.2", "shipped", "1")?
+        assert broadcast_due(mut cursor, mut open, 10_000).len() == 1
+        // Permission is asked again for each message.
+        set_feature("closed", true)?
+        broadcast_private("orders.1.2", "shipped", "2")?
+        let sends = broadcast_due(mut cursor, mut open, 10_500)
+        assert sends.len() == 1 && sends[0].close && open[0].closed
+        set_feature("closed", false)?
+        // A quiet stream is checked every few seconds.
+        let again: Vec<Listening> = [listening(1, ["private-orders.1.2"], last_broadcast()?)]
+        assert broadcast_due(mut cursor, mut again, 20_000).is_empty()
+        let _ = sql"DELETE FROM user_sessions".exec()?
+        let ended = broadcast_due(mut cursor, mut again, 20_000 + BROADCAST_CHECK_MS)
+        assert ended.len() == 1 && ended[0].close
+        broadcast_private("orders.1.2", "shipped", "3")?
+        assert broadcast_due(mut cursor, mut again, 40_000).is_empty()
+    }
+}
+
+test "places are bounded in all, for guests and for one user" {
+    let places = std.sync.Mutex.new(StreamPlaces {})
+    assert take_place(places, 1, 4, 2)
+    assert take_place(places, 1, 4, 2)
+    assert !take_place(places, 1, 4, 2)
+    assert take_place(places, 0, 4, 2)
+    assert take_place(places, 0, 4, 2)
+    assert !take_place(places, 2, 4, 2)
+    free_place(places, 1)
+    // Guests keep to half.
+    assert !take_place(places, 0, 4, 2)
+    assert take_place(places, 1, 4, 2)
+    let _ = std.sync.Mutex.into_inner(move places)
+}
+
+test "the sign-in routes answer 404 where nothing is broadcasting" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Signing } {
+        broadcast_setup()?
+        let answer = http.call(.Get, "/broadcasting?channel=news", "host: localhost\r\n", "")
+        assert answer.status == 404
+    }
+}
+
+layer Signing: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { auth_routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let session = Session.guest()
+        auth(req, mut session, config()) ?? forbidden()
+    }
+}

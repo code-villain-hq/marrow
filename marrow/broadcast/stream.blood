@@ -1,0 +1,356 @@
+namespace marrow
+
+// The streams of `serve_broadcasting`: `GET /broadcasting?channel=a,private-b`.
+//
+// A serving thread is a reactor that holds many connections, so an open stream
+// takes a connection and no thread. Each thread reads new broadcasts from the
+// database on its tick and writes them to its own streams. A stream cannot be
+// closed from the tick, so one that must end is sent more than its queue holds,
+// which makes the server drop it.
+
+/// Where streams are opened.
+const BROADCAST_PATH: str = "/broadcasting"
+/// Bytes that may wait for a slow reader before its stream is dropped.
+const STREAM_QUEUE_BYTES: u64 = 65_536
+const STREAM_HEARTBEAT_MS: u64 = 15_000
+const STREAM_WRITE_MS: u64 = 10_000
+/// A stream ends after this long; the browser then opens and is checked again.
+const STREAM_SECONDS: i64 = 3600
+/// How often a thread with streams looks for broadcasts.
+const BROADCAST_POLL_MS: u64 = 250
+/// How often each private stream's sign-in and permission are checked anew.
+const BROADCAST_CHECK_MS: u64 = 5000
+/// How long a gap in the ids is waited for: on PostgreSQL a lower id can be
+/// committed after a higher one.
+const BROADCAST_LAG_MS: u64 = 5000
+
+/// The streams open in all threads, so that they can be bounded.
+struct StreamPlaces {
+    total: u64 = 0
+    guests: u64 = 0
+    users: Map<i64, u64> = Map.new<i64, u64>()
+}
+
+/// Takes a place for user `user` (0 for a guest). Guests may fill only half,
+/// so that they cannot keep signed-in users out.
+fn take_place(places: std.sync.Mutex<StreamPlaces>, user: i64, most: u64, per_user: u64) -> bool {
+    places.with { mut p =>
+        if p.total >= most {
+            false
+        } else if user == 0 {
+            if p.guests >= std.num.max(most / 2, 1) {
+                false
+            } else {
+                p.guests += 1
+                p.total += 1
+                true
+            }
+        } else {
+            let held = p.users.lookup(user) ?? 0
+            if held >= per_user {
+                false
+            } else {
+                p.users.insert(user, held + 1)
+                p.total += 1
+                true
+            }
+        }
+    }
+}
+
+fn free_place(places: std.sync.Mutex<StreamPlaces>, user: i64) {
+    places.with { mut p =>
+        p.total -= 1
+        if user == 0 {
+            p.guests -= 1
+        } else {
+            let held = p.users.lookup(user) ?? 1
+            if held <= 1 {
+                let _ = p.users.remove(user)
+            } else {
+                p.users.insert(user, held - 1)
+            }
+        }
+    }
+}
+
+/// One open stream.
+struct Listening {
+    id: http.ConnId
+    channels: Vec<str>
+    /// The signed-in user, or 0.
+    user: i64
+    /// The sign-in it was opened with, checked anew as it goes.
+    version: i64
+    sid: str
+    /// The last broadcast there was when it opened; it gets none older.
+    after: i64
+    /// Unix seconds at which it ends.
+    until: i64
+    checked_ms: u64 = 0
+    /// Told to close: nothing more is sent.
+    closed: bool = false
+}
+
+fn Listening.private(l: Listening) -> bool {
+    for channel in l.channels {
+        if channel.starts_with(PRIVATE_PREFIX) { return true }
+    }
+    false
+}
+
+/// Whether the stream's user is still signed in and still allowed on each
+/// private channel it listens to. A failed check is a refusal.
+fn Listening.allowed(l: Listening) -> bool needs { sql.Db, Channels, std.sys.Stdio } {
+    try {
+        let session = Session.guest()
+        session.data.user = l.user
+        session.data.version = l.version
+        session.record(l.sid)
+        let user = current_user(session)? ?? return false
+        for channel in l.channels {
+            if channel.starts_with(PRIVATE_PREFIX) && !Channels.allows(user, channel[PRIVATE_PREFIX.len()..channel.len()].clone())? { return false }
+        }
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("broadcasting: cannot check a subscriber: $e")
+            false
+        }
+    }
+}
+
+/// The stream a request asks for, or the status that refuses it.
+enum StreamRequest {
+    Opened(Listening)
+    Refused(u16)
+}
+
+/// Whether a browser says another site's page is asking. A stream carries a
+/// user's messages, so unlike other reads it is checked.
+fn other_origin(req: http.Request) -> bool {
+    let site = req.header("sec-fetch-site") ?? ""
+    if !site.is_empty() && site != "same-origin" && site != "none" { return true }
+    let origin = req.header("origin") ?? ""
+    if origin.is_empty() { return false }
+    let host = req.header("host") ?? ""
+    origin != "http://$host" && origin != "https://$host"
+}
+
+fn stream_request(id: http.ConnId, req: http.Request, config: SessionConfig) -> StreamRequest needs { sql.Db, Channels, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if other_origin(req) { return .Refused(403) }
+    let asked = query_value(req, "channel")
+    let channels: Vec<str> = []
+    for name in asked.split(",") {
+        let bare = if name.starts_with(PRIVATE_PREFIX) { name[PRIVATE_PREFIX.len()..name.len()] } else { name }
+        if !channel_name(bare) || channels.len() >= MAX_STREAM_CHANNELS { return .Refused(400) }
+        if !channels.contains(name.clone()) { channels.push(name.clone()) }
+    }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let session = Session.load(req, config, now) ?? Session.guest()
+    let user = match current_user(session)? {
+        .Some(found) => found.id
+        .None => 0
+    }
+    let stream = Listening { id, channels, user, version: session.version(), sid: session.sid(), after: last_broadcast()?, until: now + STREAM_SECONDS }
+    if stream.private() {
+        // A sign-in with no record could not be ended by signing out.
+        if user == 0 || stream.sid.is_empty() || !stream.allowed() { return .Refused(403) }
+    }
+    .Opened(stream)
+}
+
+/// How far a thread has read the broadcasts.
+struct BroadcastCursor {
+    /// Every broadcast up to this id has been read; -1 while nobody listens.
+    floor: i64 = -1
+    /// Ids read above the floor, with when.
+    seen: Map<i64, u64> = Map.new<i64, u64>()
+    polled_ms: u64 = 0
+}
+
+/// A frame for one stream; `close` ends it.
+struct StreamSend {
+    id: http.ConnId
+    event: str
+    number: str
+    data: str
+    close: bool = false
+}
+
+/// The broadcasts not read before.
+fn BroadcastCursor.read(mut c: BroadcastCursor, start: i64, now_ms: u64) -> Vec<SentBroadcast> needs { sql.Db } fails { sql.Error } {
+    if c.floor < 0 { c.floor = start }
+    let rows = broadcasts_after(c.floor)?
+    let fresh: Vec<SentBroadcast> = []
+    let last = c.floor
+    for row in rows {
+        last = row.id
+        if c.seen.contains(row.id) { continue }
+        c.seen.insert(row.id, now_ms)
+        fresh.push(SentBroadcast { id: row.id, channel: row.channel.clone(), event: row.event.clone(), data: row.data.clone() })
+    }
+    // A full page is not waited on: the next one would never be reached.
+    let full = rows.len() == BROADCAST_PAGE
+    let floor = if full { last } else { c.floor }
+    for row in rows {
+        if now_ms - (c.seen.lookup(row.id) ?? now_ms) >= BROADCAST_LAG_MS && row.id > floor { floor = row.id }
+    }
+    if floor > c.floor {
+        for row in rows {
+            if row.id <= floor { let _ = c.seen.remove(row.id) }
+        }
+        c.floor = floor
+    }
+    fresh
+}
+
+/// What to send now to the streams in `open`. Marks those it tells to close.
+fn broadcast_due(mut cursor: BroadcastCursor, mut open: Vec<Listening>, now_ms: u64) -> Vec<StreamSend> needs { sql.Db, Channels, std.sys.Clock, std.sys.Stdio } {
+    let sends: Vec<StreamSend> = []
+    if open.is_empty() {
+        cursor.floor = -1
+        cursor.seen = Map.new<i64, u64>()
+        return sends
+    }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let start = open[0].after
+    for i in 0..open.len() {
+        start = std.num.min(start, open[i].after)
+        if open[i].closed { continue }
+        let due = now_ms - open[i].checked_ms >= BROADCAST_CHECK_MS
+        if now >= open[i].until || (due && open[i].private() && !open[i].allowed()) {
+            open[i].closed = true
+            sends.push(StreamSend { id: open[i].id, event: "", number: "", data: "", close: true })
+        }
+        if due { open[i].checked_ms = now_ms }
+    }
+    if now_ms - cursor.polled_ms < BROADCAST_POLL_MS { return sends }
+    cursor.polled_ms = now_ms
+    let rows: Vec<SentBroadcast> = try { cursor.read(start, now_ms)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("broadcasting: cannot read broadcasts: $e")
+            return sends
+        }
+    }
+    for row in rows {
+        let hidden = row.channel.starts_with(PRIVATE_PREFIX)
+        for i in 0..open.len() {
+            if open[i].closed || row.id <= open[i].after || !open[i].channels.contains(row.channel) { continue }
+            if hidden && !open[i].allowed() {
+                open[i].closed = true
+                sends.push(StreamSend { id: open[i].id, event: "", number: "", data: "", close: true })
+                continue
+            }
+            let data = "{\"channel\":${std.json.encode(row.channel)},\"data\":${std.json.encode(row.data)}}"
+            sends.push(StreamSend { id: open[i].id, event: row.event.clone(), number: "${row.id}", data })
+        }
+    }
+    sends
+}
+
+/// The streams of one serving thread.
+service Streams {
+    fn room() -> bool
+    fn add(move stream: Listening)
+    /// Forgets the stream on `id`, giving back its place.
+    fn remove(id: http.ConnId)
+    fn due(now_ms: u64) -> Vec<StreamSend>
+}
+
+struct ThreadStreams {
+    open: Vec<Listening> = []
+    cursor: BroadcastCursor = BroadcastCursor {}
+}
+
+layer Streams.Here(places: view std.sync.Mutex<StreamPlaces>, most: u64): Streams needs { sql.Db, Channels, std.sys.Clock, std.sys.Stdio } {
+    let held: std.sync.Mutex<ThreadStreams> = std.sync.Mutex.new(ThreadStreams {})
+
+    fn room() -> bool { held.with { t => t.open.len() < most } }
+
+    fn add(move stream: Listening) {
+        let kept = stream
+        held.with { mut t => t.open.push(move kept) }
+    }
+
+    fn remove(id: http.ConnId) {
+        let gone: Option<i64> = held.with { mut t =>
+            let user: Option<i64> = .None
+            let kept: Vec<Listening> = []
+            for stream in t.open {
+                if stream.id == id {
+                    user = .Some(stream.user)
+                } else {
+                    kept.push(stream.clone())
+                }
+            }
+            t.open = kept
+            user
+        }
+        if gone is .Some(user) { free_place(places, user) }
+    }
+
+    fn due(now_ms: u64) -> Vec<StreamSend> {
+        // Copied out: nothing else runs on this thread meanwhile, and the lock
+        // is not held over queries.
+        let (cursor, open) = held.with { t => (t.cursor.clone(), t.open.clone()) }
+        let sends = broadcast_due(mut cursor, mut open, now_ms)
+        held.with { mut t =>
+            t.cursor = cursor.clone()
+            t.open = open.clone()
+        }
+        sends
+    }
+}
+
+/// The app in scope, with `GET /broadcasting` answered by a stream.
+layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlaces>, most: u64, per_user: u64): http.Exchange needs { http.App, Streams, Channels, sql.Db, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let wanted = req.method() == .Get && (std.text.from_utf8_slice(req.path()) ?? "") == BROADCAST_PATH
+        // The app answers first, so that its host check, logging and global
+        // middleware apply. `auth_routes` says 404 to a stream they let by.
+        let answer = http.App.handle(mut req)
+        if !wanted || answer.status != 404 || answer.header(BROADCAST_MARK) is .None { return http.Outcome.Reply(answer) }
+        let stream = match try { stream_request(meta.conn_id, req, config)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("broadcasting: cannot open a stream: $e")
+                StreamRequest.Refused(500)
+            }
+        } {
+            .Opened(found) => found
+            .Refused(status) => return http.Outcome.Reply(refused_stream(status))
+        }
+        if !Streams.room() || !take_place(places, stream.user, most, per_user) { return http.Outcome.Reply(refused_stream(503)) }
+        Streams.add(move stream)
+        http.Outcome.Sse {
+            head: http.ResponseHead.sse(),
+            config: http.SseConfig { max_queue_bytes: STREAM_QUEUE_BYTES, heartbeat_ms: STREAM_HEARTBEAT_MS, write_timeout_ms: STREAM_WRITE_MS },
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        Streams.remove(meta.conn_id)
+    }
+}
+
+/// An answer that stops an `EventSource` from trying again.
+fn refused_stream(status: u16) -> http.Response {
+    secure(http.Response.text(status, "cannot listen")).with_header("Cache-Control", "no-store")
+}
+
+/// Sends what is due on each tick, and ends the loop when told to.
+layer BroadcastTicks(stop: view std.sync.Atomic<bool>): http.Ticker needs { Streams, Channels, sql.Db, std.sys.Clock, std.sys.Stdio, http.SseHub } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        if stopping(stop) { return http.TickAction.Stop }
+        for send in Streams.due(now_ms) {
+            // More than the queue holds: the server drops the connection.
+            let data = if send.close { "x".repeat(STREAM_QUEUE_BYTES + 1) } else { send.data.clone() }
+            let _ = http.SseHub.push_to(send.id, http.SseFrame { event: send.event.clone(), id: send.number.clone(), data })
+        }
+        http.TickAction.Continue
+    }
+}
+
+fn stopping(stop: std.sync.Atomic<bool>) -> bool { stop.load(std.sync.Ordering.SeqCst) }

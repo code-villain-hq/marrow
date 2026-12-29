@@ -1,0 +1,136 @@
+namespace marrow
+
+// Broadcasting: events the server pushes to open pages, on public and private
+// channels, over server-sent events (stream.blood). Ideas from
+// laravel/rust-framework: `private-` names, `{parameter}` patterns, and private
+// channels that only an application's own rule opens.
+//
+// A broadcast is a row in the `broadcasts` table, so it reaches the streams of
+// every serving thread and process, a queue worker's included, and one sent in
+// a transaction goes out only if the transaction commits.
+
+/// The most bytes one broadcast's data may be.
+pub const MAX_BROADCAST_BYTES: u64 = 16_384
+/// The most channels one stream may listen to.
+const MAX_STREAM_CHANNELS: u64 = 8
+const MAX_CHANNEL_BYTES: u64 = 100
+/// How long a broadcast is kept for the serving threads to read.
+const BROADCAST_KEEP_SECONDS: i64 = 60
+
+const PRIVATE_PREFIX: str = "private-"
+/// Marks the answer to a stream that the app's middleware let by.
+const BROADCAST_MARK: str = "x-marrow-broadcasting"
+
+/// A broadcast was refused: its channel or event name is not plain, or its
+/// data is longer than `MAX_BROADCAST_BYTES`.
+@derive(Copy, Show)
+pub struct BroadcastRefused {}
+
+/// Who may listen to the private channels. `serve_broadcasting` asks it when a
+/// stream is opened, again before each message it sends, and every few seconds.
+///
+///     layer App.Channels: marrow.Channels needs { sql.Db } {
+///         fn allows(user: marrow.User, channel: str) -> bool fails { sql.Error } {
+///             if marrow.channel_params("orders.{id}", channel) is .Some(found) { return owns_order(user, found[0])? }
+///             false
+///         }
+///     }
+///
+/// `channel` is the name without `private-`. Anything not allowed is refused.
+pub service Channels {
+    fn allows(user: User, channel: str) -> bool fails { sql.Error }
+}
+
+/// Refuses every private channel. For an app with public channels only.
+pub layer Channels.Refuse: Channels {
+    fn allows(user: User, channel: str) -> bool fails { sql.Error } { false }
+}
+
+/// The parts of `channel` that fill the `{name}` segments of `pattern`, or
+/// `.None` when it does not match. Segments are separated by dots, and the
+/// whole name must match.
+pub fn channel_params(pattern: str, channel: str) -> Option<Vec<str>> {
+    let wanted = pattern.split(".")
+    let given = channel.split(".")
+    if wanted.len() != given.len() { return .None }
+    let found: Vec<str> = []
+    for i in 0..wanted.len() {
+        if wanted[i].starts_with("{") && wanted[i].ends_with("}") {
+            if given[i].is_empty() { return .None }
+            found.push(given[i].clone())
+        } else if wanted[i] != given[i] {
+            return .None
+        }
+    }
+    .Some(found)
+}
+
+/// Whether `name` is 1 to 100 letters, digits, `_`, `-`, `.`, `:` or `|`.
+fn plain_channel(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_CHANNEL_BYTES { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == ':' || b == '|'
+        if !plain { return false }
+    }
+    true
+}
+
+/// A name an app may give a channel: the `private-` and `presence-` prefixes
+/// are the framework's.
+fn channel_name(name: str) -> bool {
+    plain_channel(name) && !name.starts_with(PRIVATE_PREFIX) && !name.starts_with("presence-")
+}
+
+/// The migration for `broadcast` and `broadcast_private`. One version.
+pub fn broadcast_migrations(first: i64) -> Vec<sql.Migration> {
+    [sql.Migration { version: first, name: "create_broadcasts", up: "CREATE TABLE broadcasts(id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, event TEXT NOT NULL, data TEXT NOT NULL, created INTEGER NOT NULL)" }]
+}
+
+/// Sends `data`, usually JSON, as `event` to everyone listening to the public
+/// channel `channel`. Anyone may listen to a public channel.
+pub fn broadcast(channel: str, event: str, data: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, BroadcastRefused } {
+    if !channel_name(channel) { fail BroadcastRefused {} }
+    record_broadcast(channel, event, data)?
+}
+
+/// `broadcast` for the private channel `channel`, which only those `Channels`
+/// allows receive.
+pub fn broadcast_private(channel: str, event: str, data: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, BroadcastRefused } {
+    if !channel_name(channel) { fail BroadcastRefused {} }
+    record_broadcast("$PRIVATE_PREFIX$channel", event, data)?
+}
+
+fn record_broadcast(wire: str, event: str, data: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, BroadcastRefused } {
+    if !plain_channel(event) || data.len() > MAX_BROADCAST_BYTES { fail BroadcastRefused {} }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let oldest = now - BROADCAST_KEEP_SECONDS
+    let _ = sql"DELETE FROM broadcasts WHERE created < $oldest".exec()?
+    let _ = sql"INSERT INTO broadcasts(channel, event, data, created) VALUES($wire, $event, $data, $now)".exec()?
+}
+
+/// A broadcast as it is stored, for tests to assert on. A private channel's
+/// name starts with `private-`.
+@derive(sql.Row)
+pub struct SentBroadcast {
+    pub id: i64
+    pub channel: str
+    pub event: str
+    pub data: str
+}
+
+/// The broadcasts of the last minute, oldest first.
+pub fn sent_broadcasts() -> Vec<SentBroadcast> needs { sql.Db } fails { sql.Error } {
+    broadcasts_after(0)?
+}
+
+/// Read at most this many at once: fewer than a stream may have waiting.
+const BROADCAST_PAGE: u64 = 200
+
+fn broadcasts_after(floor: i64) -> Vec<SentBroadcast> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, channel, event, data FROM broadcasts WHERE id > $floor ORDER BY id LIMIT 200".query_as<SentBroadcast>()?
+}
+
+fn last_broadcast() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COALESCE(MAX(id), 0) FROM broadcasts".scalar<i64>()?
+}
