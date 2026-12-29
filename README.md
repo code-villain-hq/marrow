@@ -376,9 +376,13 @@ A struct can be read from the input in one step. `@derive(marrow.Input)` writes 
 ```blood
 @derive(marrow.Input)
 struct SignUp {
-    name: str      // required
-    age: i64       // a whole number from 0
-    news: bool     // a checkbox
+    @marrow.Input(max: 100)
+    name: str              // required
+    @marrow.Input(email: true)
+    contact: Option<str>   // may be blank, and is then .None
+    @marrow.Input(min: 18)
+    age: Option<i64>
+    news: bool             // a checkbox
 }
 
 let errors = marrow.Errors.new()
@@ -386,7 +390,7 @@ let form = SignUp.from_params(marrow.params(req), mut errors)
 errors.check()?
 ```
 
-The field types are `str`, `i64` and `bool`; another type does not compile. Rules beyond these are still written as calls on `errors`.
+The field types are `str`, `i64`, `bool`, `Option<str>` and `Option<i64>`; another type does not compile. `min` and `max` bound a text's length or a number's value, and `email` and `url` check text. Other rules are written as calls on `errors`.
 
 A handler stops with a status by failing: give it `fails { sql.Error, marrow.Abort }` and write `marrow.abort(403)?`, `marrow.abort_if(condition, 409, "Already published")?` or `marrow.abort_unless(..)?`. The page shows the message. `http/errors.blood` replaces the 403, 404 and 500 pages with yours, except a page that carries its own message (`marrow.explained(response)`); apps made earlier add that line to show messages.
 
@@ -409,9 +413,34 @@ errors.uuid("key", key)
 errors.required_if("reason", reason, status == "closed")
 errors.required_with("city", city, postcode)
 errors.exists("team_id", team_id, "teams")?             // or "teams.slug"
+errors.alpha("name", name)                              // `alpha_num`, `lowercase`, `uppercase`
+errors.starts_with("phone", phone, ["+47"])             // `ends_with`, `not_one_of`
+errors.digits("pin", pin, 4)                            // `digits_between`
+errors.between("rating", rating, 0.0, 5.0)
+errors.gt("max", max, ("min", min))                     // `gte`, `lt`, `lte`
+errors.after("ends_on", ends_on, ("starts_on", starts)) // `before`, `after_or_equal`, `before_or_equal`
+errors.required_unless("reason", reason, approved)      // `required_without`
+errors.prohibited_if("coupon", coupon, trial)           // `prohibited`
+errors.ip("address", address)                           // `json`
 ```
 
-Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`. Replace a message before the rules run: `errors.message("title.presence", "Give it a title")` for one field, or `errors.message("presence", ":field is needed")` for every field. A message that starts with a capital or the field's name is shown on its own, and any other follows the name.
+Lists and nested input name their fields by dot paths, as `items.0.name`. A form sends them as `tags[]` (read with `p.all("tags")`), `items[0][name]` (`p.list("items")`, one `Params` per entry) or `address[city]` (`p.nested("address")`):
+
+```blood
+let tags = p.all("tags")
+errors.min_items("tags", tags, 1)                      // and `max_items`, `distinct`
+for i in 0..tags.len() { errors.max_length("tags.$i", tags[i], 20) }
+let lines = p.list("items")
+for i in 0..lines.len() {
+    errors.within("items.$i")                          // errors are named items.0.name
+    errors.presence("name", lines[i].text("name"))
+    errors.leave()
+}
+```
+
+A custom message may use `*` for any index, as `items.*.name.presence`.
+
+Lengths count characters, not bytes, and letters may be of any language. There is no `regex` rule, because Blood's standard library has no regular expressions. Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`. Replace a message before the rules run: `errors.message("title.presence", "Give it a title")` for one field, or `errors.message("presence", ":field is needed")` for every field. A message that starts with a capital or the field's name is shown on its own, and any other follows the name.
 
 ### Debug page
 
