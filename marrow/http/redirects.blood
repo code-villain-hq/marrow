@@ -1,0 +1,207 @@
+namespace marrow
+
+/// The ids of a redirect's routes for the methods other than GET. The router
+/// wants one id for each method and path.
+const REDIRECT_IDS: u32 = 0x70000000
+
+/// Sends every request for `from` to `to` with a `302 Found`. `to` may name
+/// `from`'s parameters, as `{post}` or `*path`; an absolute URL may only name
+/// them after its host. The request's query is not carried over.
+///
+/// The route is named `from`, so `protect` can add middleware to it. Writes to
+/// it need the CSRF token, as anywhere else. `id` must be below 30,000,000.
+pub fn Routes.redirect(mut r: Routes, from: str, to: str, id: u32) { r.redirect_with(from, to, id, 302) }
+
+/// `redirect` with a `301 Moved Permanently`.
+pub fn Routes.permanent_redirect(mut r: Routes, from: str, to: str, id: u32) { r.redirect_with(from, to, id, 301) }
+
+fn Routes.redirect_with(mut r: Routes, from: str, to: str, id: u32, status: u16) {
+    let others = REDIRECT_IDS + id * 8
+    r.list.push(redirect_route(.Get, from, to, id, status))
+    r.list.push(redirect_route(.Post, from, to, others, status))
+    r.list.push(redirect_route(.Put, from, to, others + 1, status))
+    r.list.push(redirect_route(.Patch, from, to, others + 2, status))
+    r.list.push(redirect_route(.Delete, from, to, others + 3, status))
+}
+
+fn redirect_route(method: http.Method, from: str, to: str, id: u32, status: u16) -> Route {
+    Route { method, pattern: from.clone(), id, name: from.clone(), middleware: [], uploads: false, target: to.clone(), status }
+}
+
+/// Handles a `GET` or `HEAD` that no route and no file in `public/` answers,
+/// instead of the 404 page. It is dispatched by `id` like any route, with its
+/// session and middleware, and its name is for `protect`. In a group it takes
+/// only the paths under the group's prefix, which must have no parameters; the
+/// longest prefix wins. Paths under `/api/` only reach a fallback declared
+/// under `/api`.
+pub fn Routes.fallback(mut r: Routes, name: str, id: u32) {
+    r.list.push(Route { method: .Get, pattern: "", id, name: name.clone(), middleware: [], uploads: false, fallback: true })
+}
+
+/// Gives a request nothing matched to the fallback for its path, if there is
+/// one. Call it after `public/` has been tried and before anything reads the
+/// route. A path that takes other methods (405), and a write to a missing
+/// path, are left as they are.
+pub fn Routes.fall_back(r: Routes, mut req: http.Request) -> bool {
+    let method = req.method()
+    if (method != .Get && method != .Head) || req.match_status != 404 { return false }
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    let api = path.starts_with("/api/")
+    let found = false
+    let id: u32 = 0
+    let longest: u64 = 0
+    for route in r.list {
+        if !route.fallback { continue }
+        let prefix = route.pattern.clone()
+        if api && prefix != "/api" && !prefix.starts_with("/api/") { continue }
+        if !prefix.is_empty() && path != prefix && !path.starts_with("$prefix/") { continue }
+        if found && prefix.len() < longest { continue }
+        found = true
+        id = route.id
+        longest = prefix.len()
+    }
+    if !found { return false }
+    req.route_id = id
+    req.match_status = 200
+    req.param_count = 0
+    true
+}
+
+/// The answer of a redirect route, or `.None` for any other request. Call it
+/// after the route's middleware.
+pub fn Routes.redirected(r: Routes, req: http.Request) -> Option<http.Response> {
+    let id = req.route_id()
+    for route in r.list {
+        if route.id != id || route.status == 0 { continue }
+        let values: Vec<str> = []
+        for i in 0u64..16 {
+            match req.param(i) {
+                .Some(value) => values.push(value)
+                .None => break
+            }
+        }
+        let location = fill(route.target, parameter_names(route.pattern), values)
+        return .Some(http.Response.empty(route.status).with_header("Location", location))
+    }
+    .None
+}
+
+/// Whether the route at `i` can be registered.
+fn Routes.check(r: Routes, i: u64) fails { http.RouteConflict } {
+    let route = r.list.get_cloned(i) ?? return
+    if route.fallback {
+        for j in 0..r.list.len() {
+            if j != i && r.list[j].id == route.id { fail http.RouteConflict.DuplicateRouteId { id: route.id } }
+        }
+    }
+    if route.status == 0 { return }
+    let names = parameter_names(route.pattern)
+    for used in parameter_names(route.target) {
+        if !names.contains(used) {
+            fail http.RouteConflict.InvalidPattern { index: i, path: route.pattern.clone(), reason: "the redirect's destination names a parameter the route does not have" }
+        }
+    }
+    let scheme = after_scheme(route.target)
+    if scheme > 0 {
+        let at = scheme
+        while at < route.target.len() && route.target.byte(at) != '/' {
+            let c = route.target.byte(at)
+            if c == '{' || c == '*' {
+                fail http.RouteConflict.InvalidPattern { index: i, path: route.pattern.clone(), reason: "a redirect may not take its host from the request" }
+            }
+            at += 1
+        }
+    }
+}
+
+/// Where the host of an absolute URL starts, or 0 for anything else.
+fn after_scheme(url: str) -> u64 {
+    if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else if url.starts_with("//") { 2 } else { 0 }
+}
+
+/// The names of the `{name}` and `*name` parts of a path, in order.
+fn parameter_names(pattern: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        if c != '{' && c != '*' {
+            i += 1
+            continue
+        }
+        let end = name_end(pattern, i + 1)
+        let name: view str = pattern[i + 1..end]
+        if !name.is_empty() { names.push(name.to_owned()) }
+        i = end
+    }
+    names
+}
+
+fn name_end(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() {
+        let c = text.byte(end)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { break }
+        end += 1
+    }
+    end
+}
+
+/// `target` with its parameters filled from the request's, which are as they
+/// arrived, still percent-encoded.
+fn fill(target: str, names: Vec<str>, values: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < target.len() {
+        let c = target.byte(i)
+        if c == '{' || c == '*' {
+            let end = name_end(target, i + 1)
+            let name: view str = target[i + 1..end]
+            let wanted = name.to_owned()
+            let value = ""
+            for n in 0..names.len() {
+                if names[n] == wanted { value = values.get_cloned(n) ?? "" }
+            }
+            out.push(kept(value, c == '*'))
+            i = if c == '{' && end < target.len() && target.byte(end) == '}' { end + 1 } else { end }
+            continue
+        }
+        let one: view str = target[i..i + 1]
+        out.push(one.to_owned())
+        i += 1
+    }
+    // A value must not turn a path on this site into another host's address.
+    if target.starts_with("/") && !target.starts_with("//") {
+        let from: u64 = 0
+        while from + 1 < out.len() && out.byte(from + 1) == '/' { from += 1 }
+        let local: view str = out[from..]
+        return local.to_owned()
+    }
+    out
+}
+
+/// A raw path value with everything encoded that does not belong in a path.
+/// What is already percent-encoded stays; a `/` stays only in a `*name`.
+fn kept(value: str, rest: bool) -> str {
+    let out = ""
+    let safe = "-_.~!$&'()+,;=:@%"
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (rest && c == '/')
+        for j in 0..safe.len() {
+            if safe.byte(j) == c { plain = true }
+        }
+        let one: view str = value[i..i + 1]
+        out.push(if plain { one.to_owned() } else { escape_byte(c) })
+    }
+    out
+}
+
+fn escape_byte(c: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let high = (c / 16).to_u64()
+    let low = (c % 16).to_u64()
+    let first: view str = digits[high..high + 1]
+    let second: view str = digits[low..low + 1]
+    "%${first.to_owned()}${second.to_owned()}"
+}

@@ -1,0 +1,167 @@
+namespace marrow
+
+priv fn table() -> Routes {
+    let r = Routes.new()
+    r.resource("posts", "/posts", 10)
+    r.except("posts", [.Create, .Destroy])
+    r.resource("notes", "/notes", 20)
+    r.only("notes", [.Index, .Show])
+    r.shallow_resource("posts.comments", "/posts/{post}/comments", 30)
+    r.resource("posts.likes", "/posts/{post}/likes", 40)
+    r.only("posts.likes", [.Show, .Store])
+    r.redirect("/here", "/there", 1)
+    r.permanent_redirect("/old/{post}", "/posts/{post}", 2)
+    r.redirect("/moved/*rest", "/*rest", 3)
+    r.redirect("/blog/*slug", "https://blog.example.com/*slug", 4)
+    r.fallback("missing", 5)
+    let admin = Routes.new()
+    admin.get("home", "/", 6)
+    admin.fallback("missing", 7)
+    r.group("/admin", "admin.", ["admin"], admin)
+    let api = Routes.new()
+    api.fallback("missing", 8)
+    r.group("/api", "api.", ["token"], api)
+    r
+}
+
+layer Features: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        table().register(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let routes = table()
+        spoof_method(mut req, routes)
+        if http.unmatched_response(req) is .Some(answer) {
+            if !routes.fall_back(mut req) { return answer }
+        }
+        if routes.redirected(req) is .Some(answer) { return answer }
+        let parent = route_number(req, 0) ?? -1
+        let asked = action(req, 30)
+        let comment = match asked {
+            .Some(found) => "$found"
+            .None => ""
+        }
+        http.Response.text(200, "${req.route_id()} $parent $comment")
+    }
+}
+
+test "only and except leave the other actions without a route or a name" {
+    let r = table()
+    assert r.url("posts.index", []) == "/posts"
+    assert r.url("posts.edit", ["1"]) == "/posts/1/edit"
+    assert r.url("posts.create", []) == "/missing-route/posts.create"
+    assert r.url("posts.destroy", ["1"]) == "/missing-route/posts.destroy"
+    assert r.url("notes.show", ["1"]) == "/notes/1"
+    assert r.url("notes.store", []) == "/missing-route/notes.store"
+    assert r.middleware(22).is_empty()
+    provide { Features } {
+        assert http.call(.Delete, "/posts/1").status == 405
+        assert http.call(.Post, "/posts/1/delete").status == 404
+        assert http.call(.Post, "/notes").status == 405
+        assert http.call(.Put, "/notes/1").status == 405
+    }
+}
+
+test "a nested resource keeps its parent's parameter, unless shallow" {
+    let r = table()
+    assert r.url("posts.comments.index", ["4"]) == "/posts/4/comments"
+    assert r.url("posts.comments.store", ["4"]) == "/posts/4/comments"
+    assert r.url("comments.show", ["9"]) == "/comments/9"
+    assert r.url("comments.edit", ["9"]) == "/comments/9/edit"
+    assert r.url("posts.likes.show", ["4", "2"]) == "/posts/4/likes/2"
+    // Writes need sign-in, shallow or not.
+    assert r.middleware(35).len() == 1 && r.middleware(39).len() == 1 && r.middleware(32).len() == 1
+    provide { Features } {
+        assert body_text(http.call(.Get, "/posts/4/comments")) == "30 4 Action.Index"
+        assert body_text(http.call(.Get, "/comments/9")) == "33 9 Action.Show { id: 9 }"
+        assert body_text(http.call(.Delete, "/comments/9")) == "39 9 Action.Destroy { id: 9 }"
+        assert body_text(http.call(.Get, "/posts/4/likes/2")) == "43 4 "
+    }
+}
+
+
+test "redirects answer every method and keep a value from leaving the site" {
+    provide { Features } {
+        let here = http.call(.Get, "/here?x=1")
+        assert here.status == 302 && (here.header("Location") ?? "") == "/there"
+        for method in [http.Method.Post, .Put, .Patch, .Delete, .Head] { assert http.call(method, "/here").status == 302 }
+        let old = http.call(.Get, "/old/5")
+        assert old.status == 301 && (old.header("Location") ?? "") == "/posts/5"
+        assert (http.call(.Get, "/moved/a/b%20c").header("Location") ?? "") == "/a/b%20c"
+        assert (http.call(.Get, "/moved//evil.com").header("Location") ?? "") == "/evil.com"
+        assert (http.call(.Get, "/blog/2026/hello").header("Location") ?? "") == "https://blog.example.com/2026/hello"
+    }
+}
+
+test "a redirect cannot take its host, or a parameter it lacks, from nowhere" {
+    for target in ["/x/{nope}", "https://{post}.example.com/", "//*post"] {
+        let r = Routes.new()
+        r.redirect("/a/{post}", target, 1)
+        assert refused(r)
+    }
+}
+
+test "a fallback takes only unmatched reads under its prefix" {
+    provide { Features } {
+        assert body_text(http.call(.Get, "/nothing")) == "5 -1 "
+        assert http.call(.Head, "/nothing").status == 200
+        assert body_text(http.call(.Get, "/admin/nothing")) == "7 -1 "
+        assert body_text(http.call(.Get, "/administrator")) == "5 -1 "
+        // The root fallback never takes an API path.
+        assert body_text(http.call(.Get, "/api/nothing")) == "8 -1 "
+        assert http.call(.Post, "/nothing").status == 404
+        assert http.call(.Delete, "/posts/1").status == 405
+    }
+    let r = table()
+    // The group's middleware covers its fallback, and none is ever public.
+    assert r.middleware(7).len() == 1 && r.middleware(8).len() == 1 && r.middleware(5).is_empty()
+    r.public_live("missing")
+    assert r.kind(5) == .Private
+    assert r.url("missing", []) == "/missing-route/missing"
+}
+
+test "route:list shows each path once, filters, and writes JSON" {
+    let r = table()
+    let all = route_list(r, ["route:list"])
+    assert all.contains("POST|PUT|PATCH")
+    assert all.contains("redirect 301 to /posts/{post}")
+    assert all.contains("/admin/{fallback}")
+    assert all.contains("login.store")
+    assert !all.contains("with auth")
+    assert route_list(r, ["-v"]).contains("with auth")
+    let notes = route_list(r, ["--path=/notes", "--method=get", "--json"])
+    assert notes.starts_with("[") && notes.contains("\"/notes/{id}\"") && !notes.contains("/posts")
+    assert route_list(r, ["--name=nope"]) == "No routes found.\n"
+}
+
+test "only and except on a name no resource has refuse the whole table" {
+    let inner = Routes.new()
+    inner.resource("posts", "/posts", 10)
+    inner.except("post", [.Destroy])
+    let r = Routes.new()
+    r.group("/in", "in.", [], inner)
+    assert refused(r)
+    let ok = Routes.new()
+    ok.group("/in", "in.", [], table_of_one())
+    ok.except("in.posts", [.Destroy])
+    assert ok.unknown.is_empty() && ok.url("in.posts.destroy", ["1"]) == "/missing-route/in.posts.destroy"
+}
+
+priv fn table_of_one() -> Routes {
+    let r = Routes.new()
+    r.resource("posts", "/posts", 10)
+    r
+}
+
+/// Whether registering fails on an invalid pattern.
+priv fn refused(r: Routes) -> bool {
+    let b = http.RouterBuilder.new()
+    try {
+        r.register(mut b)?
+        false
+    } catch {
+        http.RouteConflict.InvalidPattern { .. } => true
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => false
+    }
+}

@@ -125,6 +125,38 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 - Middleware runs on `/api/` routes too, where a refusal is 401 or 403 as JSON. The `token` middleware signs the request in (see [API](#api)); the ones after it see that account. The session there is thrown away, so `flash` and `put` do nothing lasting.
 - `r.get`, `r.post` and `r.delete` add one route.
 
+### Partial and nested resources
+
+```blood
+r.resource("invoices", "/invoices", INVOICES)
+r.only("invoices", [.Index, .Show])
+r.resource("photos", "/photos", PHOTOS)
+r.except("photos", [.Create, .Edit])
+
+r.resource("posts.comments", "/posts/{post}/comments", COMMENTS)
+r.shallow_resource("posts.likes", "/posts/{post}/likes", LIKES)
+```
+
+- An action left out has no route and no URL. A name no resource has stops the app from starting, so a typo cannot leave a route open.
+- A nested resource takes the parent's parameter in its path, and `url("posts.comments.show", ["4", "9"])` needs both. `marrow.action(req, COMMENTS)` gives the comment's id and `marrow.route_number(req, 0)` the post's.
+- `shallow_resource` drops the parent for one existing record: `/likes/{id}`, named `likes.show`, `likes.edit` and so on. There `route_number(req, 0)` is the record itself.
+- **Nothing checks that the child belongs to the parent.** Compare them in the handler, and check the [policy](#policies) as for any record. `make:resource` does not generate nested resources.
+
+### Redirect and fallback routes
+
+```blood
+r.redirect("/here", "/there", HERE)                                  // 302
+r.permanent_redirect("/posts/{post}", "/articles/{post}", OLD_POST)  // 301
+r.fallback("missing", MISSING)                                       // in dispatch: if req.route_id() == MISSING { .. }
+```
+
+- A redirect answers every method and drops the query. It is named after its path, so `protect` can add middleware, and writes still need the CSRF token. The destination may use the path's parameters; naming another one, or taking the host from a parameter, stops the app from starting. Give it an id below 30000000.
+- A fallback handles a `GET` or `HEAD` that no route and no file in `public/` answers, with its session and middleware. Other methods, and a path that takes other methods, keep their 404 or 405. In a group it covers the group's prefix (the longest wins); under `/api/` only one declared under `/api` applies. It is never cached as a public page. A 404 from it gets your own 404 page unless it came from `abort` with a message.
+
+### Listing routes
+
+`blood run -- route:list` prints every route, the sign-in ones included. `-v` adds each route's middleware, `--json` prints JSON, and `--path=`, `--name=` and `--method=` filter. There are no handler names to show. The middleware listed is what the table declares; the sign-in routes check who is asking themselves.
+
 ### Absolute and signed URLs
 
 ```blood
@@ -165,6 +197,8 @@ HTML forms send only GET and POST. Add `marrow.method_field("DELETE")` (or `"PUT
 - A guest refused by `auth`, `admin` or `verified` on a GET is returned to that page after signing in or registering. In your own handlers use `session.intend(marrow.current_path(req))` and `marrow.redirect(session.take_intended("/"))`.
 - Both follow only paths on this site: one leading `/`, no backslash, space or control character. `marrow.local_path` is that check, for any address you take from a request.
 - Sign-in's own paths (`/login`, `/register`, `/logout`) are fixed and not in the table.
+
+**Apps made earlier** need these for the routes above, as in `starter/`: `if table().redirected(req) is .Some(answer) { return answer }` after the middleware loop in `dispatch` (and the same in `api.blood`), the two `fall_back` calls in `app.blood`, and the `route:list` branch in `main.blood`. Without them a redirect or fallback answers 404.
 
 **Apps made earlier** get none of the following until edited, as in `starter/`: the middleware loop in `api.blood` (**without it, route middleware is silently not applied to `/api/`**), and `marrow.spoof_method` and the `csrf_exempt` branch in `app.blood` (without them `_method` and `without_csrf` do nothing).
 

@@ -73,6 +73,8 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
         // The API has no session or cookie: it signs in by token alone.
         let requested = std.text.from_utf8_slice(req.path()) ?? "/"
         if requested.starts_with("/api/") {
+            // A path nothing matched may have a fallback declared under /api.
+            let _ = routes.table().fall_back(mut req)
             // Signing an app in (`POST /api/tokens`) comes first: it has no
             // token yet.
             let answer = match marrow.auth_api(req, config) {
@@ -97,12 +99,14 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
         }
         if http.unmatched_response(req) is .Some(answer) {
             // Anything no route claims may be a file in public/.
-            if answer.status == 404 && req.method() == .Get {
+            if answer.status == 404 && (req.method() == .Get || req.method() == .Head) {
                 let path = std.text.from_utf8_slice(req.path()) ?? "/"
                 let file = http.serve_file(std.path.OsPath.from_str("public"), path, req)
                 if file.status != 404 { return marrow.secure(errors.respond(req, pages.asset_response(req, file))) }
             }
-            return marrow.secure(pages.stamped(errors.respond(req, answer)))
+            // Not a file either: a fallback route takes it from here, with its
+            // session and middleware like any route. Otherwise it is a 404.
+            if !table.fall_back(mut req) { return marrow.secure(pages.stamped(errors.respond(req, answer))) }
         }
         if table.visit(req) is .Some(visit) {
             let kind = table.kind(visit.route)
@@ -277,7 +281,7 @@ pub fn handle(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
 "## },
         File { path: "main.blood", text: r##"namespace app
 
-const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry, db:seed [name], queue:work, queue:drain, schedule:run, build, user:admin <email>, token:create <email> <name> [days] [scopes], token:revoke <email>, token:prune, feature:on <name>, feature:off <name>, and those in console/commands.blood"
+const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry, db:seed [name], queue:work, queue:drain, schedule:run, build, route:list [-v] [--json] [--path=, --name=, --method=], user:admin <email>, token:create <email> <name> [days] [scopes], token:revoke <email>, token:prune, feature:on <name>, feature:off <name>, and those in console/commands.blood"
 
 /// A destructive command was given without its confirmation flag.
 @derive(Copy, Show)
@@ -314,6 +318,10 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         if command == "build" {
             for file in marrow.build_islands()? { std.sys.Stdio.eprintln("built $file") }
             for file in marrow.prebuild(routes.table(), routes.fixed_pages)? { std.sys.Stdio.eprintln("built $file") }
+            return
+        }
+        if command == "route:list" {
+            std.sys.Stdio.write_out(marrow.route_list(routes.table(), std.os.args()))?
             return
         }
         if command == "serve" {
@@ -550,6 +558,7 @@ fn dispatch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, s
     for name in routes.table().middleware(req.route_id()) {
         if middleware.run(name, req, mut session)? is .Some(answer) { return answer }
     }
+    if routes.table().redirected(req) is .Some(answer) { return answer }
     if req.route_id() == routes.API_ME {
         let user = marrow.signed_in(session)?
         return http.Response.json(200, Me { id: user.id, name: user.name.clone(), email: user.email.clone() })
@@ -606,6 +615,7 @@ pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response
     for name in table().middleware(req.route_id()) {
         if middleware.run(name, req, mut session)? is .Some(answer) { return answer }
     }
+    if table().redirected(req) is .Some(answer) { return answer }
     if req.route_id() == HEALTH { return home.up()? }
     // marrow:dispatch
     fail marrow.Abort { status: 404 }
@@ -1139,33 +1149,40 @@ pub fn auth_migrations(first: i64) -> Vec<sql.Migration> {
 /// Registers `/register`, `/login`, `/logout`, `/forgot`, `/reset`, `/verify`, `/notifications`, `/two-factor` and `/tokens`,
 /// and `POST /api/tokens` for `auth_api`.
 pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    b.add(.Get, "/register", AUTH)?
-    b.add(.Post, "/register", AUTH + 1)?
-    b.add(.Get, "/login", AUTH + 2)?
-    b.add(.Post, "/login", AUTH + 3)?
-    b.add(.Post, "/logout", AUTH + 4)?
-    b.add(.Get, "/forgot", AUTH + 5)?
-    b.add(.Post, "/forgot", AUTH + 6)?
-    b.add(.Get, "/reset", AUTH + 7)?
-    b.add(.Post, "/reset", AUTH + 8)?
-    b.add(.Get, "/verify", AUTH + 9)?
-    b.add(.Post, "/verify", AUTH + 10)?
-    b.add(.Get, "/notifications", AUTH + 11)?
-    b.add(.Post, "/notifications", AUTH + 12)?
-    b.add(.Get, "/two-factor", AUTH + 13)?
-    b.add(.Post, "/two-factor", AUTH + 14)?
-    b.add(.Post, "/two-factor/disable", AUTH + 15)?
-    b.add(.Get, "/two-factor/challenge", AUTH + 16)?
-    b.add(.Post, "/two-factor/challenge", AUTH + 17)?
-    b.add(.Get, "/sessions", AUTH + 18)?
-    b.add(.Post, "/sessions", AUTH + 19)?
-    b.add(.Get, "/account", AUTH + 20)?
-    b.add(.Post, "/account/profile", AUTH + 21)?
-    b.add(.Post, "/account/password", AUTH + 22)?
-    b.add(.Get, "/tokens", AUTH + 23)?
-    b.add(.Post, "/tokens", AUTH + 24)?
-    b.add(.Post, "/tokens/revoke", AUTH + 25)?
-    b.add(.Post, "/api/tokens", AUTH + 26)?
+    auth_table().register(mut b)?
+}
+
+/// The sign-in routes as a table, which `route:list` also shows.
+pub fn auth_table() -> Routes {
+    let r = Routes.new()
+    r.get("register", "/register", AUTH)
+    r.post("register.store", "/register", AUTH + 1)
+    r.get("login", "/login", AUTH + 2)
+    r.post("login.store", "/login", AUTH + 3)
+    r.post("logout", "/logout", AUTH + 4)
+    r.get("forgot", "/forgot", AUTH + 5)
+    r.post("forgot.store", "/forgot", AUTH + 6)
+    r.get("reset", "/reset", AUTH + 7)
+    r.post("reset.store", "/reset", AUTH + 8)
+    r.get("verify", "/verify", AUTH + 9)
+    r.post("verify.store", "/verify", AUTH + 10)
+    r.get("notifications", "/notifications", AUTH + 11)
+    r.post("notifications.store", "/notifications", AUTH + 12)
+    r.get("two-factor", "/two-factor", AUTH + 13)
+    r.post("two-factor.store", "/two-factor", AUTH + 14)
+    r.post("two-factor.disable", "/two-factor/disable", AUTH + 15)
+    r.get("two-factor.challenge", "/two-factor/challenge", AUTH + 16)
+    r.post("two-factor.challenge.store", "/two-factor/challenge", AUTH + 17)
+    r.get("sessions", "/sessions", AUTH + 18)
+    r.post("sessions.store", "/sessions", AUTH + 19)
+    r.get("account", "/account", AUTH + 20)
+    r.post("account.profile", "/account/profile", AUTH + 21)
+    r.post("account.password", "/account/password", AUTH + 22)
+    r.get("tokens", "/tokens", AUTH + 23)
+    r.post("tokens.store", "/tokens", AUTH + 24)
+    r.post("tokens.revoke", "/tokens/revoke", AUTH + 25)
+    r.post("api.tokens", "/api/tokens", AUTH + 26)
+    r
 }
 
 /// Answers a sign-in route, or `.None` when the request is for something else.
@@ -4894,7 +4911,7 @@ pub fn Routes.public_live(mut r: Routes, name: str, vary: [str] = []) { r.publis
 
 fn Routes.publish(mut r: Routes, name: str, kind: RouteKind, vary: [str]) {
     for i in 0..r.list.len() {
-        if r.list[i].name != name || r.list[i].method != .Get { continue }
+        if r.list[i].name != name || r.list[i].method != .Get || r.list[i].fallback || r.list[i].status != 0 { continue }
         r.list[i].kind = kind
         r.list[i].vary = []
         for v in vary { r.list[i].vary.push(v.clone()) }
@@ -5048,10 +5065,218 @@ pub fn account_fragment(req: http.Request, config: SessionConfig) -> http.Respon
 pub fn warm(r: Routes) -> u64 needs { http.App } {
     let warmed: u64 = 0
     for route in r.list {
-        if route.method != .Get || route.pattern.contains("{") || route.pattern.contains("*") || r.kind(route.id) == .Private { continue }
+        if route.method != .Get || route.fallback || route.pattern.contains("{") || route.pattern.contains("*") || r.kind(route.id) == .Private { continue }
         if http.call(.Get, route.pattern).status == 200 { warmed += 1 }
     }
     warmed
+}
+"## },
+        File { path: "vendor/marrow/http/redirects.blood", text: r##"namespace marrow
+
+/// The ids of a redirect's routes for the methods other than GET. The router
+/// wants one id for each method and path.
+const REDIRECT_IDS: u32 = 0x70000000
+
+/// Sends every request for `from` to `to` with a `302 Found`. `to` may name
+/// `from`'s parameters, as `{post}` or `*path`; an absolute URL may only name
+/// them after its host. The request's query is not carried over.
+///
+/// The route is named `from`, so `protect` can add middleware to it. Writes to
+/// it need the CSRF token, as anywhere else. `id` must be below 30,000,000.
+pub fn Routes.redirect(mut r: Routes, from: str, to: str, id: u32) { r.redirect_with(from, to, id, 302) }
+
+/// `redirect` with a `301 Moved Permanently`.
+pub fn Routes.permanent_redirect(mut r: Routes, from: str, to: str, id: u32) { r.redirect_with(from, to, id, 301) }
+
+fn Routes.redirect_with(mut r: Routes, from: str, to: str, id: u32, status: u16) {
+    let others = REDIRECT_IDS + id * 8
+    r.list.push(redirect_route(.Get, from, to, id, status))
+    r.list.push(redirect_route(.Post, from, to, others, status))
+    r.list.push(redirect_route(.Put, from, to, others + 1, status))
+    r.list.push(redirect_route(.Patch, from, to, others + 2, status))
+    r.list.push(redirect_route(.Delete, from, to, others + 3, status))
+}
+
+fn redirect_route(method: http.Method, from: str, to: str, id: u32, status: u16) -> Route {
+    Route { method, pattern: from.clone(), id, name: from.clone(), middleware: [], uploads: false, target: to.clone(), status }
+}
+
+/// Handles a `GET` or `HEAD` that no route and no file in `public/` answers,
+/// instead of the 404 page. It is dispatched by `id` like any route, with its
+/// session and middleware, and its name is for `protect`. In a group it takes
+/// only the paths under the group's prefix, which must have no parameters; the
+/// longest prefix wins. Paths under `/api/` only reach a fallback declared
+/// under `/api`.
+pub fn Routes.fallback(mut r: Routes, name: str, id: u32) {
+    r.list.push(Route { method: .Get, pattern: "", id, name: name.clone(), middleware: [], uploads: false, fallback: true })
+}
+
+/// Gives a request nothing matched to the fallback for its path, if there is
+/// one. Call it after `public/` has been tried and before anything reads the
+/// route. A path that takes other methods (405), and a write to a missing
+/// path, are left as they are.
+pub fn Routes.fall_back(r: Routes, mut req: http.Request) -> bool {
+    let method = req.method()
+    if (method != .Get && method != .Head) || req.match_status != 404 { return false }
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    let api = path.starts_with("/api/")
+    let found = false
+    let id: u32 = 0
+    let longest: u64 = 0
+    for route in r.list {
+        if !route.fallback { continue }
+        let prefix = route.pattern.clone()
+        if api && prefix != "/api" && !prefix.starts_with("/api/") { continue }
+        if !prefix.is_empty() && path != prefix && !path.starts_with("$prefix/") { continue }
+        if found && prefix.len() < longest { continue }
+        found = true
+        id = route.id
+        longest = prefix.len()
+    }
+    if !found { return false }
+    req.route_id = id
+    req.match_status = 200
+    req.param_count = 0
+    true
+}
+
+/// The answer of a redirect route, or `.None` for any other request. Call it
+/// after the route's middleware.
+pub fn Routes.redirected(r: Routes, req: http.Request) -> Option<http.Response> {
+    let id = req.route_id()
+    for route in r.list {
+        if route.id != id || route.status == 0 { continue }
+        let values: Vec<str> = []
+        for i in 0u64..16 {
+            match req.param(i) {
+                .Some(value) => values.push(value)
+                .None => break
+            }
+        }
+        let location = fill(route.target, parameter_names(route.pattern), values)
+        return .Some(http.Response.empty(route.status).with_header("Location", location))
+    }
+    .None
+}
+
+/// Whether the route at `i` can be registered.
+fn Routes.check(r: Routes, i: u64) fails { http.RouteConflict } {
+    let route = r.list.get_cloned(i) ?? return
+    if route.fallback {
+        for j in 0..r.list.len() {
+            if j != i && r.list[j].id == route.id { fail http.RouteConflict.DuplicateRouteId { id: route.id } }
+        }
+    }
+    if route.status == 0 { return }
+    let names = parameter_names(route.pattern)
+    for used in parameter_names(route.target) {
+        if !names.contains(used) {
+            fail http.RouteConflict.InvalidPattern { index: i, path: route.pattern.clone(), reason: "the redirect's destination names a parameter the route does not have" }
+        }
+    }
+    let scheme = after_scheme(route.target)
+    if scheme > 0 {
+        let at = scheme
+        while at < route.target.len() && route.target.byte(at) != '/' {
+            let c = route.target.byte(at)
+            if c == '{' || c == '*' {
+                fail http.RouteConflict.InvalidPattern { index: i, path: route.pattern.clone(), reason: "a redirect may not take its host from the request" }
+            }
+            at += 1
+        }
+    }
+}
+
+/// Where the host of an absolute URL starts, or 0 for anything else.
+fn after_scheme(url: str) -> u64 {
+    if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else if url.starts_with("//") { 2 } else { 0 }
+}
+
+/// The names of the `{name}` and `*name` parts of a path, in order.
+fn parameter_names(pattern: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        if c != '{' && c != '*' {
+            i += 1
+            continue
+        }
+        let end = name_end(pattern, i + 1)
+        let name: view str = pattern[i + 1..end]
+        if !name.is_empty() { names.push(name.to_owned()) }
+        i = end
+    }
+    names
+}
+
+fn name_end(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() {
+        let c = text.byte(end)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { break }
+        end += 1
+    }
+    end
+}
+
+/// `target` with its parameters filled from the request's, which are as they
+/// arrived, still percent-encoded.
+fn fill(target: str, names: Vec<str>, values: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < target.len() {
+        let c = target.byte(i)
+        if c == '{' || c == '*' {
+            let end = name_end(target, i + 1)
+            let name: view str = target[i + 1..end]
+            let wanted = name.to_owned()
+            let value = ""
+            for n in 0..names.len() {
+                if names[n] == wanted { value = values.get_cloned(n) ?? "" }
+            }
+            out.push(kept(value, c == '*'))
+            i = if c == '{' && end < target.len() && target.byte(end) == '}' { end + 1 } else { end }
+            continue
+        }
+        let one: view str = target[i..i + 1]
+        out.push(one.to_owned())
+        i += 1
+    }
+    // A value must not turn a path on this site into another host's address.
+    if target.starts_with("/") && !target.starts_with("//") {
+        let from: u64 = 0
+        while from + 1 < out.len() && out.byte(from + 1) == '/' { from += 1 }
+        let local: view str = out[from..]
+        return local.to_owned()
+    }
+    out
+}
+
+/// A raw path value with everything encoded that does not belong in a path.
+/// What is already percent-encoded stays; a `/` stays only in a `*name`.
+fn kept(value: str, rest: bool) -> str {
+    let out = ""
+    let safe = "-_.~!$&'()+,;=:@%"
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (rest && c == '/')
+        for j in 0..safe.len() {
+            if safe.byte(j) == c { plain = true }
+        }
+        let one: view str = value[i..i + 1]
+        out.push(if plain { one.to_owned() } else { escape_byte(c) })
+    }
+    out
+}
+
+fn escape_byte(c: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let high = (c / 16).to_u64()
+    let low = (c % 16).to_u64()
+    let first: view str = digits[high..high + 1]
+    let second: view str = digits[low..low + 1]
+    "%${first.to_owned()}${second.to_owned()}"
 }
 "## },
         File { path: "vendor/marrow/http/responses.blood", text: r##"namespace marrow
@@ -5179,6 +5404,122 @@ pub fn redirect_back(req: http.Request, fallback: str) -> http.Response {
     redirect(fallback)
 }
 "## },
+        File { path: "vendor/marrow/http/route_list.blood", text: r##"namespace marrow
+
+/// One line of `route:list`: the routes that share a path, a name and middleware.
+@derive(std.Json)
+pub struct RouteInfo {
+    pub methods: Vec<str>
+    pub uri: str
+    pub name: str
+    pub middleware: Vec<str>
+}
+
+/// Every route of the table, in the order declared.
+pub fn Routes.describe(r: Routes) -> Vec<RouteInfo> {
+    let rows: Vec<RouteInfo> = []
+    for route in r.list {
+        let uri = if route.fallback { "${route.pattern}/{fallback}" } else { route.pattern.clone() }
+        let name = if route.status == 0 { route.name.clone() } else { "redirect ${route.status} to ${route.target}" }
+        let method = if route.fallback { "GET" } else { route.method.name() }
+        let joined = false
+        for i in 0..rows.len() {
+            if rows[i].uri == uri && rows[i].name == name && same(rows[i].middleware, route.middleware) {
+                rows[i].methods.push(method.clone())
+                joined = true
+                break
+            }
+        }
+        if joined { continue }
+        let middleware: Vec<str> = []
+        for m in route.middleware { middleware.push(m.clone()) }
+        rows.push(RouteInfo { methods: [method], uri, name, middleware })
+    }
+    rows
+}
+
+fn same(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// What the `route:list` command prints: the table's routes, then the sign-in
+/// ones. `args` may hold `--path=text`, `--name=text` and `--method=verb` to
+/// show only those, `-v` or `--middleware` for each route's middleware, and
+/// `--json`. The middleware is what the table declares; the sign-in routes check
+/// who is asking themselves.
+pub fn route_list(table: Routes, args: Vec<str>) -> str {
+    let path = option(args, "--path=")
+    let name = option(args, "--name=")
+    let method = std.text.lower(option(args, "--method="))
+    let verbose = args.contains("-v") || args.contains("--middleware")
+    let found: Vec<RouteInfo> = []
+    for source in [table.describe(), auth_table().describe()] {
+        for row in source {
+            if !path.is_empty() && !row.uri.contains(path) { continue }
+            if !name.is_empty() && !row.name.contains(name) { continue }
+            if !method.is_empty() {
+                let answers = false
+                for m in row.methods {
+                    if std.text.lower(m) == method { answers = true }
+                }
+                if !answers { continue }
+            }
+            found.push(RouteInfo { methods: copied(row.methods), uri: row.uri.clone(), name: row.name.clone(), middleware: copied(row.middleware) })
+        }
+    }
+    if args.contains("--json") { return "${std.json.encode(found)}\n" }
+    if found.is_empty() { return "No routes found.\n" }
+    let wide_methods: u64 = 6
+    let wide_uri: u64 = 3
+    for row in found {
+        let methods = joined(row.methods)
+        if methods.len() > wide_methods { wide_methods = methods.len() }
+        if row.uri.len() > wide_uri { wide_uri = row.uri.len() }
+    }
+    let out = "${padded("Method", wide_methods)}  ${padded("URI", wide_uri)}  Name\n"
+    for row in found {
+        out.push("${padded(joined(row.methods), wide_methods)}  ${padded(row.uri, wide_uri)}  ${row.name}\n")
+        if !verbose { continue }
+        for m in row.middleware { out.push("${padded("", wide_methods)}  ${padded("", wide_uri)}    with $m\n") }
+    }
+    out
+}
+
+/// The methods of a row as `PUT|PATCH`.
+fn joined(methods: Vec<str>) -> str {
+    let out = ""
+    for m in methods {
+        if !out.is_empty() { out.push("|") }
+        out.push(m)
+    }
+    out
+}
+
+fn option(args: Vec<str>, flag: str) -> str {
+    for arg in args {
+        if !arg.starts_with(flag) { continue }
+        let value: view str = arg[flag.len()..]
+        return value.to_owned()
+    }
+    ""
+}
+
+fn copied(list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in list { out.push(item.clone()) }
+    out
+}
+
+fn padded(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+"## },
         File { path: "vendor/marrow/http/routing.blood", text: r##"namespace marrow
 
 /// The seven conventional actions of a resource.
@@ -5208,11 +5549,22 @@ pub struct Route {
     pub kind: RouteKind = .Private
     /// The query values a public page reads.
     pub vary: Vec<str> = []
+    /// Where a redirect route sends the browser. Set with `redirect`.
+    pub target: str = ""
+    /// The status of a redirect route, or 0.
+    pub status: u16 = 0
+    /// Set on a route added with `fallback`, which the router never sees.
+    pub fallback: bool = false
+    /// The resource the route belongs to, for `only` and `except`.
+    pub resource: str = ""
 }
 
 /// An application's routes: registered with the router, and used to build URLs.
 pub struct Routes {
     pub list: Vec<Route>
+    /// Resource names given to `only` or `except` that no resource has.
+    /// `register` refuses the table, so a typo cannot leave a route open.
+    pub unknown: Vec<str> = []
 }
 
 pub fn Routes.new() -> Routes { Routes { list: [] } }
@@ -5227,26 +5579,108 @@ pub fn Routes.post(mut r: Routes, name: str, pattern: str, id: u32) { r.add(.Pos
 
 pub fn Routes.delete(mut r: Routes, name: str, pattern: str, id: u32) { r.add(.Delete, name, pattern, id) }
 
+/// One of a resource's conventional routes, for `only` and `except`.
+@derive(Copy, Eq, Show)
+pub enum ResourceAction {
+    Index
+    Create
+    Store
+    Show
+    Edit
+    Update
+    Destroy
+}
+
 /// The conventional routes of a resource at `path`, named `name.index`,
 /// `name.show` and so on. Those that change data require sign-in ("auth").
 ///
 /// Uses route ids `base` to `base + 9`, so give resources bases at least 10 apart.
 /// HTML forms can only send GET and POST, so update and destroy also answer POST.
-/// Set `uploads` when the forms send files.
+/// Set `uploads` when the forms send files. `only` and `except` drop actions.
+///
+/// A nested resource is named after its parents, as `posts.comments`, and takes
+/// its parent's parameter in its path: `/posts/{post}/comments`. **A nested
+/// route does not check that the record belongs to the parent**; its handler
+/// must.
 pub fn Routes.resource(mut r: Routes, name: str, path: str, base: u32, uploads: bool = false) {
-    let member = "$path/{id}"
+    r.add_resource(name, name, "$path/{id}", path, base, uploads)
+}
+
+/// A nested `resource` whose routes for one existing record drop the parent:
+/// they are at `/comments/{id}` and named `comments.show` and so on. Listing
+/// and making records keep it.
+pub fn Routes.shallow_resource(mut r: Routes, name: str, path: str, base: u32, uploads: bool = false) {
+    let segment = last_part(path, '/')
+    r.add_resource(name, last_part(name, '.'), "/$segment/{id}", path, base, uploads)
+}
+
+fn Routes.add_resource(mut r: Routes, name: str, member_name: str, member: str, path: str, base: u32, uploads: bool) {
+    let start = r.list.len()
     r.add(.Get, "$name.index", path, base)
-    r.add(.Get, "$name.show", member, base + 3)
+    r.add(.Get, "$member_name.show", member, base + 3)
     let writes = r.list.len()
     r.add(.Get, "$name.create", "$path/create", base + 1)
     r.add(.Post, "$name.store", path, base + 2, uploads)
-    r.add(.Get, "$name.edit", "$member/edit", base + 4)
-    r.add(.Post, "$name.update", member, base + 5, uploads)
-    r.add(.Put, "$name.update", member, base + 6)
-    r.add(.Patch, "$name.update", member, base + 7)
-    r.add(.Post, "$name.destroy", "$member/delete", base + 8)
-    r.add(.Delete, "$name.destroy", member, base + 9)
+    r.add(.Get, "$member_name.edit", "$member/edit", base + 4)
+    r.add(.Post, "$member_name.update", member, base + 5, uploads)
+    r.add(.Put, "$member_name.update", member, base + 6)
+    r.add(.Patch, "$member_name.update", member, base + 7)
+    r.add(.Post, "$member_name.destroy", "$member/delete", base + 8)
+    r.add(.Delete, "$member_name.destroy", member, base + 9)
     for i in writes..r.list.len() { r.list[i].middleware.push("auth") }
+    for i in start..r.list.len() { r.list[i].resource = name.clone() }
+}
+
+/// Keeps only these actions of the resource `name`. The others have no route
+/// and no URL.
+pub fn Routes.only(mut r: Routes, name: str, actions: [ResourceAction]) { r.trim(name, actions, true) }
+
+/// Leaves these actions of the resource `name` out.
+pub fn Routes.except(mut r: Routes, name: str, actions: [ResourceAction]) { r.trim(name, actions, false) }
+
+fn Routes.trim(mut r: Routes, name: str, actions: [ResourceAction], keep: bool) {
+    let found = false
+    let i: u64 = 0
+    while i < r.list.len() {
+        if r.list[i].resource != name {
+            i += 1
+            continue
+        }
+        found = true
+        let action = last_part(r.list[i].name, '.')
+        let listed = false
+        for one in actions {
+            if action_name(one) == action { listed = true }
+        }
+        if listed == keep {
+            i += 1
+        } else {
+            try { let _ = r.list.remove(i)? } catch { std.NotFound { .. } => break }
+        }
+    }
+    if !found { r.unknown.push(name.clone()) }
+}
+
+fn action_name(action: ResourceAction) -> str {
+    match action {
+        .Index => "index"
+        .Create => "create"
+        .Store => "store"
+        .Show => "show"
+        .Edit => "edit"
+        .Update => "update"
+        .Destroy => "destroy"
+    }
+}
+
+/// What follows the last `mark` in `text`, or all of it.
+fn last_part(text: str, mark: u8) -> str {
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == mark { from = i + 1 }
+    }
+    let kept: view str = text[from..]
+    kept.to_owned()
 }
 
 /// Adds middleware to every route with this name.
@@ -5281,17 +5715,26 @@ pub fn Routes.csrf_exempt(r: Routes, id: u32) -> bool {
 /// Adds `inner` under a path prefix and a name prefix, with middleware that
 /// runs before each route's own. Use `""` for no prefix.
 pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inner: Routes) {
+    for missing in inner.unknown { r.unknown.push(missing.clone()) }
     for route in inner.list {
         let chain: Vec<str> = []
         for m in middleware { chain.push(m.clone()) }
         for m in route.middleware { chain.push(m.clone()) }
         let pattern = if route.pattern == "/" && !path.is_empty() { path.clone() } else { "$path${route.pattern}" }
-        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone() })
+        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone(), target: route.target.clone(), status: route.status, fallback: route.fallback, resource: if route.resource.is_empty() { "" } else { "$name${route.resource}" } })
     }
 }
 
+/// A redirect to a parameter its path does not have, or a fallback whose id
+/// another route uses, fails here, so the application does not start.
 pub fn Routes.register(r: Routes, mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    for route in r.list {
+    if r.unknown.get_cloned(0) is .Some(name) {
+        fail http.RouteConflict.InvalidPattern { index: 0, path: name, reason: "`only` or `except` names no resource" }
+    }
+    for i in 0..r.list.len() {
+        r.check(i)?
+        let route = r.list.get_cloned(i) ?? continue
+        if route.fallback { continue }
         // Room for one file of `store_upload`'s limit and the other fields.
         let policy = if route.uploads { http.RoutePolicy { max_body: .Some(6_000_000) } } else { http.RoutePolicy {} }
         b.add(route.method, route.pattern, route.id, policy)?
@@ -5321,7 +5764,7 @@ pub fn Routes.middleware(r: Routes, id: u32) -> Vec<str> {
 /// which is not found when followed.
 pub fn Routes.url(r: Routes, name: str, args: [str]) -> str {
     for route in r.list {
-        if route.name != name { continue }
+        if route.name != name || route.fallback { continue }
         let out = ""
         let used: u64 = 0
         let inside = false
@@ -5466,8 +5909,10 @@ pub fn action(req: http.Request, base: u32) -> Option<Action> {
     if offset == 0 { return .Some(.Index) }
     if offset == 1 { return .Some(.Create) }
     if offset == 2 { return .Some(.Store) }
-    let text = req.param(0) ?? ""
-    let id = std.num.parse_i64(text) ?? -1
+    // The record is the last parameter; a nested resource has its parent first.
+    let last: u64 = 0
+    while req.param(last + 1) is .Some(_) { last += 1 }
+    let id = route_number(req, last) ?? -1
     if id < 0 { return .None }
     if offset == 3 { .Some(.Show(id)) } else if offset == 4 {
         .Some(.Edit(id))
@@ -5476,6 +5921,14 @@ pub fn action(req: http.Request, base: u32) -> Option<Action> {
     } else {
         .Some(.Destroy(id))
     }
+}
+
+/// The `i`th `{...}` part of the path as a record id, such as the post of
+/// `/posts/{post}/comments`, or `.None` when it is not a number.
+pub fn route_number(req: http.Request, i: u64) -> Option<i64> {
+    let text = req.param(i) ?? ""
+    let id = std.num.parse_i64(text) ?? -1
+    if id < 0 { .None } else { .Some(id) }
 }
 "## },
         File { path: "vendor/marrow/http/server.blood", text: r##"namespace marrow

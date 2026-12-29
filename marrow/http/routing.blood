@@ -27,11 +27,22 @@ pub struct Route {
     pub kind: RouteKind = .Private
     /// The query values a public page reads.
     pub vary: Vec<str> = []
+    /// Where a redirect route sends the browser. Set with `redirect`.
+    pub target: str = ""
+    /// The status of a redirect route, or 0.
+    pub status: u16 = 0
+    /// Set on a route added with `fallback`, which the router never sees.
+    pub fallback: bool = false
+    /// The resource the route belongs to, for `only` and `except`.
+    pub resource: str = ""
 }
 
 /// An application's routes: registered with the router, and used to build URLs.
 pub struct Routes {
     pub list: Vec<Route>
+    /// Resource names given to `only` or `except` that no resource has.
+    /// `register` refuses the table, so a typo cannot leave a route open.
+    pub unknown: Vec<str> = []
 }
 
 pub fn Routes.new() -> Routes { Routes { list: [] } }
@@ -46,26 +57,108 @@ pub fn Routes.post(mut r: Routes, name: str, pattern: str, id: u32) { r.add(.Pos
 
 pub fn Routes.delete(mut r: Routes, name: str, pattern: str, id: u32) { r.add(.Delete, name, pattern, id) }
 
+/// One of a resource's conventional routes, for `only` and `except`.
+@derive(Copy, Eq, Show)
+pub enum ResourceAction {
+    Index
+    Create
+    Store
+    Show
+    Edit
+    Update
+    Destroy
+}
+
 /// The conventional routes of a resource at `path`, named `name.index`,
 /// `name.show` and so on. Those that change data require sign-in ("auth").
 ///
 /// Uses route ids `base` to `base + 9`, so give resources bases at least 10 apart.
 /// HTML forms can only send GET and POST, so update and destroy also answer POST.
-/// Set `uploads` when the forms send files.
+/// Set `uploads` when the forms send files. `only` and `except` drop actions.
+///
+/// A nested resource is named after its parents, as `posts.comments`, and takes
+/// its parent's parameter in its path: `/posts/{post}/comments`. **A nested
+/// route does not check that the record belongs to the parent**; its handler
+/// must.
 pub fn Routes.resource(mut r: Routes, name: str, path: str, base: u32, uploads: bool = false) {
-    let member = "$path/{id}"
+    r.add_resource(name, name, "$path/{id}", path, base, uploads)
+}
+
+/// A nested `resource` whose routes for one existing record drop the parent:
+/// they are at `/comments/{id}` and named `comments.show` and so on. Listing
+/// and making records keep it.
+pub fn Routes.shallow_resource(mut r: Routes, name: str, path: str, base: u32, uploads: bool = false) {
+    let segment = last_part(path, '/')
+    r.add_resource(name, last_part(name, '.'), "/$segment/{id}", path, base, uploads)
+}
+
+fn Routes.add_resource(mut r: Routes, name: str, member_name: str, member: str, path: str, base: u32, uploads: bool) {
+    let start = r.list.len()
     r.add(.Get, "$name.index", path, base)
-    r.add(.Get, "$name.show", member, base + 3)
+    r.add(.Get, "$member_name.show", member, base + 3)
     let writes = r.list.len()
     r.add(.Get, "$name.create", "$path/create", base + 1)
     r.add(.Post, "$name.store", path, base + 2, uploads)
-    r.add(.Get, "$name.edit", "$member/edit", base + 4)
-    r.add(.Post, "$name.update", member, base + 5, uploads)
-    r.add(.Put, "$name.update", member, base + 6)
-    r.add(.Patch, "$name.update", member, base + 7)
-    r.add(.Post, "$name.destroy", "$member/delete", base + 8)
-    r.add(.Delete, "$name.destroy", member, base + 9)
+    r.add(.Get, "$member_name.edit", "$member/edit", base + 4)
+    r.add(.Post, "$member_name.update", member, base + 5, uploads)
+    r.add(.Put, "$member_name.update", member, base + 6)
+    r.add(.Patch, "$member_name.update", member, base + 7)
+    r.add(.Post, "$member_name.destroy", "$member/delete", base + 8)
+    r.add(.Delete, "$member_name.destroy", member, base + 9)
     for i in writes..r.list.len() { r.list[i].middleware.push("auth") }
+    for i in start..r.list.len() { r.list[i].resource = name.clone() }
+}
+
+/// Keeps only these actions of the resource `name`. The others have no route
+/// and no URL.
+pub fn Routes.only(mut r: Routes, name: str, actions: [ResourceAction]) { r.trim(name, actions, true) }
+
+/// Leaves these actions of the resource `name` out.
+pub fn Routes.except(mut r: Routes, name: str, actions: [ResourceAction]) { r.trim(name, actions, false) }
+
+fn Routes.trim(mut r: Routes, name: str, actions: [ResourceAction], keep: bool) {
+    let found = false
+    let i: u64 = 0
+    while i < r.list.len() {
+        if r.list[i].resource != name {
+            i += 1
+            continue
+        }
+        found = true
+        let action = last_part(r.list[i].name, '.')
+        let listed = false
+        for one in actions {
+            if action_name(one) == action { listed = true }
+        }
+        if listed == keep {
+            i += 1
+        } else {
+            try { let _ = r.list.remove(i)? } catch { std.NotFound { .. } => break }
+        }
+    }
+    if !found { r.unknown.push(name.clone()) }
+}
+
+fn action_name(action: ResourceAction) -> str {
+    match action {
+        .Index => "index"
+        .Create => "create"
+        .Store => "store"
+        .Show => "show"
+        .Edit => "edit"
+        .Update => "update"
+        .Destroy => "destroy"
+    }
+}
+
+/// What follows the last `mark` in `text`, or all of it.
+fn last_part(text: str, mark: u8) -> str {
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == mark { from = i + 1 }
+    }
+    let kept: view str = text[from..]
+    kept.to_owned()
 }
 
 /// Adds middleware to every route with this name.
@@ -100,17 +193,26 @@ pub fn Routes.csrf_exempt(r: Routes, id: u32) -> bool {
 /// Adds `inner` under a path prefix and a name prefix, with middleware that
 /// runs before each route's own. Use `""` for no prefix.
 pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inner: Routes) {
+    for missing in inner.unknown { r.unknown.push(missing.clone()) }
     for route in inner.list {
         let chain: Vec<str> = []
         for m in middleware { chain.push(m.clone()) }
         for m in route.middleware { chain.push(m.clone()) }
         let pattern = if route.pattern == "/" && !path.is_empty() { path.clone() } else { "$path${route.pattern}" }
-        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone() })
+        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone(), target: route.target.clone(), status: route.status, fallback: route.fallback, resource: if route.resource.is_empty() { "" } else { "$name${route.resource}" } })
     }
 }
 
+/// A redirect to a parameter its path does not have, or a fallback whose id
+/// another route uses, fails here, so the application does not start.
 pub fn Routes.register(r: Routes, mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    for route in r.list {
+    if r.unknown.get_cloned(0) is .Some(name) {
+        fail http.RouteConflict.InvalidPattern { index: 0, path: name, reason: "`only` or `except` names no resource" }
+    }
+    for i in 0..r.list.len() {
+        r.check(i)?
+        let route = r.list.get_cloned(i) ?? continue
+        if route.fallback { continue }
         // Room for one file of `store_upload`'s limit and the other fields.
         let policy = if route.uploads { http.RoutePolicy { max_body: .Some(6_000_000) } } else { http.RoutePolicy {} }
         b.add(route.method, route.pattern, route.id, policy)?
@@ -140,7 +242,7 @@ pub fn Routes.middleware(r: Routes, id: u32) -> Vec<str> {
 /// which is not found when followed.
 pub fn Routes.url(r: Routes, name: str, args: [str]) -> str {
     for route in r.list {
-        if route.name != name { continue }
+        if route.name != name || route.fallback { continue }
         let out = ""
         let used: u64 = 0
         let inside = false
@@ -285,8 +387,10 @@ pub fn action(req: http.Request, base: u32) -> Option<Action> {
     if offset == 0 { return .Some(.Index) }
     if offset == 1 { return .Some(.Create) }
     if offset == 2 { return .Some(.Store) }
-    let text = req.param(0) ?? ""
-    let id = std.num.parse_i64(text) ?? -1
+    // The record is the last parameter; a nested resource has its parent first.
+    let last: u64 = 0
+    while req.param(last + 1) is .Some(_) { last += 1 }
+    let id = route_number(req, last) ?? -1
     if id < 0 { return .None }
     if offset == 3 { .Some(.Show(id)) } else if offset == 4 {
         .Some(.Edit(id))
@@ -295,4 +399,12 @@ pub fn action(req: http.Request, base: u32) -> Option<Action> {
     } else {
         .Some(.Destroy(id))
     }
+}
+
+/// The `i`th `{...}` part of the path as a record id, such as the post of
+/// `/posts/{post}/comments`, or `.None` when it is not a number.
+pub fn route_number(req: http.Request, i: u64) -> Option<i64> {
+    let text = req.param(i) ?? ""
+    let id = std.num.parse_i64(text) ?? -1
+    if id < 0 { .None } else { .Some(id) }
 }
