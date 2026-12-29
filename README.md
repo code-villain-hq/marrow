@@ -704,7 +704,7 @@ let of_one = comments.lookup(story.id) ?? []
 
 **Has-many-through** reaches the records of a story's comments: `marrow.query("replies").through("comments", "comment_id").where_eq("comments.story_id", story.id)` for one, and `load_through<models.Reply>("comments", "comment_id", "story_id", ids, { r => r.comment_id })` for a whole list, in two queries. These are queries, not fields of the model: a Blood struct cannot gain a field per query and has no reflection to find a relationship by. They do not apply policies or, unless you filter, soft deletes.
 
-`marrow make:pivot post tag` links two resources many-to-many: `post.attach_tag(id)`, `post.detach_tag(id)`, `post.tags()` and `tag.posts()`. `post.sync_tags(ids)` links exactly those, and `post.toggle_tags(ids)` flips each; both run in a transaction and return the ids `attached` and `detached`. Forms for choosing are yours to write.
+`marrow make:pivot post tag` links two resources many-to-many: `post.attach_tag(id)`, `post.detach_tag(id)`, `post.tags()` and `tag.posts()`. `post.sync_tags(ids)` links exactly those, and `post.toggle_tags(ids)` flips each; both run in a transaction and return the ids `attached` and `detached`. With extra columns (below), `post.sync_tags_with([(tag_id, [("note", sql.text("x"))])])` also sets them, on new and existing links, and returns the `updated` ids too. Forms for choosing are yours to write.
 
 A link can hold columns of its own:
 
