@@ -23,7 +23,7 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 ## 2. Database
 - [x] Transactions: documented, used in multi-write paths and seeding
 - [x] Column types (boolean, date, timestamps), nullable and default, in schema builder and generator
-- [ ] PostgreSQL through `sql.pg` (`too_many` and `take_login_attempt` need a lock or serializable transaction there)
+- [x] PostgreSQL through `sql.pg` (`too_many` and `take_login_attempt` need a lock or serializable transaction there)
 - [x] Alter, index and drop in the schema builder; `make:migration`; `migrate:fresh`
 - [x] `find_or_fail`, parent accessors (belongs-to), has-one
 - [x] Eager loading and `with_count`
