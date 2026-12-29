@@ -322,6 +322,38 @@ marrow.queue_notification(user.id, marrow.Notice {
 
 Apps made before this need the `marrow.NOTIFICATION_JOB` branch in the `queue:work` loop of `main.blood`.
 
+## Events
+
+`events/listeners.blood` names what happens in the app as the variants of an enum, lists each event's listeners and runs a listener by its name. Blood cannot keep a function that reads the database or fails, so a listener is a name in that list and a branch of `listen`.
+
+```blood
+@derive(std.Json)
+pub enum Event {
+    Shipped { order: i64 }
+}
+
+fn listeners(event: Event) -> Vec<marrow.Listener> {
+    match event {
+        .Shipped { .. } => [marrow.listener("thank"), marrow.queued_listener("invoice", marrow.JobOptions { tries: 5 })]
+    }
+}
+```
+
+`events.dispatch(events.Event.Shipped { order })?` takes the listeners in order. One added with `marrow.listener` runs at once, and the first failure stops the rest and comes back to the caller. One added with `marrow.queued_listener` becomes a job of its own, run by `queue:work` with the delay, tries, backoff and queue given (it needs `queue_migrations`). `listeners` receives the event, so it can leave one out for some events.
+
+Inside a transaction, queued listeners run only if it commits. The others run at once, inside it: their writes roll back with it, but anything else they do (printing, calling another server) is not undone.
+
+A test keeps events from their listeners with `marrow.Events.Fake`, or `marrow.Events.Only(["Shipped"])` or `marrow.Events.Except([..])` by variant name, and reads them back:
+
+```blood
+provide { marrow.Events.Fake } {
+    events.dispatch(events.Event.Shipped { order: 7 })?
+    assert marrow.faked_events("Shipped").len() == 1
+}
+```
+
+Code that dispatches lists `marrow.Events` in its `needs`, and so does everything up to it: from a handler that is `routes.answer`, `routes.dispatch`, `App.Web` in `app.blood` and `serve_app` in `main.blood`. `main` already provides `marrow.Events.Live`; a test that dispatches, or that provides `App.Web`, has to provide it or a fake. A listener is a branch of `listen`, so what any listener needs is in the rows of `listen` and `dispatch`, and `run_queued`. Apps made earlier copy `events/listeners.blood` from a new project, provide `marrow.Events.Live` in `main` and add `if job.name == marrow.LISTENER_JOB { return events.run_queued(job) }` to `jobs/handle.blood`.
+
 ## Cache headers
 
 Responses are `private, no-store` unless you say otherwise. Let a route be cached in `routes.table`:
@@ -660,6 +692,8 @@ for event in session.auth_events() {
 ```
 
 Calling `marrow.delete_account` or the like yourself records nothing. Your code runs in the request, so queue slow work with `marrow.dispatch`. Events carry account ids and what was typed as the login, never a password, code or token.
+
+They can go to listeners like the app's own events: `marrow.emit(event, listeners(event), { name, heard => listen(name, heard)? })?` takes a `marrow.AuthEvent`.
 
 ## Two-factor and notifications
 
@@ -1058,6 +1092,7 @@ shop/
   http/errors.blood        error pages
   console/                 your commands and the schedule
   jobs/handle.blood        queued jobs
+  events/listeners.blood   events and their listeners
   models/                  table structs, queries, validation
   database/migrations/     one file per migration, listed in database/migrations.blood
   resources/views/         one module per resource

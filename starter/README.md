@@ -27,6 +27,7 @@ Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep 
 - public pages: the home page and the lists and record pages of generated resources are built once and served to everyone, with each visitor's menu, message and owner buttons added per request. Opt in your own with `r.public_fixed(name)` or `r.public_live(name, vary)` in `routes/web.blood`; `./app build` prebuilds the fixed ones into `dist/`
 - `islands/`: WebAssembly islands, from `marrow make:island <name>`
 - `jobs/handle.blood`: queued jobs
+- `events/listeners.blood`: the app's events and who listens to them
 - `console/schedule.blood`, `console/commands.blood`: scheduled work and your own commands
 
 Commands: `blood run -- migrate`, `migrate:status`, `db:seed [name]`, `queue:work`, `queue:drain`, `schedule:run`, `token:create`, `token:revoke`, `token:prune`.
