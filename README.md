@@ -481,7 +481,7 @@ Every response of the served app has an `X-Request-Id` header, and the request's
 
 A handler runs on the thread that read its request and keeps it until it answers. Password hashing and slow queries therefore occupy threads; hand longer work to the queue with `marrow.dispatch`. A connection already held by a busy thread waits for it.
 
-Only `PASSWORD_HASHES` requests with a `password` or `current_password` field are handled at once, so a flood of sign-ins uses that many times 19 MiB rather than one per thread. A waiting one still holds its thread. Hashing done elsewhere (from another field, or outside a request) is not counted.
+Only `PASSWORD_HASHES` requests with a `password` or `current_password` field are handled at once, so a flood of sign-ins uses that many times 19 MiB rather than one per thread. A waiting one still holds its thread, so as many sign-ins at once as there are threads delay every other request. Hashing cannot be moved to `http.WorkerPool`: Blood 0.0.26 does not let a worker use the app or its database. Hashing done elsewhere (from another field, or outside a request) is not counted.
 
 On macOS every serving thread wakes for each new connection, so connections that are not kept alive cost more CPU the more threads there are. Keep-alive, or a proxy that keeps its connections to the app open, avoids it; `WEB_THREADS` lowers it.
 
