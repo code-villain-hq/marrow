@@ -54,6 +54,8 @@ blood run -- migrate:fresh --force   # delete every table and migrate again
 blood run -- queue:work          # or queue:drain
 blood run -- queue:restart       # after a deploy: workers stop, to be started again
 blood run -- schedule:run        # from cron, once a minute
+blood run -- schedule:work       # or this instead of cron
+blood run -- schedule:list       # the tasks and their next runs
 blood run -- list                # every command
 blood run -- key:generate        # print a new APP_KEY; no file is changed
 marrow make:resource comment author:string body:text rating:integer
@@ -623,11 +625,13 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - A request over a limit gets 429 (JSON for an API client) with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0` and `X-RateLimit-Reset`. Other responses of a throttled route, and of one behind `token`, carry `X-RateLimit-Limit` and `X-RateLimit-Remaining`, when `middleware.after` returns `marrow.route_after(name, mut session, response)`, as a new app's does. Apps made earlier are limited without it, but need that line for the headers.
 - Behind your own proxy, set `APP_TRUST_PROXY=true` to also limit each client address: 20 sign-ins, 5 registrations and 5 reset requests a minute. The address is the last one in `X-Forwarded-For`, so the proxy must append or set that header. The server cannot see the connection's own address, so without the setting there is no per-client limit. Never set it if visitors can reach the server directly: they would choose their own address. Apps made earlier add `trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true"` to the `SessionConfig` in `main.blood`.
 - `token:create <email> <name> <days>` makes a token that expires.
-- In `console/schedule.blood`: `marrow.due(n)`, `hourly_at`, `daily_at`, `twice_daily_at`, `weekly_on`, `monthly_on`, `last_day_of_month_at`, `quarterly_on`, `yearly_on`, and `marrow.cron("*/15 8-17 * * 1-5")`, all UTC. An expression that cannot be read is never due; `marrow.cron_valid` checks one in a test.
-- Narrow a task with `&&`: `marrow.weekdays()`, `weekends()`, `between("08:00", "17:00")`, `unless_between(..)`, or any condition of your own.
-- To stop a task overlapping its last run, hold a lock in it: `if marrow.lock("report", 86400)? is .Some(owner) { defer try { let _ = marrow.release_lock("report", owner)? } catch { _ => () }  ... }`. `marrow.block_lock(name, seconds, wait)` waits for it.
-- With cron on several servers, `if marrow.on_one_server("report")? { ... }` runs a task on one of them each minute.
-- A new app's `scheduled.run` needs `std.sys.Random` added to its `needs` to take locks.
+- `console/schedule.blood` lists the tasks in `tasks()` and runs each by name in `run_task`, which answers `.None` when it worked and `.Some(reason)` when it did not. A task is `marrow.Task { name: "report", cron: "0 8 * * 1" }`. An expression that cannot be read is never due; `marrow.cron_valid` checks one in a test.
+- `offset: 120` reads that task's expression two hours ahead of UTC, `-300` five behind. The offset is fixed. Named zones and daylight saving are not offered: Blood has no time zone database, and `std.sys.Clock.zone_offset` only tells the server's own zone.
+- `overlap: 3600` skips the task while its last run still holds its lock, for an hour at most. `one_server: true` runs it on one of the servers sharing the database. Skip on any other condition inside `run_task` (`marrow.weekdays()`, `weekends()`, `between("08:00", "17:00")`, `unless_between(..)`, all UTC).
+- `before(name)` runs ahead of a task and can stop it with `.Some(reason)`. `after(result)` sees `result.failed()`, `result.error` and `result.output`: report failures or successes there. A task that fails does not stop the others, and `schedule:run` then exits with a failure.
+- `output: "storage/report.log"` (with `append: true` to add to it) keeps what the task writes to stdout and stderr. The task then runs as `schedule:task` in its own process, so a crash in it counts as its failure; without `output`, a crash ends the whole `schedule:run`. The folder must exist. `run_task` there sees a new process.
+- `schedule:work` starts `schedule:run` every minute without waiting for the one before. Ctrl+C lets the runs in hand finish.
+- An app made earlier keeps working with its `scheduled.run()`. To get `schedule:list` and the rest, copy `console/schedule.blood` and the `schedule:` commands of `main.blood` from a new app. `marrow.due(n)`, `daily_at`, `cron` and the other questions still answer for the current minute.
 - Apps made earlier need `marrow.limit_migrations(n)`.
 
 ## Flags, commands, pages and languages

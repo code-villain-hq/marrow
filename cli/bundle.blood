@@ -42,7 +42,7 @@ Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep 
 - `jobs/handle.blood`: queued jobs
 - `console/schedule.blood`, `console/commands.blood`: scheduled work and your own commands
 
-Commands: `blood run -- migrate`, `migrate:status`, `db:seed [name]`, `queue:work`, `queue:drain`, `schedule:run`, `token:create`, `token:revoke`, `token:prune`.
+Commands: `blood run -- migrate`, `migrate:status`, `db:seed [name]`, `queue:work`, `queue:drain`, `schedule:run`, `schedule:work`, `schedule:list`, `token:create`, `token:revoke`, `token:prune`. `blood run -- list` names them all.
 
 Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource, add `cursor` to page its list by cursor and `soft_deletes` to keep deleted rows. Models have `factory(count, user_id)` for tests and seeders.
 
@@ -175,13 +175,37 @@ pub fn run(name: str) -> bool needs { sql.Db, std.sys.Stdio } fails { sql.Error 
 "## },
         File { path: "console/schedule.blood", text: r##"namespace scheduled
 
-/// Work to do on a schedule. Have cron run `schedule:run` once a minute.
-pub fn run() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    if marrow.due(60) { marrow.dispatch("log", "hourly check", 0)? }
-    // Expired API tokens stay listed for a day, then go.
-    if marrow.daily_at(3, 0) {
-        let _ = marrow.prune_tokens()?
+/// What runs on a schedule, as `schedule:list` shows it. Have cron run
+/// `schedule:run` once a minute, or keep `schedule:work` running.
+pub fn tasks() -> Vec<marrow.Task> {
+    [
+        marrow.Task { name: "hourly-check", cron: "0 * * * *" },
+        // Expired API tokens stay listed for a day, then go.
+        marrow.Task { name: "prune-tokens", cron: "0 3 * * *", overlap: 3600, one_server: true },
+    ]
+}
+
+/// Runs one task. `.None` means it worked; `.Some` says why it did not.
+pub fn run_task(name: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if name == "hourly-check" {
+        marrow.dispatch("log", "hourly check", 0)?
+        return .None
     }
+    if name == "prune-tokens" {
+        let _ = marrow.prune_tokens()?
+        return .None
+    }
+    .Some("no task is named $name")
+}
+
+/// Before a task. `.Some` stops it and counts as its failure.
+pub fn before(name: str) -> Option<str> {
+    .None
+}
+
+/// After a task: `result.failed()`, `result.error` and `result.output` say how
+/// it went, so failures can be reported or mailed from here.
+pub fn after(result: marrow.TaskResult) {
 }
 "## },
         File { path: "database/migrations.blood", text: r##"namespace database
@@ -315,6 +339,10 @@ pub struct Unconfirmed {}
 @derive(Copy, Show)
 pub struct UnknownSeeder {}
 
+/// A scheduled task failed, so `schedule:run` or `schedule:task` did too.
+@derive(Copy, Show)
+pub struct TaskFailed {}
+
 /// `queue:retry` or `queue:forget` was given an id no failed job has.
 @derive(Copy, Show)
 pub struct UnknownJob {}
@@ -334,7 +362,7 @@ fn mail_port() -> u16 needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, s
     port.to_u16()
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, marrow.BuildRefused, marrow.BadDatabase } {
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, TaskFailed, marrow.BuildRefused, marrow.BadDatabase } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let command = std.os.args().get_cloned(0) ?? "serve"
         let port_text = marrow.setting("APP_PORT", "3000")
@@ -350,6 +378,11 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         // Printed only: put it in `APP_KEY` yourself.
         if command == "key:generate" {
             std.sys.Stdio.write_out(std.bytes.of_str("${marrow.generate_key()?}\n"))?
+            return
+        }
+        // The database is opened by each `schedule:run` it starts.
+        if command == "schedule:work" {
+            marrow.work_schedule()?
             return
         }
         // At deploy time, before there is a database.
@@ -415,7 +448,7 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
 }
 
 /// Every command but `serve` and `build`.
-fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob } {
+fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, TaskFailed } {
     if command == "migrate" {
         let count = marrow.migrate(database.migrations())?
         std.sys.Stdio.eprintln("applied $count migration(s)")
@@ -493,7 +526,16 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         if marrow.reserved_job(id)? is .Some(job) { run_job(job)? }
     } else if command == "schedule:run" {
         let _ = marrow.migrate(database.migrations())?
-        scheduled.run()?
+        run_schedule()?
+    } else if command == "schedule:list" {
+        let _ = marrow.migrate(database.migrations())?
+        std.sys.Stdio.write_out(std.bytes.of_str(marrow.schedule_list(scheduled.tasks())?))?
+    } else if command == "schedule:task" {
+        // Started by `schedule:run`, for one task whose output it keeps.
+        if scheduled.run_task(std.os.args().get_cloned(1) ?? "")? is .Some(reason) {
+            std.sys.Stdio.eprintln(reason)
+            fail TaskFailed {}
+        }
     } else if command == "migrate:rollback" {
         std.sys.Stdio.eprintln(marrow.rollback(database.migrations())?)
     } else if command == "queue:failed" || command == "queue:retry" || command == "queue:forget" || command == "queue:flush" || command == "queue:prune-failed" {
@@ -523,6 +565,25 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
             std.sys.Stdio.eprintln("unknown command `$command`\n\n${marrow.command_list(commands.list())}")
         }
     }
+}
+
+/// Runs the tasks due this minute. One that fails does not stop the rest.
+fn run_schedule() needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { sql.Error, std.os.Errno, TaskFailed } {
+    let failed = false
+    for task in marrow.due_tasks(scheduled.tasks()) {
+        let .Some(started) = marrow.start_task(task)? else { continue }
+        let error: Option<str> = if scheduled.before(task.name) is .Some(reason) {
+            .Some(reason.clone())
+        } else if !task.output.is_empty() {
+            marrow.run_captured(task)
+        } else {
+            try { scheduled.run_task(task.name)? } catch { e => .Some("$e") }
+        }
+        let result = marrow.finish_task(started, error)?
+        if result.failed() { failed = true }
+        scheduled.after(result)
+    }
+    if failed { fail TaskFailed {} }
 }
 
 /// Works the queue until it is told to stop. SIGINT (Ctrl+C) and SIGTERM let
@@ -3917,7 +3978,9 @@ fn built_in() -> Vec<(str, str)> {
         ("queue:retry", "Queue failed jobs again: [ids]"),
         ("queue:work", "Work the queue"),
         ("route:list", "List the routes: [-v] [--json] [--path=] [--name=] [--method=]"),
+        ("schedule:list", "List the scheduled tasks and their next runs"),
         ("schedule:run", "Run the tasks that are due"),
+        ("schedule:work", "Run schedule:run every minute, without cron"),
         ("token:create", "Create an API token: <email> <name> [days] [scopes]"),
         ("token:prune", "Delete expired API tokens"),
         ("token:revoke", "Delete a user's API tokens: <email>"),
@@ -12181,7 +12244,11 @@ pub fn cron_valid(expression: str) -> bool { cron_parse(expression) is .Some(_) 
 /// Whether `expression` names the minute of the Unix time `now`.
 pub fn cron_matches(expression: str, now: i64) -> bool {
     let .Some(cron) = cron_parse(expression) else { return false }
-    let days = now / 86400
+    day_matches(cron, now / 86400) && has(cron.minutes, (now / 60) % 60) && has(cron.hours, (now / 3600) % 24)
+}
+
+/// Whether the day counted from 1970-01-01 is one `cron` names.
+fn day_matches(cron: Cron, days: i64) -> bool {
     let (month, day) = month_day(days)
     let (next_month, _) = month_day(days + 1)
     // 1 January 1970 was a Thursday.
@@ -12189,7 +12256,7 @@ pub fn cron_matches(expression: str, now: i64) -> bool {
     let by_date = has(cron.days, day) || (cron.last && next_month != month)
     let by_weekday = has(cron.weekdays, weekday) || (weekday == 0 && has(cron.weekdays, 7))
     let dayed = if cron.any_day || cron.any_weekday { by_date && by_weekday } else { by_date || by_weekday }
-    has(cron.minutes, (now / 60) % 60) && has(cron.hours, (now / 3600) % 24) && has(cron.months, month) && dayed
+    has(cron.months, month) && dayed
 }
 
 /// Each field as the bits of the values it names.
@@ -12277,6 +12344,234 @@ fn month_day(days: i64) -> (i64, i64) {
     let day = of_year - (153 * shifted + 2) / 5 + 1
     let month = if shifted < 10 { shifted + 3 } else { shifted - 9 }
     (month, day)
+}
+"## },
+        File { path: "vendor/marrow/schedule/tasks.blood", text: r##"namespace marrow
+
+/// A scheduled task, as `console/schedule.blood` lists it:
+///
+///     marrow.Task { name: "report", cron: "0 8 * * 1", overlap: 3600, one_server: true }
+pub struct Task {
+    /// What `run_task` is given, and what its locks are kept under.
+    pub name: str
+    /// Five fields, as `marrow.cron` reads them.
+    pub cron: str
+    /// The clock `cron` is read by, in minutes ahead of UTC: 120 is UTC+2 and
+    /// -300 is UTC-5. It is fixed, so it does not follow daylight saving.
+    pub offset: i64 = 0
+    /// Skip the task while its last run holds its lock, which lasts this many
+    /// seconds at most; 0 lets runs overlap.
+    pub overlap: i64 = 0
+    /// Run on one of the servers sharing the database.
+    pub one_server: bool = false
+    /// A file for what the task writes. The task then runs as `schedule:task`,
+    /// in a process of its own. The folder must exist.
+    pub output: str = ""
+    /// Add to `output` rather than replace it.
+    pub append: bool = false
+}
+
+/// A task that `start_task` let through. `finish_task` releases its lock.
+pub struct Started {
+    name: str
+    output: str
+    owner: str
+}
+
+/// How a task ended.
+pub struct TaskResult {
+    pub name: str
+    /// Why it failed; `.None` if it worked.
+    pub error: Option<str>
+    /// The task's `output` file, or empty.
+    pub output: str
+}
+
+pub fn TaskResult.failed(r: TaskResult) -> bool { r.error is .Some(_) }
+
+/// Whether the task's expression names the minute of the Unix time `now`.
+pub fn Task.is_due(t: Task, now: i64) -> bool { cron_matches(t.cron, now + t.offset * 60) }
+
+/// The Unix time of the next minute after `now`'s that the task is due, within
+/// four years. `.None` if there is none or the expression cannot be read.
+pub fn Task.next_run(t: Task, now: i64) -> Option<i64> {
+    let cron = cron_parse(t.cron)?
+    let start = ((now + t.offset * 60) / 60 + 1) * 60
+    let first = start / 86400
+    for day in first..first + 1462 {
+        if !day_matches(cron, day) { continue }
+        for hour in 0i64..24 {
+            if !has(cron.hours, hour) { continue }
+            for minute in 0i64..60 {
+                let at = day * 86400 + hour * 3600 + minute * 60
+                if at >= start && has(cron.minutes, minute) { return .Some(at - t.offset * 60) }
+            }
+        }
+    }
+    .None
+}
+
+/// The tasks due this minute, in their order.
+pub fn due_tasks(tasks: Vec<Task>) -> Vec<Task> needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let out: Vec<Task> = []
+    for task in tasks {
+        if task.is_due(now) {
+            out.push(Task { name: task.name.clone(), cron: task.cron.clone(), offset: task.offset, overlap: task.overlap, one_server: task.one_server, output: task.output.clone(), append: task.append })
+        }
+    }
+    out
+}
+
+/// Takes what the task asks for before it may run: its overlap lock, then this
+/// minute on one server. `.None` means skip it.
+pub fn start_task(task: Task) -> Option<Started> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let owner = ""
+    if task.overlap > 0 {
+        let .Some(taken) = lock(overlap_name(task.name), task.overlap)? else { return .None }
+        owner = taken
+    }
+    if task.one_server && !on_one_server(task.name)? {
+        if !owner.is_empty() { let _ = release_lock(overlap_name(task.name), owner)? }
+        return .None
+    }
+    .Some(Started { name: task.name.clone(), output: task.output.clone(), owner })
+}
+
+/// Releases the task's lock, reports a failure on stderr and returns how it
+/// ended, for the failure and success hooks.
+pub fn finish_task(started: Started, error: Option<str>) -> TaskResult needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    if !started.owner.is_empty() { let _ = release_lock(overlap_name(started.name), started.owner)? }
+    let name = started.name.clone()
+    if error is .Some(reason) {
+        std.sys.Stdio.eprintln("task $name failed: $reason")
+    } else {
+        std.sys.Stdio.eprintln("ran $name")
+    }
+    TaskResult { name, error: error.clone(), output: started.output.clone() }
+}
+
+fn overlap_name(name: str) -> str { "task:$name" }
+
+/// Runs `schedule:task <name>` in a process of its own, with what it writes to
+/// stdout and stderr going to the task's `output`. `.Some` says why it failed:
+/// an error, a crash, or an output file that cannot be opened.
+pub fn run_captured(task: Task) -> Option<str> needs { std.sys.Process } {
+    try {
+        let command = std.sys.command(std.sys.Process.self_path()?)
+        std.sys.arg(mut command, "schedule:task")
+        std.sys.arg(mut command, task.name)
+        command.stdout = .File { path: task.output.clone(), append: task.append }
+        command.stderr = .MergeStdout
+        match std.sys.Process.run_status(command)?.status {
+            .Code { code } => if code == 0 { .None } else { .Some("ended with code $code; see ${task.output}") }
+            .Signal { number } => .Some("was ended by signal $number; see ${task.output}")
+            .Unknown => .Some("ended without a status")
+        }
+    } catch {
+        e => .Some("could not run in its own process: $e")
+    }
+}
+
+/// What `schedule:list` prints: each task, its expression and its next run in
+/// UTC. A task whose overlap lock is held is marked `[locked]`.
+pub fn schedule_list(tasks: Vec<Task>) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if tasks.is_empty() { return "No scheduled tasks found.\n" }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let shifted = false
+    for task in tasks {
+        if task.offset != 0 { shifted = true }
+    }
+    let headers: Vec<str> = ["Task", "Schedule"]
+    if shifted { headers.push("UTC offset") }
+    headers.push("Next run (UTC)")
+    let rows: Vec<Vec<str>> = []
+    for task in tasks {
+        let held = task.overlap > 0 && cache_has("marrow_lock:${overlap_name(task.name)}")?
+        let row: Vec<str> = [if held { "${task.name} [locked]" } else { task.name.clone() }, task.cron.clone()]
+        if shifted { row.push(offset_text(task.offset)) }
+        row.push(if !cron_valid(task.cron) {
+            "Unreadable expression"
+        } else if task.next_run(now) is .Some(at) {
+            utc_text(at)
+        } else {
+            "No run within four years"
+        })
+        rows.push(row)
+    }
+    text_table(headers, rows)
+}
+
+fn offset_text(minutes: i64) -> str {
+    let sign = if minutes < 0 { "-" } else { "+" }
+    let size = if minutes < 0 { 0 - minutes } else { minutes }
+    "$sign${two(size / 60)}:${two(size % 60)}"
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `YYYY-MM-DD HH:MM` of a Unix time from 1970 on, in UTC.
+fn utc_text(at: i64) -> str {
+    let days = at / 86400
+    let (month, day) = month_day(days)
+    let z = days + 719468
+    let of_era = z % 146097
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365
+    let year = z / 146097 * 400 + year_of_era + (if month <= 2 { 1 } else { 0 })
+    "$year-${two(month)}-${two(day)} ${two(at / 3600 % 24)}:${two(at / 60 % 60)}"
+}
+
+/// Nanoseconds from the Unix time `now`, in nanoseconds, to the next minute.
+fn until_next_minute(now: i64) -> u64 {
+    (60_000_000_000 - now % 60_000_000_000).to_u64()
+}
+
+/// `schedule:work`: starts `schedule:run` in a process of its own at the start
+/// of every minute, without waiting for the one before. SIGINT (Ctrl+C) and
+/// SIGTERM stop it once the runs in hand have ended.
+pub fn work_schedule() needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer close_signals(move signals)
+    std.sys.Stdio.eprintln("Running scheduled tasks every minute. Press Ctrl+C to stop.")
+    let program = std.sys.Process.self_path()?
+    let runs: Vec<std.sys.IoChild> = []
+    let last: i64 = -1
+    // Nothing in the loop may return early: each run has to be waited for.
+    loop {
+        let stop = try { std.sys.Signals.wait(signals, .Some(until_next_minute(std.sys.Clock.wall().ns)))? is .Some(_) } catch {
+            std.sys.IoError { .. } => true
+        }
+        if stop { break }
+        // A wait can end just short of the minute.
+        let now = std.sys.Clock.wall().ns
+        let minute = now / 60_000_000_000
+        if minute == last || now % 60_000_000_000 > 59_000_000_000 { continue }
+        last = minute
+        let going: Vec<std.sys.IoChild> = []
+        for run in move runs { keep_if_running(move run, mut going) }
+        runs = going
+        let command = std.sys.command(program)
+        std.sys.arg(mut command, "schedule:run")
+        // Its own group, so that Ctrl+C here does not cut a task short.
+        try { runs.push(std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true })?) } catch {
+            e => std.sys.Stdio.eprintln("could not start schedule:run: $e")
+        }
+    }
+    for run in move runs { wait_for(move run) }
+}
+
+/// Puts a run that has not ended back into `going`; reaps one that has.
+fn keep_if_running(move run: std.sys.IoChild, mut going: Vec<std.sys.IoChild>) needs { std.sys.Process, std.sys.Stdio } {
+    let running = try { run.try_wait()? is .None } catch {
+        std.sys.IoError { .. } => false
+    }
+    if running { going.push(run) } else { wait_for(move run) }
+}
+
+fn wait_for(move run: std.sys.IoChild) needs { std.sys.Process, std.sys.Stdio } {
+    try { let _ = run.wait()? } catch {
+        e => std.sys.Stdio.eprintln("waiting for schedule:run: $e")
+    }
 }
 "## },
         File { path: "vendor/marrow/storage/disk.blood", text: r##"namespace marrow
