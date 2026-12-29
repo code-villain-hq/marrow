@@ -119,6 +119,7 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 ```
 
 - `routes.url("posts.show", ["5"])` builds a path. A wrong name or argument count gives `/missing-route/<name>`.
+- A last segment written `*name` takes the rest of the path: `r.get("docs.show", "/docs/*path", DOCS)` answers `/docs/a/b` with `req.param(0)` being `a/b`, and `/docs/` with an empty one, but not `/docs`. The value is as the visitor sent it, so do not use it as a file name without checking it. Parameters cannot be optional.
 - Middleware `auth` and `guest` are built in. Add your own in `http/middleware/app.blood`. A name nothing handles refuses the request.
 - A resource's writes get `auth` automatically.
 - Middleware runs on `/api/` routes too, where a refusal is 401 or 403 as JSON. The `token` middleware signs the request in (see [API](#api)); the ones after it see that account. The session there is thrown away, so `flash` and `put` do nothing lasting.
