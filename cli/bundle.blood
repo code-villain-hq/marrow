@@ -137,11 +137,11 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
         if answer.status == 404 && (req.method() == .Get || req.method() == .Head) {
             let path = std.text.from_utf8_slice(req.path()) ?? "/"
             let file = http.serve_file(std.path.OsPath.from_str("public"), path, req)
-            if file.status != 404 { return marrow.secure(errors.respond(req, pages.asset_response(req, file))) }
+            if file.status != 404 { return marrow.secure(errors.respond(req, config, pages.asset_response(req, file))) }
         }
         // Not a file either: a fallback route takes it from here, with its
         // session and middleware like any route. Otherwise it is a 404.
-        if !table.fall_back(mut req) { return marrow.secure(pages.stamped(errors.respond(req, answer))) }
+        if !table.fall_back(mut req) { return marrow.secure(pages.stamped(errors.respond(req, config, answer))) }
     }
     if table.visit(req) is .Some(visit) {
         let kind = table.kind(visit.route)
@@ -153,7 +153,7 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
                 }
             }
         }
-        return marrow.secure(marrow.hinted(req, table, pages.stamped(errors.respond(req, answer))))
+        return marrow.secure(marrow.hinted(req, table, pages.stamped(errors.respond(req, config, answer))))
     }
     // A route that opted out of CSRF has no session: its cookie is neither
     // read nor written, so a forged request cannot act for anyone.
@@ -164,11 +164,11 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
         try { marrow.Session.open(req, config)? } catch {
             e => {
                 marrow.report_error(config, "no random bytes for a session: $e")
-                return marrow.secure(errors.respond(req, marrow.server_error()))
+                return marrow.secure(errors.respond(req, config, marrow.server_error()))
             }
         }
     }
-    if !exempt && !session.allows(req) { return marrow.secure(errors.respond(req, marrow.forbidden())) }
+    if !exempt && !session.allows(req) { return marrow.secure(errors.respond(req, config, marrow.forbidden())) }
     let response = match marrow.auth(req, mut session, config) {
         .Some(answer) => answer
         .None => try { routes.dispatch(req, mut session)? } catch {
@@ -179,8 +179,8 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
             }
         }
     }
-    if exempt { return marrow.secure(table.cached(req, marrow.hinted(req, table, pages.stamped(errors.respond(req, response))))) }
-    let saved = session.save(marrow.hinted(req, table, pages.stamped(errors.respond(req, response))), config)
+    if exempt { return marrow.secure(table.cached(req, marrow.hinted(req, table, pages.stamped(errors.respond(req, config, response))))) }
+    let saved = session.save(marrow.hinted(req, table, pages.stamped(errors.respond(req, config, response))), config)
     marrow.secure(table.cached(req, saved))
 }
 "## },
@@ -266,6 +266,7 @@ pub fn migrations() -> Vec<sql.Migration> {
     all.append_move(marrow.failed_time_migrations(29))
     all.append_move(marrow.job_control_migrations(30))
     all.append_move(marrow.job_context_migrations(32))
+    all.append_move(marrow.locale_migrations(33))
     // marrow:migrations
     all
 }
@@ -346,27 +347,33 @@ pub fn gate() -> marrow.Gate {
         File { path: "http/errors.blood", text: r##"namespace errors
 
 /// Every response passes through here on its way out: API clients get errors as
-/// JSON, browsers the pages below.
-pub fn respond(req: http.Request, move response: http.Response) -> http.Response {
+/// JSON, browsers the pages below, in their language.
+pub fn respond(req: http.Request, config: marrow.SessionConfig, move response: http.Response) -> http.Response needs { std.sys.Clock } {
     if marrow.wants_json(req) { return marrow.json_error(response) }
-    render(response)
+    render(req, config, response)
 }
 
-/// Your error pages.
-pub fn render(move response: http.Response) -> http.Response {
+/// Your error pages. To translate one, add a line to `lang/<locale>.txt` with
+/// its English text as the key.
+pub fn render(req: http.Request, config: marrow.SessionConfig, move response: http.Response) -> http.Response needs { std.sys.Clock } {
     // `abort(403, "...")` and a policy's `Deny` already say why.
     if marrow.explained(response) { return response }
-    if response.status == 403 { return page(403, "Not allowed", "You may not do that.") }
-    if response.status == 404 { return page(404, "Not found", "There is nothing at this address.") }
-    if response.status == 500 { return page(500, "Something went wrong", "The error has been logged.") }
+    if response.status == 403 { return page(marrow.visitor_phrases(req, config), 403, "Not allowed", "You may not do that.") }
+    if response.status == 404 { return page(marrow.visitor_phrases(req, config), 404, "Not found", "There is nothing at this address.") }
+    if response.status == 500 { return page(marrow.visitor_phrases(req, config), 500, "Something went wrong", "The error has been logged.") }
     response
 }
 
-fn page(status: u16, title: str, message: str) -> http.Response {
+fn page(words: marrow.Phrases, status: u16, title: str, message: str) -> http.Response {
+    let heading = words.t(title)
+    let said = words.t(message)
+    let home = words.t("Back to the start")
     let body = html"""
-        <h1>$title</h1><p>$message</p><p><a href="/">Back to the start</a></p>
+        <h1>$heading</h1><p>$said</p><p><a href="/">$home</a></p>
         """
-    marrow.page(status, title, body)
+    let answer = marrow.page_with(status, marrow.Meta { title: heading.clone(), lang: words.locale.clone() }, body)
+    if words.locale.is_empty() { return answer }
+    answer.with_header("Vary", "Accept-Language, Cookie")
 }
 
 /// The report hook: every error nothing handled comes here, on one line and with
@@ -528,6 +535,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         if command == "serve" {
             marrow.require_mail_settings()?
             let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: marrow.mail_config()?.port != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", log_requests: marrow.setting("LOG_REQUESTS", "true") == "true", token_scopes: routes.token_scopes(), log: marrow.log_options()? }
+            for file in config.languages.broken() { std.sys.Stdio.eprintln("$file is not a JSON object of texts: nothing is read from it") }
             let options = marrow.server_options(port.to_u16())?
             // `DB_CONNECTION=pgsql` and `DB_URL` pick PostgreSQL. Its pool holds
             // up to ten connections.
@@ -1107,6 +1115,23 @@ test "API clients get errors as JSON" {
         assert rejected.status == 422
         assert marrow.body_text(rejected).contains("\"email\":[\"is not an email address\"]")
         assert http.call(.Post, "/register", marrow.guest_headers(), form).status == 303
+    }
+}
+
+test "error pages follow the visitor's language" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("lang")?
+        std.sys.write_text("lang/pl.txt", "Not found=Nie znaleziono\nNot allowed=Brak dostępu")?
+        let config = marrow.testing_config()
+        config.languages = marrow.languages(["en", "pl"])
+        let _ = marrow.migrate(database.migrations())?
+        provide { App.Web(config) } {
+            let missing = marrow.client().header("accept-language", "pl").get("/nope")
+            let _ = missing.assert_not_found().assert_see("lang=\"pl\"").assert_see("Nie znaleziono")
+            let refused = marrow.client().header("accept-language", "pl").without_csrf_token().post("/register")
+            let _ = refused.assert_forbidden().assert_see("Brak dostępu")
+            let _ = marrow.client().get("/nope").assert_see("There is nothing at this address.")
+        }
     }
 }
 "## },
@@ -2816,6 +2841,12 @@ pub fn sign_in(req: http.Request, mut session: Session, user: i64, version: i64,
     let _ = sql"INSERT INTO user_sessions(sid, user_id, agent, created) VALUES($sid, $user, $agent, $now) ON CONFLICT(sid) DO UPDATE SET user_id = excluded.user_id, agent = excluded.agent, created = excluded.created".exec()?
     session.login(user, version, remember)?
     session.record(sid)
+    // The account's language, over one chosen as a guest. An app without
+    // `locale_migrations` has none to read.
+    let chosen = try { user_locale(user)? } catch {
+        _ => ""
+    }
+    if !chosen.is_empty() { session.data.locale = chosen }
 }
 
 /// Ends this sign-in only; other devices stay signed in.
@@ -5900,22 +5931,22 @@ fn locale_name(locale: str) -> bool {
     !locale.is_empty()
 }
 
-/// A line of `lang/<locale>.txt`, which holds `key=text` lines. A missing file
-/// or key gives the key back, so nothing is ever blank.
+/// The line for `key` in the language files of `locale`. A missing file or key
+/// gives the key back, so nothing is ever blank.
 pub fn translate(locale: str, key: str) -> str needs { std.sys.Fs } {
-    if !locale_name(locale) { return key.clone() }
-    let text = try { std.sys.Fs.read_text("lang/$locale.txt")? } catch {
-        std.sys.IoError { .. } => return key.clone()
-        std.Malformed { .. } => return key.clone()
+    for line in language_lines(locale).0 {
+        if line.0 == key { return line.1.clone() }
     }
-    dotenv_value(text, key) ?? key.clone()
+    key.clone()
 }
 
 /// The lines of every language the app has, read once at startup. Put it in
 /// `SessionConfig.languages` and the sign-in pages' messages, flashes and
-/// validation errors follow the visitor's `Accept-Language`.
+/// validation errors follow the visitor: the language chosen with
+/// `session.set_locale`, else the request's `Accept-Language`.
 pub struct Languages {
     priv list: Vec<Phrases>
+    priv unread: Vec<str>
 }
 
 /// One language's lines, followed by those of the fallback.
@@ -5924,29 +5955,61 @@ pub struct Phrases {
     priv lines: Vec<(str, str)>
 }
 
-pub fn Languages.none() -> Languages { Languages { list: [] } }
+pub fn Languages.none() -> Languages { Languages { list: [], unread: [] } }
 
-/// Reads `lang/<locale>.txt` for each locale. The first is the fallback.
+/// Reads `lang/<locale>.txt` and `lang/<locale>.json` for each locale. The
+/// first is the fallback.
 pub fn languages(locales: [str]) -> Languages needs { std.sys.Fs } {
     let list: Vec<Phrases> = []
+    let unread: Vec<str> = []
     for locale in locales {
-        let lines = language_lines(locale)
+        let (lines, broken) = language_lines(locale)
+        if broken { unread.push("lang/$locale.json") }
         if list.len() > 0 {
             for line in list[0].lines { lines.push((line.0.clone(), line.1.clone())) }
         }
         list.push(Phrases { locale: locale.clone(), lines })
     }
-    Languages { list }
+    Languages { list, unread }
 }
 
-/// The `key=text` lines of a language. `#` starts a comment line.
-fn language_lines(locale: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+/// The JSON files that could not be read as an object of texts, so that the app
+/// can say so at startup. Nothing is taken from them.
+pub fn Languages.broken(l: Languages) -> Vec<str> {
+    let found: Vec<str> = []
+    for file in l.unread { found.push(file.clone()) }
+    found
+}
+
+/// The lines of a language: those of its `.txt` file, which win, then those of
+/// its `.json` file. Whether the JSON one is there and broken comes second.
+fn language_lines(locale: str) -> (Vec<(str, str)>, bool) needs { std.sys.Fs } {
     let found: Vec<(str, str)> = []
-    if !locale_name(locale) { return found }
+    // The name becomes part of a path.
+    if !locale_name(locale) { return (found, false) }
     let text = try { std.sys.Fs.read_text("lang/$locale.txt")? } catch {
-        std.sys.IoError { .. } => return found
-        std.Malformed { .. } => return found
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
     }
+    text_lines(text, mut found)
+    let json = try { std.sys.Fs.read_text("lang/$locale.json")? } catch {
+        std.sys.IoError { .. } => return (found, false)
+        std.Malformed { .. } => return (found, true)
+    }
+    let nested: Vec<(str, str)> = []
+    try {
+        let bytes = std.bytes.of_str(json)
+        let root = std.json.Cursor.new(bytes.view_of())
+        json_lines(mut root, "", mut nested, 0)?
+    } catch {
+        std.json.Bad { .. } => return (found, true)
+    }
+    found.append_move(nested)
+    (found, false)
+}
+
+/// The `key=text` lines of a `.txt` file. `#` starts a comment line.
+fn text_lines(text: str, mut found: Vec<(str, str)>) {
     for raw in text.split("\n") {
         let line = raw.trim().clone()
         if line.starts_with("#") { continue }
@@ -5957,19 +6020,49 @@ fn language_lines(locale: str) -> Vec<(str, str)> needs { std.sys.Fs } {
         let said = value.to_owned().trim().clone()
         found.push((name, said))
     }
-    found
 }
 
-/// The language the request asks for, `.None` when the app has none.
-fn Languages.pick(l: Languages, req: http.Request) -> Option<Phrases> {
+/// Deeper than any language file needs; a file that goes on is refused.
+const MAX_NESTING: u64 = 8
+
+/// The texts of a JSON object. One inside another is keyed by both names, so
+/// `{"validation": {"presence": "..."}}` gives `validation.presence`. Values
+/// that are neither text nor an object are left out.
+fn json_lines(mut object: std.json.Cursor, prefix: str, mut found: Vec<(str, str)>, depth: u64) fails { std.json.Bad } {
+    while object.next_field()? is .Some(field) {
+        let name = field.key_str()?
+        let key = if prefix.is_empty() { name } else { "$prefix.$name" }
+        let value = field.value
+        match value.kind()? {
+            .Str => found.push((key, value.as_str()?))
+            .Object => {
+                if depth >= MAX_NESTING { value.as_null()? }
+                json_lines(mut value, key, mut found, depth + 1)?
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The language `chosen` when the app has it, else the one the request asks
+/// for. `.None` when the app has none.
+fn Languages.pick(l: Languages, req: http.Request, chosen: str) -> Option<Phrases> {
     if l.list.is_empty() { return .None }
-    let locales: Vec<str> = []
-    for p in l.list { locales.push(p.locale.clone()) }
-    let wanted = preferred_locale(req, locales.view_of())
+    let locales = l.names()
+    let wanted = if locales.contains(chosen) { chosen.clone() } else { preferred_locale(req, locales.view_of()) }
     for p in l.list {
         if p.locale == wanted { return .Some(p.copied()) }
     }
     .None
+}
+
+/// The locales that can be chosen: only names that can be a file's.
+fn Languages.names(l: Languages) -> Vec<str> {
+    let locales: Vec<str> = []
+    for p in l.list {
+        if locale_name(p.locale) { locales.push(p.locale.clone()) }
+    }
+    locales
 }
 
 fn Phrases.copied(p: Phrases) -> Phrases {
@@ -5983,6 +6076,51 @@ fn Phrases.line(p: Phrases, key: str) -> Option<str> {
         if line.0 == key { return .Some(line.1.clone()) }
     }
     .None
+}
+
+/// The line for `key` with its placeholders filled, or the key.
+pub fn Phrases.t(p: Phrases, key: str, values: [(str, str)] = []) -> str {
+    fill_placeholders(p.line(key) ?? key.clone(), values)
+}
+
+/// The visitor's language for a page made without their session, such as an
+/// error page: what they chose, else what the browser asks for. Its `locale`
+/// is empty when the app has no languages.
+pub fn visitor_phrases(req: http.Request, config: SessionConfig) -> Phrases needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let chosen = match Session.load(req, config, now) {
+        .Some(session) => session.data.locale.clone()
+        .None => ""
+    }
+    match config.languages.pick(req, chosen) {
+        .Some(found) => found
+        .None => Phrases { locale: "", lines: [] }
+    }
+}
+
+/// The column `set_locale` keeps an account's language in. Uses version `first`.
+pub fn locale_migrations(first: i64) -> Vec<sql.Migration> {
+    [sql.Migration { version: first, name: "add_user_locale", up: "ALTER TABLE users ADD COLUMN locale TEXT NOT NULL DEFAULT ''" }]
+}
+
+/// The language the account chose, or empty: for work done outside its
+/// requests, such as mail. Needs `locale_migrations`.
+pub fn user_locale(user: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT locale FROM users WHERE id = $user".scalar<str>()?
+}
+
+/// Uses the visitor's language from the next request on, and keeps it on the
+/// account of a signed-in user, so it follows them to other devices. False,
+/// changing nothing, when `locale` is not one of the app's `languages`.
+pub fn Session.set_locale(mut s: Session, locale: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if !s.known.contains(locale) { return false }
+    s.data.locale = locale.clone()
+    // A token's session is never saved, and a revoked one must not write.
+    if s.scopes is .None && current_user(s)? is .Some(user) {
+        let id = user.id
+        let _ = sql"UPDATE users SET locale = $locale WHERE id = $id".exec()?
+    }
+    true
 }
 
 /// What `validation.attributes` calls a field, else its name in words.
@@ -12503,6 +12641,8 @@ pub fn page(status: u16, title: str, body: html.Html) -> http.Response {
 /// What search engines and link previews read from a page's head.
 pub struct Meta {
     pub title: str
+    /// The language of the page. Empty means "en".
+    pub lang: str = ""
     pub description: str = ""
     /// The page's one true address, when several lead to it.
     pub canonical: str = ""
@@ -13718,7 +13858,7 @@ fn Screens.around(s: Screens, screen: Screen, body: html.Html) -> html.Html {
         let made = own(screen, body)
         return made.clone()
     }
-    layout(screen.title, body)
+    layout_with(Meta { title: screen.title.clone(), lang: screen.locale.clone() }, body)
 }
 
 /// Gives the token to every form that posts to this site without it.
@@ -14245,6 +14385,8 @@ pub struct SessionData {
     pub flashes: Vec<Field> = []
     /// The page a guest asked for before being sent to sign in.
     pub intended: str = ""
+    /// The language chosen with `set_locale`, or empty to follow the browser.
+    pub locale: str = ""
     /// When this sign-in last gave its password again, or -1.
     pub confirmed_at: i64 = -1
 }
@@ -14262,6 +14404,8 @@ pub struct Session {
     priv links: Option<Links> = .None
     /// The visitor's language. Never saved.
     priv phrases: Option<Phrases> = .None
+    /// The locales `set_locale` accepts. Never saved.
+    priv known: Vec<str> = []
     /// How the built-in pages look. Never saved.
     priv screens: Screens = Screens {}
     /// What each "throttle" middleware of this request counted. Never saved.
@@ -14373,7 +14517,8 @@ pub fn Session.open(req: http.Request, config: SessionConfig) -> Session needs {
         }
         .None => Session.new(random_hex(32)?, now)
     }
-    session.phrases = config.languages.pick(req)
+    session.known = config.languages.names()
+    session.phrases = config.languages.pick(req, session.data.locale)
     session
 }
 
@@ -14413,7 +14558,7 @@ pub fn Session.save(s: Session, move response: http.Response, config: SessionCon
 
 fn Session.worth_keeping(s: Session, response: http.Response) -> bool {
     let d = s.data
-    if s.stored || d.user != 0 || d.pending != 0 || !d.notice.is_empty() || !d.form.is_empty() || !d.sid.is_empty() || !d.intended.is_empty() || !d.values.is_empty() || !d.flashes.is_empty() { return true }
+    if s.stored || d.user != 0 || d.pending != 0 || !d.notice.is_empty() || !d.form.is_empty() || !d.sid.is_empty() || !d.intended.is_empty() || !d.values.is_empty() || !d.flashes.is_empty() || !d.locale.is_empty() { return true }
     // The page shows the token, so the next request must be able to match it.
     let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
     !d.token.is_empty() && text.contains(d.token)
@@ -14572,6 +14717,7 @@ priv fn Session.forget_values(mut s: Session) {
     s.data.values = []
     s.data.flashes = []
     s.data.intended = ""
+    s.data.locale = ""
 }
 
 fn field_value(fields: Vec<Field>, name: str) -> Option<str> {
@@ -15327,6 +15473,7 @@ pub fn layout(title: str, body: html.Html) -> html.Html {
 }
 
 pub fn layout_with(meta: Meta, body: html.Html) -> html.Html {
+    let lang = if meta.lang.is_empty() { "en" } else { meta.lang.clone() }
     let description = if meta.description.is_empty() { html"" } else {
         html"""
             <meta name="description" content="${meta.description}">
@@ -15341,7 +15488,7 @@ pub fn layout_with(meta: Meta, body: html.Html) -> html.Html {
     let style = html.Html.raw_trusted(STYLE.clone())
     html"""
     <!DOCTYPE html>
-    <html lang="en">
+    <html lang="$lang">
     <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">

@@ -92,3 +92,128 @@ test "a locale cannot name a file outside lang" {
         assert languages(["../secret"]).list[0].lines.is_empty()
     }
 }
+
+test "JSON language files are read, nested ones by both names, after the text file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("lang")?
+        std.sys.Fs.write_atomic("lang/en.json", "{\"Hello\": \"Hi\", \"only\": {\"in\": \"English\"}}")?
+        std.sys.Fs.write_atomic("lang/pl.json", "{\"validation\": {\"presence\": \"Brak :attribute\", \"attributes\": {\"email\": \"adresu\"}}, \"Hello\": \"Cze\\u015b\\u0107\", \"greeting\": \"json\", \"count\": 3, \"list\": [\"x\"]}")?
+        std.sys.Fs.write_atomic("lang/pl.txt", "greeting=text")?
+        let loaded = languages(["en", "pl"])
+        assert loaded.broken().is_empty()
+        let pl = loaded.list[1].copied()
+        assert pl.t("Hello") == "Cześć" && pl.t("greeting") == "text"
+        assert pl.t("validation.attributes.email") == "adresu"
+        assert pl.t("only.in") == "English"
+        assert pl.t("count") == "count" && pl.t("list") == "list"
+        assert translate("pl", "validation.presence") == "Brak :attribute"
+        let session = Session.new("t", 100)
+        session.phrases = .Some(pl)
+        let errors = Errors.new()
+        errors.presence("email", "")
+        assert session.translated(errors).list[0].message == "Brak adresu"
+    }
+}
+
+test "a JSON file that cannot be read is named and gives nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("lang")?
+        std.sys.Fs.write_atomic("lang/en.json", "{\"Hello\": \"Hi\"")?
+        std.sys.Fs.write_atomic("lang/pl.json", "[1]")?
+        std.sys.Fs.write_atomic("lang/de.json", "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{}}}}}}}}}}}")?
+        let loaded = languages(["en", "pl", "de", "fr"])
+        assert loaded.broken() == ["lang/en.json", "lang/pl.json", "lang/de.json"]
+        assert loaded.list[0].lines.is_empty()
+    }
+}
+
+fn locale_config() -> SessionConfig needs { std.sys.Fs } {
+    let config = testing_config()
+    config.languages = languages(["en", "pl", "../up"])
+    config
+}
+
+/// Sign-in pages, `/locale?to=` to choose a language and `/hello` in it.
+layer LocalePages: http.App needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth_routes(mut b)?
+        b.add(.Get, "/locale", 1)?
+        b.add(.Get, "/hello", 2)?
+        b.add(.Get, "/error", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = locale_config()
+        if req.route_id() == 3 {
+            let words = visitor_phrases(req, config)
+            return page(404, words.t("Hello"), html"<p>${words.locale}</p>")
+        }
+        let session = try { Session.open(req, config)? } catch { std.os.Errno { .. } => return server_error() }
+        if req.route_id() == 1 {
+            let kept = try { session.set_locale(query_value(req, "to"))? } catch { _ => return server_error() }
+            return session.save(http.Response.text(200, "$kept"), config)
+        }
+        if req.route_id() == 2 { return session.save(http.Response.text(200, "${session.locale()} ${session.t("Hello")}"), config) }
+        if !session.allows(req) { return forbidden() }
+        match auth(req, mut session, config) {
+            .Some(answer) => session.save(answer, config)
+            .None => not_found()
+        }
+    }
+}
+
+priv fn locale_setup() needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.sys.IoError, std.os.Errno, std.crypto.Argon2Error } {
+    std.sys.Fs.make_dir_all("lang")?
+    std.sys.Fs.write_atomic("lang/en.txt", "Hello=Hello")?
+    std.sys.Fs.write_atomic("lang/pl.txt", "Hello=Witaj")?
+    let all = auth_migrations(1)
+    all.append_move(service_migrations(3))
+    all.append_move(role_migrations(5))
+    all.append_move(account_migrations(6))
+    all.append_move(verify_migrations(9))
+    all.append_move(limit_migrations(11))
+    all.append_move(two_factor_migrations(15))
+    all.append_move(sign_in_migrations(19))
+    all.append_move(locale_migrations(33))
+    let _ = sql.migrate(all)?
+    let hashed = hash_password("long enough pass")?
+    let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', $hashed)".exec()?
+}
+
+test "a chosen language is kept, only a known one, and never for another visitor" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, LocalePages() } {
+        locale_setup()?
+        for bad in ["../pl", "..%2Fup", "de", "PL", ""] {
+            let refused = client().get("/locale?to=$bad")
+            let _ = refused.assert_see("false")
+            assert refused.response.header("Set-Cookie") is .None
+        }
+        let chose = client().get("/locale?to=pl")
+        let _ = chose.assert_see("true")
+        let _ = client().with_cookies_from(chose).header("accept-language", "en").get("/hello").assert_see("pl Witaj")
+        let _ = client().with_cookies_from(chose).get("/error").assert_see("Witaj")
+        // Another visitor, after that one, still follows the browser.
+        let _ = client().get("/hello").assert_see("en Hello")
+        let _ = client().header("accept-language", "pl-PL").get("/error").assert_see("Witaj")
+        let _ = client().get("/error").assert_see("Hello")
+        // Nothing was written for a guest.
+        assert user_locale(1)? == ""
+    }
+}
+
+test "an account's language follows it to another device and ends with the sign-in" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, LocalePages() } {
+        locale_setup()?
+        let _ = client().acting_as(1).get("/locale?to=pl").assert_see("true")
+        assert user_locale(1)? == "pl"
+        let signed = client().field("email", "ada@example.com").field("password", "long enough pass").post("/login")
+        let _ = signed.assert_status(303)
+        let _ = client().with_cookies_from(signed).header("accept-language", "en").get("/hello").assert_see("pl Witaj")
+        let out = client().with_cookies_from(signed).post("/logout")
+        let _ = client().with_cookies_from(out).header("accept-language", "en").get("/hello").assert_see("en Hello")
+        // A stored value the app no longer has is ignored.
+        let _ = sql"UPDATE users SET locale = '../pl' WHERE id = 1".exec()?
+        let again = client().field("email", "ada@example.com").field("password", "long enough pass").post("/login")
+        let _ = client().with_cookies_from(again).header("accept-language", "en").get("/hello").assert_see("en Hello")
+    }
+}

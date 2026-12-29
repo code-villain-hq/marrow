@@ -32,22 +32,22 @@ fn locale_name(locale: str) -> bool {
     !locale.is_empty()
 }
 
-/// A line of `lang/<locale>.txt`, which holds `key=text` lines. A missing file
-/// or key gives the key back, so nothing is ever blank.
+/// The line for `key` in the language files of `locale`. A missing file or key
+/// gives the key back, so nothing is ever blank.
 pub fn translate(locale: str, key: str) -> str needs { std.sys.Fs } {
-    if !locale_name(locale) { return key.clone() }
-    let text = try { std.sys.Fs.read_text("lang/$locale.txt")? } catch {
-        std.sys.IoError { .. } => return key.clone()
-        std.Malformed { .. } => return key.clone()
+    for line in language_lines(locale).0 {
+        if line.0 == key { return line.1.clone() }
     }
-    dotenv_value(text, key) ?? key.clone()
+    key.clone()
 }
 
 /// The lines of every language the app has, read once at startup. Put it in
 /// `SessionConfig.languages` and the sign-in pages' messages, flashes and
-/// validation errors follow the visitor's `Accept-Language`.
+/// validation errors follow the visitor: the language chosen with
+/// `session.set_locale`, else the request's `Accept-Language`.
 pub struct Languages {
     priv list: Vec<Phrases>
+    priv unread: Vec<str>
 }
 
 /// One language's lines, followed by those of the fallback.
@@ -56,29 +56,61 @@ pub struct Phrases {
     priv lines: Vec<(str, str)>
 }
 
-pub fn Languages.none() -> Languages { Languages { list: [] } }
+pub fn Languages.none() -> Languages { Languages { list: [], unread: [] } }
 
-/// Reads `lang/<locale>.txt` for each locale. The first is the fallback.
+/// Reads `lang/<locale>.txt` and `lang/<locale>.json` for each locale. The
+/// first is the fallback.
 pub fn languages(locales: [str]) -> Languages needs { std.sys.Fs } {
     let list: Vec<Phrases> = []
+    let unread: Vec<str> = []
     for locale in locales {
-        let lines = language_lines(locale)
+        let (lines, broken) = language_lines(locale)
+        if broken { unread.push("lang/$locale.json") }
         if list.len() > 0 {
             for line in list[0].lines { lines.push((line.0.clone(), line.1.clone())) }
         }
         list.push(Phrases { locale: locale.clone(), lines })
     }
-    Languages { list }
+    Languages { list, unread }
 }
 
-/// The `key=text` lines of a language. `#` starts a comment line.
-fn language_lines(locale: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+/// The JSON files that could not be read as an object of texts, so that the app
+/// can say so at startup. Nothing is taken from them.
+pub fn Languages.broken(l: Languages) -> Vec<str> {
+    let found: Vec<str> = []
+    for file in l.unread { found.push(file.clone()) }
+    found
+}
+
+/// The lines of a language: those of its `.txt` file, which win, then those of
+/// its `.json` file. Whether the JSON one is there and broken comes second.
+fn language_lines(locale: str) -> (Vec<(str, str)>, bool) needs { std.sys.Fs } {
     let found: Vec<(str, str)> = []
-    if !locale_name(locale) { return found }
+    // The name becomes part of a path.
+    if !locale_name(locale) { return (found, false) }
     let text = try { std.sys.Fs.read_text("lang/$locale.txt")? } catch {
-        std.sys.IoError { .. } => return found
-        std.Malformed { .. } => return found
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
     }
+    text_lines(text, mut found)
+    let json = try { std.sys.Fs.read_text("lang/$locale.json")? } catch {
+        std.sys.IoError { .. } => return (found, false)
+        std.Malformed { .. } => return (found, true)
+    }
+    let nested: Vec<(str, str)> = []
+    try {
+        let bytes = std.bytes.of_str(json)
+        let root = std.json.Cursor.new(bytes.view_of())
+        json_lines(mut root, "", mut nested, 0)?
+    } catch {
+        std.json.Bad { .. } => return (found, true)
+    }
+    found.append_move(nested)
+    (found, false)
+}
+
+/// The `key=text` lines of a `.txt` file. `#` starts a comment line.
+fn text_lines(text: str, mut found: Vec<(str, str)>) {
     for raw in text.split("\n") {
         let line = raw.trim().clone()
         if line.starts_with("#") { continue }
@@ -89,19 +121,49 @@ fn language_lines(locale: str) -> Vec<(str, str)> needs { std.sys.Fs } {
         let said = value.to_owned().trim().clone()
         found.push((name, said))
     }
-    found
 }
 
-/// The language the request asks for, `.None` when the app has none.
-fn Languages.pick(l: Languages, req: http.Request) -> Option<Phrases> {
+/// Deeper than any language file needs; a file that goes on is refused.
+const MAX_NESTING: u64 = 8
+
+/// The texts of a JSON object. One inside another is keyed by both names, so
+/// `{"validation": {"presence": "..."}}` gives `validation.presence`. Values
+/// that are neither text nor an object are left out.
+fn json_lines(mut object: std.json.Cursor, prefix: str, mut found: Vec<(str, str)>, depth: u64) fails { std.json.Bad } {
+    while object.next_field()? is .Some(field) {
+        let name = field.key_str()?
+        let key = if prefix.is_empty() { name } else { "$prefix.$name" }
+        let value = field.value
+        match value.kind()? {
+            .Str => found.push((key, value.as_str()?))
+            .Object => {
+                if depth >= MAX_NESTING { value.as_null()? }
+                json_lines(mut value, key, mut found, depth + 1)?
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The language `chosen` when the app has it, else the one the request asks
+/// for. `.None` when the app has none.
+fn Languages.pick(l: Languages, req: http.Request, chosen: str) -> Option<Phrases> {
     if l.list.is_empty() { return .None }
-    let locales: Vec<str> = []
-    for p in l.list { locales.push(p.locale.clone()) }
-    let wanted = preferred_locale(req, locales.view_of())
+    let locales = l.names()
+    let wanted = if locales.contains(chosen) { chosen.clone() } else { preferred_locale(req, locales.view_of()) }
     for p in l.list {
         if p.locale == wanted { return .Some(p.copied()) }
     }
     .None
+}
+
+/// The locales that can be chosen: only names that can be a file's.
+fn Languages.names(l: Languages) -> Vec<str> {
+    let locales: Vec<str> = []
+    for p in l.list {
+        if locale_name(p.locale) { locales.push(p.locale.clone()) }
+    }
+    locales
 }
 
 fn Phrases.copied(p: Phrases) -> Phrases {
@@ -115,6 +177,51 @@ fn Phrases.line(p: Phrases, key: str) -> Option<str> {
         if line.0 == key { return .Some(line.1.clone()) }
     }
     .None
+}
+
+/// The line for `key` with its placeholders filled, or the key.
+pub fn Phrases.t(p: Phrases, key: str, values: [(str, str)] = []) -> str {
+    fill_placeholders(p.line(key) ?? key.clone(), values)
+}
+
+/// The visitor's language for a page made without their session, such as an
+/// error page: what they chose, else what the browser asks for. Its `locale`
+/// is empty when the app has no languages.
+pub fn visitor_phrases(req: http.Request, config: SessionConfig) -> Phrases needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let chosen = match Session.load(req, config, now) {
+        .Some(session) => session.data.locale.clone()
+        .None => ""
+    }
+    match config.languages.pick(req, chosen) {
+        .Some(found) => found
+        .None => Phrases { locale: "", lines: [] }
+    }
+}
+
+/// The column `set_locale` keeps an account's language in. Uses version `first`.
+pub fn locale_migrations(first: i64) -> Vec<sql.Migration> {
+    [sql.Migration { version: first, name: "add_user_locale", up: "ALTER TABLE users ADD COLUMN locale TEXT NOT NULL DEFAULT ''" }]
+}
+
+/// The language the account chose, or empty: for work done outside its
+/// requests, such as mail. Needs `locale_migrations`.
+pub fn user_locale(user: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT locale FROM users WHERE id = $user".scalar<str>()?
+}
+
+/// Uses the visitor's language from the next request on, and keeps it on the
+/// account of a signed-in user, so it follows them to other devices. False,
+/// changing nothing, when `locale` is not one of the app's `languages`.
+pub fn Session.set_locale(mut s: Session, locale: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if !s.known.contains(locale) { return false }
+    s.data.locale = locale.clone()
+    // A token's session is never saved, and a revoked one must not write.
+    if s.scopes is .None && current_user(s)? is .Some(user) {
+        let id = user.id
+        let _ = sql"UPDATE users SET locale = $locale WHERE id = $id".exec()?
+    }
+    true
 }
 
 /// What `validation.attributes` calls a field, else its name in words.
