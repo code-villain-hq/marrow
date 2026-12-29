@@ -434,6 +434,7 @@ errors.after("ends_on", ends_on, ("starts_on", starts)) // `before`, `after_or_e
 errors.required_unless("reason", reason, approved)      // `required_without`
 errors.prohibited_if("coupon", coupon, trial)           // `prohibited`
 errors.ip("address", address)                           // `json`
+errors.regex("sku", sku, r"^[A-Z]{3}-\d{4}$")           // `not_regex`
 ```
 
 Lists and nested input name their fields by dot paths, as `items.0.name`. A form sends them as `tags[]` (read with `p.all("tags")`), `items[0][name]` (`p.list("items")`, one `Params` per entry) or `address[city]` (`p.nested("address")`):
@@ -452,7 +453,9 @@ for i in 0..lines.len() {
 
 A custom message may use `*` for any index, as `items.*.name.presence`.
 
-Lengths count characters, not bytes, and letters may be of any language. There is no `regex` rule, because Blood's standard library has no regular expressions. Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`. Replace a message before the rules run: `errors.message("title.presence", "Give it a title")` for one field, or `errors.message("presence", ":field is needed")` for every field. A message that starts with a capital or the field's name is shown on its own, and any other follows the name.
+Lengths count characters, not bytes, and letters may be of any language. Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`. Replace a message before the rules run: `errors.message("title.presence", "Give it a title")` for one field, or `errors.message("presence", ":field is needed")` for every field. A message that starts with a capital or the field's name is shown on its own, and any other follows the name.
+
+`regex` uses Blood's `regex` package, which never backtracks, so a submitted value cannot stall it. A match anywhere counts: anchor with `^` and `$`, and write the pattern as a raw string (`r"..."`). The syntax is close to Rust's `regex` crate, which Laravel Rust uses: classes, Unicode properties, groups, repeats, `\b` and the flags `(?i)`, `(?m)`, `(?s)`, `(?x)`. Backreferences, lookbehind, `(?=...)`, atomic groups and unknown escapes are refused; `(?!X)` over one character is accepted. A refused pattern rejects every value with "cannot be checked: unsupported pattern" and the reason, so try each pattern in a test.
 
 ### Debug page
 
