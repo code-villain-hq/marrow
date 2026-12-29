@@ -1,0 +1,116 @@
+namespace marrow
+
+test "a memo reads once, sees its own writes and ends with its owner" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(service_migrations(1))?
+        cache_put("a", "1", 60)?
+        let memo = cache_memo()
+        assert memo.get("a")? is .Some(v) && v == "1"
+        assert memo.get("none")? is .None
+        cache_put("a", "2", 60)?
+        cache_put("none", "2", 60)?
+        assert memo.get("a")? is .Some(v) && v == "1"
+        assert !memo.has("none")?
+        // The next request's memo.
+        let next = cache_memo()
+        assert next.get("a")? is .Some(v) && v == "2"
+        memo.put("a", "3", 60)?
+        assert memo.get("a")? is .Some(v) && v == "3"
+        assert memo.increment("a", 60)? == 4
+        assert memo.get("a")? is .Some(v) && v == "4"
+        assert memo.pull("a")? is .Some(_)
+        assert !memo.has("a")?
+        assert memo.add("a", "7", 60)?
+        assert memo.get_json<i64>("a")? is .Some(n) && n == 7
+        memo.forget("a")?
+        assert !memo.has("a")?
+        assert memo.remember("r", 60, || -> i64 { 5 })? == 5
+        cache_forget("r")?
+        assert memo.remember("r", 60, || -> i64 { 6 })? == 5
+    }
+}
+
+test "once makes each value once" {
+    let made: i64 = 0
+    let once: Once<i64> = once_values()
+    assert once.get("a", || { made += 1
+        made }) == 1
+    assert once.get("a", || { made += 1
+        made }) == 1
+    assert once.get("b", || { made += 1
+        made }) == 2
+    assert made == 2
+}
+
+test "a stale value is made again by one caller" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(service_migrations(1))?
+        assert cache_flexible("n", 60, 120, || -> i64 { 1 })? == 1
+        assert cache_flexible("n", 60, 120, || -> i64 { 2 })? == 1
+        assert cache_get_json<i64>("n")? is .Some(n) && n == 1
+        // Fresh for no time at all: stale at once.
+        assert cache_flexible("n", 0, 120, || -> i64 { 3 })? == 3
+        // While another caller holds the claim, the old value is served.
+        let made = cache_get("n:marrow_flexible")? ?? ""
+        assert cache_add("marrow_lock:flexible:n", made, 60)?
+        assert cache_flexible("n", 0, 120, || -> i64 { 4 })? == 3
+        cache_forget("marrow_lock:flexible:n")?
+        assert cache_flexible("n", 0, 120, || -> i64 { 5 })? == 5
+        assert lock_owner("flexible:n")? is .None
+        // Kept no longer than `stale`, and each prefix keeps its own.
+        cache_put_many([("old", "1"), ("old:marrow_flexible", "0")], -1)?
+        assert cache_flexible("old", 60, 120, || -> i64 { 6 })? == 6
+        let shop = prefixed_cache("shop:")
+        assert shop.flexible("n", 60, 120, || -> i64 { 7 })? == 7
+        assert shop.flush()? == 2
+        assert cache_has("n")?
+    }
+}
+
+test "a lock is refreshed only by its holder" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(service_migrations(1))?
+        let owner = lock("report", 60)? ?? ""
+        assert lock_owner("report")? is .Some(held) && held == owner
+        assert refresh_lock("report", owner, 120)?
+        assert !refresh_lock("report", "other", 120)?
+        assert !refresh_lock("report", owner, -1)?
+        assert !refresh_lock("free", owner, 60)?
+        assert refresh_lock("report", owner, 0)?
+        assert release_lock("report", owner)?
+        assert !refresh_lock("report", owner, 60)?
+        assert lock_owner("report")? is .None
+        // A lapsed lock is not taken back.
+        cache_put("marrow_lock:late", "me", -1)?
+        assert !refresh_lock("late", "me", 60)?
+    }
+}
+
+test "PostgreSQL: flexible values, lock refresh and named limits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let .Some(url) = scratch_schema("marrow_t_pkg_cache_flexible")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let all = service_migrations(1)
+            all.push(sql.Migration { version: 3, name: "hits", up: "CREATE TABLE rate_hits(key TEXT NOT NULL, at INTEGER NOT NULL)" })
+            let _ = migrate(all)?
+            assert cache_flexible("n", 60, 120, || -> i64 { 1 })? == 1
+            assert cache_flexible("n", 60, 120, || -> i64 { 2 })? == 1
+            assert cache_flexible("n", 0, 120, || -> i64 { 3 })? == 3
+            assert lock_owner("flexible:n")? is .None
+            let owner = lock("report", 60)? ?? ""
+            assert refresh_lock("report", owner, 120)?
+            assert !refresh_lock("report", "other", 120)?
+            assert lock_owner("report")? is .Some(held) && held == owner
+            assert !too_many("a", 2, 60)?
+            assert limit_remaining("a", 2, 60)? == 1
+            clear_limit("a")?
+            assert limit_remaining("a", 2, 60)? == 2
+            drop_schema("marrow_t_pkg_cache_flexible")?
+        }
+    } }
+}
