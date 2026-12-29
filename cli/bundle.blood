@@ -190,6 +190,7 @@ pub fn migrations() -> Vec<sql.Migration> {
     all.append_move(marrow.workflow_migrations(20))
     all.append_move(marrow.token_migrations(21))
     all.append_move(marrow.queue_migrations(24))
+    all.append_move(marrow.feature_scope_migrations(26))
     // marrow:migrations
     all
 }
@@ -291,7 +292,7 @@ pub fn handle(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
 "## },
         File { path: "main.blood", text: r##"namespace app
 
-const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry, db:seed [name], queue:work, queue:drain, schedule:run, build, route:list [-v] [--json] [--path=, --name=, --method=], user:admin <email>, token:create <email> <name> [days] [scopes], token:revoke <email>, token:prune, feature:on <name>, feature:off <name>, and those in console/commands.blood"
+const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry, db:seed [name], queue:work, queue:drain, schedule:run, build, route:list [-v] [--json] [--path=, --name=, --method=], user:admin <email>, token:create <email> <name> [days] [scopes], token:revoke <email>, token:prune, feature:on <name>, feature:off <name>, feature:purge <name>, and those in console/commands.blood"
 
 /// A destructive command was given without its confirmation flag.
 @derive(Copy, Show)
@@ -457,6 +458,8 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
             if marrow.reserve_job()? is .Some(job) {
                 let outcome = if job.name == marrow.MAIL_JOB {
                     marrow.deliver_job(job, mail_port()?, marrow.setting("MAIL_FROM", "app@localhost"))
+                } else if job.name == marrow.NOTIFICATION_JOB {
+                    marrow.deliver_notification(job)?
                 } else {
                     jobs.handle(job)
                 }
@@ -494,6 +497,15 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         } else {
             marrow.set_feature(flag, command == "feature:on")?
             std.sys.Stdio.eprintln("$command $flag")
+        }
+    } else if command == "feature:purge" {
+        let _ = marrow.migrate(database.migrations())?
+        let flag = std.os.args().get_cloned(1) ?? ""
+        if flag.is_empty() {
+            std.sys.Stdio.eprintln(USAGE)
+        } else {
+            marrow.purge_feature(flag)?
+            std.sys.Stdio.eprintln("purged $flag")
         }
     } else {
         let _ = marrow.migrate(database.migrations())?
@@ -642,7 +654,7 @@ pub fn table() -> marrow.Routes {
 }
 
 /// The scopes an API token can be limited to: `/tokens` offers them and
-/// `POST /api/tokens` accepts them. `make:resource --api` adds its own.
+/// `POST /api/tokens` accepts them. `make:resource ... api` adds its own.
 pub fn token_scopes() -> Vec<str> {
     let scopes: Vec<str> = []
     // marrow:scopes
@@ -3552,6 +3564,57 @@ pub struct CachedNumber {
 pub struct CachedValue {
     pub value: str
 }
+
+/// Keeps `value` only if nothing unexpired is under `key`, and says whether it
+/// did. Zero seconds or less stores nothing.
+pub fn cache_add(key: str, value: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if seconds <= 0 { return false }
+    let now = now_seconds()
+    let expires = now + seconds
+    sql"INSERT INTO cache(key, value, expires) VALUES($key, $value, $expires) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires WHERE cache.expires <= $now".exec()? == 1
+}
+
+pub fn cache_has(key: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_get(key)?.is_some()
+}
+
+/// Takes the value out of the cache: of two callers, one gets it.
+pub fn cache_pull(key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_seconds()
+    sql"DELETE FROM cache WHERE key = $key AND expires > $now RETURNING value".returning_opt<CachedValue>()?.map({ move row => row.value.clone() })
+}
+
+/// Gives an existing key `seconds` from now, and says whether there was one.
+pub fn cache_touch(key: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_seconds()
+    let expires = now + seconds
+    sql"UPDATE cache SET expires = $expires WHERE key = $key AND expires > $now".exec()? == 1
+}
+
+/// Keeps a value of a type with `@derive(std.Json)`, as JSON.
+pub fn cache_put_json<T: std.Json>(key: str, value: T, seconds: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_put(key, std.json.encode(value), seconds)?
+}
+
+/// The value under `key` read as `T`; fails if what is there is not one.
+pub fn cache_get_json<T: std.Json>(key: str) -> Option<T> needs { sql.Db, std.sys.Clock } fails { sql.Error, std.json.Bad } {
+    let .Some(text) = cache_get(key)? else { return .None }
+    .Some(std.json.decode<T>(text)?)
+}
+
+/// The cached value, or else what `make` returns, kept for `seconds`. A cached
+/// value that no longer reads as `T` counts as missing. Requests that miss at
+/// the same time each run `make`; hold a `lock` to prevent that.
+pub fn cache_remember<T: std.Json>(key: str, seconds: i64, make: () -> T) -> T needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let found: Option<T> = try { cache_get_json<T>(key)? } catch {
+        std.json.Bad { .. } => .None
+        _ => ?
+    }
+    if found is .Some(value) { return value }
+    let value = make()
+    cache_put(key, std.json.encode(value), seconds)?
+    value
+}
 "## },
         File { path: "vendor/marrow/console/arguments.blood", text: r##"namespace marrow
 
@@ -3978,6 +4041,67 @@ pub fn feature_enabled(name: str) -> bool needs { sql.Db } fails { sql.Error } {
 pub fn set_feature(name: str, on: bool) needs { sql.Db } fails { sql.Error } {
     let enabled: i64 = if on { 1 } else { 0 }
     let _ = sql"INSERT INTO features(name, enabled) VALUES($name, $enabled) ON CONFLICT(name) DO UPDATE SET enabled = excluded.enabled".exec()?
+}
+
+/// Values kept per scope. One version.
+pub fn feature_scope_migrations(first: i64) -> Vec<sql.Migration> {
+    [sql.Migration { version: first, name: "create_feature_values", up: "CREATE TABLE feature_values(name TEXT NOT NULL, scope TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(name, scope))" }]
+}
+
+/// The scope every guest shares.
+pub const GUEST_SCOPE: str = "guest"
+
+/// A user's scope. Other scopes are any text that stays stable, such as `Team|42`.
+pub fn user_scope(id: i64) -> str { "User|$id" }
+
+/// The value stored for a scope, if any. `"false"` means inactive.
+pub fn stored_feature(name: str, scope: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM feature_values WHERE name = $name AND scope = $scope".query_opt<FeatureValue>()?.map({ move row => row.value.clone() })
+}
+
+/// The scope's value. The first check asks `resolve` and keeps the answer, so
+/// later checks give the same one until it is changed or forgotten.
+pub fn feature_value(name: str, scope: str, resolve: () -> str) -> str needs { sql.Db } fails { sql.Error } {
+    if stored_feature(name, scope)? is .Some(value) { return value }
+    let value = resolve()
+    // Another request may have stored one meanwhile; everyone uses the first.
+    let _ = sql"INSERT INTO feature_values(name, scope, value) VALUES($name, $scope, $value) ON CONFLICT(name, scope) DO NOTHING".exec()?
+    stored_feature(name, scope)? ?? value
+}
+
+/// `feature_value` for a flag that is only on or off.
+pub fn feature_active(name: str, scope: str, resolve: () -> bool) -> bool needs { sql.Db } fails { sql.Error } {
+    feature_value(name, scope, || -> str { if resolve() { "true" } else { "false" } })? != "false"
+}
+
+/// Stores a value for one scope, over any it had.
+pub fn activate_feature(name: str, scope: str, value: str = "true") needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO feature_values(name, scope, value) VALUES($name, $scope, $value) ON CONFLICT(name, scope) DO UPDATE SET value = excluded.value".exec()?
+}
+
+pub fn deactivate_feature(name: str, scope: str) needs { sql.Db } fails { sql.Error } {
+    activate_feature(name, scope, "false")?
+}
+
+/// Deletes the scope's value, so the next check resolves it again.
+pub fn forget_feature(name: str, scope: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM feature_values WHERE name = $name AND scope = $scope".exec()?
+}
+
+/// Stores a value over every scope that has one. Scopes never checked still ask
+/// their resolver.
+pub fn set_feature_everyone(name: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE feature_values SET value = $value WHERE name = $name".exec()?
+}
+
+/// Deletes every scope's value of the flag.
+pub fn purge_feature(name: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM feature_values WHERE name = $name".exec()?
+}
+
+@derive(sql.Row)
+pub struct FeatureValue {
+    pub value: str
 }
 "## },
         File { path: "vendor/marrow/core/hashing.blood", text: r##"namespace marrow
@@ -10521,6 +10645,57 @@ fn notification_list(found: Vec<Notification>, token: str) -> http.Response {
         <h1>Notifications</h1><ul>$items</ul><form method="post" action="/notifications">$csrf<button>Mark all read</button></form>
         """
     page(200, "Notifications", body)
+}
+
+/// The queued job that stores one notification.
+pub const NOTIFICATION_JOB: str = "marrow.notification"
+
+/// Something to tell a user, over the channels it names.
+pub struct Notice {
+    pub message: str
+    /// A path in the app, or empty.
+    pub url: str = ""
+    /// Store it for the `/notifications` page.
+    pub database: bool = true
+    /// Mail to send as well, or `.None`.
+    pub mail: Option<Mail> = .None
+}
+
+@derive(std.Json)
+pub struct QueuedNotification {
+    pub user: i64
+    pub message: str
+    pub url: str
+}
+
+/// Queues the notice: one job for each channel, so a mail that fails is retried
+/// alone. Inside a transaction the jobs run only if it commits. `queue:work`
+/// must be running. `delay` is in seconds.
+pub fn queue_notification(user: i64, notice: Notice, delay: i64 = 0) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if notice.database {
+        dispatch(NOTIFICATION_JOB, std.json.encode(QueuedNotification { user, message: notice.message.clone(), url: notice.url.clone() }), delay)?
+    }
+    if notice.mail is .Some(mail) {
+        dispatch(MAIL_JOB, std.json.encode(mail), delay)?
+    }
+}
+
+/// Stores a queued notification. `.None` means it is done; one for a user who
+/// has since been deleted is dropped.
+pub fn deliver_notification(job: Job) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let queued = try { std.json.decode<QueuedNotification>(job.payload)? } catch {
+        std.json.Bad { .. } => return .Some("the queued notification cannot be read")
+    }
+    let user = queued.user
+    let message = queued.message.clone()
+    let url = queued.url.clone()
+    let _ = sql"INSERT INTO notifications(user_id, message, url) SELECT id, $message, $url FROM users WHERE id = $user".exec()?
+    .None
+}
+
+/// Marks one of the user's notifications read.
+pub fn mark_read(user: i64, id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE notifications SET read = 1 WHERE user_id = $user AND id = $id".exec()?
 }
 "## },
         File { path: "vendor/marrow/package.blood", text: r##"Package {

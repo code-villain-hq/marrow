@@ -288,6 +288,31 @@ Check first that the visitor may have the file. `download_file`'s path may come 
 
 `marrow.Mail` also takes `cc`, `bcc`, `reply_to` and `inline`: `inline: [marrow.attach("logo.png", bytes, "image/png")]` shows as `<img src="cid:logo.png">`. An address holding spaces, line breaks, commas or angle brackets stops the message.
 
+## Application cache
+
+Needs `marrow.service_migrations(n)`. Every entry has a lifetime in seconds.
+
+```blood
+marrow.cache_put("greeting", "Hello", 600)?
+let greeting = marrow.cache_get("greeting")?
+let total = marrow.cache_remember("posts:total", 3600, || -> i64 { 42 })?
+```
+
+Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `cache_forget`, `cache_flush`, `cache_increment`, and `cache_put_json`/`cache_get_json` for types with `@derive(std.Json)`. The `make` closure of `cache_remember` cannot fail: handle errors inside it, or use `cache_get_json` and `cache_put_json`. As in Laravel Rust there is no forever and there are no tags.
+
+## Notifications
+
+`marrow.notify(user_id, message, url)` stores one for the `/notifications` page; `unread_count`, `mark_read` and `mark_all_read` go with it. To queue it, with mail alongside (needs `queue:work`):
+
+```blood
+marrow.queue_notification(user.id, marrow.Notice {
+    message: "Invoice paid",
+    mail: .Some(marrow.Mail { to: user.email.clone(), subject: "Invoice paid", body: "Thank you." }),
+})?
+```
+
+Apps made before this need the `marrow.NOTIFICATION_JOB` branch in the `queue:work` loop of `main.blood`.
+
 ## Cache headers
 
 Responses are `private, no-store` unless you say otherwise. Let a route be cached in `routes.table`:
@@ -592,6 +617,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 ## Flags, commands, pages and languages
 
 - `marrow.feature_enabled("name")`, switched with `blood run -- feature:on name`. Needs `marrow.feature_migrations(n)`.
+- Per user or other scope: `marrow.feature_value("button", marrow.user_scope(id), || -> str { "blue" })` asks the closure once and keeps the answer (`feature_active` for on/off; `"false"` is inactive). Change it with `activate_feature`, `deactivate_feature`, `forget_feature`, `set_feature_everyone` (stored scopes only) or `feature:purge name`. Needs `marrow.feature_scope_migrations(n)`.
 - Add your own commands in `console/commands.blood`.
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`.
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
