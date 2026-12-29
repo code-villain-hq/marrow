@@ -54,7 +54,11 @@ blood run -- migrate:fresh --force   # delete every table and migrate again
 blood run -- queue:work          # or queue:drain
 blood run -- queue:restart       # after a deploy: workers stop, to be started again
 blood run -- schedule:run        # from cron, once a minute
+blood run -- list                # every command
+blood run -- key:generate        # print a new APP_KEY; no file is changed
 marrow make:resource comment author:string body:text rating:integer
+marrow make:command report:send  # console/report_send.blood
+marrow make:job send_report      # jobs/send_report.blood
 ```
 
 Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH` (or [PostgreSQL](#postgresql)'s `DB_CONNECTION` and `DB_URL`), `LOG_REQUESTS`, and the [server settings](#serving).
@@ -630,7 +634,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 
 - `marrow.feature_enabled("name")`, switched with `blood run -- feature:on name`. Needs `marrow.feature_migrations(n)`.
 - Per user or other scope: `marrow.feature_value("button", marrow.user_scope(id), || -> str { "blue" })` asks the closure once and keeps the answer (`feature_active` for on/off; `"false"` is inactive). Change it with `activate_feature`, `deactivate_feature`, `forget_feature`, `set_feature_everyone` (stored scopes only) or `feature:purge name`. Needs `marrow.feature_scope_migrations(n)`.
-- Add your own commands in `console/commands.blood`.
+- Add your own commands in `console/commands.blood`, or with `marrow make:command`; `list()` there names them for `blood run -- list`. An app made earlier needs that `list()`, and the `// marrow:commands`, `// marrow:run` and `// marrow:jobs` markers, before the generators work.
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`.
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
 - Set `SessionConfig { .., languages: marrow.languages(["en", "pl"]) }` and rejected forms and flash messages follow `Accept-Language`. In `lang/pl.txt`, a rule's line is `validation.min_length=:Attribute: co najmniej :min` (or `validation.field.rule`), an upload's rules are `file_type` (`:values`) and `file_size` (`:max`, in bytes), a name is `validation.attributes.email=adres`, and any other message is keyed by its English text (`Signed out.=Wylogowano.`). Start translated messages with a capital. `session.t(key, values)` and `session.t_choice(key, count)` (`plik|pliki|plików`, `{0}`, `[5,*]`) translate your own pages. Headings and labels of the built-in pages stay English.
@@ -1062,3 +1066,7 @@ if !errors.is_empty() { .. }
 ```
 
 `marrow.ask(question, default)`, `marrow.confirm(question, default)` and `marrow.choice(question, options, default)` ask in the terminal. When input has ended they answer with the default, and `confirm`'s is no. In a test, `provide { std.sys.Stdio.Capture }` and `std.sys.Stdio.Capture.feed_text` supply the answers.
+
+`marrow.secret(question)` asks without showing what is typed, and answers `.None` when input has ended or Ctrl+C was pressed. It needs `std.sys.Tty`, on `run` in `console/commands.blood` and on `console` in `main.blood`. Piped input is read as it is.
+
+`marrow.text_table(headers, rows)` returns the rows boxed, to write with `std.sys.Stdio`.
