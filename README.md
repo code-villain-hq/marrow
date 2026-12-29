@@ -555,6 +555,26 @@ A client wants JSON when the path starts with `/api/`, the first type in `Accept
 
 Apps made earlier need these edits, all as in `starter/` (in those apps the files may still be at the top level): add `marrow.Abort` to the `fails` row of `routes.dispatch` and catch it in `app.blood`, send responses through `errors.respond` there, and call `marrow.route_middleware` in `middleware.blood`.
 
+### Your own error types
+
+Implement `marrow.Failure` and end a request with `marrow.throw(..)?` from any handler that `fails { marrow.Abort }`:
+
+```blood
+@derive(Copy)
+struct PaymentFailed { order: i64 }
+
+impl marrow.Failure for PaymentFailed {
+    fn status(x: PaymentFailed) -> u16 { 502 }
+    fn kind(x: PaymentFailed) -> str { "PaymentFailed" }
+    fn message(x: PaymentFailed) -> str { "The payment did not go through." }
+    fn detail(x: PaymentFailed) -> str { "gateway refused order ${x.order}" }
+}
+
+marrow.throw(PaymentFailed { order: 7 })?
+```
+
+The visitor sees `message`, never `detail`. `html` and `json` give a page body or a JSON body of the type's own. Only a 5xx is reported, to the hook below, as `kind: detail`; `dont_report` on the hook leaves a kind out. A queued job still says why it failed by its `.Some(reason)`.
+
 Beyond presence, length, email, url, date, alpha-dash, accepted, confirmed, one of and integer:
 
 ```blood
@@ -614,6 +634,16 @@ Give a function `needs { std.Log }`, add it to the `needs` of its callers, and w
 `LOG_LEVEL` (default `info`) drops lower lines. `LOG_CHANNEL` is `stderr` (default), `daily` or `stderr,daily`; `daily` writes `app.YYYY-MM-DD.log` (UTC, readable by its owner only) in `LOG_PATH` (default `storage/logs`) and keeps `LOG_DAILY_DAYS` files (default 14, `0` for all). `LOG_FORMAT=json` writes one JSON object a line. An unknown level or channel stops the app. A logged line is always one line, and a field named like a password, token, secret, key or cookie is blanked. The message and other values are written as you give them, so never pass a secret, a request body or an environment value.
 
 An error nothing handled goes to the report hook, `errors.Reporter` in `http/errors.blood`, with secrets blanked as far as they can be recognised. It logs it; edit it to send it elsewhere too, adding what that takes to its `needs`. Call `marrow.report_error(config, "$e")` where you catch an error yourself. A panic is not reported: Blood 0.0.26 offers no way to catch one. A 500 that the built-in account routes answer themselves appears only as the request's line.
+
+`errors.Reporter` may override `fn dont_report(kind: str) -> bool` to leave kinds of your own `marrow.Failure` types unreported. It does not affect other errors.
+
+### Context
+
+`marrow.Context.add("tenant", "acme")` puts a value on every later log line of the request, including error reports, but not on the request's own summary line. `add_hidden` keeps one off the logs. `get`, `get_hidden`, `forget`, `forget_hidden` and `all` read and remove them. Values are text. Each request and job starts with none, and nothing puts them in a response. Code that uses it lists `marrow.Context` in its `needs`, as do its callers (`routes.answer` and `routes.dispatch` already do; add it to `middleware.run`, `jobs.handle` or your own functions as needed). A key named like a secret is logged as `[redacted]`; other values are written as given.
+
+Queued jobs do not take context by themselves. `marrow.dispatch_in_context("name", payload)` carries it, hidden values too, to the job, its chain and its batch callbacks; `dispatch_with`, `dispatch_batch` and `dispatch_chain` take `marrow.Context.carried()` as `context`. It needs `marrow.job_context_migrations(..)` after the job timeout migration, and is stored in the `jobs` table as plain text, so keep secrets out. Mail, notifications and queued listeners do not carry it.
+
+Apps made earlier still build. To use thrown failures and context, copy `app.blood`, `routes/web.blood`, `routes/api.blood`, `run_job` in `main.blood` and `http/errors.blood` from `starter/`, and add the migration.
 
 Apps made earlier still build and get the request log's channels. For log calls and the hook, copy `app.blood`, `main.blood` and the end of `http/errors.blood` from `starter/`.
 
