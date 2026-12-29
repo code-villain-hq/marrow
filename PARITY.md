@@ -76,7 +76,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
 | Database | Partial | SQLite (default) and PostgreSQL, picked by `DB_CONNECTION` and `DB_URL`; SQL written for SQLite is rewritten for PostgreSQL, within [limits](README.md#postgresql); no MySQL, one connection per app, no read/write split, fixed pool of 10 |
-| Query builder | Partial | `marrow.query` filters, sorts, limits and aggregates one table, `marrow.upsert`; joins and groups are `sql"..."`; column names are checked at run time |
+| Query builder | Partial | `marrow.query` filters, sorts, limits, aggregates, inner and left joins, selected columns, group by and having, `marrow.upsert`; column names are checked at run time; no subqueries, unions, right or cross joins, distinct, or `or_where` helpers (use `sql.or_all`) |
 | Transactions | Partial | `sql.tx_write` with `sql.InTx`; used by password reset, account changes, two-factor, verification mail and seeding; no one-line helper (Blood) |
 | Pagination | Partial | numbered (generated lists and child lists, 20 a page) and cursor (`make:resource .. cursor`, `Select.cursor_page`); cursors are by `id` only, not signed; no page-size choice from the request, no JSON paginator shape |
 | Migrations | Partial | SQL strings or builders, `make:migration`, `migrate`, `migrate:status`, `migrate:rollback` for creates, added columns and renames (no hand-written `down`), `migrate:fresh --force` |

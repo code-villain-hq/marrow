@@ -607,6 +607,17 @@ marrow.query("posts").scope(models.Post.titled).scope({ move q => models.Post.by
 
 Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no joins, groups, column lists or bulk updates here (write `sql"..."` or use `sql.Update`), no `where_<column>` methods made up from names, and no scopes applied to every query by themselves.
 
+Joins and groups:
+
+```blood
+marrow.query("posts").join("users", "users.id", "posts.user_id").where_eq("users.role", "admin").all<models.Post>()?
+
+marrow.query("posts").select(["user_id"]).select_count("total").select_sum("views", "views")
+    .group_by(["user_id"]).having(sql"COUNT(*) > $least").all<Totals>()?
+```
+
+`left_join`, `join_on` and `left_join_on`, `select_as` and `select_min`, `_max` and `_avg` are there too. Unlike Laravel, a join without a `select` returns only the query's own table. Read counts as `i64` and sums as `marrow.Decimal`. `count()` of a grouped query counts the groups. `cursor_page` takes no joins or groups.
+
 ## Migrations and failed jobs
 
 - `blood run -- migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**. It can reverse creating a table or index, adding a column and renaming; a migration that drops or changes anything else is left for you.
