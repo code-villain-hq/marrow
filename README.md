@@ -508,6 +508,8 @@ Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting 
 - Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
 - **Mail is printed to the terminal** until `MAIL_PORT` names a mail server on the same machine (for example a local relay). Then it is queued, and `blood run -- queue:work` delivers it. `MAIL_FROM` sets the sender. There is no TLS or sign-in, so remote providers go through your relay.
+- For HTML mail set `html` on the `Mail`, usually `marrow.mail_layout(title, html"<p>$text</p>", footer)`; `body` stays the plain-text version. Attach files with `attachments: [marrow.attach("invoice.pdf", bytes, "application/pdf")]`, at most 25 MiB together. File names must be plain ASCII.
+- In tests nothing is sent: with `queue_mail: true`, `marrow.queued_mail()?` reads back the messages waiting, and `marrow.queued_jobs(name)?` the jobs.
 - [API](#api) requests sign in with a bearer token.
 - Apps made earlier need `marrow.account_migrations(n)` and `marrow.verify_migrations(m)` in their migration list.
 
@@ -817,3 +819,16 @@ The framework in `marrow/` is grouped into `core`, `database`, `http`, `validati
 4. In `routes/web.blood`: a route id base, `r.resource(..)` in `table()`, and the `match` over `marrow.Action`.
 
 `marrow make:resource` does all four in apps made by `marrow new`.
+
+## Command arguments and prompts
+
+In `console/commands.blood`, read arguments by type with a `@derive(marrow.Input)` struct (`str`, `i64` and `bool` fields):
+
+```
+// send:report <user> [--days=7] [--weekly]
+let errors = marrow.Errors.new()
+let input = Report.from_params(marrow.command_params(std.os.args(), ["user"], mut errors), mut errors)
+if !errors.is_empty() { .. }
+```
+
+`marrow.ask(question, default)`, `marrow.confirm(question, default)` and `marrow.choice(question, options, default)` ask in the terminal. When input has ended they answer with the default, and `confirm`'s is no. In a test, `provide { std.sys.Stdio.Capture }` and `std.sys.Stdio.Capture.feed_text` supply the answers.
