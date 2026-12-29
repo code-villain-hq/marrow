@@ -66,7 +66,7 @@ marrow make:job send_report      # jobs/send_report.blood
 
 Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH` (or [PostgreSQL](#postgresql)'s `DB_CONNECTION` and `DB_URL`), `LOG_REQUESTS`, and the [server settings](#serving).
 
-Form fields are trimmed of leading and trailing whitespace, except `password`, `password_confirmation` and `current_password`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
+Form fields are trimmed of leading and trailing whitespace, except `password`, `password_confirmation` and `current_password`, also in a group such as `user[password]`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
 
 Sign-in is at `/register` and `/login`. Guests can read a resource but must sign in to change it. Every record has an owner (`user_id`). The model's [policy](#policies) decides who may see, make, edit and delete it: by default anyone sees it, and the owner or an admin changes it. Make an admin with `blood run -- user:admin ada@example.com`; the `admin` middleware limits a route to admins.
 
@@ -727,6 +727,8 @@ errors.allowed_keys(form, "prefs", ["theme", "size"])   // `required_keys`
 
 `PasswordRule` asks for 8 to 200 characters unless told otherwise, and can ask for `letters`, `mixed_case`, `numbers` and `symbols`; there is no breached-password lookup. Set `SessionConfig { .., passwords: .. }` for what the register, reset and account pages ask. `current_password` shares the limit of five wrong tries a minute with the account pages. `unique` is for your own handlers: keep the unique index, and ask inside the transaction that writes.
 
+What one request can send is limited. A form or JSON body is read for at most 10,000 fields (a form request answers 413 for more; `params` drops the rest), a JSON field's full name may be 512 bytes (422) and all names together a megabyte (413), and a derived list with more than `max` items is refused without building them.
+
 Lists and nested input name their fields by dot paths, as `items.0.name`. A form sends them as `tags[]` (read with `p.all("tags")`), `items[0][name]` (`p.list("items")`, one `Params` per entry) or `address[city]` (`p.nested("address")`):
 
 ```blood
@@ -1048,7 +1050,7 @@ let id: i64 = marrow.transaction<i64>(3, { mut work => try {
 - The first argument is how many times the body may run in all. It runs again after a deadlock, a serialization failure or a busy database, and after nothing else.
 - A retry runs the whole body again, so the body must change nothing but the database. Send mail and call other servers in the last closure: it gets each `after_commit` name and payload once, after the commit, and never after a rollback. If it fails, the data stays and the rest are not run. A job queued with `marrow.dispatch` inside the body is part of the transaction and is the safer choice for work that must happen.
 - The body returns a `Result`; `try` makes it from database failures. A body that can also `fail marrow.Abort` passes that on and keeps the rest: `try { .. } catch { marrow.Abort { status, message, errors, failure } => fail marrow.Abort { status, message, errors, failure }, e => .Err(e) }` around `.Ok(..)`.
-- Failures that may be caught by the caller, and `after_commit` with them, are rolled back alone with `marrow.nested(mut work, { mut work => .. })`, inside the `provide`.
+- Failures that may be caught by the caller, and `after_commit` with them, are rolled back alone with `marrow.nested(mut work, { mut work => try { .. } })`, inside the `provide`. Its body returns a `Result` as the transaction's does, and `.Err` rolls that part back.
 - `marrow.transaction` inside a transaction fails with `sql.Error.Transaction`, since what it ran after its commit could still be rolled back. Use `nested`.
 
 ## Writes that arrive at once
