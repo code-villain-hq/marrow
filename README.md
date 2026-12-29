@@ -376,9 +376,13 @@ A struct can be read from the input in one step. `@derive(marrow.Input)` writes 
 ```blood
 @derive(marrow.Input)
 struct SignUp {
-    name: str      // required
-    age: i64       // a whole number from 0
-    news: bool     // a checkbox
+    @marrow.Input(max: 100)
+    name: str              // required
+    @marrow.Input(email: true)
+    contact: Option<str>   // may be blank, and is then .None
+    @marrow.Input(min: 18)
+    age: Option<i64>
+    news: bool             // a checkbox
 }
 
 let errors = marrow.Errors.new()
@@ -386,7 +390,7 @@ let form = SignUp.from_params(marrow.params(req), mut errors)
 errors.check()?
 ```
 
-The field types are `str`, `i64` and `bool`; another type does not compile. Rules beyond these are still written as calls on `errors`.
+The field types are `str`, `i64`, `bool`, `Option<str>` and `Option<i64>`; another type does not compile. `min` and `max` bound a text's length or a number's value, and `email` and `url` check text. Other rules are written as calls on `errors`.
 
 A handler stops with a status by failing: give it `fails { sql.Error, marrow.Abort }` and write `marrow.abort(403)?`, `marrow.abort_if(condition, 409, "Already published")?` or `marrow.abort_unless(..)?`. The page shows the message. `http/errors.blood` replaces the 403, 404 and 500 pages with yours, except a page that carries its own message (`marrow.explained(response)`); apps made earlier add that line to show messages.
 
