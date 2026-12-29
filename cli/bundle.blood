@@ -7212,6 +7212,434 @@ fn smaller(left: Option<i64>, size: i64) -> i64 {
     if n < size { n } else { size }
 }
 "## },
+        File { path: "vendor/marrow/database/conditions.blood", text: r##"namespace marrow
+
+// Grouped conditions, parts of dates and values inside JSON.
+
+/// The conditions `apply` adds to an empty query. A group takes conditions
+/// only: anything else it sets makes the query fail with `sql.Error.Usage`.
+fn Select.group_of(q: Select, apply: (move Select) -> Select from { apply }) -> Vec<sql.Query> {
+    let g = apply(query(q.table))
+    let plain = g.from is .None && g.lock is .Open && !g.distinct && g.joins.is_empty() && g.selects.is_empty() && g.groups.is_empty() && g.havings.is_empty() && g.orders.is_empty() && g.limit is .None && g.offset == 0 && g.fixed.is_empty() && g.scoped.is_empty() && !g.soft
+    let found: Vec<sql.Query> = []
+    if !plain {
+        found.push(unusable())
+        return found
+    }
+    for part in g.filters { found.push(part.clone()) }
+    found
+}
+
+/// Keeps the rows for which the conditions `apply` adds hold together, as one
+/// condition. It is where an `or_where` of its own goes:
+///
+///     q.where_eq("user_id", id).where_group({ move g =>
+///         g.where_eq("status", "draft").or_where({ move o => o.where_year("created_at", 2026) })
+///     })
+pub fn Select.where_group(move q: Select, apply: (move Select) -> Select from { apply }) -> Select {
+    let group = q.group_of(apply)
+    if group.is_empty() { return q }
+    q.filter(sql.and_all(group))
+}
+
+/// Keeps the rows that the conditions so far keep, and those that the
+/// conditions `apply` adds keep. A condition added after it holds for both:
+/// `a.or_where(b).where_eq(c)` reads as `(a OR b) AND c`. Global scopes, soft
+/// deletes and the key of a relationship (`Relation.of`) stay outside the OR,
+/// in updates and deletes too. Inside `where_group` it reaches only the group.
+/// An `apply` that adds nothing changes nothing.
+///
+///     q.where_eq("published", 1i64).or_where({ move o => o.where_eq("user_id", me) })
+pub fn Select.or_where(move q: Select, apply: (move Select) -> Select from { apply }) -> Select {
+    let other = q.group_of(apply)
+    if other.is_empty() { return q }
+    let next = q
+    if next.filters.is_empty() {
+        next.filters.push(sql.and_all(other))
+        return next
+    }
+    let before = sql.and_all(next.filters)
+    next.filters = [sql.or_all([before, sql.and_all(other)])]
+    next
+}
+
+/// As `or_where`, for one equal value.
+pub fn Select.or_where_eq<T: sql.ToVal>(move q: Select, column: str, value: T) -> Select {
+    let condition = sql.eq(column_ref(column), value)
+    let next = q
+    if next.filters.is_empty() {
+        next.filters.push(condition)
+        return next
+    }
+    let before = sql.and_all(next.filters)
+    next.filters = [sql.or_all([before, condition])]
+    next
+}
+
+/// `left` compared so to `right`; `=`, `!=`, `<`, `<=`, `>` or `>=`, anything
+/// else fails.
+fn comparing(left: sql.Query, comparison: str, right: sql.Query) -> sql.Query {
+    match comparison {
+        "=" | "!=" | "<" | "<=" | ">" | ">=" => {}
+        _ => return unusable()
+    }
+    let how = sql.frag(comparison)
+    sql"$left $how $right"
+}
+
+/// `length` characters of a date or timestamp column, from the `from`th. Both
+/// are held as `YYYY-MM-DD HH:MM:SS` text.
+fn column_part(column: str, from: str, length: str) -> sql.Query {
+    let name = column_ref(column)
+    let at = sql.frag(from)
+    let count = sql.frag(length)
+    sql"substr(CAST($name AS TEXT), $at, $count)"
+}
+
+/// `number` with zeros in front up to `width` digits.
+fn zero_padded(number: i64, width: u64) -> str {
+    let text = "$number"
+    while text.len() < width { text = "0$text" }
+    text
+}
+
+fn is_day(text: str) -> bool {
+    if text.len() != 10 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if i == 4 || i == 7 {
+            if c != '-' { return false }
+        } else if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Rows whose date or timestamp column falls on the day `date`, written
+/// `YYYY-MM-DD` (anything else fails), or compares so to it. Days are in UTC, as
+/// the columns are. No null matches, here or in the other date filters.
+///
+///     q.where_date("created_at", "2026-03-04")
+///     q.where_date("due", "2026-03-04", "<=")
+pub fn Select.where_date(move q: Select, column: str, date: str, comparison: str = "=") -> Select {
+    if !is_day(date) { return q.filter(unusable()) }
+    q.filter(comparing(column_part(column, "1", "10"), comparison, sql.bind(date.clone())))
+}
+
+fn Select.where_number(move q: Select, part: sql.Query, number: i64, least: i64, most: i64, width: u64, comparison: str) -> Select {
+    if number < least || number > most { return q.filter(unusable()) }
+    q.filter(comparing(part, comparison, sql.bind(zero_padded(number, width))))
+}
+
+/// As `where_date`, by the year alone.
+pub fn Select.where_year(move q: Select, column: str, year: i64, comparison: str = "=") -> Select {
+    q.where_number(column_part(column, "1", "4"), year, 0, 9999, 4, comparison)
+}
+
+/// As `where_date`, by the month, 1 to 12.
+pub fn Select.where_month(move q: Select, column: str, month: i64, comparison: str = "=") -> Select {
+    q.where_number(column_part(column, "6", "2"), month, 1, 12, 2, comparison)
+}
+
+/// As `where_date`, by the day of the month, 1 to 31.
+pub fn Select.where_day(move q: Select, column: str, day: i64, comparison: str = "=") -> Select {
+    q.where_number(column_part(column, "9", "2"), day, 1, 31, 2, comparison)
+}
+
+/// Rows whose moment is before now, in UTC. A day with no time counts from its
+/// start, so today is past.
+pub fn Select.where_past(move q: Select, column: str) -> Select {
+    let name = column_ref(column)
+    q.filter(sql"$name < CURRENT_TIMESTAMP")
+}
+
+/// Rows whose moment is after now.
+pub fn Select.where_future(move q: Select, column: str) -> Select {
+    let name = column_ref(column)
+    q.filter(sql"$name > CURRENT_TIMESTAMP")
+}
+
+/// Rows whose date or timestamp falls today, in UTC.
+pub fn Select.where_today(move q: Select, column: str) -> Select {
+    let day = column_part(column, "1", "10")
+    q.filter(sql"$day = CURRENT_DATE")
+}
+
+/// The JSON value at `column->key->0`, as SQL, or `.None` when it is not written
+/// so. A key is letters, digits, `_` and `-`; all digits are a place in a list.
+fn json_value(path: str) -> Option<sql.Query> {
+    let parts = path.split("->")
+    if parts.len() < 2 { return .None }
+    let steps = ""
+    for i in 1..parts.len() {
+        let key = parts[i].clone()
+        if key.is_empty() || key.len() > 64 { return .None }
+        let number = true
+        for at in 0..key.len() {
+            let c = key.byte(at)
+            let digit = c >= '0' && c <= '9'
+            if !digit {
+                number = false
+                if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-') { return .None }
+            }
+        }
+        if number && key.len() > 9 { return .None }
+        steps.push(if number { " -> $key" } else { " -> '$key'" })
+    }
+    let name = column_ref(parts[0])
+    let walk = sql.frag(steps)
+    .Some(sql"($name$walk)")
+}
+
+/// Rows whose JSON column holds `value` at `path`, written `column->key` with a
+/// further `->key` for each step down, and a number for a place in a list. The
+/// types have to match: the number 1 is neither `true` nor `"1"`. `!=` leaves
+/// out rows without the value. `<`, `<=`, `>` and `>=` compare a number with
+/// numbers and text with text. PostgreSQL needs a `json` or `jsonb` column.
+///
+///     q.where_json("meta->theme", "dark")
+///     q.where_json("meta->tags->0", "news")
+///     q.where_json("meta->seats", 3i64, ">=")
+pub fn Select.where_json<T: sql.ToVal>(move q: Select, path: str, value: T, comparison: str = "=") -> Select {
+    let .Some(found) = json_value(path) else { return q.filter(unusable()) }
+    let held: Option<sql.Val> = try { .Some(value.to_val()?) } catch { _ => .None }
+    let .Some(wanted) = held else { return q.filter(unusable()) }
+    // A JSON `null` is no value, as in SQL.
+    let text = sql"NULLIF(CAST($found AS TEXT), 'null')"
+    let exact = comparison == "=" || comparison == "!="
+    let condition = match wanted {
+        .Bool(b) => if exact { comparing(text, comparison, sql.bind(if b { "true" } else { "false" })) } else { unusable() }
+        .Int(n) => if exact { comparing(text, comparison, sql.bind("$n")) } else { comparing(numeric(found), comparison, sql.bind(n)) }
+        .Real(f) => if exact { comparing(text, comparison, sql.bind(std.json.encode(f))) } else { comparing(numeric(found), comparison, sql.bind(f)) }
+        .Text(s) => if exact { comparing(text, comparison, sql.bind(std.json.encode(s.clone()))) } else { comparing(unquoted(path, found), comparison, sql.bind(s.clone())) }
+        _ => unusable()
+    }
+    q.filter(condition)
+}
+
+/// The value as a number, or null when it is something else.
+fn numeric(found: sql.Query) -> sql.Query {
+    let kind = sql"substr(CAST($found AS TEXT), 1, 1)"
+    let text = sql"CAST($found AS TEXT)"
+    sql"CASE WHEN $kind IN ('-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9') THEN CAST($text AS NUMERIC) END"
+}
+
+/// The text a JSON string holds, or null when the value is something else.
+fn unquoted(path: str, found: sql.Query) -> sql.Query {
+    let parts = path.split("->")
+    let last = parts[parts.len() - 1].clone()
+    let above: Vec<str> = []
+    for i in 0..parts.len() - 1 { above.push(parts[i].clone()) }
+    let number = std.num.parse_i64(last) ?? -1
+    let step = sql.frag(if number >= 0 { "$last" } else { "'$last'" })
+    let holder = if above.len() == 1 { column_ref(above[0]) } else { json_value(std.text.join(above, "->")) ?? unusable() }
+    let kind = sql"substr(CAST($found AS TEXT), 1, 1)"
+    sql"CASE WHEN $kind = '\"' THEN $holder ->> $step END"
+}
+
+/// Rows whose JSON column has no value at `path`, or `null` there.
+pub fn Select.where_json_null(move q: Select, path: str) -> Select {
+    let .Some(found) = json_value(path) else { return q.filter(unusable()) }
+    q.filter(sql"COALESCE(CAST($found AS TEXT), 'null') = 'null'")
+}
+
+/// Rows whose JSON column has a value at `path` other than `null`.
+pub fn Select.where_json_not_null(move q: Select, path: str) -> Select {
+    let .Some(found) = json_value(path) else { return q.filter(unusable()) }
+    q.filter(sql"COALESCE(CAST($found AS TEXT), 'null') <> 'null'")
+}
+"## },
+        File { path: "vendor/marrow/database/cursors.blood", text: r##"namespace marrow
+
+// Cursor pagination in the order of any columns.
+
+/// What a cursor of `cursor_page_by` says: the order it was made for, the values
+/// of the ordered columns in one row, its id, and whether to read back from it.
+/// `t` gives the type of each value.
+@derive(std.Json)
+struct Mark {
+    b: bool
+    o: Vec<str>
+    t: str
+    v: Vec<str>
+    id: i64
+}
+
+/// The longest cursor read.
+const MARK_LIMIT: u64 = 8192u64
+
+fn Mark.text(m: Mark) -> str { std.enc.base64_str(std.bytes.of_str(std.json.encode(m.clone())), .UrlNoPad) }
+
+fn Mark.parse(text: str) -> Option<Mark> {
+    if text.is_empty() || text.len() > MARK_LIMIT { return .None }
+    let held: Option<Mark> = try {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text), .UrlNoPad)?
+        .Some(std.json.decode_bytes<Mark>(bytes)?)
+    } catch { _ => .None }
+    held
+}
+
+/// The bound values of a mark's columns, or `.None` when one is not as written.
+fn Mark.values(m: Mark) -> Option<Vec<sql.Val>> {
+    if m.t.len() != m.v.len() { return .None }
+    let out: Vec<sql.Val> = []
+    for i in 0..m.v.len() {
+        let kind = m.t.byte(i)
+        let text = m.v[i].clone()
+        if kind == 's' {
+            out.push(sql.text(text))
+        } else if kind == 'i' {
+            let number: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { _ => .None }
+            let .Some(n) = number else { return .None }
+            out.push(sql.int(n))
+        } else if kind == 'r' {
+            let number: Option<f64> = try { .Some(std.num.parse_f64(text)?) } catch { _ => .None }
+            let .Some(f) = number else { return .None }
+            out.push(.Real(f))
+        } else if kind == 'b' {
+            out.push(sql.bool(text == "true"))
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// The mark of the row `id`, read from the database. A null there fails.
+fn Select.mark(q: Select, names: [str], spec: [str], id: i64, back: bool) -> Mark needs { sql.Db } fails { sql.Error } {
+    let from = q.from_part()
+    let kinds = ""
+    let values: Vec<str> = []
+    for name in names {
+        let column = column_ref(name)
+        let found = sql"SELECT $column AS marrow_value FROM $from WHERE id = $id".query_as<Plucked>()?
+        if found.is_empty() { fail sql.Error.NotFound }
+        match found[0].marrow_value.held.clone() {
+            .Int(n) => { kinds.push("i"); values.push("$n") }
+            .Real(f) => { kinds.push("r"); values.push("$f") }
+            .Text(s) => { kinds.push("s"); values.push(s.clone()) }
+            .Bool(b) => { kinds.push("b"); values.push("$b") }
+            _ => fail sql.Error.Usage
+        }
+    }
+    let order: Vec<str> = []
+    for part in spec { order.push(part.clone()) }
+    Mark { b: back, o: order, t: kinds, v: values, id }
+}
+
+/// Whether the mark's values are of the kinds the columns hold, as PostgreSQL
+/// fails a query that compares a number with other text.
+fn Select.fits(q: Select, m: Mark, names: [str], spec: [str]) -> bool needs { sql.Db } fails { sql.Error } {
+    let filter = sql.where_all(q.conditions())
+    let from = q.from_part()
+    let found = sql"SELECT id FROM $from $filter LIMIT 1".scalar_opt<i64>()?
+    let .Some(id) = found else { return true }
+    let real = q.mark(names, spec, id, false)?.t
+    if real.len() != m.t.len() { return false }
+    for i in 0..real.len() {
+        if number_kind(real.byte(i)) != number_kind(m.t.byte(i)) { return false }
+    }
+    true
+}
+
+fn number_kind(kind: u8) -> u8 { if kind == 'r' { 'i' } else { kind } }
+
+/// As `cursor_page`, in the order of `columns`, each going up, or down with a
+/// `-` in front, and of `id` after them to settle ties, in the direction of the
+/// last. It replaces any sort, `take` and `skip`, and takes no joins or groups.
+/// A column with a null among the rows fails, as a cursor cannot place it.
+///
+/// The cursor holds the ordered values of a row, readable by whoever has it, so
+/// do not order by what a visitor may not see. A cursor made for another order,
+/// or not written by this, gives the first page.
+///
+///     let page = marrow.query("posts").cursor_page_by(["-published_at"], marrow.query_value(req, "cursor"), 20, { p => p.id })?
+pub fn Select.cursor_page_by<T: sql.Row + Clone>(move q: Select, columns: [str], asked: str, per_page: i64, id_of: (T) -> i64) -> CursorPage<T> needs { sql.Db } fails { sql.Error } {
+    if columns.is_empty() || !q.joins.is_empty() || !q.groups.is_empty() || !q.havings.is_empty() { fail sql.Error.Usage }
+    let size = if per_page < 1 { 1 } else if per_page > 1000 { 1000 } else { per_page }
+    // The columns without `id`, which always comes last.
+    let names: Vec<str> = []
+    let falls: Vec<bool> = []
+    let spec: Vec<str> = []
+    let id_falls: Option<bool> = .None
+    for column in columns {
+        if id_falls is .Some(_) { fail sql.Error.Usage }
+        let down = column.starts_with("-")
+        let from: u64 = if down { 1 } else { 0 }
+        let rest: view str = column[from..column.len()]
+        let name = rest.to_owned()
+        spec.push(column.clone())
+        if name == "id" || name == "${q.table}.id" {
+            id_falls = .Some(down)
+        } else {
+            names.push(name)
+            falls.push(down)
+        }
+    }
+    let last_falls = id_falls ?? (falls.len() > 0 && falls[falls.len() - 1])
+
+    let narrowed = q
+    narrowed.orders = []
+    narrowed.offset = 0
+    if !names.is_empty() {
+        let nulls: Vec<sql.Query> = []
+        for name in names { nulls.push(sql.is_null(column_ref(name))) }
+        let filters = narrowed.conditions()
+        filters.push(sql.or_all(nulls))
+        let filter = sql.where_all(filters)
+        let from = narrowed.from_part()
+        if sql"SELECT COUNT(*) FROM $from $filter".scalar<i64>()? > 0 { fail sql.Error.Usage }
+    }
+
+    let back = false
+    let started = false
+    let exact = asked.is_empty()
+    if Mark.parse(asked) is .Some(m) && m.v.len() == names.len() && std.text.join(m.o.clone(), ",") == std.text.join(spec.clone(), ",") && m.values() is .Some(values) && narrowed.fits(m, names, spec)? {
+        started = true
+        back = m.b
+        let id = m.id
+        // Only a cursor naming a row of this list as it is now is worth
+        // keeping a page for.
+        let filters = narrowed.conditions()
+        filters.push(sql"id = $id")
+        let filter = sql.where_all(filters)
+        let from = narrowed.from_part()
+        if sql"SELECT COUNT(*) FROM $from $filter".scalar<i64>()? > 0 { exact = narrowed.mark(names, spec, id, back)?.text() == asked }
+        // Past the first column, or level with it and past the next, and so on.
+        let ways: Vec<sql.Query> = []
+        for i in 0..names.len() + 1 {
+            let parts: Vec<sql.Query> = []
+            for j in 0..i { parts.push(sql.eq(column_ref(names[j]), values[j].clone())) }
+            if i < names.len() {
+                let column = column_ref(names[i])
+                parts.push(if falls[i] == back { sql.gt(column, values[i].clone()) } else { sql.lt(column, values[i].clone()) })
+            } else {
+                parts.push(if last_falls == back { sql"id > $id" } else { sql"id < $id" })
+            }
+            ways.push(sql.and_all(parts))
+        }
+        narrowed = narrowed.filter(sql.or_all(ways))
+    }
+    for i in 0..names.len() {
+        narrowed = if falls[i] == back { narrowed.order_by(names[i]) } else { narrowed.order_by_desc(names[i]) }
+    }
+    narrowed = if last_falls == back { narrowed.order_by("id") } else { narrowed.order_by_desc("id") }
+    // One more than the page holds tells whether another page follows.
+    let rows = narrowed.locked(narrowed.rows(.Some(size + 1))).query_as<T>()?
+    let more = rows.len().to_i64() > size
+    let count = if more { size.to_u64() } else { rows.len() }
+    let shown: Vec<T> = []
+    for i in 0..count { shown.push(rows[if back { count - 1 - i } else { i }].clone()) }
+    let previous = ""
+    let next = ""
+    if !shown.is_empty() {
+        if (back && more) || (!back && started) { previous = narrowed.mark(names, spec, id_of(shown[0]), true)?.text() }
+        if back || more { next = narrowed.mark(names, spec, id_of(shown[shown.len() - 1]), false)?.text() }
+    }
+    CursorPage { items: shown, previous, next, started, exact }
+}
+"## },
         File { path: "vendor/marrow/database/decimal.blood", text: r##"namespace marrow
 
 /// The value of a decimal column, as its digits: PostgreSQL gives every place
@@ -8135,6 +8563,9 @@ pub struct Select {
     priv groups: Vec<sql.Query>
     priv havings: Vec<sql.Query>
     priv filters: Vec<sql.Query>
+    /// Conditions that no later `or_where` reaches: soft deletes and the key
+    /// of a relationship.
+    priv fixed: Vec<sql.Query>
     priv orders: Vec<sql.Query>
     priv limit: Option<i64>
     priv offset: i64
@@ -8161,7 +8592,7 @@ const SOFT_DELETES: str = "soft_deletes"
 enum RowLock { Open, Update, Share }
 
 pub fn query(table: str) -> Select {
-    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false, scoped: [], soft: false }
+    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], fixed: [], orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false, scoped: [], soft: false }
 }
 
 /// The rows of any of these queries, without repeats. What follows applies to
@@ -8399,7 +8830,7 @@ pub fn Select.having(move q: Select, condition: sql.Query) -> Select {
 }
 
 /// Adds a condition made with `sql.gt`, `sql.like`, `sql.or_all`, `sql"..."`
-/// and the like. Every condition has to hold.
+/// and the like. Every condition has to hold, unless `or_where` says otherwise.
 pub fn Select.filter(move q: Select, condition: sql.Query) -> Select {
     let next = q
     next.filters.push(condition.clone())
@@ -8482,7 +8913,8 @@ pub fn Select.without_trashed(move q: Select) -> Select {
     let next = q
     next.soft = true
     let deleted = column_ref("${next.table}.deleted_at")
-    next.filter(sql"$deleted IS NULL")
+    next.fixed.push(sql"$deleted IS NULL")
+    next
 }
 
 /// A condition the query has until `without_global_scope(name)`: what a model
@@ -8531,7 +8963,9 @@ pub fn Select.with_trashed(move q: Select) -> Select {
 /// Only the soft-deleted rows.
 pub fn Select.only_trashed(move q: Select) -> Select {
     let deleted = column_ref("${q.table}.deleted_at")
-    q.with_trashed().filter(sql"$deleted IS NOT NULL")
+    let next = q.with_trashed()
+    next.fixed.push(sql"$deleted IS NOT NULL")
+    next
 }
 
 /// A column read as text, under another name.
@@ -8541,10 +8975,19 @@ pub fn Select.select_text(move q: Select, column: str, alias: str) -> Select {
     q.selecting(sql"CAST($name AS TEXT) AS $other")
 }
 
+/// The conditions so far, out of reach of a later `or_where`.
+fn Select.sealed(move q: Select) -> Select {
+    let next = q
+    for part in next.filters { next.fixed.push(part.clone()) }
+    next.filters = []
+    next
+}
+
 /// The query's conditions, those of its global scopes last.
 fn Select.conditions(q: Select) -> Vec<sql.Query> {
     let every: Vec<sql.Query> = []
     for part in q.filters { every.push(part.clone()) }
+    for part in q.fixed { every.push(part.clone()) }
     for scope in q.scoped { every.push(scope.condition.clone()) }
     every
 }
@@ -9270,7 +9713,8 @@ fn Relation.picked(r: Relation, move q: Select) -> Select {
 /// that names a parent, and the parent's column that it matches. Nothing in it
 /// reads the query around, which SQLite here allows only for one table.
 fn Relation.keyed(r: Relation, parent: str, apply: (move Select) -> Select from { apply }) -> (Select, str, str) {
-    let q = apply(r.picked(r.related.clone()))
+    // Sealed, so that an `or_where` in `apply` stays among the related rows.
+    let q = apply(r.picked(r.related.clone()).sealed())
     let name = q.table.clone()
     let (rows, near, own) = match r.link {
         .Has { foreign_key, local_key } => (q, "$name.$foreign_key", "$parent.$local_key")
@@ -9294,7 +9738,7 @@ fn Relation.keyed(r: Relation, parent: str, apply: (move Select) -> Select from 
 pub fn Relation.of(r: Relation, key: i64) -> Select {
     let q = r.related.clone()
     let name = q.table.clone()
-    match r.link {
+    let narrowed = match r.link {
         .Has { foreign_key, .. } => r.picked(q.where_eq("$name.$foreign_key", key))
         .Owner { owner_key, .. } => q.where_eq("$name.$owner_key", key)
         .Pivot { table, own_key, related_key } => {
@@ -9307,6 +9751,8 @@ pub fn Relation.of(r: Relation, key: i64) -> Select {
             r.picked(q.where_in_query("$name.$far_key", rows))
         }
     }
+    // An `or_where` added by the caller cannot reach another parent's rows.
+    narrowed.sealed()
 }
 
 /// Loads the relationship of many parents at once, by parent id, in one query,
