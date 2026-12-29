@@ -34,6 +34,13 @@ pub struct JobOptions {
     /// Seconds the job may run before it is killed, or 0 for the worker's own
     /// limit. Needs `queue_name_migrations` and `job_timeout_migrations`.
     pub timeout: i64 = 0
+    /// Seconds after dispatch during which the job may be tried again; this
+    /// replaces `tries`. 0 is no window. Needs `job_control_migrations`, as
+    /// does `max_exceptions`.
+    pub retry_for: i64 = 0
+    /// Fails the job for good once this many of its runs have failed, however
+    /// many tries are left. Releases are not failures. 0 is no limit.
+    pub max_exceptions: i64 = 0
 }
 
 /// What a batch queues as it goes, by job name, and whether it survives failures.
@@ -138,7 +145,14 @@ fn push_job(name: str, payload: str, options: JobOptions, unique_key: str, chain
     let queue = options.queue.clone()
     // A default is left to the column's own, so that it needs no column.
     let timeout = options.timeout
-    let add = if timeout > 0 {
+    let retry_for = options.retry_for
+    let most = options.max_exceptions
+    let until = if retry_for > 0 { std.sys.Clock.wall().ns / 1_000_000_000 + retry_for } else { 0 }
+    let add = if retry_for > 0 || most > 0 {
+        // With a window the tries are not counted.
+        let tries = if retry_for > 0 { UNLIMITED_TRIES } else { tries }
+        sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout, retry_for, retry_until, max_exceptions) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout, $retry_for, $until, $most)"
+    } else if timeout > 0 {
         sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout)"
     } else if queue == "default" {
         sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch)"
@@ -199,6 +213,11 @@ pub fn dispatch_batch(jobs: Vec<QueuedJob>, options: BatchOptions) -> i64 needs 
             for job in jobs {
                 push_job(job.name, job.payload, JobOptions { queue: options.queue.clone() }, "", "", id)?
             }
+            if has_column("job_batches", "created_at")? {
+                let now = std.sys.Clock.wall().ns / 1_000_000_000
+                let _ = sql"UPDATE job_batches SET created_at = $now WHERE id = $id".exec()?
+                stamp_batch(id)?
+            }
             id
         }
     })?
@@ -229,10 +248,18 @@ fn fail_lost_jobs(named: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error
     }
     let lost = look.query_as<Job>()?
     for job in lost { fail_job(job, "its worker stopped before it finished")? }
+    fail_released_and_lost(named)?
 }
 
 /// Takes the oldest job that is ready, hiding it from other workers.
 pub fn reserve_job() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    loop {
+        let .Some(job) = take_job()? else { return .None }
+        if begin_job(move job)? is .Some(ready) { return .Some(ready) }
+    }
+}
+
+fn take_job() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     fail_lost_jobs(false)?
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let until = now + RESERVE_SECONDS
@@ -250,6 +277,13 @@ pub fn reserve_job() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.
 /// looked at only when those before it have nothing ready. Needs
 /// `queue_name_migrations` and `job_timeout_migrations`.
 pub fn reserve_from(queues: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    loop {
+        let .Some(job) = take_from(queues)? else { return .None }
+        if begin_job(move job)? is .Some(ready) { return .Some(ready) }
+    }
+}
+
+fn take_from(queues: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     fail_lost_jobs(true)?
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let until = now + RESERVE_SECONDS
@@ -265,11 +299,9 @@ pub fn reserve_from(queues: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Clo
 }
 
 /// Removes a job that succeeded, queues the next of its chain and counts it off
-/// its batch.
+/// its batch. A job that asked to be released or failed is that instead.
 pub fn finish_job(job: Job) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> () {
-        provide { sql.InTx(tx.id()) } { complete_job(job)? }
-    })?
+    let _ = settle_job(job, .None)?
 }
 
 fn complete_job(job: Job) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -315,15 +347,7 @@ fn retry_delay(job: Job) -> i64 {
 /// Records why a job failed. It is tried again later while it has tries left,
 /// and then stays in the table for inspection.
 pub fn fail_job(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> () {
-        provide { sql.InTx(tx.id()) } { record_failure(job, reason)? }
-    })?
-    // Apart from the rest, so that an app without `failed_time_migrations`
-    // still records the failure.
-    let id = job.id
-    let attempts = job.attempts
-    let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let _ = try sql"UPDATE jobs SET failed_at = $now WHERE id = $id AND attempts = $attempts AND attempts >= max_tries AND available = 0 AND failed_at = 0".exec()
+    let _ = settle_job(job, .Some(reason.clone()))?
 }
 
 fn record_failure(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -372,13 +396,17 @@ pub fn retry_job(id: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Er
 /// Retries the failed job `id`, or every one when it is 0.
 fn retry(id: i64) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
-    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+    // Before the jobs can be taken again.
+    renew_limits(id)?
+    let count = sql.tx_write(|mut tx: sql.Tx| -> i64 {
         provide { sql.InTx(tx.id()) } {
             // Only the failures a batch has counted are taken off it.
             let _ = sql"UPDATE job_batches SET failed = failed - (SELECT COUNT(*) FROM jobs WHERE jobs.batch = job_batches.id AND jobs.attempts >= jobs.max_tries AND jobs.available = 0 AND ($id = 0 OR jobs.id = $id))".exec()?
             sql"UPDATE jobs SET attempts = 0, available = 0 WHERE attempts >= max_tries AND available <= $now AND ($id = 0 OR id = $id)".exec()?
         }
     })?
+    reopen_batches()?
+    count
 }
 
 /// Deletes one failed job for good, and says whether there was one. A job a
@@ -406,9 +434,9 @@ pub fn flush_failed(hours: i64 = 0) -> i64 needs { sql.Db, std.sys.Clock } fails
 }
 
 /// The commands about failed jobs: `queue:failed`, `queue:retry [id...|all]`,
-/// `queue:forget <id>`, `queue:flush [--hours=N]` and
+/// `queue:forget <id>`, `queue:flush [--hours=N]`,
 /// `queue:prune-failed [--hours=N]`, which keeps a day's worth unless told
-/// otherwise. Prints what was done, and answers `false` when an id named no
+/// otherwise, and `queue:prune-batches`. Prints what was done, and answers `false` when an id named no
 /// failed job.
 pub fn failed_command(args: Vec<str>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.Malformed } {
     let command = args.get_cloned(0) ?? ""
@@ -441,6 +469,26 @@ pub fn failed_command(args: Vec<str>) -> bool needs { sql.Db, std.sys.Clock, std
             hours = number_of(parts[1].clone(), 1)?
         }
         std.sys.Stdio.eprintln("${flush_failed(hours)?} failed job(s) deleted")
+    } else if command == "queue:prune-batches" {
+        let hours: i64 = 24
+        let unfinished: i64 = -1
+        let cancelled: i64 = -1
+        for i in 1..args.len() {
+            let parts = args[i].clone().split("=")
+            if parts.len() != 2 { fail std.Malformed { at: i } }
+            let flag = parts[0].clone()
+            let number = number_of(parts[1].clone(), i)?
+            if flag == "--hours" {
+                hours = number
+            } else if flag == "--unfinished" {
+                unfinished = number
+            } else if flag == "--cancelled" {
+                cancelled = number
+            } else {
+                fail std.Malformed { at: i }
+            }
+        }
+        std.sys.Stdio.eprintln("${prune_batches(hours, unfinished, cancelled)?} batch(es) deleted")
     } else {
         fail std.Malformed { at: 0 }
     }

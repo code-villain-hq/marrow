@@ -1,0 +1,180 @@
+namespace marrow
+
+fn control_tables() -> Vec<sql.Migration> {
+    let all = service_migrations(1)
+    all.append_move(queue_migrations(3))
+    all.append_move(queue_name_migrations(5))
+    all.append_move(job_timeout_migrations(6))
+    all.append_move(failed_time_migrations(7))
+    all.append_move(limit_migrations_hits(8))
+    all.append_move(job_control_migrations(9))
+    all
+}
+
+/// The rate-limit table alone: the rest of `limit_migrations` needs accounts.
+fn limit_migrations_hits(version: i64) -> Vec<sql.Migration> {
+    [sql.Migration { version, name: "create_rate_hits", up: "CREATE TABLE rate_hits(key TEXT NOT NULL, at INTEGER NOT NULL)" }]
+}
+
+fn taken(name: str) -> Job needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let job = reserve_job()?
+    let found = job ?? Job { id: 0, name: "", payload: "", attempts: 0, max_tries: 0, backoff: "", unique_key: "", chain: "", batch: 0 }
+    assert found.name == name
+    found
+}
+
+fn nothing_ready() -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    reserve_job()?.is_none()
+}
+
+/// As if every delay had passed.
+fn make_ready() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE jobs SET available = 1 WHERE available > 0".exec()?
+}
+
+test "a released job waits for its run to end, and fails when released on its last try" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        dispatch_with("poll", "", JobOptions { tries: 2 })?
+        let first = taken("poll")?
+        release_job(first)?
+        assert nothing_ready()?
+        let done = settle_job(first, .None)?
+        assert done.outcome == .Released && done.attempt == 1 && done.error.is_empty()
+        let second = taken("poll")?
+        assert second.attempts == 2
+        release_job(second, 60)?
+        assert settle_job(second, .None)?.outcome == .Released
+        assert nothing_ready()?
+        assert failed_jobs()?.is_empty()
+        make_ready()?
+        assert nothing_ready()?
+        assert failed_jobs()?.len() == 1 && failed_jobs()?[0].contains("released")
+    }
+}
+
+test "a release is dropped when the run fails, and by a run that has lost the job" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        dispatch_with("poll", "", JobOptions { tries: 5, backoff: [60] })?
+        let first = taken("poll")?
+        release_job(first)?
+        assert settle_job(first, .Some("broke"))?.outcome == .Retrying
+        assert nothing_ready()?
+        make_ready()?
+        let slow = taken("poll")?
+        make_ready()?
+        let other = taken("poll")?
+        release_job(slow)?
+        finish_job(slow)?
+        assert nothing_ready()?
+        assert other.attempts == 3
+    }
+}
+
+test "a job can delete itself or fail for good, and a deleted one keeps its chain" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        dispatch_chain([QueuedJob { name: "one", payload: "" }, QueuedJob { name: "two", payload: "" }])?
+        let first = taken("one")?
+        delete_job(first)?
+        assert settle_job(first, .None)?.outcome == .Deleted
+        let second = taken("two")?
+        fail_job_now(second, "gone")?
+        let done = settle_job(second, .None)?
+        assert done.outcome == .Failed && done.error == "gone"
+        make_ready()?
+        assert nothing_ready()?
+        assert failed_jobs()?.len() == 1
+        assert retry_failed()? == 1
+        let again = taken("two")?
+        assert again.max_tries == 3 && settle_job(again, .None)?.outcome == .Succeeded
+        assert queued_jobs()?.is_empty()
+    }
+}
+
+test "retry_for replaces the tries and ends the job" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        dispatch_with("poll", "", JobOptions { tries: 1, retry_for: 3600, backoff: [0] })?
+        assert settle_job(taken("poll")?, .Some("no"))?.outcome == .Retrying
+        assert settle_job(taken("poll")?, .Some("no"))?.outcome == .Retrying
+        // The window has passed while the job waited.
+        let _ = sql"UPDATE jobs SET retry_until = 1".exec()?
+        assert nothing_ready()?
+        assert failed_jobs()?.len() == 1 && failed_jobs()?[0].contains("retry_for")
+        assert retry_failed()? == 1
+        let again = taken("poll")?
+        assert settle_job(again, .None)?.outcome == .Succeeded
+        // A next try that would fall outside the window is not made.
+        dispatch_with("late", "", JobOptions { retry_for: 30, backoff: [60] })?
+        assert settle_job(taken("late")?, .Some("no"))?.outcome == .Failed
+    }
+}
+
+test "max_exceptions counts failures and lost workers, not releases" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        dispatch_with("flaky", "", JobOptions { tries: 10, max_exceptions: 2, backoff: [0] })?
+        let first = taken("flaky")?
+        release_job(first)?
+        finish_job(first)?
+        let second = taken("flaky")?
+        assert settle_job(second, .Some(""))?.outcome == .Retrying
+        // Told twice of one run, it counts once.
+        assert settle_job(second, .Some("no"))?.outcome == .Retrying
+        assert settle_job(taken("flaky")?, .Some("no"))?.outcome == .Failed
+        assert nothing_ready()?
+        assert retry_failed()? == 1
+        // A worker that dies with the job counts too.
+        let _ = taken("flaky")?
+        make_ready()?
+        assert settle_job(taken("flaky")?, .Some("no"))?.outcome == .Failed
+        assert failed_jobs()?.len() == 1
+    }
+}
+
+fn ran() -> Option<str> { .Some("ran") }
+
+test "middleware limits the rate and keeps one job at a time" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        for _ in 0..2 { dispatch("sync", "", 0)? }
+        let first = taken("sync")?
+        assert through(first, [rate_limited("api", 1, 60)], || ran())? is .Some(_)
+        finish_job(first)?
+        let second = taken("sync")?
+        assert through(second, [rate_limited("api", 1, 60)], || ran())? is .None
+        assert settle_job(second, .None)?.outcome == .Released
+        assert nothing_ready()?
+        make_ready()?
+        let third = taken("sync")?
+        assert lock("job:sync", 60)? is .Some(_)
+        assert through(third, [without_overlapping("sync")], || ran())? is .None
+        assert settle_job(third, .None)?.outcome == .Released
+        force_release_lock("job:sync")?
+        make_ready()?
+        let fourth = taken("sync")?
+        assert through(fourth, [without_overlapping("sync")], || ran())? is .Some(_)
+        assert lock("job:sync", 60)? is .Some(_)
+        assert through(fourth, [without_overlapping("sync", 10, 3600, true)], || ran())? is .None
+        assert settle_job(fourth, .None)?.outcome == .Deleted
+    }
+}
+
+test "old batches are pruned by how they ended" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        let done = dispatch_batch([QueuedJob { name: "a", payload: "" }], BatchOptions {})?
+        finish_job(taken("a")?)?
+        let open = dispatch_batch([QueuedJob { name: "b", payload: "" }], BatchOptions {})?
+        assert prune_batches()? == 0
+        let _ = sql"UPDATE job_batches SET created_at = created_at - 100000, finished_at = CASE WHEN finished_at > 0 THEN finished_at - 100000 ELSE 0 END".exec()?
+        assert prune_batches()? == 1
+        assert find_batch(done)?.is_none() && find_batch(open)?.is_some()
+        assert prune_batches(24, 48)? == 0
+        assert prune_batches(24, 1)? == 1
+        assert queued_jobs()?.len() == 1 && queued_jobs()?[0].batch == 0
+        assert find_batch(open)?.is_none()
+    }
+}

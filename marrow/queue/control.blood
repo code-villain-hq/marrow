@@ -1,0 +1,342 @@
+namespace marrow
+
+// What a job may ask for while it runs, job middleware, the limits
+// `retry_for` and `max_exceptions`, and the age of batches.
+//
+// A request is written down under the job and the run that made it, and applied
+// when that run is settled, so a job is never given back to the queue while it
+// is still running.
+
+/// The `max_tries` of a job whose tries are not counted.
+const UNLIMITED_TRIES: i64 = 1_000_000_000
+
+/// What a released job's row says until it is taken again.
+const RELEASED: str = "marrow:released"
+
+/// The columns `retry_for`, `max_exceptions` and `queue:prune-batches` need.
+/// Uses versions `first` and `first + 1`, after `queue_name_migrations` and
+/// `job_timeout_migrations`.
+pub fn job_control_migrations(first: i64) -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: first,
+            name: "add_job_limits",
+            up: alter_table("jobs").integer("max_exceptions").default_int(0).integer("exceptions").default_int(0).integer("retry_for").default_int(0).integer("retry_until").default_int(0).build(),
+        },
+        sql.Migration {
+            version: first + 1,
+            name: "add_batch_times",
+            up: alter_table("job_batches").integer("created_at").default_int(0).integer("finished_at").default_int(0).build(),
+        },
+    ]
+}
+
+/// Whether the table has the column. Asked first, as on PostgreSQL a statement
+/// that fails spoils its transaction.
+fn has_column(table: str, column: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let found = if on_postgres() {
+        sql"SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $table AND column_name = $column".scalar<i64>()?
+    } else {
+        // The table's definition, which `ALTER TABLE ADD COLUMN` adds to.
+        sql"SELECT COUNT(*) FROM sqlite_master WHERE name = $table AND instr(sql, $column) > 0".scalar<i64>()?
+    }
+    found > 0
+}
+
+fn request_key(job: Job) -> str { "marrow_job:${job.id}:${job.attempts}" }
+
+fn ask_queue(job: Job, request: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_put(request_key(job), request, 86_400)?
+}
+
+/// Puts the job back, to run again after `delay` seconds, once this run ends
+/// without an error. The next run counts toward its tries; released on its last
+/// try it then fails. The last request a run makes is the one that counts.
+/// Needs `service_migrations`.
+pub fn release_job(job: Job, delay: i64 = 0) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let wait = if delay > 0 { delay } else { 0 }
+    ask_queue(job, "release:$wait")?
+}
+
+/// Removes the job once this run ends without an error, without running it again
+/// or failing it. Its chain goes on and its batch counts it as done.
+pub fn delete_job(job: Job) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    ask_queue(job, "delete")?
+}
+
+/// Fails the job for good once this run ends, however it ends and however many
+/// tries are left.
+pub fn fail_job_now(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    ask_queue(job, "fail:$reason")?
+}
+
+/// How a run of a job ended.
+@derive(Copy, Show, Eq)
+pub enum JobOutcome {
+    Succeeded
+    Released
+    Deleted
+    /// The run failed and the job will be tried again.
+    Retrying
+    /// The job failed for good.
+    Failed
+}
+
+/// One run of a job, for the app to watch.
+pub struct JobEvent {
+    pub id: i64
+    pub name: str
+    pub queue: str
+    /// The number of this run, from 1.
+    pub attempt: i64
+    pub outcome: JobOutcome
+    /// Why it failed; empty unless the outcome is `.Retrying` or `.Failed`.
+    pub error: str
+}
+
+/// Records how a run ended: `finish_job` when `error` is `.None` and `fail_job`
+/// otherwise, after what the job asked for. Returns what was done.
+pub fn settle_job(job: Job, error: Option<str>) -> JobEvent needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = job.id
+    let attempt = job.attempts
+    let batch = job.batch
+    let name = job.name.clone()
+    let queue = job.queue.clone()
+    let asked = cache_pull(request_key(job))? ?? ""
+    let why = ""
+    let outcome: JobOutcome = if asked.starts_with("fail:") {
+        let reason: view str = asked[5..]
+        why = reason.to_owned()
+        fail_for_good(job, why)?
+        .Failed
+    } else if error is .Some(reason) {
+        why = reason.clone()
+        record_error(job, why)?
+    } else if asked.starts_with("release:") {
+        let delay: view str = asked[8..]
+        release_reserved(job, std.num.parse_i64(delay.to_owned()) ?? 0)?
+        .Released
+    } else {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } { complete_job(job)? }
+        })?
+        if asked == "delete" { .Deleted } else { .Succeeded }
+    }
+    if batch != 0 { stamp_batch(batch)? }
+    JobEvent { id, name, queue, attempt, outcome, error: why }
+}
+
+/// Only the run that has the job may give it back.
+fn release_reserved(job: Job, delay: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = job.id
+    let attempts = job.attempts
+    let available = std.sys.Clock.wall().ns / 1_000_000_000 + delay
+    let _ = sql"UPDATE jobs SET available = $available, error = $RELEASED WHERE id = $id AND attempts = $attempts AND available <> 0".exec()?
+}
+
+/// The job's limits; all zero without `job_control_migrations`.
+@derive(Copy, sql.Row)
+struct Limits {
+    max_exceptions: i64
+    retry_until: i64
+}
+
+fn job_limits(id: i64) -> Limits needs { sql.Db } fails { sql.Error } {
+    let found: Option<Limits> = if has_column("jobs", "retry_until")? {
+        sql"SELECT max_exceptions, retry_until FROM jobs WHERE id = $id".query_opt<Limits>()?
+    } else {
+        .None
+    }
+    found ?? Limits { max_exceptions: 0, retry_until: 0 }
+}
+
+/// A failed run: the job is tried again unless it has no tries left, this was
+/// the last of its `max_exceptions`, or its next try would be past `retry_for`.
+fn record_error(job: Job, reason: str) -> JobOutcome needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = job.id
+    let attempts = job.attempts
+    let most = job.max_tries
+    let limits = job_limits(id)?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let expired = limits.retry_until > 0 && now + retry_delay(job) >= limits.retry_until
+    // An empty reason would look like a run that never ended.
+    let why = if reason.is_empty() { "failed" } else { reason }
+    let last = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            let spent = false
+            if limits.max_exceptions > 0 {
+                // Once for each run: its row has no error until now.
+                let _ = sql"UPDATE jobs SET exceptions = exceptions + 1 WHERE id = $id AND attempts = $attempts AND error = ''".exec()?
+                spent = sql"SELECT COUNT(*) FROM jobs WHERE id = $id AND exceptions >= max_exceptions".scalar<i64>()? > 0
+            }
+            if (spent || expired) && attempts < most {
+                force_failure(job, why)?
+                true
+            } else {
+                record_failure(job, why)?
+                attempts >= most
+            }
+        }
+    })?
+    stamp_failure(id)?
+    if last { .Failed } else { .Retrying }
+}
+
+fn fail_for_good(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = job.id
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { force_failure(job, reason)? }
+    })?
+    stamp_failure(id)?
+}
+
+/// Uses up the job's tries, so that it counts as failed like any other.
+fn force_failure(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = job.id
+    let attempts = job.attempts
+    let most = job.max_tries
+    if sql"UPDATE jobs SET attempts = max_tries WHERE id = $id AND attempts = $attempts AND available <> 0".exec()? == 0 { return }
+    record_failure(Job { id, name: job.name.clone(), payload: job.payload.clone(), attempts: most, max_tries: most, backoff: job.backoff.clone(), unique_key: job.unique_key.clone(), chain: job.chain.clone(), batch: job.batch, queue: job.queue.clone(), timeout: job.timeout }, reason)?
+}
+
+/// When the job failed, apart from the rest, so that an app without
+/// `failed_time_migrations` still records the failure.
+fn stamp_failure(id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !has_column("jobs", "failed_at")? { return }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let _ = sql"UPDATE jobs SET failed_at = $now WHERE id = $id AND attempts >= max_tries AND available = 0 AND failed_at = 0".exec()?
+}
+
+/// Jobs released on their last try, and, for `max_exceptions`, runs whose
+/// worker died with tries left.
+fn fail_released_and_lost(named: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let released = if named {
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout FROM jobs WHERE error = $RELEASED AND attempts >= max_tries AND available <= $now AND available <> 0"
+    } else {
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout FROM jobs WHERE error = $RELEASED AND attempts >= max_tries AND available <= $now AND available <> 0"
+    }
+    for job in released.query_as<Job>()? { fail_job(job, "it was released on the last of its tries")? }
+    if !has_column("jobs", "max_exceptions")? { return }
+    let lost = if named {
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout FROM jobs WHERE max_exceptions > 0 AND error = '' AND attempts > 0 AND attempts < max_tries AND available <= $now AND available <> 0"
+    } else {
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout FROM jobs WHERE max_exceptions > 0 AND error = '' AND attempts > 0 AND attempts < max_tries AND available <= $now AND available <> 0"
+    }
+    for job in lost.query_as<Job>()? { fail_job(job, "its worker stopped before it finished")? }
+}
+
+/// Makes a job just reserved ready to run, or fails it when its `retry_for` has
+/// passed, and answers `.None`.
+fn begin_job(move job: Job) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // IDs and run numbers come round again: after `queue:retry`, for one.
+    cache_forget(request_key(job))?
+    let limits = job_limits(job.id)?
+    if limits.retry_until == 0 || std.sys.Clock.wall().ns / 1_000_000_000 < limits.retry_until { return .Some(job) }
+    let batch = job.batch
+    fail_for_good(job, "it has run past its retry_for")?
+    if batch != 0 { stamp_batch(batch)? }
+    .None
+}
+
+/// A fresh window and count for the failed job `id`, or all of them when it
+/// is 0.
+fn renew_limits(id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !has_column("jobs", "retry_until")? { return }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let _ = sql"UPDATE jobs SET exceptions = 0, retry_until = CASE WHEN retry_for > 0 THEN $now + retry_for ELSE 0 END WHERE attempts >= max_tries AND available <= $now AND ($id = 0 OR id = $id)".exec()?
+}
+
+/// Notes when a batch ended: its last job has succeeded or failed for good.
+fn stamp_batch(id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !has_column("job_batches", "finished_at")? { return }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let _ = sql"UPDATE job_batches SET finished_at = $now WHERE id = $id AND pending = failed AND finished_at = 0".exec()?
+}
+
+/// Batches with a job queued again have not ended after all.
+fn reopen_batches() needs { sql.Db } fails { sql.Error } {
+    if !has_column("job_batches", "finished_at")? { return }
+    let _ = sql"UPDATE job_batches SET finished_at = 0 WHERE finished_at > 0 AND pending <> failed".exec()?
+}
+
+/// Deletes batches that ended at least `hours` ago, and returns how many. With
+/// `unfinished` or `cancelled` at 0 or more, also those made that many hours
+/// ago that have not ended, or were cancelled. A batch from before
+/// `job_control_migrations` counts as old. Jobs still waiting for a deleted
+/// batch run on their own.
+pub fn prune_batches(hours: i64 = 24, unfinished: i64 = -1, cancelled: i64 = -1) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let finished_before = now - hours * 3600
+    let unfinished_before = if unfinished < 0 { -1 } else { now - unfinished * 3600 }
+    let cancelled_before = if cancelled < 0 { -1 } else { now - cancelled * 3600 }
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            let count = sql"DELETE FROM job_batches WHERE (pending = failed AND finished_at <= $finished_before AND (finished_at > 0 OR created_at = 0)) OR (pending <> failed AND created_at <= $unfinished_before) OR (cancelled = 1 AND created_at <= $cancelled_before)".exec()?
+            // A new batch may get an old one's ID.
+            let _ = sql"UPDATE jobs SET batch = 0 WHERE batch <> 0 AND NOT EXISTS (SELECT 1 FROM job_batches WHERE job_batches.id = jobs.batch)".exec()?
+            count
+        }
+    })?
+}
+
+/// What stands between a job and its handler.
+pub enum JobMiddleware {
+    RateLimited { key: str, max: i64, seconds: i64 }
+    WithoutOverlapping { key: str, release_after: i64, expire_after: i64, delete: bool }
+}
+
+/// At most `max` runs under `key` in `seconds`; a job over the limit is
+/// released until there is room. Needs `limit_migrations`.
+pub fn rate_limited(key: str, max: i64, seconds: i64) -> JobMiddleware {
+    .RateLimited { key: key.clone(), max, seconds }
+}
+
+/// One job at a time under `key`. One that finds another running is released
+/// for `release_after` seconds, or with `delete` removed. The claim lapses after
+/// `expire_after` seconds, should its worker die; 0 keeps it until the job ends.
+pub fn without_overlapping(key: str, release_after: i64 = 10, expire_after: i64 = 3600, delete: bool = false) -> JobMiddleware {
+    .WithoutOverlapping { key: key.clone(), release_after, expire_after, delete }
+}
+
+/// Runs `run` behind `middleware`, the first outermost. A job stopped by one is
+/// released or deleted, and `run` is not called:
+///
+///     return marrow.through(job, [marrow.without_overlapping("report")], { build(job.payload) })?
+pub fn through(job: Job, middleware: Vec<JobMiddleware>, run: () -> Option<str>) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let owner = "${job.id}:${job.attempts}"
+    let held: Vec<str> = []
+    let stopped = false
+    for one in middleware {
+        match one {
+            .RateLimited { key, max, seconds } => {
+                let bucket = "job:$key"
+                if too_many(bucket, max, seconds)? {
+                    let now = std.sys.Clock.wall().ns / 1_000_000_000
+                    let oldest = sql"SELECT COALESCE(MIN(at), $now) FROM rate_hits WHERE key = $bucket".scalar<i64>()?
+                    let wait = if oldest + seconds > now { oldest + seconds - now } else { 1 }
+                    let until = job_limits(job.id)?.retry_until
+                    if until > 0 && now + wait >= until {
+                        fail_job_now(job, "it is rate limited past its retry_for")?
+                    } else {
+                        release_job(job, wait)?
+                    }
+                    stopped = true
+                }
+            }
+            .WithoutOverlapping { key, release_after, expire_after, delete } => {
+                let name = "job:$key"
+                if take_lock(name, owner, expire_after)? {
+                    held.push(name)
+                } else {
+                    if delete { delete_job(job)? } else { release_job(job, release_after)? }
+                    stopped = true
+                }
+            }
+        }
+        if stopped { break }
+    }
+    let outcome: Option<str> = if stopped { .None } else { run() }
+    for name in held { let _ = release_lock(name, owner)? }
+    outcome
+}
