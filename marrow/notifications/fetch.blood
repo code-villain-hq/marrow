@@ -1,0 +1,126 @@
+namespace marrow
+
+// Attachments that are downloaded when the mail is delivered, after Laravel's
+// `Attachment::fromUrl`. The URL may come from a visitor, so the request goes
+// through the client that connects only to public addresses: every address a
+// name resolves to is checked, the connection is made to a checked address, and
+// each redirect is checked again.
+
+/// Why a URL attachment could not be downloaded. `forever` when trying again
+/// would not help. It never repeats the URL, whose query can hold a secret.
+@derive(Show)
+struct FetchFailed {
+    why: str
+    forever: bool
+}
+
+/// The longest a download takes, and the most redirects it follows.
+const FETCH_MILLIS: u64 = 30_000
+const FETCH_REDIRECTS: u32 = 5
+
+/// Attaches the file at an `https` URL, downloaded when the mail is delivered:
+/// by `queue:work`, or by `smtp_send`. It is sent as `name`, by default the
+/// last part of the URL's path, with the type that name's ending suggests. All
+/// of a message's files share its 25 MiB. A URL with a user name or password,
+/// one that leads to a private or local address, and any answer but 200 are
+/// refused, and the mail is not sent. Printed mail downloads nothing.
+pub fn attach_url(url: str, name: str = "", content_type: str = "") -> Attachment {
+    let sent_as = if name.is_empty() { url_file_name(url) } else { name.clone() }
+    let kind = if content_type.is_empty() { bare_type(type_of(sent_as)) } else { content_type.clone() }
+    Attachment { name: sent_as, content_type: kind, data: "", url: url.clone() }
+}
+
+fn url_file_name(url: str) -> str {
+    let target = try { http.parse_url(url)?.target.clone() } catch { http.BadUrl { .. } => "" }
+    let (path, _) = split_query(target)
+    let parts = path.split("/")
+    let last = parts[parts.len() - 1].clone()
+    let decoded = match decode_path(last) {
+        .Some(found) => found
+        .None => ""
+    }
+    if file_name(decoded) { decoded } else { "attachment" }
+}
+
+/// Whether `url` is one `attach_url` may download.
+fn fetchable_url(url: str) -> bool {
+    try { http.parse_url(url)?.scheme is .Https } catch { http.BadUrl { .. } => false }
+}
+
+fn has_urls(mail: Mail) -> bool {
+    for file in mail.attachments { if !file.url.is_empty() { return true } }
+    for file in mail.inline { if !file.url.is_empty() { return true } }
+    false
+}
+
+/// The bytes at `url`, at most `limit` of them. `config` is the client's rule
+/// about where it may go: delivery passes the strict default, and only tests
+/// pass another, to reach a fake on this machine.
+fn fetch_url(url: str, limit: u64, config: http.ClientFetchConfig) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
+    let timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: FETCH_MILLIS, total_ms: FETCH_MILLIS, idle_ms: FETCH_MILLIS }
+    // Compressed bytes would be attached as they came, so none are asked for.
+    let request = try { http.ClientRequest.get(url).with_header("Accept-Encoding", "identity")? } catch {
+        _ => fail FetchFailed { why: "the request could not be made", forever: true }
+    }
+    let bounded = request.with_timeout(timeout).with_max_response_bytes(limit)
+    provide { http.DnsLookup, http.ClientFetch(config) } {
+        let response = try { http.execute_with_redirects(bounded, http.RedirectConfig { max_redirects: FETCH_REDIRECTS })? } catch {
+            http.ClientError.Request { kind, .. } => fail request_failure(kind)
+            http.ClientError.Response { kind, status, .. } => fail response_failure(kind, status)
+        }
+        if response.status != 200 { fail status_failure(response.status) }
+        let encoding = response.headers.get("content-encoding") ?? ""
+        if !encoding.is_empty() && std.text.lower(encoding) != "identity" { fail FetchFailed { why: "the server compressed the file", forever: true } }
+        if response.body.len() > limit { fail too_large() }
+        response.body.clone()
+    }
+}
+
+fn too_large() -> FetchFailed { FetchFailed { why: "the attached files are over 25 MiB together", forever: true } }
+
+fn status_failure(status: u16) -> FetchFailed {
+    // A client error stays one, but for a timeout and a rate limit.
+    let forever = status < 500 && status != 408 && status != 429
+    FetchFailed { why: "its server answered $status", forever }
+}
+
+fn response_failure(kind: http.ResponseError, status: u16) -> FetchFailed {
+    match kind {
+        .BodyTooLarge { .. } => too_large()
+        .Status => status_failure(status)
+        .Decode { .. } | .Malformed { .. } => FetchFailed { why: "its server's answer could not be read", forever: false }
+    }
+}
+
+fn request_failure(kind: http.RequestError) -> FetchFailed {
+    match kind {
+        .PrivateAddress { .. } => FetchFailed { why: "it leads to a local or private address", forever: true }
+        .Insecure | .Downgrade { .. } => FetchFailed { why: "it must use HTTPS", forever: true }
+        .InvalidUrl { .. } | .InvalidHeader { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } => FetchFailed { why: "its URL or redirect is not allowed", forever: true }
+        .Dns { .. } => FetchFailed { why: "its host was not found", forever: false }
+        .Tls { .. } => FetchFailed { why: "no secure connection could be made", forever: false }
+        .Timeout { .. } | .Cancelled => FetchFailed { why: "it took too long", forever: false }
+        .Connect { .. } | .Transport { .. } | .BodyRead { .. } => FetchFailed { why: "its server could not be reached", forever: false }
+    }
+}
+
+/// Downloads every URL attachment of `mail` into it, within what its other
+/// files leave of the 25 MiB.
+fn fetch_attachments(mut mail: Mail, config: http.ClientFetchConfig) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
+    let held: u64 = 0
+    for file in mail.inline { held += file.data.len() / 4 * 3 }
+    for file in mail.attachments { held += file.data.len() / 4 * 3 }
+    let left = if held < ATTACHMENT_LIMIT { ATTACHMENT_LIMIT - held } else { 0 }
+    for i in 0..mail.attachments.len() {
+        if mail.attachments[i].url.is_empty() { continue }
+        let bytes = fetch_url(mail.attachments[i].url, left, config)?
+        left -= bytes.len()
+        mail.attachments[i] = attach(mail.attachments[i].name, bytes.view_of(), mail.attachments[i].content_type)
+    }
+    for i in 0..mail.inline.len() {
+        if mail.inline[i].url.is_empty() { continue }
+        let bytes = fetch_url(mail.inline[i].url, left, config)?
+        left -= bytes.len()
+        mail.inline[i] = attach(mail.inline[i].name, bytes.view_of(), mail.inline[i].content_type)
+    }
+}

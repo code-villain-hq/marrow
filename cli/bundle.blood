@@ -17298,6 +17298,86 @@ pub fn file_field(name: str, label: str) -> html.Html {
         <label>$label<input type="file" name="$name"></label>
         """
 }
+
+/// Keeps the key for upload URLs apart from the one the "signed" middleware
+/// checks with, so neither kind of link works as the other.
+const UPLOAD_KEY_PURPOSE: str = "marrow upload url v1"
+
+const UPLOAD_MAX: str = "max"
+const UPLOAD_TYPE: str = "upload-content-type"
+
+fn upload_key(key: str) -> str {
+    if key.is_empty() { return "" }
+    std.enc.hex_str(std.crypto.hmac_sha256(key, UPLOAD_KEY_PURPOSE))
+}
+
+/// A URL a client may `PUT` a file's bytes to until `expires`, in Unix seconds,
+/// after `temporaryUploadUrl`. It writes `path` and no other file, takes at most
+/// `max_bytes`, and requires the `Content-Type` `content_type` when one is
+/// given, which does not check the bytes. Until it expires it can be used again.
+/// Whoever holds it may write the file, so choose `path` yourself, extension
+/// included. `route` ends in `*path`, takes `PUT` without a CSRF token and
+/// answers with `receive_upload`:
+///
+///     r.put("upload", "/upload/*path", UPLOAD)
+///     r.without_csrf("upload")
+///     r.max_body("upload", 10_000_000)
+///     // UPLOAD => session.receive_upload(req, marrow.public_disk())
+pub fn temporary_upload_url(config: SessionConfig, route: str, path: str, expires: i64, max_bytes: u64 = 5_000_000, content_type: str = "") -> str fails { UnsignableUrl } {
+    let target = "${trim_slashes(route)}/${escape_rest(path)}"
+    let terms = with_query(target, [(UPLOAD_MAX, "$max_bytes")])
+    if !content_type.is_empty() { terms = with_query(terms, [(UPLOAD_TYPE, content_type.clone())]) }
+    temporary_signed_url(SessionConfig { key: upload_key(config.key), url: config.url.clone() }, terms, expires)?
+}
+
+/// Writes the body of a request for a `temporary_upload_url` to the path on
+/// `disk` that was signed, the route's `*path`: 204 when stored. 403 for a link
+/// that was changed, has expired or was not made for uploading, 405 for a method
+/// other than `PUT`, 413 for a body over the signed size, 415 for another
+/// content type, and 404 for a path the disk refuses. The route's own body limit
+/// (`Routes.max_body`) applies first.
+pub fn Session.receive_upload(s: Session, req: http.Request, disk: Disk) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if req.method() != .Put { return abort_response(req, 405, "Method not allowed.", []).with_header("Allow", "PUT") }
+    let refused = abort_response(req, 403, "Invalid signature.", [])
+    // As the "signed" middleware: a plain `Session.guest` has no key.
+    let .Some(links) = s.links else { return refused }
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    let previous: Vec<str> = []
+    for old in links.previous { previous.push(upload_key(old)) }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if keys_refusal(upload_key(links.key), previous, links.url, path, query, "", now) is .Some(why) {
+        return abort_response(req, 403, why, [])
+    }
+    // Every term below is covered by the signature.
+    let max = ""
+    let kind = ""
+    let expiring = false
+    for part in query.split("&") {
+        let name = query_name(part)
+        if name == UPLOAD_MAX { max = part_value(part) }
+        if name == UPLOAD_TYPE { kind = part_value(part) }
+        if name == EXPIRES { expiring = true }
+    }
+    let limit = std.num.parse_i64(max) ?? -1
+    if !expiring || limit < 0 || req.param_count == 0 { return refused }
+    if !kind.is_empty() && (req.header("content-type") ?? "") != kind {
+        return abort_response(req, 415, "The content type is not the one the link was made for.", [])
+    }
+    let body = req.body_bytes()
+    if body.len() > limit.to_u64() { return abort_response(req, 413, "The file is too large.", []) }
+    let .Some(found) = decode_path(req.param(req.param_count.to_u64() - 1) ?? "") else { return not_found() }
+    try {
+        disk.put(found, body)?
+        http.Response.empty(204)
+    } catch {
+        BadPath {} => not_found()
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("could not store an upload: $kind at $path")
+            abort_response(req, 500, "The file could not be stored.", [])
+        }
+    }
+}
 "## },
         File { path: "vendor/marrow/http/urls.blood", text: r##"namespace marrow
 
@@ -17806,6 +17886,11 @@ fn extras_fault(mail: Mail) -> Option<str> {
     for file in mail.inline {
         if !file_name(file.name) || !address(file.name) || !ascii(file.name) || !media_type(file.content_type) { return .Some("an inline file's name or type is not allowed") }
     }
+    for files in [mail.attachments.view_of(), mail.inline.view_of()] {
+        for file in files {
+            if !file.url.is_empty() && !fetchable_url(file.url) { return .Some("an attached URL must be https, without a user name or password") }
+        }
+    }
     if files_too_large(mail) { return .Some("the attached files are over 25 MiB together") }
     .None
 }
@@ -18041,6 +18126,133 @@ fn with_inline_images(mail: Mail) -> str {
     page
 }
 "## },
+        File { path: "vendor/marrow/notifications/fetch.blood", text: r##"namespace marrow
+
+// Attachments that are downloaded when the mail is delivered, after Laravel's
+// `Attachment::fromUrl`. The URL may come from a visitor, so the request goes
+// through the client that connects only to public addresses: every address a
+// name resolves to is checked, the connection is made to a checked address, and
+// each redirect is checked again.
+
+/// Why a URL attachment could not be downloaded. `forever` when trying again
+/// would not help. It never repeats the URL, whose query can hold a secret.
+@derive(Show)
+struct FetchFailed {
+    why: str
+    forever: bool
+}
+
+/// The longest a download takes, and the most redirects it follows.
+const FETCH_MILLIS: u64 = 30_000
+const FETCH_REDIRECTS: u32 = 5
+
+/// Attaches the file at an `https` URL, downloaded when the mail is delivered:
+/// by `queue:work`, or by `smtp_send`. It is sent as `name`, by default the
+/// last part of the URL's path, with the type that name's ending suggests. All
+/// of a message's files share its 25 MiB. A URL with a user name or password,
+/// one that leads to a private or local address, and any answer but 200 are
+/// refused, and the mail is not sent. Printed mail downloads nothing.
+pub fn attach_url(url: str, name: str = "", content_type: str = "") -> Attachment {
+    let sent_as = if name.is_empty() { url_file_name(url) } else { name.clone() }
+    let kind = if content_type.is_empty() { bare_type(type_of(sent_as)) } else { content_type.clone() }
+    Attachment { name: sent_as, content_type: kind, data: "", url: url.clone() }
+}
+
+fn url_file_name(url: str) -> str {
+    let target = try { http.parse_url(url)?.target.clone() } catch { http.BadUrl { .. } => "" }
+    let (path, _) = split_query(target)
+    let parts = path.split("/")
+    let last = parts[parts.len() - 1].clone()
+    let decoded = match decode_path(last) {
+        .Some(found) => found
+        .None => ""
+    }
+    if file_name(decoded) { decoded } else { "attachment" }
+}
+
+/// Whether `url` is one `attach_url` may download.
+fn fetchable_url(url: str) -> bool {
+    try { http.parse_url(url)?.scheme is .Https } catch { http.BadUrl { .. } => false }
+}
+
+fn has_urls(mail: Mail) -> bool {
+    for file in mail.attachments { if !file.url.is_empty() { return true } }
+    for file in mail.inline { if !file.url.is_empty() { return true } }
+    false
+}
+
+/// The bytes at `url`, at most `limit` of them. `config` is the client's rule
+/// about where it may go: delivery passes the strict default, and only tests
+/// pass another, to reach a fake on this machine.
+fn fetch_url(url: str, limit: u64, config: http.ClientFetchConfig) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
+    let timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: FETCH_MILLIS, total_ms: FETCH_MILLIS, idle_ms: FETCH_MILLIS }
+    // Compressed bytes would be attached as they came, so none are asked for.
+    let request = try { http.ClientRequest.get(url).with_header("Accept-Encoding", "identity")? } catch {
+        _ => fail FetchFailed { why: "the request could not be made", forever: true }
+    }
+    let bounded = request.with_timeout(timeout).with_max_response_bytes(limit)
+    provide { http.DnsLookup, http.ClientFetch(config) } {
+        let response = try { http.execute_with_redirects(bounded, http.RedirectConfig { max_redirects: FETCH_REDIRECTS })? } catch {
+            http.ClientError.Request { kind, .. } => fail request_failure(kind)
+            http.ClientError.Response { kind, status, .. } => fail response_failure(kind, status)
+        }
+        if response.status != 200 { fail status_failure(response.status) }
+        let encoding = response.headers.get("content-encoding") ?? ""
+        if !encoding.is_empty() && std.text.lower(encoding) != "identity" { fail FetchFailed { why: "the server compressed the file", forever: true } }
+        if response.body.len() > limit { fail too_large() }
+        response.body.clone()
+    }
+}
+
+fn too_large() -> FetchFailed { FetchFailed { why: "the attached files are over 25 MiB together", forever: true } }
+
+fn status_failure(status: u16) -> FetchFailed {
+    // A client error stays one, but for a timeout and a rate limit.
+    let forever = status < 500 && status != 408 && status != 429
+    FetchFailed { why: "its server answered $status", forever }
+}
+
+fn response_failure(kind: http.ResponseError, status: u16) -> FetchFailed {
+    match kind {
+        .BodyTooLarge { .. } => too_large()
+        .Status => status_failure(status)
+        .Decode { .. } | .Malformed { .. } => FetchFailed { why: "its server's answer could not be read", forever: false }
+    }
+}
+
+fn request_failure(kind: http.RequestError) -> FetchFailed {
+    match kind {
+        .PrivateAddress { .. } => FetchFailed { why: "it leads to a local or private address", forever: true }
+        .Insecure | .Downgrade { .. } => FetchFailed { why: "it must use HTTPS", forever: true }
+        .InvalidUrl { .. } | .InvalidHeader { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } => FetchFailed { why: "its URL or redirect is not allowed", forever: true }
+        .Dns { .. } => FetchFailed { why: "its host was not found", forever: false }
+        .Tls { .. } => FetchFailed { why: "no secure connection could be made", forever: false }
+        .Timeout { .. } | .Cancelled => FetchFailed { why: "it took too long", forever: false }
+        .Connect { .. } | .Transport { .. } | .BodyRead { .. } => FetchFailed { why: "its server could not be reached", forever: false }
+    }
+}
+
+/// Downloads every URL attachment of `mail` into it, within what its other
+/// files leave of the 25 MiB.
+fn fetch_attachments(mut mail: Mail, config: http.ClientFetchConfig) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
+    let held: u64 = 0
+    for file in mail.inline { held += file.data.len() / 4 * 3 }
+    for file in mail.attachments { held += file.data.len() / 4 * 3 }
+    let left = if held < ATTACHMENT_LIMIT { ATTACHMENT_LIMIT - held } else { 0 }
+    for i in 0..mail.attachments.len() {
+        if mail.attachments[i].url.is_empty() { continue }
+        let bytes = fetch_url(mail.attachments[i].url, left, config)?
+        left -= bytes.len()
+        mail.attachments[i] = attach(mail.attachments[i].name, bytes.view_of(), mail.attachments[i].content_type)
+    }
+    for i in 0..mail.inline.len() {
+        if mail.inline[i].url.is_empty() { continue }
+        let bytes = fetch_url(mail.inline[i].url, left, config)?
+        left -= bytes.len()
+        mail.inline[i] = attach(mail.inline[i].name, bytes.view_of(), mail.inline[i].content_type)
+    }
+}
+"## },
         File { path: "vendor/marrow/notifications/mail.blood", text: r##"namespace marrow
 
 /// The queued job that carries one message.
@@ -18080,6 +18292,8 @@ pub struct Attachment {
     pub content_type: str
     /// The file's bytes in base64.
     pub data: str
+    /// Where delivery downloads the file from, when it was made with `attach_url`.
+    pub url: str = ""
 }
 
 /// The most file content one message's attachments may hold together: 25 MiB.
@@ -18194,6 +18408,15 @@ pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { sql.Db, 
     }
     let mail = try { std.json.decode<Mail>(plain)? } catch {
         std.json.Bad { .. } => return .Some("the queued mail cannot be read")
+    }
+    // Downloaded here, so a URL that will never do fails the job at once.
+    let downloaded = try { fetch_attachments(mut mail, http.ClientFetchConfig {})? }
+    if downloaded is .Err(failure) {
+        let why = "an attachment was not downloaded: ${failure.why}"
+        if failure.forever {
+            try { give_up(job, why)? } catch { _ => {} }
+        }
+        return .Some(why)
     }
     // The same for every try of this job.
     let digest = std.crypto.hkdf_sha256_extract("marrow/message-id", "${job.id}\n${job.payload}")
@@ -18523,7 +18746,8 @@ fn mail_date(seconds: i64) -> str {
 /// are too large, or there are inline images without HTML.
 pub fn smtp_message(mail: Mail, from: str, from_name: str = "", date: str = "", message_id: str = "") -> Option<str> {
     if !email_address(from) || !shown_name(from_name) || !subject_text(mail.subject) { return .None }
-    if extras_fault(mail) is .Some(_) { return .None }
+    // A file still to be downloaded would be sent empty.
+    if extras_fault(mail) is .Some(_) || has_urls(mail) { return .None }
     for one in recipients(mail) {
         if mailbox(one) is .None { return .None }
     }
@@ -19288,6 +19512,14 @@ fn hand_over(move link: Link, mut seen: std.bytes.Bytes, ehlo: str, to: [str], m
 /// the same one. Left empty it is random.
 pub fn smtp_send(mail: Mail, config: MailConfig, message_id: str = "") -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
     if unsafe_sign_in(config) { return .Some(UNSAFE_SIGN_IN) }
+    if has_urls(mail) {
+        let whole = try { std.json.decode<Mail>(std.json.encode(mail))? } catch {
+            std.json.Bad { .. } => return .Some("the mail cannot be read")
+        }
+        let downloaded = try { fetch_attachments(mut whole, http.ClientFetchConfig {})? }
+        if downloaded is .Err(failure) { return .Some("an attachment was not downloaded: ${failure.why}") }
+        return smtp_send(whole, config, message_id)
+    }
     let unique = if !message_id.is_empty() { message_id.clone() } else {
         try {
             let bytes = std.sys.Random.bytes(16)?
@@ -20842,7 +21074,8 @@ fn wait_for(move run: std.sys.IoChild) needs { std.sys.Process, std.sys.Stdio } 
 // are relative to its root and may come from a visitor: absolute paths, `.` and
 // `..` segments, empty segments, backslashes, control characters and symbolic
 // links below the root are refused, for a source and for a destination. A
-// listing leaves links out. There is no cloud driver.
+// listing leaves links out. There is no cloud driver. A file of a public disk
+// can be kept private: see `Disk.set_visibility`.
 //
 //     let reports = marrow.disk("storage/app")
 //     reports.put("invoices/1.txt", std.bytes.of_str("Paid"))?
@@ -20879,7 +21112,7 @@ fn Disk.place(d: Disk, path: str) -> str needs { std.sys.Fs } fails { BadPath } 
     }
     let full = d.root.clone()
     for part in path.split("/") {
-        if part.is_empty() || part == "." || part == ".." { fail BadPath {} }
+        if part.is_empty() || part == "." || part == ".." || private_mark(part) { fail BadPath {} }
         full.push("/")
         full.push(part)
         // What is not there yet is no link.
@@ -20909,6 +21142,65 @@ fn Disk.make_parent(_d: Disk, full: str) needs { std.sys.Fs } fails { std.sys.Io
     }
 }
 
+/// Whether a name is that of a mark `marker_of` makes. No path may name one, so
+/// a visitor's path cannot remove it.
+fn private_mark(name: str) -> bool {
+    if name.len() <= 9 || name.byte(0) != '.' { return false }
+    std.text.lower(name).ends_with(".private")
+}
+
+/// The empty file beside the file at `full` that keeps it private.
+fn marker_of(full: str) -> str {
+    let cut = full.len()
+    while cut > 0 && full.byte(cut - 1) != '/' { cut -= 1 }
+    let folder: view str = full[0..cut]
+    let name: view str = full[cut..]
+    "${folder.to_owned()}.${name.to_owned()}.private"
+}
+
+fn marked(full: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(marker_of(full))?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn set_mark(full: str, private: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if private {
+        std.sys.Fs.write_atomic(marker_of(full), "")?
+    } else if marked(full) {
+        std.sys.Fs.remove(marker_of(full))?
+    }
+}
+
+/// `put` for a file that stays private on a public disk: `url` refuses it and
+/// `response` does not find it. It is marked before it is written.
+pub fn Disk.put_private(d: Disk, path: str, bytes: [u8]) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    let full = d.place(path)?
+    d.make_parent(full)?
+    set_mark(full, true)?
+    std.sys.Fs.write_atomic(full, bytes)?
+}
+
+/// Makes one file of a public disk private, or public again. Writing to the file
+/// keeps what was set, and copies and moves take it along. The mark is a hidden
+/// file beside it, `.<name>.private`, so a server other than `response` that
+/// reads the folder does not know of it. A file of a private disk cannot be
+/// made public: that is `NoPublicUrl`.
+///
+///     public_disk.set_visibility("avatars/1.png", false)?
+pub fn Disk.set_visibility(d: Disk, path: str, public: bool) needs { std.sys.Fs } fails { BadPath, NoPublicUrl, std.sys.IoError } {
+    let _ = d.file_stat(path)?
+    if public && d.base_url.is_empty() { fail NoPublicUrl {} }
+    set_mark(d.place(path)?, !public)?
+}
+
+/// `"public"` for a file of a public disk that was not made private, otherwise
+/// `"private"`.
+pub fn Disk.file_visibility(d: Disk, path: str) -> str needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    let _ = d.file_stat(path)?
+    if d.base_url.is_empty() || marked(d.place(path)?) { "private" } else { "public" }
+}
+
 /// A file's bytes, or `.None` when there is no such file.
 pub fn Disk.get(d: Disk, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
     if !d.exists(path)? { return .None }
@@ -20925,7 +21217,10 @@ pub fn Disk.exists(d: Disk, path: str) -> bool needs { std.sys.Fs } fails { BadP
 
 /// Removes a file. One that is not there is not a failure.
 pub fn Disk.delete(d: Disk, path: str) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
-    if d.exists(path)? { std.sys.Fs.remove(d.place(path)?)? }
+    let full = d.place(path)?
+    if d.exists(path)? { std.sys.Fs.remove(full)? }
+    // A mark left behind would make the next file of this name private.
+    if !d.directory_exists(path)? { set_mark(full, false)? }
 }
 
 /// The paths of the files directly in `dir` (the root when empty), sorted.
@@ -21057,13 +21352,25 @@ pub fn Disk.move_to(d: Disk, from: str, to: str) needs { std.sys.Fs } fails { Ba
     let source = d.other_file(d, from, to)?
     let target = d.place(to)?
     d.make_parent(target)?
+    let private = marked(source)
+    // Marked before the bytes arrive, unmarked only after they have.
+    if private { set_mark(target, true)? }
     std.sys.Fs.rename(source, target)?
+    if !private { set_mark(target, false)? }
+    set_mark(source, false)?
 }
 
 /// `copy` onto `other`, such as from a private disk to a public one.
 pub fn Disk.copy_to_disk(d: Disk, other: Disk, from: str, to: str) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
     let source = d.other_file(other, from, to)?
-    other.put(to, std.sys.Fs.read(source)?.view_of())?
+    let target = other.place(to)?
+    let private = marked(source)
+    if private {
+        other.put_private(to, std.sys.Fs.read(source)?.view_of())?
+    } else {
+        other.put(to, std.sys.Fs.read(source)?.view_of())?
+        set_mark(target, false)?
+    }
 }
 
 /// `move_to` onto `other`. The source is removed only once the copy is whole.
@@ -21363,9 +21670,10 @@ pub fn Disk.visibility(d: Disk) -> str { if d.base_url.is_empty() { "private" } 
 
 /// The address of a file on a public disk, such as `/storage/avatars/1.png`,
 /// whether or not the file exists yet. A route must answer it: see `response`.
+/// A file made private has none.
 pub fn Disk.url(d: Disk, path: str) -> str needs { std.sys.Fs } fails { BadPath, NoPublicUrl } {
     if d.base_url.is_empty() { fail NoPublicUrl {} }
-    let _ = d.place(path)?
+    if marked(d.place(path)?) { fail NoPublicUrl {} }
     "${d.base_url}/${escape_rest(path)}"
 }
 
@@ -21375,7 +21683,8 @@ pub fn Disk.mime_type(d: Disk, path: str) -> str needs { std.sys.Fs } fails { Ba
     sniff_mime(std.sys.Fs.read(d.place(path)?)?.view_of())
 }
 
-/// A stored file for the browser to show, or a 404. Its type follows the stored
+/// A stored file for the browser to show, or a 404, which is also the answer
+/// for a public disk's file that was made private. Its type follows the stored
 /// extension; one that is not safe to show is sent as a download. A public disk's
 /// files may be kept and revalidated by caches, a private disk's never: check
 /// first that this visitor may have the file. `path` is percent-encoded, as the
@@ -21394,6 +21703,8 @@ fn Disk.shown_file(d: Disk, req: http.Request, path: str) -> http.Response needs
     let present = try { d.exists(path)? } catch { BadPath {} => false }
     // Dot files, such as `.gitignore`, are not for visitors.
     if !present || path.starts_with(".") || path.contains("/.") { return not_found() }
+    let hidden = !d.base_url.is_empty() && try { marked(d.place(path)?) } catch { BadPath {} => true }
+    if hidden { return not_found() }
     let options = http.FileOptions { index: .None, redirect_trailing_slash: false, sniff_content_type: false }
     let file = http.serve_file(std.path.OsPath.from_str(d.root), "/${escape_rest(path)}", req, options)
     if file.status != 200 && file.status != 206 && file.status != 304 {
@@ -21411,6 +21722,69 @@ fn Disk.shown_file(d: Disk, req: http.Request, path: str) -> http.Response needs
     named.with_header("Content-Security-Policy", FILE_POLICY)
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("Cache-Control", caching)
+}
+"## },
+        File { path: "vendor/marrow/storage/streams.blood", text: r##"namespace marrow
+
+// Reading and writing a file a piece at a time, after `readStream` and
+// `writeStream`, so a large one is never whole in memory.
+
+/// The most bytes read at once.
+const STREAM_CHUNK: u64 = 65536
+
+/// More was written than `write_stream` allows. The old file is as it was.
+@derive(Copy, Show)
+pub struct StreamTooLarge {}
+
+/// Gives the file to `on_chunk` in order, in pieces of at most 64 KiB, until it
+/// ends or `on_chunk` answers `false`. `false` when there is no such file.
+///
+///     let lines = 0
+///     disk.read_stream("big.csv") { chunk => for b in chunk { if b == '\n' { lines += 1 } }; true }?
+pub fn Disk.read_stream(d: Disk, path: str, on_chunk: [u8] -> bool) -> bool needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    if !d.exists(path)? { return false }
+    let fd = std.sys.Fs.open(d.place(path)?, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buffer = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let got = std.sys.Fs.read_at(fd, at, STREAM_CHUNK, mut buffer)?
+        if got == 0 { break }
+        at += got
+        if !on_chunk(buffer.view_of()) { break }
+        buffer.consume(got)
+    }
+    true
+}
+
+/// Writes a file from the pieces `next` gives, making its folders, and returns
+/// its size. `next` fills the empty buffer it is given; leaving it empty ends
+/// the file. The old file stays until the new one is whole, and stays for good
+/// when more than `max_bytes` arrive, which is `StreamTooLarge`.
+pub fn Disk.write_stream(d: Disk, path: str, max_bytes: u64, next: (mut std.bytes.Bytes) -> ()) -> u64 needs { std.sys.Fs } fails { BadPath, StreamTooLarge, std.sys.IoError } {
+    let full = d.place(path)?
+    d.make_parent(full)?
+    let file = std.sys.AtomicFile.create(full, 0o644u32)?
+    let buffer = std.bytes.Bytes.new()
+    let size: u64 = 0
+    loop {
+        next(mut buffer)
+        let got = buffer.len()
+        if got == 0 { break }
+        if got > max_bytes - size {
+            std.sys.AtomicFile.abort(move file)
+            fail StreamTooLarge {}
+        }
+        let wrote = try file.write_all(buffer.view_of())
+        if wrote is .Err(error) {
+            std.sys.AtomicFile.abort(move file)
+            fail error
+        }
+        size += got
+        buffer.consume(got)
+    }
+    std.sys.AtomicFile.commit(move file)?
+    size
 }
 "## },
         File { path: "vendor/marrow/testing/assertions.blood", text: r##"namespace marrow
