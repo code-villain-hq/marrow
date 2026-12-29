@@ -299,6 +299,10 @@ provide { marrow.CrossOrigin(marrow.Cors { origins, max_age: .Some(600) }) } { .
 
 `paths` are prefixes, `methods` and `headers` allow what is asked when empty, and `exposed` names response headers a script may read. `credentials: true` lets cookies through only for origins you listed or matched with `https://*.domain`, never for `*` (Laravel echoes any origin there; Marrow does not). Paths outside `/api/` use the session cookie, so add them only with care. **Apps made before this** send no CORS headers until they add the wrapper.
 
+## Trusted hosts
+
+With `APP_URL` set, only requests for its host or a subdomain of it are answered; others get a 400, as Laravel's `TrustHosts` does. Without `APP_URL` any host is served, which stands in for Laravel's `local` environment. Name hosts yourself with `marrow.TrustHosts(["example.com", "*.example.com"])`. `X-Forwarded-Host` is never read, so a proxy must pass `Host` through. **Apps made before this** check nothing until they add the wrapper in `serve_app`.
+
 ## Caching and public pages
 
 Nothing is cached unless you say so. Every response is `Cache-Control: private, no-store` except files in `public/` and public pages.
