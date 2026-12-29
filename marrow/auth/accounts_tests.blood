@@ -116,3 +116,72 @@ test "an address that changed while its link was checked is not marked verified"
         assert mark_verified(1, "victim@example.com", 9)?
     }
 }
+
+/// The sign-in pages with queued mail, to see what would be sent.
+layer QueuedAccounts: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { auth_routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = SessionConfig { key: "0123456789abcdef0123456789abcdef", secure: false, queue_mail: true }
+        let session = try { Session.open(req, config)? } catch { e => {
+            std.sys.Stdio.eprintln("$e")
+            return server_error()
+        } }
+        let answer = auth(req, mut session, config) ?? forbidden()
+        session.save(answer, config)
+    }
+}
+
+/// `setup`'s account and the tables queued mail needs, migrated in one go.
+priv fn queued_setup() needs { sql.Db } fails { sql.Error } {
+    let all = auth_migrations(1)
+    all.append_move(role_migrations(3))
+    all.append_move(account_migrations(4))
+    all.append_move(limit_migrations(7))
+    all.append_move(sign_in_migrations(10))
+    all.append_move(verify_migrations(20))
+    all.append_move(two_factor_migrations(30))
+    all.append_move(token_migrations(40))
+    all.append_move(service_migrations(48))
+    all.append_move(queue_migrations(50))
+    all.append_move(queue_name_migrations(60))
+    all.append_move(job_timeout_migrations(70))
+    all.append_move(failed_time_migrations(80))
+    let _ = sql.migrate(all)?
+    let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', '')".exec()?
+}
+
+test "register and email change refuse an address with another in brackets" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, QueuedAccounts } {
+        queued_setup()?
+        let hashed = hash_password("long enough pass")?
+        let _ = sql"UPDATE users SET password = $hashed WHERE id = 1".exec()?
+        let bad = "a%3Cvictim%40example.test%3E"
+        let _ = http.call(.Post, "/register", guest_headers(), "_token=t&name=Eve&email=$bad&password=long+enough+pass&password_confirmation=long+enough+pass")
+        assert sql"SELECT COUNT(*) FROM users".scalar<i64>()? == 1
+        let refused = http.call(.Post, "/account/profile", acting_as(1), "_token=t&name=Ada&email=$bad&current_password=long+enough+pass")
+        assert body_text(refused).contains("is not an email address")
+        assert sql"SELECT email FROM users WHERE id = 1".scalar<str>()? == "ada@example.com"
+        assert queued_mail("0123456789abcdef0123456789abcdef")?.is_empty()
+    }
+}
+
+test "account mail is not sent to a stored address that is not bare" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, QueuedAccounts } {
+        queued_setup()?
+        let key = "0123456789abcdef0123456789abcdef"
+        let hashed = hash_password("long enough pass")?
+        let stored = "a<victim@example.test>"
+        let _ = sql"UPDATE users SET password = $hashed, email = $stored WHERE id = 1".exec()?
+        assert create_reset(stored)? is .None
+        let _ = http.call(.Post, "/forgot", guest_headers(), "_token=t&email=a%3Cvictim%40example.test%3E")
+        let _ = http.call(.Post, "/verify", acting_as(1), "_token=t")
+        assert queued_mail(key)?.is_empty()
+        assert sql"SELECT COUNT(*) FROM password_resets".scalar<i64>()? == 0
+        // Moving to a good address tells only the new one.
+        let moved = http.call(.Post, "/account/profile", acting_as(1), "_token=t&name=Ada&email=ada%40example.com&current_password=long+enough+pass")
+        assert moved.status == 303
+        let sent = queued_mail(key)?
+        assert sent.len() == 1 && sent[0].to == "ada@example.com" && sent[0].subject == "Verify your email address"
+    }
+}

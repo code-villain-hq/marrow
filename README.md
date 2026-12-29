@@ -226,7 +226,7 @@ r.where_in("tags.show", "tag", ["a", "b"])                           // and r.co
 r.without_middleware("admin.status", "auth")                         // after the group that added it
 ```
 
-- `any` and `options` routes need the CSRF token like any other. A request with `OPTIONS` needs it too when it carries a session cookie or `Authorization`; a browser's preflight carries neither. `GET` needs none, so **an `any` handler that changes data checks `req.method()` first**. An `any` route is never a public page.
+- `any` and `options` routes need the CSRF token like any other. A request with `OPTIONS` needs it too when it carries a session cookie or `Authorization`; a browser's preflight carries neither. `GET` and `HEAD` need none, so **an `any` handler that changes data writes only when `req.method()` is `POST`, `PUT`, `PATCH` or `DELETE`** (checking for "not `GET`" would let `HEAD` write). An `any` route is never a public page.
 - A parameter that breaks a constraint is a 404, which a fallback may take. The pattern must match the whole value, and an unsupported one stops the app starting. `spoof_method`, `fall_back` and `restore` apply constraints, so a hand-written app calls one before reading the route.
 - `without_middleware` takes the exact name and fails at startup when the route does not have it. CSRF is not middleware: only `without_csrf` turns it off.
 
@@ -744,6 +744,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - `/account/delete`, linked from `/account`, asks for the password again and then removes the account, its sign-ins, API tokens, reset link and recovery codes. Your own tables lose its rows where their foreign key cascades. `marrow.delete_account(id)` does the same from code.
 - Signing in stores the password again when its hash was made at a lower Argon2id cost than now. A costlier hash is left alone.
 - `/forgot` makes a one-hour reset link. A link that is used up or expired shows no form. Set `APP_URL` to the address visitors use. A reset for an address that was never verified also turns two-factor sign-in off, so whoever registered with someone else's address cannot keep them out. A verified account keeps it. Changing the email makes the account unverified until the new address is verified.
+- Registering and changing the email take one bare address only, not `Name <address>`. Verification, reset and change-notice mail is not sent to a stored address that is not bare, and no reset link is made for it. `Name <address>` is for mail your own code builds.
 - Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
 - **Mail is printed to the terminal** until `MAIL_PORT` names a mail server. Then it is queued, and `blood run -- queue:work` delivers it. See [Sending mail](#sending-mail).
@@ -951,7 +952,7 @@ pub fn Post.global(move q: marrow.Select) -> marrow.Select {
 }
 ```
 
-`without_global_scope("published")` and `without_global_scopes()` leave them out. Name the table in a condition, as pivot lists join another. `update(record)` saves a record whatever the global scopes say; `find`, `delete`, `restore` and `force_delete` keep to them. A `:unique` check looks at every row. There is no automatic scope on `marrow.query("posts")` or SQL of your own: Blood has no reflection to find a table's model by.
+`without_global_scope("published")` and `without_global_scopes()` leave them out. Name the table in a condition, as pivot lists join another. `update(record)` and `record.change(edit)` save a record whatever the global scopes say; `find`, `delete`, `restore` and `force_delete` keep to them. A `:unique` check looks at every row. There is no automatic scope on `marrow.query("posts")` or SQL of your own: Blood has no reflection to find a table's model by.
 
 Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no `where_<column>` methods made up from names, and `update` sets values, not expressions (write `sql"..."` or use `sql.Update`).
 
@@ -1116,7 +1117,7 @@ pub fn Post.deleting(record: Post) fails { sql.Error, marrow.Abort } {
 - `Post.find_many(ids)` reads several at once, leaving out what `find` would not give. It asks no policy: use `Post.visible`.
 - `Post.create_many(records)` saves all of them or none, each with its hooks. `marrow.insert_or_ignore` inserts rows without hooks.
 - `post.fresh()` reads the record again, as an `Option`; `post.refresh()` replaces the one you hold, or answers 404.
-- `post.change(edit)` is a partial update. `edit` gets the record as the database has it now, and only the columns it leaves different are written, so a change made meanwhile to another column stays. Nothing different writes nothing (`saving` and `saved` still run). `Post.dirty(old, new)` names the columns that differ. There is no filling from a list of names and values, so a form cannot set a column your code does not.
+- `post.change(edit)` is a partial update. `edit` gets the record as the database has it now, and only the columns it leaves different are written, so a change made meanwhile to another column stays. Nothing different writes nothing (`saving` and `saved` still run). `Post.dirty(old, new)` names the columns that differ. Like `update`, it reads the record you hold by its id, **whatever the global scopes say** (soft-deleted records stay out): ask `changeable` or a `Post.query()` read first when a scope decides who may touch it. There is no filling from a list of names and values, so a form cannot set a column your code does not.
 
 ```blood
 let saved = post.change({ move next =>
