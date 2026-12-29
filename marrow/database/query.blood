@@ -29,6 +29,8 @@ pub struct Select {
     priv skips_locked: bool
     /// Conditions that hold until the query leaves them out by name.
     priv scoped: Vec<Scoped>
+    /// Whether `delete` marks rows as deleted and keeps them.
+    priv soft: bool
 }
 
 struct Scoped {
@@ -43,7 +45,7 @@ const SOFT_DELETES: str = "soft_deletes"
 enum RowLock { Open, Update, Share }
 
 pub fn query(table: str) -> Select {
-    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false, scoped: [] }
+    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false, scoped: [], soft: false }
 }
 
 /// The rows of any of these queries, without repeats. What follows applies to
@@ -121,6 +123,24 @@ pub fn Select.left_join(move q: Select, table: str, first: str, second: str) -> 
     q.joining("LEFT JOIN", table, sql"$left = $right")
 }
 
+/// As `join`, keeping the rows of `table` without a match too, with the query's
+/// own columns empty: read those as `Option`. The query's conditions, its global
+/// scopes among them, still apply to the joined result. It has to be the
+/// query's first join.
+pub fn Select.right_join(move q: Select, table: str, first: str, second: str) -> Select {
+    let left = column_ref(first)
+    let right = column_ref(second)
+    q.right_join_on(table, sql"$left = $right")
+}
+
+/// Every row of the query beside every row of `table`.
+pub fn Select.cross_join(move q: Select, table: str) -> Select {
+    let next = q
+    let other = sql.ident(table)
+    next.joins.push(sql"CROSS JOIN $other")
+    next
+}
+
 /// A join on any condition, such as `sql"..."` with bound values.
 pub fn Select.join_on(move q: Select, table: str, condition: sql.Query) -> Select {
     q.joining("INNER JOIN", table, condition)
@@ -128,6 +148,21 @@ pub fn Select.join_on(move q: Select, table: str, condition: sql.Query) -> Selec
 
 pub fn Select.left_join_on(move q: Select, table: str, condition: sql.Query) -> Select {
     q.joining("LEFT JOIN", table, condition)
+}
+
+pub fn Select.right_join_on(move q: Select, table: str, condition: sql.Query) -> Select {
+    // Blood's SQLite has no `RIGHT JOIN`, so it is the left join read from the
+    // other side. After another join that would need the two bracketed.
+    let next = q
+    if !next.joins.is_empty() {
+        next.joins.push(unusable())
+        return next
+    }
+    let own = next.from_part()
+    let on = condition.clone()
+    next.from = .Some(sql.ident(table))
+    next.joins.push(sql"LEFT JOIN $own ON $on")
+    next
 }
 
 fn Select.selecting(move q: Select, item: sql.Query) -> Select {
@@ -328,8 +363,10 @@ fn Select.inner(q: Select) -> sql.Query {
 
 /// Leaves out soft-deleted rows: those with a `deleted_at`.
 pub fn Select.without_trashed(move q: Select) -> Select {
-    let deleted = column_ref("${q.table}.deleted_at")
-    q.filter(sql"$deleted IS NULL")
+    let next = q
+    next.soft = true
+    let deleted = column_ref("${next.table}.deleted_at")
+    next.filter(sql"$deleted IS NULL")
 }
 
 /// A condition the query has until `without_global_scope(name)`: what a model
@@ -363,11 +400,17 @@ pub fn Select.without_global_scopes(move q: Select) -> Select {
 /// `only_trashed` can bring them back.
 pub fn Select.soft_deleting(move q: Select) -> Select {
     let deleted = column_ref("${q.table}.deleted_at")
-    q.global_scope(SOFT_DELETES, sql"$deleted IS NULL")
+    let next = q
+    next.soft = true
+    next.global_scope(SOFT_DELETES, sql"$deleted IS NULL")
 }
 
 /// Soft-deleted rows too, of a query made with `soft_deleting`.
-pub fn Select.with_trashed(move q: Select) -> Select { q.without_global_scope(SOFT_DELETES) }
+pub fn Select.with_trashed(move q: Select) -> Select {
+    let next = q
+    next.soft = true
+    next.without_global_scope(SOFT_DELETES)
+}
 
 /// Only the soft-deleted rows.
 pub fn Select.only_trashed(move q: Select) -> Select {
@@ -408,6 +451,22 @@ pub fn Select.count_by(move q: Select, column: str, ids: [i64]) -> Map<i64, i64>
 /// Applies a scope, or any other change to the query.
 pub fn Select.scope(move q: Select, apply: (move Select) -> Select from { apply }) -> Select {
     apply(move q)
+}
+
+/// Applies `apply` only when `condition` holds:
+///
+///     marrow.query("posts").when(mine, { move q => q.where_eq("user_id", user.id) })
+pub fn Select.when(move q: Select, condition: bool, apply: (move Select) -> Select from { apply }) -> Select {
+    if condition { return apply(move q) }
+    q
+}
+
+/// Applies `apply` to the value only when there is one.
+pub fn Select.when_some<V>(move q: Select, value: Option<V>, apply: (move Select, V) -> Select from { apply }) -> Select {
+    match value {
+        .Some(found) => apply(move q, found)
+        .None => q
+    }
 }
 
 /// Sorts by a column, after any sort already given.
@@ -556,6 +615,108 @@ pub fn Select.avg(move q: Select, column: str) -> Option<f64> needs { sql.Db } f
     sql"SELECT CAST(AVG($name) AS DOUBLE PRECISION) $source".scalar_opt<f64>()?
 }
 
+/// One cell as the database gave it, decoded once its type is known.
+struct Cell {
+    held: sql.Val
+}
+
+impl sql.FromVal for Cell {
+    fn from_val(v: sql.Val) -> Cell fails { sql.Error } { Cell { held: v.clone() } }
+}
+
+@derive(sql.Row)
+struct Plucked {
+    marrow_value: Cell
+}
+
+/// The column of the first matching row; `.None` when there is no row or it
+/// holds a null. It replaces what the query selects.
+///
+///     let title = marrow.query("posts").where_eq("id", id).value<str>("title")?
+pub fn Select.value<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    let narrowed = q
+    narrowed.selects = [column_ref(column)]
+    narrowed.locked(narrowed.rows(.Some(1))).scalar_opt<T>()?
+}
+
+/// The column of every matching row. It replaces what the query selects. Read a
+/// column that can be null as an `Option`.
+///
+///     let emails = marrow.query("users").order_by("id").pluck<str>("email")?
+pub fn Select.pluck<T: sql.FromVal>(move q: Select, column: str) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    let narrowed = q
+    let name = column_ref(column)
+    narrowed.selects = [sql"$name AS marrow_value"]
+    let found: Vec<T> = []
+    for row in narrowed.locked(narrowed.rows(narrowed.limit)).query_as<Plucked>()? {
+        found.push(T.from_val(row.marrow_value.held.clone())?)
+    }
+    found
+}
+
+/// The only matching row. As in Laravel, none is a 404 and more than one a 500.
+pub fn Select.sole<T: sql.Row + Clone>(move q: Select) -> T needs { sql.Db } fails { sql.Error, Abort } {
+    // Two are enough to tell that there is more than one.
+    let few = match q.limit {
+        .Some(n) => if n >= 0 && n < 2 { n } else { 2 }
+        .None => 2
+    }
+    let rows = q.locked(q.rows(.Some(few))).query_as<T>()?
+    if rows.is_empty() { abort(404)? }
+    if rows.len() > 1 { abort(500, "more than one record matched")? }
+    rows[0].clone()
+}
+
+/// Sets these columns in every matching row, in one statement, and returns how
+/// many rows matched. No columns change nothing. Like `increment`, it runs no
+/// hooks and leaves `updated_at` alone, and a query with anything but
+/// conditions fails, so that it never changes more rows than the query selects.
+/// Narrow by another table, a sort or a limit with `where_in_query`.
+///
+///     marrow.query("posts").where_eq("user_id", id).update([("published", sql.int(0))])?
+pub fn Select.update(move q: Select, values: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let changes: Vec<sql.Query> = []
+    for pair in values {
+        let (column, value) = pair
+        let name = sql.ident(column)
+        let bound = sql.bind(value.clone())
+        changes.push(sql"$name = $bound")
+    }
+    q.write(changes)?
+}
+
+/// Deletes every matching row and returns how many, with no hooks. A query
+/// that knows soft deletes (`soft_deleting`, `without_trashed`, `with_trashed`
+/// or `only_trashed`, as a soft-deleting model's `query()` does) sets
+/// `deleted_at` instead. It refuses what `update` refuses.
+///
+///     marrow.query("sessions").filter(sql"seen_at < $cutoff").delete()?
+pub fn Select.delete(move q: Select) -> i64 needs { sql.Db } fails { sql.Error } {
+    if !q.soft { return q.force_delete()? }
+    let now = sql.frag("CURRENT_TIMESTAMP")
+    let name = sql.ident("deleted_at")
+    q.write([sql"$name = $now"])?
+}
+
+/// Removes the matching rows from the table, soft deletes or not. Global scopes
+/// still apply, so soft-deleted rows go only with `with_trashed` or
+/// `only_trashed`.
+pub fn Select.force_delete(move q: Select) -> i64 needs { sql.Db } fails { sql.Error } {
+    if !q.only_filters() { fail sql.Error.Usage }
+    let table = sql.ident(q.table)
+    let filter = sql.where_all(q.conditions())
+    sql"DELETE FROM $table $filter".exec()?
+}
+
+fn Select.write(move q: Select, changes: Vec<sql.Query>) -> i64 needs { sql.Db } fails { sql.Error } {
+    if !q.only_filters() { fail sql.Error.Usage }
+    if changes.is_empty() { return 0 }
+    let table = sql.ident(q.table)
+    let assigned = sql.join_queries(changes, ", ")
+    let filter = sql.where_all(q.conditions())
+    sql"UPDATE $table SET $assigned $filter".exec()?
+}
+
 /// Adds `by` to `column` in every matching row, in one statement, so two at once
 /// both count. Returns how many rows matched. A null stays null, and no hook
 /// runs or `updated_at` changes. A query with anything but conditions fails.
@@ -572,15 +733,9 @@ pub fn Select.decrement(move q: Select, column: str, by: i64 = 1) -> i64 needs {
     q.change(column, sql"$name - $by")?
 }
 
-/// Sets `column` to `value` in the matching rows. An update has no room for
-/// joins, groups, sorting or limits, so rather than change more rows than the
-/// query reads, it refuses them.
 fn Select.change(move q: Select, column: str, value: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {
-    if !q.only_filters() { fail sql.Error.Usage }
-    let table = sql.ident(q.table)
     let name = sql.ident(column)
-    let filter = sql.where_all(q.conditions())
-    sql"UPDATE $table SET $name = $value $filter".exec()?
+    q.write([sql"$name = $value"])?
 }
 
 fn Select.only_filters(q: Select) -> bool {
@@ -676,6 +831,45 @@ pub fn upsert(table: str, unique_by: [str], row: [(str, sql.Val)]) -> i64 needs 
         sql"DO UPDATE SET $assigned"
     }
     sql"INSERT INTO $target($columns) VALUES($bound) ON CONFLICT($conflict) $action".exec()?
+}
+
+/// Inserts the rows that no unique index or primary key stands in the way of,
+/// in one statement, and returns how many went in. Every row names the same
+/// columns, in any order. Other faults, such as a missing value, still fail.
+///
+///     marrow.insert_or_ignore("tags", [[("name", sql.text("news"))], [("name", sql.text("tips"))]])?
+pub fn insert_or_ignore(table: str, rows: [Vec<(str, sql.Val)>]) -> i64 needs { sql.Db } fails { sql.Error } {
+    if rows.is_empty() { return 0 }
+    let columns: Vec<str> = []
+    for pair in rows[0] {
+        let (column, _) = pair
+        columns.push(column.clone())
+    }
+    if columns.is_empty() { fail sql.Error.Usage }
+    let tuples: Vec<sql.Query> = []
+    for row in rows {
+        if row.len() != columns.len() { fail sql.Error.Usage }
+        let values: Vec<sql.Query> = []
+        for column in columns {
+            let found = false
+            for pair in row {
+                let (name, value) = pair
+                if !found && name == column {
+                    values.push(sql.bind(value.clone()))
+                    found = true
+                }
+            }
+            if !found { fail sql.Error.Usage }
+        }
+        let bound = sql.join_queries(values, ", ")
+        tuples.push(sql"($bound)")
+    }
+    let names: Vec<sql.Query> = []
+    for column in columns { names.push(sql.ident(column)) }
+    let target = sql.ident(table)
+    let listed = sql.join_queries(names, ", ")
+    let every = sql.join_queries(tuples, ", ")
+    sql"INSERT INTO $target($listed) VALUES $every ON CONFLICT DO NOTHING".exec()?
 }
 
 @derive(Copy, sql.Row)
