@@ -38,11 +38,11 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 - [x] Session key-value and flash; redirect back and intended; `_method`; trim input
 - [x] Errors with a status (`abort`), 422, JSON errors for API clients
 - [x] Missing validation rules (exists, same, numeric bounds, uuid, conditional) and custom messages
-- [ ] Optional and wildcard parameters, route model binding
+- [x] Optional and wildcard parameters, route model binding (binding: `viewable`/`changeable`/`deletable` lookups; injecting models into handler arguments -- Blood cannot: no reflection)
 - [x] Partial and nested resources, redirect and fallback routes, `route:list`
 - [x] After-response middleware and middleware parameters ("after" runs before the response is sent, as in Laravel Rust)
-- [ ] Absolute URLs, query strings, signed URLs, typed URL functions from the generator (all but the typed URL functions done 2026-12-29; `signed` refuses everything under `/api/`)
-- [ ] Request helpers (query, JSON), downloads, cache headers, CORS
+- [x] Absolute URLs, query strings, signed URLs, typed URL functions from the generator
+- [x] Request helpers (query, JSON), downloads, cache headers, CORS
 - [ ] Prototype a typed input derive; adopt it only if it works
 
 ## 4. Accounts and API
