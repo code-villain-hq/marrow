@@ -49,7 +49,7 @@ The blog listens on http://localhost:3000 and keeps its data in `blog.db` in the
 ```bash
 blood run                        # serve
 blood run -- migrate             # also: migrate:status, migrate:rollback [--step=N]
-blood run -- db:seed             # or db:seed posts, one seeder
+blood run -- db:seed             # or db:seed posts, one seeder; --force in production
 blood run -- migrate:fresh --force   # delete every table and migrate again
 blood run -- migrate:refresh --force # undo every migration (or --step=N) and run them again
 blood run -- queue:work          # or queue:drain
@@ -958,9 +958,27 @@ sql.tx_write(|mut tx: sql.Tx| -> () {
 - Keep the `provide` line. Database calls written straight in the block, without it, fail with `Busy` on SQLite.
 - The write lock is held until the end, so hash passwords and call other servers outside.
 - `sql.migrate` and `sql.exec_script` do not work inside one.
-- Marrow has no `marrow.transaction(..)` shorthand: Blood cannot yet move a closure's database calls into the transaction from inside a helper.
+- `sql.tx_write` itself does not try again after a deadlock and has nowhere to put work for after the commit: use `marrow.transaction` for those.
 
 Marrow uses transactions for password reset, account changes, turning two-factor sign-in on or off, verification mail and `db:seed`. Apps made earlier can wrap `database.seed()?` in `main.blood` the same way.
+
+### Deadlock retries, nesting and work after the commit
+
+```blood
+let id: i64 = marrow.transaction<i64>(3, { mut work => try {
+    provide { sql.InTx(work.tx) } {
+        let order = models.Order.create(draft)?
+        work.after_commit("receipt", "${order.id}")
+        order.id
+    }
+} }, { name, payload => after_commit(name, payload)? })?
+```
+
+- The first argument is how many times the body may run in all. It runs again after a deadlock, a serialization failure or a busy database, and after nothing else.
+- A retry runs the whole body again, so the body must change nothing but the database. Send mail and call other servers in the last closure: it gets each `after_commit` name and payload once, after the commit, and never after a rollback. If it fails, the data stays and the rest are not run. A job queued with `marrow.dispatch` inside the body is part of the transaction and is the safer choice for work that must happen.
+- The body returns a `Result`; `try` makes it from database failures. A body that can also `fail marrow.Abort` passes that on and keeps the rest: `try { .. } catch { marrow.Abort { status, message, errors, failure } => fail marrow.Abort { status, message, errors, failure }, e => .Err(e) }` around `.Ok(..)`.
+- Failures that may be caught by the caller, and `after_commit` with them, are rolled back alone with `marrow.nested(mut work, { mut work => .. })`, inside the `provide`.
+- `marrow.transaction` inside a transaction fails with `sql.Error.Transaction`, since what it ran after its commit could still be rolled back. Use `nested`.
 
 ## Writes that arrive at once
 
@@ -1098,6 +1116,7 @@ marrow.query("posts").select(["user_id"]).select_count("total").select_sum("view
 ## Migrations and failed jobs
 
 - `blood run -- migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**. It can reverse creating a table or index, adding a column, a named constraint (`foreign`, `check`) and renaming; a migration that drops or changes anything else is left for you.
+- With `APP_ENV=production`, `migrate:rollback`, `db:seed` and `queue:flush` ask before they run, and are refused where there is no terminal to ask at; `--force` skips the question. `migrate:fresh`, `migrate:reset` and `migrate:refresh` need `--force` everywhere. Guard your own destructive commands with `marrow.confirm_to_proceed(std.os.args())`. Unlike Laravel, an unset `APP_ENV` is not production, and `migrate` never asks. Apps made earlier get the rollback and flush guards on upgrading, and copy the `db:seed` branch from `starter/main.blood`.
 - `migrate:rollback --step=3` undoes the last three, `migrate:reset --force` all of them, and `migrate:refresh [--step=N] --force` undoes and runs them again. All of them **delete data**. Unless every migration in range can be reversed, nothing changes and the command fails. Apps made earlier copy this branch from `starter/main.blood`.
 - `blood run -- migrate:fresh --force` **drops every table and view, with all their data**, and runs every migration again. Without `--force` it refuses and exits with a failure. Apps made earlier copy that branch, and `Unconfirmed`, from `starter/main.blood`.
 - `marrow make:migration <name> [column...]` adds a numbered file to `database/migrations/` and lists it. `create_tags name:string:unique` makes a table; `add_slug_to_posts slug:string:nullable:unique` adds columns, each of which must be nullable or have a default. Without columns, any other name gives a blank file whose line in `database/migrations.blood` is commented out until you have written it. It does not change your models: add the fields yourself.

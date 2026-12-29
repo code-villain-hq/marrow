@@ -1,0 +1,144 @@
+namespace marrow
+
+// Transactions that are run again after a deadlock, can be nested, and hold
+// back side effects until they have committed.
+//
+// Blood cannot store a function that reads the database or sends mail, so work
+// for after the commit is named, as listeners are: the body records a name and
+// a payload, and `run` is given each one once the transaction has committed.
+
+/// Work named for after the commit.
+struct Deferred {
+    name: str
+    payload: str
+}
+
+/// The transaction `transaction` runs its body in. Queries join it under
+/// `provide { sql.InTx(work.tx) }`.
+pub struct Work {
+    pub tx: u64
+    deferred: Vec<Deferred>
+    depth: u64 = 0
+}
+
+/// Names something to do once the transaction has committed, such as sending a
+/// receipt. It is forgotten if the transaction, or the `nested` part that named
+/// it, rolls back.
+pub fn Work.after_commit(mut work: Work, name: str, payload: str = "") {
+    work.deferred.push(Deferred { name: name.clone(), payload: payload.clone() })
+}
+
+/// Runs `body` in one write transaction and commits it, then calls `run` for
+/// each `work.after_commit`, in order:
+///
+///     let id = marrow.transaction(3, { mut work => try {
+///         provide { sql.InTx(work.tx) } {
+///             let order = models.Order.create(new)?
+///             work.after_commit("receipt", "${order.id}")
+///             order.id
+///         }
+///     } }, { name, payload => after_commit(name, payload)? })?
+///
+/// The body returns a `Result`, which `try` makes of the database failures in
+/// it. `.Err` rolls back. After a deadlock, a serialization failure or a busy
+/// database the whole body is run again, up to `attempts` times in all, so it
+/// must change nothing but the database: put mail, HTTP calls and the like in
+/// `run`. `run` is called once per name, is never repeated by a retry, and is
+/// not called after a rollback. If it fails, what was committed stays and the
+/// names after it are not run; queue a job instead for work that must not be
+/// lost.
+///
+/// Inside another transaction it fails with `sql.Error.Transaction`, so that
+/// nothing is run for writes still to be committed. Use `nested` there.
+pub fn transaction<T>(attempts: u64, body: (mut Work) -> Result<T, sql.Error> fails E, run: (str, str) -> () fails E) -> T needs { sql.Db } fails { sql.Error, E } {
+    // Inside another transaction this would only be a savepoint, and `run`
+    // would be called for writes that can still be rolled back.
+    if in_transaction()? { fail sql.Error.Transaction }
+    let left = attempts
+    loop {
+        if left > 0 { left -= 1 }
+        let begun = try sql.Db.begin(.Immediate)
+        let id: u64 = match begun {
+            .Ok(id) => id
+            .Err(e) => {
+                if left == 0 || !sql.is_retryable(e) { fail e }
+                continue()
+            }
+        }
+        let open = true
+        defer { if open { let _ = (try sql.Db.rollback(id)).ok() } }
+        let work = Work { tx: id, deferred: [] }
+        let out: Result<T, sql.Error> = body(mut work)?
+        match out {
+            .Ok(value) => {
+                let ended = try sql.Db.commit(id)
+                match ended {
+                    .Ok(_) => {
+                        open = false
+                        for later in work.deferred { run(later.name.clone(), later.payload.clone())? }
+                        return value
+                    }
+                    .Err(e) => {
+                        if left == 0 || !sql.is_retryable(e) { fail e }
+                    }
+                }
+            }
+            .Err(e) => {
+                if left == 0 || !sql.is_retryable(e) { fail e }
+            }
+        }
+    }
+}
+
+/// Whether the queries here already run in a transaction.
+fn in_transaction() -> bool needs { sql.Db } fails { sql.Error } {
+    // PostgreSQL forgets a setting made for one transaction when it ends, which
+    // for a statement on its own is at once.
+    if on_postgres() {
+        let _ = sql"SELECT set_config('marrow.in_tx', 'yes', TRUE)".scalar<str>()?
+        return sql"SELECT COALESCE(current_setting('marrow.in_tx', TRUE), '')".scalar<str>()? == "yes"
+    }
+    // SQLite refuses to change the foreign key setting inside a transaction.
+    let probe: Result<(), sql.Error> = try {
+        let (id, _) = sql.Db.begin_with_foreign_keys(.Off)?
+        sql.Db.rollback(id)?
+    }
+    match probe {
+        .Ok(_) => false
+        .Err(e) => match e {
+            .Transaction => true
+            // `begin` says what is wrong with anything else, and may retry.
+            _ => false
+        }
+    }
+}
+
+/// Savepoint numbers clear of those `sql.savepoint` hands out.
+const NESTED_FROM: u64 = 1000000
+
+/// Runs `body` in a savepoint of `work`'s transaction. If it fails, what it
+/// wrote and what it named for after the commit are undone, the failure goes
+/// on, and the transaction around it can carry on if the caller catches it.
+/// Call it under `provide { sql.InTx(work.tx) }`.
+pub fn nested<T>(mut work: Work, body: (mut Work) -> T fails E) -> T needs { sql.Db } fails { sql.Error, E } {
+    let mark: u64 = work.deferred.len()
+    let seq = NESTED_FROM + work.depth
+    sql.Db.run_savepoint(work.tx, .Save, seq)?
+    work.depth += 1
+    let kept = false
+    defer {
+        work.depth -= 1
+        if !kept { undo_nested(mut work, mark, seq) }
+    }
+    let out = body(mut work)?
+    sql.Db.run_savepoint(work.tx, .Release, seq)?
+    kept = true
+    out
+}
+
+fn undo_nested(mut work: Work, mark: u64, seq: u64) needs { sql.Db } {
+    // A failure here means the transaction is gone, and it cannot commit.
+    let _ = (try sql.Db.run_savepoint(work.tx, .Rollback, seq)).ok()
+    let _ = (try sql.Db.run_savepoint(work.tx, .Release, seq)).ok()
+    work.deferred.truncate(mark)
+}
