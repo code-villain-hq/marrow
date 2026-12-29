@@ -22,6 +22,8 @@ marrow new shop
 
 It creates a standalone app with a home page, sign-in, a health check at `/up`, sessions, CSRF protection, tests, and its own copy of the framework in `vendor/marrow/`. Later framework changes do not reach existing apps.
 
+It also writes `.env` with the line `APP_ENV=local`. An unset `APP_ENV` counts as `production`, as in Laravel, and git ignores `.env`, so add that line again after cloning the app elsewhere.
+
 The command carries the files of `starter/` and `marrow/` in `cli/bundle.blood`. After changing either, rebuild that file, check it, and build the command again:
 
 ```bash
@@ -42,7 +44,7 @@ blood test
 cd blog && blood run
 ```
 
-The blog listens on http://localhost:3000 and keeps its data in `blog.db` in the directory you run it from. Register at `/register` before writing posts.
+The blog listens on http://localhost:3000 and keeps its data in `blog.db` in the directory you run it from. Register at `/register` before writing posts. The blog comes without a `.env`, so it counts as production: to run `db:seed` or `migrate:rollback` there, set `APP_ENV=local`.
 
 ## In an app
 
@@ -64,7 +66,7 @@ marrow make:command report:send  # console/report_send.blood
 marrow make:job send_report      # jobs/send_report.blood
 ```
 
-Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH` (or [PostgreSQL](#postgresql)'s `DB_CONNECTION` and `DB_URL`), `LOG_REQUESTS`, and the [server settings](#serving).
+Settings come from the environment or `.env`: `APP_ENV` (unset is `production`; `local` on your machine), `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH` (or [PostgreSQL](#postgresql)'s `DB_CONNECTION` and `DB_URL`), `LOG_REQUESTS`, and the [server settings](#serving).
 
 Form fields are trimmed of leading and trailing whitespace, except `password`, `password_confirmation` and `current_password`, also in a group such as `user[password]`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
 
@@ -755,7 +757,7 @@ Lengths count characters, not bytes, and letters may be of any language. Rules r
 
 ### Debug page
 
-Set `APP_DEBUG=true` in `.env` and a failed page request on your own machine says why: the error, the method and the path, never the query, headers, cookies, body or environment. Keys, `name=value` pairs, addresses with credentials and long tokens in the error are blanked, as a precaution rather than a promise. It is off by default, and stays off when `APP_HTTPS`, `APP_TRUST_PROXY` or `APP_URL` shows a deployment, when `APP_ENV` is anything but `local` or `development`, and for a request that came through a proxy or names another host. API and JSON clients always get the plain answer. In your own app, answer a caught error with `marrow.failed(req, config, "$e")`.
+Set `APP_DEBUG=true` and `APP_ENV=local` in `.env` and a failed page request on your own machine says why: the error, the method and the path, never the query, headers, cookies, body or environment. Keys, `name=value` pairs, addresses with credentials and long tokens in the error are blanked, as a precaution rather than a promise. It is off by default, and stays off when `APP_HTTPS`, `APP_TRUST_PROXY` or `APP_URL` shows a deployment, when `APP_ENV` is anything but `local` or `development` (unset included), and for a request that came through a proxy or names another host. API and JSON clients always get the plain answer. In your own app, answer a caught error with `marrow.failed(req, config, "$e")`.
 
 ## Logging
 
@@ -1189,7 +1191,8 @@ marrow.query("posts").select(["user_id"]).select_count("total").select_sum("view
 ## Migrations and failed jobs
 
 - `blood run -- migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**. It can reverse creating a table or index, adding a column, a named constraint (`foreign`, `check`) and renaming; a migration that drops or changes anything else is left for you.
-- With `APP_ENV=production`, `migrate:rollback`, `db:seed` and `queue:flush` ask before they run, and are refused where there is no terminal to ask at; `--force` skips the question. `migrate:fresh`, `migrate:reset` and `migrate:refresh` need `--force` everywhere. Guard your own destructive commands with `marrow.confirm_to_proceed(std.os.args())`. Unlike Laravel, an unset `APP_ENV` is not production, and `migrate` never asks. Apps made earlier get the rollback and flush guards on upgrading, and copy the `db:seed` branch from `starter/main.blood`.
+- In production, which is `APP_ENV=production` or no `APP_ENV` at all, `migrate:rollback`, `db:seed` and `queue:flush` ask before they run, and are refused where there is no terminal to ask at; `--force` skips the question. `migrate:fresh`, `migrate:reset` and `migrate:refresh` need `--force` everywhere. Guard your own destructive commands with `marrow.confirm_to_proceed(std.os.args())`. Unlike Laravel, `migrate` never asks. Apps made earlier get the rollback and flush guards on upgrading, and copy the `db:seed` branch from `starter/main.blood`.
+- **Upgrading: an unset `APP_ENV` is now production** (it used to count as local development). On your own machine add `APP_ENV=local` to `.env`; elsewhere that is not production, such as staging or CI, set `APP_ENV` to its name or pass `--force`. Without it, the commands above ask or refuse, and the `APP_DEBUG` page and mail previews stay off.
 - `migrate:rollback --step=3` undoes the last three, `migrate:reset --force` all of them, and `migrate:refresh [--step=N] --force` undoes and runs them again. All of them **delete data**. Unless every migration in range can be reversed, nothing changes and the command fails. Apps made earlier copy this branch from `starter/main.blood`.
 - `blood run -- migrate:fresh --force` **drops every table and view, with all their data**, and runs every migration again. Without `--force` it refuses and exits with a failure. Apps made earlier copy that branch, and `Unconfirmed`, from `starter/main.blood`.
 - `marrow make:migration <name> [column...]` adds a numbered file to `database/migrations/` and lists it. `create_tags name:string:unique` makes a table; `add_slug_to_posts slug:string:nullable:unique` adds columns, each of which must be nullable or have a default. Without columns, any other name gives a blank file whose line in `database/migrations.blood` is commented out until you have written it. It does not change your models: add the fields yourself.
