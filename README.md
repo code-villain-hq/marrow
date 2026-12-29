@@ -946,6 +946,7 @@ marrow make:resource event title:string venue:references:nullable done:boolean d
 ```
 
 - A column is `name:type` (`string`, `text`, `integer`, `boolean`, `date`, `timestamp`) or `other:references`, followed by `:nullable`, `:unique` and, last, `:default=value`. `timestamps` adds `created_at` and `updated_at`.
+- `name:uuid` or `name:ulid` adds a unique key the model fills when a record is saved; see [UUID and ULID keys](#uuid-and-ulid-keys).
 - Forms use number, checkbox, date and date-and-time inputs, and each value is validated. Nullable columns are `Option` fields in the model, and may be left blank. A default fills the new-record form and the database column.
 - Times are UTC, stored as `YYYY-MM-DD HH:MM:SS`; the form says so and does not convert from the visitor's time zone.
 - With `timestamps`, `update` moves `updated_at` and leaves `created_at` alone, whatever the struct holds. (This changed: new models have no `revise`, and older ones keep theirs.)
@@ -988,7 +989,7 @@ marrow make:pivot post tag note:string:nullable position:integer:default=0 times
 
 ### Model hooks
 
-Each generated model has `creating`, `created`, `updating`, `updated`, `deleting` and `deleted` (soft-deleted ones also `restoring` and `restored`), empty until you write them. `create`, `update` and `delete` run them in one transaction with the write.
+Each generated model has `saving`, `creating`, `created`, `updating`, `updated`, `saved`, `deleting` and `deleted` (soft-deleted ones also `restoring` and `restored`), empty until you write them. `create`, `create_many`, `update`, `change` and `delete` run them in one transaction with the write. They are the model's observer: there is no registration, as Blood has no reflection and a stored function cannot use the database or fail.
 
 ```blood
 pub fn Post.creating(move record: Post) -> Post fails { sql.Error } {
@@ -1000,11 +1001,38 @@ pub fn Post.deleting(record: Post) fails { sql.Error, marrow.Abort } {
 }
 ```
 
-- What `creating` and `updating` return is what is saved. `updating` also gets the record as it was.
+- What `saving`, `creating` and `updating` return is what is saved. `updating` also gets the record as it was. `saving` runs before `creating` or `updating`, `saved` after `created` or `updated`. Like `creating`, `saving` cannot refuse.
 - A failure in any hook undoes the write. `updating` and `deleting` may refuse with `marrow.Abort`, which answers the request with its status. `creating` cannot: factories and seeders call `create`. Refuse new records in `validate` or `can_create`.
 - A hook that queries the database adds `needs { sql.Db }` to its signature.
-- Only these methods run them. SQL of your own, `marrow.upsert`, pivot links and rows removed by a database cascade do not.
+- Only these methods run them. SQL of your own, bulk writes through a query, `marrow.upsert`, pivot links and rows removed by a database cascade do not.
 - `blood lint` gives advice that an empty hook never fails.
+
+### Reading and writing models
+
+- `Post.find_many(ids)` reads several at once, leaving out what `find` would not give. It asks no policy: use `Post.visible`.
+- `Post.create_many(records)` saves all of them or none, each with its hooks. `marrow.insert_or_ignore` inserts rows without hooks.
+- `post.fresh()` reads the record again, as an `Option`; `post.refresh()` replaces the one you hold, or answers 404.
+- `post.change(edit)` is a partial update. `edit` gets the record as the database has it now, and only the columns it leaves different are written, so a change made meanwhile to another column stays. Nothing different writes nothing (`saving` and `saved` still run). `Post.dirty(old, new)` names the columns that differ. There is no filling from a list of names and values, so a form cannot set a column your code does not.
+
+```blood
+let saved = post.change({ move next =>
+    let edited = next
+    edited.title = "New"
+    edited
+})?
+```
+
+**Pruning.** Return a query from `Post.prunable()` and call `models.Post.prune()?` from `console/schedule.blood`. Each record it names is removed for good, soft-deleting models included, in its own transaction with the `deleting` and `deleted` hooks. One that `deleting` refuses is left. There is no `model:prune` command: without reflection the app has to name its models.
+
+```blood
+pub fn Post.prunable() -> Option<marrow.Select> { .Some(Post.query().where_eq("done", true)) }
+```
+
+### UUID and ULID keys
+
+`marrow make:resource invoice total:integer number:ulid` gives each invoice a `number` that `create` fills (unless your code set it) and nothing changes afterwards. Forms never set it, the API sends it, and `models.Invoice.find_by_number(text)` reads by it. The primary key stays the integer `id`, which generated routes, references and pivots use.
+
+For a table of your own with a text primary key, `marrow.uuid()` (version 7) and `marrow.ulid()` make one. Both sort by time. The database supplies the time and random bits; treat them as names, not secrets.
 
 ### Soft deletes
 
@@ -1117,7 +1145,7 @@ assert marrow.database_count("posts")? == 3
 
 `marrow.assert_database_has`, `assert_database_missing` and `assert_database_count` do the same and say what was found when they fail. `sql.null()` matches NULL, and a column the table does not have is an error rather than a missing row. For one record, `assert models.Post.find(id)? is .None`.
 
-**Upgrading.** `make:resource` and `make:pivot` now write code that needs the current framework: in an app made earlier, copy the new `vendor/marrow/` first. Models made earlier keep their derived `find`, `update` and `delete`, and have no hooks. A list made before keeps its Previous and Next handler code and gets the numbered links by itself; `Paging.links` now gives nothing for a single page. A child list added to a parent page made before is not paged.
+**Upgrading.** Models made earlier keep their code, without `saving`, `change`, `find_many`, `create_many` or `prune`; copy those from a newly generated model if you want them. `make:resource` and `make:pivot` now write code that needs the current framework: in an app made earlier, copy the new `vendor/marrow/` first. Models made earlier keep their derived `find`, `update` and `delete`, and have no hooks. A list made before keeps its Previous and Next handler code and gets the numbered links by itself; `Paging.links` now gives nothing for a single page. A child list added to a parent page made before is not paged.
 
 ## Sessions and CSRF
 
