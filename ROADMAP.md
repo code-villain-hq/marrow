@@ -113,7 +113,7 @@ First run (2026-12-29, provisional, `../bench`): ahead on the database page, lev
 - [ ] No keep-alive: every thread wakes per accept (confirmed) -- Blood cannot: the accept loop is in `pkg/http`. Tune `WEB_THREADS`.
 - [x] Profile the JSON endpoint and write p99 (no cheap fix in Marrow)
 - [x] Rerun on mains power (`dd699d3`): ahead on page, database page and responsiveness during sign-ins; level on JSON with several load processes; behind on sign-in (55-60%), writes (~60%) and no keep-alive (~65%)
-- [ ] Writes -- needs my decision: Blood's SQLite (`bsqlite`) uses a much slower full disk sync at checkpoints on macOS (19 ms against 0.6 ms). Could add an opt-in larger `wal_autocheckpoint` (4000 pages measured 33k/s against Laravel's 29k), at the cost of more commits unsynced after a crash. The real fix belongs in Blood; worth reporting upstream.
+- [ ] Writes -- Blood cannot (for now): chosen 2026-12-29 to sync like Laravel Rust, but `bsqlite` flushes checkpoints harder and a project cannot override it. Report upstream; durability settings left as they are.
 - [ ] Performance target (set 2026-12-28): match or beat Laravel Rust on the same app and data. Benchmark, profile, fix the biggest cost, repeat; where Blood cannot get there, record why and by how much
 - [ ] Benchmark against Laravel PHP and Laravel Rust (needs a go-ahead for the downloads)
 
