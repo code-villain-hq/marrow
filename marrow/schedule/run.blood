@@ -1,0 +1,194 @@
+namespace marrow
+
+/// One `schedule:run`: the tasks due in the minute it started, then the repeats
+/// of those with `every_seconds` until that minute ends.
+///
+///     let run = marrow.schedule_run(scheduled.tasks())
+///     while run.next_due() is .Some(task) {
+///         let .Some(started) = run.start(task)? else { continue }
+///         let error = if task.runs_itself() { marrow.run_declared(task) } else { .. }
+///         let result = run.finish(started, error)?
+///     }
+///
+/// Tasks run one after another, so a slow one delays the repeats of the rest.
+/// A turn that was missed is not made up for.
+pub struct ScheduleRun {
+    tasks: Vec<Task>
+    /// When each task's next repeat may start, in nanoseconds.
+    next_at: Vec<i64>
+    /// Whether this server has this minute of a `one_server` task: 0 unasked,
+    /// 1 it has, 2 another does.
+    elected: Vec<i64>
+    position: u64
+    /// The minute, counted from 1970, that the run is for.
+    minute: i64
+}
+
+const NEVER: i64 = 9_000_000_000_000_000_000
+const SECOND: i64 = 1_000_000_000
+
+/// The environment the app runs in: `APP_ENV`, or `production` if unset.
+fn app_environment() -> str needs { std.sys.Env, std.sys.Fs } {
+    let name = setting("APP_ENV", "")
+    if name.is_empty() { "production" } else { name }
+}
+
+/// Picks out what is due now: by expression and windows, on each task's own
+/// clock, in this environment. A task that can never be judged is named on
+/// stderr.
+pub fn schedule_run(tasks: Vec<Task>) -> ScheduleRun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let now = std.sys.Clock.wall().ns / SECOND
+    let env = app_environment()
+    let run = ScheduleRun { tasks: [], next_at: [], elected: [], position: 0, minute: now / 60 }
+    for task in tasks {
+        if !task.environments.is_empty() && !task.environments.contains(env) { continue }
+        if !valid_repeat(task.every_seconds) {
+            std.sys.Stdio.eprintln("task ${task.name} never runs: every_seconds must divide 60")
+            continue
+        }
+        let due = if task.zone.is_empty() {
+            task.is_due(now)
+        } else if load_zone(task.zone) is .Some(zone) {
+            zoned_due(task, zone, now)
+        } else {
+            std.sys.Stdio.eprintln("task ${task.name} never runs: unknown time zone `${task.zone}`")
+            false
+        }
+        if due {
+            run.tasks.push(task.clone())
+            run.next_at.push(NEVER)
+            run.elected.push(0)
+        }
+    }
+    run
+}
+
+/// The next task to try: each due one in turn, then whichever repeats next,
+/// after waiting for its time. `.None` ends the run.
+pub fn ScheduleRun.next_due(mut run: ScheduleRun) -> Option<Task> needs { std.sys.Clock } {
+    let chosen = run.position
+    if chosen < run.tasks.len() {
+        run.position += 1
+    } else {
+        let soonest = NEVER
+        for i in 0..run.tasks.len() {
+            if run.next_at[i] < soonest {
+                soonest = run.next_at[i]
+                chosen = i
+            }
+        }
+        if soonest == NEVER { return .None }
+        let now = std.sys.Clock.wall().ns
+        let at = if soonest > now { soonest } else { now }
+        // The next minute's run has the turns from there on.
+        let end = (run.minute + 1) * 60 * SECOND
+        if at >= end { return .None }
+        if at > now { std.sys.Clock.sleep(std.time.nanos((at - now).to_u64())) }
+        if std.sys.Clock.wall().ns >= end { return .None }
+    }
+    let every = run.tasks[chosen].every_seconds
+    run.next_at[chosen] = if every == 0 { NEVER } else { std.sys.Clock.wall().ns + every * SECOND }
+    .Some(run.tasks[chosen].clone())
+}
+
+/// `start_task` for a run: a `one_server` task's minute is asked for once, for
+/// the minute the run is for, and its repeats stay with the server that got it.
+/// Then `ping_before` is asked for. `.None` means skip it.
+pub fn ScheduleRun.start(mut run: ScheduleRun, task: Task) -> Option<Started> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll } fails { sql.Error, std.os.Errno } {
+    let at = run.tasks.len()
+    for i in 0..run.tasks.len() {
+        if run.tasks[i].name == task.name { at = i }
+    }
+    if at == run.tasks.len() { return .None }
+    if task.one_server && run.elected[at] == 2 { return .None }
+    let owner = ""
+    if task.overlap > 0 {
+        let .Some(taken) = lock(overlap_name(task.name), task.overlap)? else { return .None }
+        owner = taken
+    }
+    if task.one_server && run.elected[at] == 0 {
+        let won = take_lock("schedule:${task.name}:${run.minute}", "", 3600)?
+        run.elected[at] = if won { 1 } else { 2 }
+        if !won {
+            run.next_at[at] = NEVER
+            if !owner.is_empty() { let _ = release_lock(overlap_name(task.name), owner)? }
+            return .None
+        }
+    }
+    ping(task.ping_before, task.name, "ping_before")
+    .Some(started_task(task, owner))
+}
+
+/// `finish_task`, then the task's pings.
+pub fn ScheduleRun.finish(mut run: ScheduleRun, started: Started, error: Option<str>) -> TaskResult needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll } fails { sql.Error } {
+    let after = started.ping_after.clone()
+    let success = started.ping_success.clone()
+    let failure = started.ping_failure.clone()
+    let result = finish_task(started, error)?
+    ping(after, result.name, "ping_after")
+    if result.failed() { ping(failure, result.name, "ping_failure") } else { ping(success, result.name, "ping_success") }
+    result
+}
+
+/// Asks for `url`, giving up after ten seconds. The address is the app's own
+/// choice, so plain HTTP and private hosts are allowed. It may carry a secret,
+/// so it is never printed.
+fn ping(url: str, task: str, kind: str) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll } {
+    if url.is_empty() { return }
+    provide { http.DnsLookup } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            send_ping(url, task, kind)
+        }
+    }
+}
+
+fn send_ping(url: str, task: str, kind: str) needs { http.Client, std.sys.Stdio } {
+    let limit = http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 10_000, idle_ms: 10_000 }
+    try {
+        let response = http.Client.get(url, http.RequestOptions { timeout: .Some(limit) })?
+        if response.status >= 400 { std.sys.Stdio.eprintln("task $task: $kind was answered ${response.status}") }
+    } catch {
+        _ => std.sys.Stdio.eprintln("task $task: $kind could not be sent")
+    }
+}
+
+/// Whether the task is run by `run_declared` rather than by `run_task`: it has
+/// a declared action, or an `output` file.
+pub fn Task.runs_itself(t: Task) -> bool { t.declared() > 0 || !t.output.is_empty() }
+
+fn Task.declared(t: Task) -> i64 {
+    let count: i64 = 0
+    if !t.job.is_empty() { count += 1 }
+    if !t.command.is_empty() { count += 1 }
+    if !t.exec.is_empty() { count += 1 }
+    if !t.shell.is_empty() { count += 1 }
+    count
+}
+
+/// Does a task that `runs_itself`: queues its `job`, or runs its `command`,
+/// `exec` or `shell` in a process of its own, or else `run_captured`. `.Some`
+/// says why it failed.
+pub fn run_declared(task: Task) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Process } {
+    if task.declared() > 1 { return .Some("declares more than one of job, command, exec and shell") }
+    if !task.job.is_empty() {
+        return try {
+            dispatch_with(task.job, task.payload, JobOptions { queue: task.queue.clone() })?
+            .None
+        } catch {
+            e => .Some("could not queue ${task.job}: $e")
+        }
+    }
+    if !task.command.is_empty() {
+        let name = task.command[0].clone()
+        // Either would start the scheduler again from inside itself.
+        if name == "schedule:run" || name == "schedule:work" { return .Some("cannot schedule $name") }
+        return run_program(task, "", task.command)
+    }
+    if !task.exec.is_empty() {
+        let args: Vec<str> = []
+        for i in 1..task.exec.len() { args.push(task.exec[i].clone()) }
+        return run_program(task, task.exec[0], args)
+    }
+    if !task.shell.is_empty() { return run_program(task, "/bin/sh", ["-c", task.shell.clone()]) }
+    run_captured(task)
+}
