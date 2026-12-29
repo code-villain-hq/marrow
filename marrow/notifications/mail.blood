@@ -6,6 +6,8 @@ pub const MAIL_JOB: str = "marrow.mail"
 /// A message to send.
 @derive(std.Json)
 pub struct Mail {
+    /// An address, or `Name <address>` as `mail_to` makes it. The same goes for
+    /// the other recipients and `reply_to`.
     pub to: str
     pub subject: str
     pub body: str
@@ -19,6 +21,8 @@ pub struct Mail {
     pub reply_to: str = ""
     /// Images the HTML shows as `<img src="cid:name">`, made with `attach`.
     pub inline: Vec<Attachment> = []
+    /// Further recipients named in the `To` header beside `to`.
+    pub and_to: Vec<str> = []
 }
 
 /// A file sent with a message. Make one with `attach`.
@@ -53,6 +57,7 @@ pub fn send_mail(mail: Mail, queued: bool) needs { sql.Db, std.sys.Clock, std.sy
         dispatch(MAIL_JOB, std.json.encode(mail), 0)?
     } else {
         std.sys.Stdio.eprintln("mail to ${mail.to}: ${mail.subject}\n${mail.body}")
+        for other in mail.and_to { std.sys.Stdio.eprintln("also to: $other") }
         for other in mail.cc { std.sys.Stdio.eprintln("cc: $other") }
         for other in mail.bcc { std.sys.Stdio.eprintln("bcc: $other") }
         if !mail.reply_to.is_empty() { std.sys.Stdio.eprintln("reply to: ${mail.reply_to}") }
@@ -66,11 +71,11 @@ pub fn send_mail(mail: Mail, queued: bool) needs { sql.Db, std.sys.Clock, std.sy
 }
 
 /// Delivers a queued message. `.None` means it was accepted.
-pub fn deliver_job(job: Job, port: u16, from: str) -> Option<str> needs { std.sys.Net } {
+pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
     let mail = try { std.json.decode<Mail>(job.payload)? } catch {
         std.json.Bad { .. } => return .Some("the queued mail cannot be read")
     }
-    smtp_send(mail, port, from)
+    smtp_send(mail, config)
 }
 
 /// Whether `text` may go into a command or header line.
@@ -85,19 +90,95 @@ fn address(text: str) -> bool {
     !text.is_empty()
 }
 
+/// One person or system mail is from or for.
+struct Mailbox { address: str, name: str }
+
+/// A display name has no control characters, which could end its header, and
+/// none of the brackets that set the address apart.
+fn shown_name(name: str) -> bool {
+    if name.len() > 200 { return false }
+    for c in name.chars() {
+        if c < 32 || c == 127 || c == '<' || c == '>' { return false }
+    }
+    true
+}
+
+/// `address` or `Name <address>`. `.None` when either half is not allowed.
+fn mailbox(text: str) -> Option<Mailbox> {
+    if address(text) { return .Some(Mailbox { address: text.clone(), name: "" }) }
+    if !text.ends_with(">") { return .None }
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '<' { at = i }
+        i += 1
+    }
+    if at == 0 { return .None }
+    let before: view str = text[0..at]
+    let inside: view str = text[at + 1..text.len() - 1]
+    let name = before.to_owned().trim().clone()
+    let found = inside.to_owned()
+    if !shown_name(name) || !address(found) { return .None }
+    .Some(Mailbox { address: found, name })
+}
+
+/// `Name <address>`, for `to` and the other recipients. A name or address that
+/// could smuggle anything in is refused when the message is built.
+pub fn mail_to(name: str, address: str) -> str {
+    if name.is_empty() { address.clone() } else { "$name <$address>" }
+}
+
+fn ascii(text: str) -> bool {
+    for c in text.chars() {
+        if c > 126 || c < 32 { return false }
+    }
+    true
+}
+
+/// Header text outside ASCII as RFC 2047 words, each short and holding whole
+/// characters.
+fn encoded_words(text: str) -> str {
+    let out = ""
+    let part = ""
+    for c in text.chars() {
+        part.push_char(c)
+        if part.len() >= 42 {
+            if !out.is_empty() { out.push("\r\n ") }
+            out.push("=?utf-8?B?${std.enc.base64_str(std.bytes.of_str(part), .Standard)}?=")
+            part = ""
+        }
+    }
+    if !part.is_empty() {
+        if !out.is_empty() { out.push("\r\n ") }
+        out.push("=?utf-8?B?${std.enc.base64_str(std.bytes.of_str(part), .Standard)}?=")
+    }
+    out
+}
+
+/// An address as a header shows it: `<address>`, after its name when it has one.
+fn header_form(who: Mailbox) -> str {
+    if who.name.is_empty() { return "<${who.address}>" }
+    let name = if ascii(who.name) {
+        let escaped = who.name.replace("\\", "\\\\").replace("\"", "\\\"")
+        "\"$escaped\""
+    } else {
+        encoded_words(who.name)
+    }
+    "$name <${who.address}>"
+}
+
 /// An address list header, one address to a line so none grows too long.
-/// Empty without addresses.
-fn listed(header: str, addresses: [str]) -> str {
-    if addresses.len() == 0 { return "" }
+/// Empty without addresses; `.None` when one of them is not allowed.
+fn listed(header: str, addresses: [str]) -> Option<str> {
+    if addresses.len() == 0 { return .Some("") }
     let out = "$header: "
     for i in 0..addresses.len() {
+        let .Some(who) = mailbox(addresses[i]) else { return .None }
         if i > 0 { out.push(",\r\n ") }
-        out.push("<")
-        out.push(addresses[i].clone())
-        out.push(">")
+        out.push(header_form(who))
     }
     out.push("\r\n")
-    out
+    .Some(out)
 }
 
 /// Base64 in lines of 76 characters. No such line can start with a dot or
@@ -210,26 +291,42 @@ fn mime_body(mail: Mail) -> Option<str> {
     .Some(multipart("mixed", "=_marrow_mixed", parts))
 }
 
-/// Everyone the message is handed over for: `to`, `cc` and `bcc`.
+/// Everyone the message is handed over for: `to`, `and_to`, `cc` and `bcc`,
+/// as written.
 fn recipients(mail: Mail) -> Vec<str> {
     let all: Vec<str> = [mail.to.clone()]
+    for other in mail.and_to { all.push(other.clone()) }
     for other in mail.cc { all.push(other.clone()) }
     for other in mail.bcc { all.push(other.clone()) }
     all
 }
 
-/// The message as SMTP carries it, or `.None` when an address, the subject or
-/// a file's name, type or data could smuggle in a command, the files are too large,
-/// or there are inline images without HTML.
-pub fn smtp_message(mail: Mail, from: str) -> Option<str> {
-    if !address(from) || !one_line(mail.subject) { return .None }
+/// The bare addresses of the recipients, for a message `smtp_message` accepted.
+fn envelope(mail: Mail) -> Vec<str> {
+    let all: Vec<str> = []
     for one in recipients(mail) {
-        if !address(one) { return .None }
+        if mailbox(one) is .Some(who) { all.push(who.address.clone()) }
     }
-    if !mail.reply_to.is_empty() && !address(mail.reply_to) { return .None }
-    let cc = listed("Cc", mail.cc.view_of())
-    let reply = if mail.reply_to.is_empty() { "" } else { "Reply-To: <${mail.reply_to}>\r\n" }
-    let head = "From: <$from>\r\nTo: <${mail.to}>\r\n$cc${reply}Subject: ${mail.subject}\r\nMIME-Version: 1.0\r\n"
+    all
+}
+
+/// The message as SMTP carries it, or `.None` when an address, a name, the
+/// subject or a file's name, type or data could smuggle in a command, the files
+/// are too large, or there are inline images without HTML.
+pub fn smtp_message(mail: Mail, from: str, from_name: str = "") -> Option<str> {
+    if !address(from) || !shown_name(from_name) || !one_line(mail.subject) { return .None }
+    for one in recipients(mail) {
+        if mailbox(one) is .None { return .None }
+    }
+    let sender = header_form(Mailbox { address: from.clone(), name: from_name.clone() })
+    let shown: Vec<str> = [mail.to.clone()]
+    for other in mail.and_to { shown.push(other.clone()) }
+    let .Some(to) = listed("To", shown.view_of()) else { return .None }
+    let .Some(cc) = listed("Cc", mail.cc.view_of()) else { return .None }
+    let replies: Vec<str> = if mail.reply_to.is_empty() { [] } else { [mail.reply_to.clone()] }
+    let .Some(reply) = listed("Reply-To", replies.view_of()) else { return .None }
+    let subject = if ascii(mail.subject) { mail.subject.clone() } else { encoded_words(mail.subject) }
+    let head = "From: $sender\r\n$to$cc${reply}Subject: $subject\r\nMIME-Version: 1.0\r\n"
     if !mail.html.is_empty() || !mail.attachments.is_empty() || !mail.inline.is_empty() {
         let .Some(parts) = mime_body(mail) else { return .None }
         return .Some("$head$parts.\r\n")
@@ -259,52 +356,4 @@ pub fn smtp_code(reply: str) -> Option<u64> {
         std.Overflow { .. } => return .None
     }
     .Some(status)
-}
-
-/// Reads one whole reply and checks its status.
-fn expect(fd: std.os.Fd, status: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
-    let seen = std.bytes.Bytes.new()
-    loop {
-        if std.sys.Net.recv(fd, mut seen)? == 0 { return false }
-        if seen.len() > 65536 { return false }
-        let text = std.text.from_utf8_slice(seen.view_of()) ?? ""
-        if smtp_code(text) is .Some(code) { return code == status }
-    }
-    false
-}
-
-fn converse(fd: std.os.Fd, to: [str], from: str, message: str) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
-    if !expect(fd, 220)? { return .Some("the mail server did not greet") }
-    std.sys.Net.send(fd, "EHLO localhost\r\n")?
-    if !expect(fd, 250)? { return .Some("EHLO was refused") }
-    std.sys.Net.send(fd, "MAIL FROM:<$from>\r\n")?
-    if !expect(fd, 250)? { return .Some("the sender was refused") }
-    for one in to {
-        std.sys.Net.send(fd, "RCPT TO:<$one>\r\n")?
-        if !expect(fd, 250)? { return .Some("a recipient was refused") }
-    }
-    std.sys.Net.send(fd, "DATA\r\n")?
-    if !expect(fd, 354)? { return .Some("DATA was refused") }
-    std.sys.Net.send(fd, message)?
-    if !expect(fd, 250)? { return .Some("the message was refused") }
-    std.sys.Net.send(fd, "QUIT\r\n")?
-    .None
-}
-
-/// Hands a message to the mail server on this machine. Only the local machine:
-/// there is no TLS or sign-in here, so a local relay takes it further.
-/// `.None` means accepted; `.Some` says why not.
-pub fn smtp_send(mail: Mail, port: u16, from: str) -> Option<str> needs { std.sys.Net } {
-    let message = match smtp_message(mail, from) {
-        .Some(text) => text
-        .None => return .Some("an address, the subject or a file is not allowed")
-    }
-    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch {
-        std.sys.IoError { kind, .. } => return .Some("no mail server on port $port: $kind")
-    }
-    let result = try { converse(fd, recipients(mail).view_of(), from, message)? } catch {
-        std.sys.IoError { kind, .. } => .Some("the mail server connection failed: $kind")
-    }
-    std.sys.Net.close_quiet(fd)
-    result
 }

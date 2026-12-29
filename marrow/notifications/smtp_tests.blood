@@ -1,0 +1,278 @@
+namespace marrow
+
+/// A test certificate authority and a certificate for `localhost` it signed.
+/// Made in memory for each test; nothing is added to any trust store.
+struct TestCerts { ca: str, chain: str, key: str }
+
+fn test_certs() -> TestCerts needs { std.sys.Clock } fails { tls.CertWriteError } {
+    let now = std.sys.Clock.wall()
+    let day: i64 = 86_400_000_000_000
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: now.ns - day }, not_after: std.time.Timestamp { ns: now.ns + day } }
+    let ca_key: [u8; 32] = [7; 32]
+    let leaf_key: [u8; 32] = [9; 32]
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "Marrow test", key: ca_key, serial: [1; 16], validity })?
+    let leaf = tls.cert_leaf_p256("localhost", validity, ca.view_of(), ca_key, leaf_key, [2; 16])?
+    let chain = as_text(tls.cert_pem(leaf.view_of()))
+    let key = as_text(tls.p256_pkcs8_pem(leaf_key)?)
+    TestCerts { ca: as_text(tls.cert_pem(ca.view_of())), chain, key }
+}
+
+fn as_text(bytes: Vec<u8>) -> str {
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+    text.clone()
+}
+
+/// How the fake server behaves.
+@derive(Copy)
+struct Script {
+    implicit: bool = false
+    offers_starttls: bool = true
+    /// Sends more in the same packet as its answer to `STARTTLS`.
+    injects: bool = false
+    plain_auth: bool = true
+    refuses_sign_in: bool = false
+}
+
+/// The next line from the client, `.None` when it has gone.
+fn server_line(move link: Link, mut seen: std.bytes.Bytes) -> (Link, Option<str>) needs { std.sys.Net } {
+    let current = link
+    loop {
+        let all = seen.view_of()
+        let found: Option<u64> = .None
+        for i in 0..all.len() {
+            if all[i] == 10 {
+                found = .Some(i + 1)
+                break
+            }
+        }
+        if found is .Some(end) {
+            let line = std.text.from_utf8_slice(all[0..end]) ?? ""
+            let owned = line.clone()
+            seen.consume(end)
+            return (current, .Some(owned))
+        }
+        let (next, got) = receive(move current, mut seen)
+        current = next
+        if got is .Err(_) { return (current, .None) }
+    }
+}
+
+/// Serves one connection and returns what the client said, each line marked
+/// `C:` when it came in the clear and `S:` when it came over TLS.
+fn fake_server(listener: std.os.Fd, certs: TestCerts, script: Script) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let heard = ""
+    try {
+        let identity = tls.ServerIdentity.from_pem(std.bytes.of_str(certs.chain), std.bytes.of_str(certs.key), ["localhost"])?
+        let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [identity] })?
+        defer tls.TlsServer.close(move server)
+        let seed = tls.array32(std.sys.Random.bytes(32)?.view_of())
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        let secured = script.implicit
+        let fd = std.sys.Net.accept(listener)?
+        let link: Link = if script.implicit {
+            match handshake(tls.io.Handshake.server_manual(server, move fd, seed), deadline) {
+                .Ok(stream) => .Secure { stream }
+                .Err(_) => return heard
+            }
+        } else {
+            .Open { fd }
+        }
+        let seen = std.bytes.Bytes.new()
+        let data = false
+        let login_step: u64 = 0
+        let (greeted, _) = write_all(move link, "220 fake ready\r\n", deadline)
+        let current = greeted
+        loop {
+            let (next, line) = server_line(move current, mut seen)
+            current = next
+            let .Some(said) = line else { break }
+            heard.push(if secured { "S:" } else { "C:" })
+            heard.push(said.clone())
+            let answer = if data {
+                if said != ".\r\n" { continue() }
+                data = false
+                "250 queued\r\n"
+            } else if said.starts_with("EHLO") {
+                let tls_offer = if script.offers_starttls && !secured { "250-STARTTLS\r\n" } else { "" }
+                let methods = if script.plain_auth { "PLAIN LOGIN" } else { "LOGIN" }
+                "250-fake\r\n${tls_offer}250-AUTH $methods\r\n250 OK\r\n"
+            } else if said.starts_with("STARTTLS") {
+                if script.injects { "220 go\r\n250 injected\r\n" } else { "220 go\r\n" }
+            } else if said.starts_with("AUTH PLAIN") {
+                // Echoes what it was sent, as a careless server might.
+                if script.refuses_sign_in { "535 no: $said" } else { "235 ok\r\n" }
+            } else if said.starts_with("AUTH LOGIN") {
+                login_step = 1
+                "334 VXNlcm5hbWU6\r\n"
+            } else if login_step == 1 {
+                login_step = 2
+                "334 UGFzc3dvcmQ6\r\n"
+            } else if login_step == 2 {
+                login_step = 0
+                "235 ok\r\n"
+            } else if said.starts_with("DATA") {
+                data = true
+                "354 go on\r\n"
+            } else if said.starts_with("QUIT") {
+                "221 bye\r\n"
+            } else {
+                "250 ok\r\n"
+            }
+            let (answered, _) = write_all(move current, answer, deadline)
+            current = answered
+            if said.starts_with("STARTTLS") {
+                match move current {
+                    .Open { fd: plain } => {
+                        match handshake(tls.io.Handshake.server_manual(server, move plain, seed), deadline) {
+                            .Ok(stream) => {
+                                current = .Secure { stream }
+                                secured = true
+                            }
+                            .Err(_) => return heard
+                        }
+                    }
+                    .Secure { stream } => {
+                        tls.io.Stream.close(move stream)
+                        return heard
+                    }
+                }
+            }
+        }
+        close_link(move current)
+    } catch {
+        _ => heard.push("server failed")
+    }
+    heard
+}
+
+/// Sends `mail` to a fake server on this machine, and returns why it failed,
+/// if it did, with what the server heard. `config` gets the port and the file
+/// holding the test authority.
+fn deliver(mail: Mail, script: Script, security: MailSecurity, host: str, trusted_ca: bool) -> (Option<str>, str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { tls.CertWriteError, std.sys.IoError } {
+    let certs = test_certs()?
+    let dir = std.test.TempDir.with_prefix("marrow-mail")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let ca_file = std.test.TempDir.join(dir, "ca.pem")?
+    std.sys.write_text(ca_file, certs.ca)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let config = MailConfig { port, host: host.clone(), security, username: "app", password: "s3cret-word", from: "app@example.com", from_name: "The App", ca_file: if trusted_ca { ca_file } else { "" }, timeout_ms: 10000 }
+    let result: (Option<str>, str) = scope {
+        let server = fork { fake_server(listener, certs, script) }
+        let failed = smtp_send(mail, config)
+        (failed, std.tasks.Task.join_ok(move server))
+    }
+    result
+}
+
+fn hello() -> Mail {
+    Mail { to: mail_to("Ada Lovelace", "ada@example.com"), and_to: ["bob@example.com"], cc: ["Cy <cy@example.com>"], bcc: ["hidden@example.com"], subject: "Hi", body: "Hello" }
+}
+
+test "STARTTLS delivery signs in and sends only inside TLS" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (failed, heard) = deliver(hello(), Script {}, .StartTls, "localhost", true)?
+        assert failed is .None
+        // Nothing but the hello and the upgrade went in the clear.
+        assert heard.starts_with("C:EHLO localhost\r\nC:STARTTLS\r\nS:EHLO localhost\r\nS:AUTH PLAIN AGFwcABzM2NyZXQtd29yZA==\r\n")
+        assert heard.contains("S:MAIL FROM:<app@example.com>\r\n")
+        for one in ["ada", "bob", "cy", "hidden"] {
+            assert heard.contains("S:RCPT TO:<$one@example.com>\r\n")
+        }
+        assert heard.contains("S:From: \"The App\" <app@example.com>\r\n")
+        assert heard.contains("S:To: \"Ada Lovelace\" <ada@example.com>,\r\nS: <bob@example.com>\r\n")
+        assert heard.contains("S:Cc: \"Cy\" <cy@example.com>\r\n")
+        assert !heard.contains("Bcc")
+    }
+}
+
+test "implicit TLS delivery signs in with AUTH LOGIN" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (failed, heard) = deliver(hello(), Script { implicit: true, plain_auth: false }, .Tls, "localhost", true)?
+        assert failed is .None
+        assert heard.starts_with("S:EHLO localhost\r\nS:AUTH LOGIN\r\nS:YXBw\r\nS:czNjcmV0LXdvcmQ=\r\nS:MAIL FROM")
+    }
+}
+
+test "a certificate nobody trusted vouches for is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Without `ca_file` the system's authorities are used.
+        for security in [MailSecurity.StartTls, MailSecurity.Tls] {
+            let (failed, heard) = deliver(hello(), Script { implicit: security is .Tls }, security, "localhost", false)?
+            assert (failed ?? "").contains("certificate was refused: it is not signed by a trusted authority")
+            assert !heard.contains("AUTH PLAIN")
+            assert !heard.contains("RCPT")
+        }
+    }
+}
+
+test "a certificate for another host is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (failed, heard) = deliver(hello(), Script { implicit: true }, .Tls, "127.0.0.1", true)?
+        assert (failed ?? "").contains("it is for another host")
+        assert !heard.contains("AUTH")
+    }
+}
+
+test "a server that does not offer STARTTLS gets no password and no mail" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (failed, heard) = deliver(hello(), Script { offers_starttls: false }, .StartTls, "localhost", true)?
+        assert (failed ?? "") == "the mail server does not offer STARTTLS"
+        assert heard == "C:EHLO localhost\r\n"
+    }
+}
+
+test "what is slipped in before TLS starts is not believed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (failed, heard) = deliver(hello(), Script { injects: true }, .StartTls, "localhost", true)?
+        assert (failed ?? "") == "the mail server sent data before TLS started"
+        assert !heard.contains("AUTH")
+    }
+}
+
+test "a refused sign-in does not repeat what the server said" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (failed, _) = deliver(hello(), Script { refuses_sign_in: true }, .StartTls, "localhost", true)?
+        assert (failed ?? "") == "the mail server refused the sign-in (535)"
+    }
+}
+
+test "a password is never sent unencrypted to another machine" {
+    provide { std.sys.Host } {
+        let config = MailConfig { port: 25, host: "mail.example.com", username: "app", password: "s3cret-word" }
+        assert (smtp_send(hello(), config) ?? "").starts_with("refusing to send a password unencrypted")
+        assert this_machine("localhost") && this_machine("127.0.0.2") && this_machine("::1")
+        assert !this_machine("127.example.com") && !this_machine("10.0.0.1") && !this_machine("localhost.example.com")
+    }
+}
+
+test "names and subjects outside ASCII are encoded in the headers" {
+    let mail = Mail { to: "Zoë <zoe@example.com>", subject: "Grüße", body: "b", reply_to: "Sam \"S\" <sam@example.com>" }
+    let text = smtp_message(mail, "app@example.com", "Ünï") ?? ""
+    assert text.contains("From: =?utf-8?B?w5xuw68=?= <app@example.com>\r\n")
+    assert text.contains("To: =?utf-8?B?Wm/Dqw==?= <zoe@example.com>\r\n")
+    assert text.contains("Reply-To: \"Sam \\\"S\\\"\" <sam@example.com>\r\n")
+    assert text.contains("Subject: =?utf-8?B?R3LDvMOfZQ==?=\r\n")
+}
+
+test "a name cannot carry a header, a command or a second address" {
+    for bad in ["x\r\nBcc: e@x.y <a@b.c>", "Eve <e@x.y> <a@b.c>", "<a@b.c> x", "Ada <a@b.c\r\nRCPT TO:<e@x.y>>", "Ada <a@b.c> ", "Ada <a@b.c,e@x.y>", "Ada <>"] {
+        assert smtp_message(Mail { to: bad.clone(), subject: "s", body: "b" }, "app@localhost") is .None
+        assert smtp_message(Mail { to: "a@b.c", subject: "s", body: "b", and_to: [bad.clone()] }, "app@localhost") is .None
+    }
+    assert smtp_message(Mail { to: "a@b.c", subject: "s", body: "b" }, "app@localhost", "x\r\nBcc: e@x.y") is .None
+}
+
+test "a server that never answers is given up on" {
+    provide { std.sys.Host } {
+        // Connections are taken into the backlog and then nothing is said.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for security in [MailSecurity.Plain, MailSecurity.Tls] {
+            let config = MailConfig { port, host: "localhost", security, timeout_ms: 200 }
+            assert (smtp_send(hello(), config) ?? "") == "the mail server took too long"
+        }
+    }
+}
