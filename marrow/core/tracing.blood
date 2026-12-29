@@ -1,0 +1,117 @@
+namespace marrow
+
+// Tracing, narrow: with `TRACE_FILE` set, each request and database statement
+// is written there as one line of OTLP JSON, which the OpenTelemetry Collector's
+// `otlpjsonfile` receiver reads. A request's W3C `traceparent` is continued.
+// Marrow sends nothing over the network.
+
+/// Where a request is in a trace.
+pub struct TraceRef {
+    /// 32 hex digits.
+    pub trace_id: str
+    /// The request's own span: 16 hex digits.
+    pub span_id: str
+    /// The caller's span, or empty.
+    pub parent_id: str = ""
+    /// `false` when the caller said not to record this trace.
+    pub sampled: bool = true
+}
+
+/// `header` when it is a valid `traceparent`, else empty.
+pub fn kept_traceparent(header: str) -> str {
+    if header.is_empty() { return "" }
+    if std.log.SpanContext.parse_traceparent(std.bytes.of_str(header).view_of()) is .Some(_) { header.clone() } else { "" }
+}
+
+fn digest_hex(text: str, from: u64, bytes: u64) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text).view_of())
+    let hex = std.enc.hex_str(digest)
+    let part: view str = hex[from..from + bytes * 2]
+    part.to_owned()
+}
+
+/// The trace of the request with this ID. Both IDs come from the request's ID
+/// (and `traceparent`), so every part of the app names the same ones.
+pub fn trace_of(id: str, traceparent: str) -> TraceRef {
+    let span_id = digest_hex("span:$id", 0, 8)
+    if std.log.SpanContext.parse_traceparent(std.bytes.of_str(traceparent).view_of()) is .Some(found) {
+        return TraceRef { trace_id: found.trace_id.to_hex(), span_id, parent_id: found.span_id.to_hex(), sampled: found.is_sampled() }
+    }
+    TraceRef { trace_id: digest_hex("trace:$id", 0, 16), span_id }
+}
+
+@derive(std.Json)
+struct OtlpValue {
+    stringValue: str
+}
+
+@derive(std.Json)
+struct OtlpAttribute {
+    key: str
+    value: OtlpValue
+}
+
+@derive(std.Json)
+struct OtlpStatus {
+    code: u64
+}
+
+@derive(std.Json)
+struct OtlpSpan {
+    traceId: str
+    spanId: str
+    parentSpanId: str
+    name: str
+    kind: u64
+    startTimeUnixNano: str
+    endTimeUnixNano: str
+    attributes: Vec<OtlpAttribute>
+    status: OtlpStatus
+}
+
+/// OTLP's span kinds.
+const SPAN_SERVER: u64 = 2
+const SPAN_CLIENT: u64 = 3
+
+/// One finished span as a line of OTLP JSON.
+pub fn span_line(service: str, trace_id: str, span_id: str, parent_id: str, name: str, kind: u64, start: i64, end: i64, attributes: Vec<(str, str)>, failed: bool) -> str {
+    let list: Vec<OtlpAttribute> = []
+    for pair in attributes { list.push(OtlpAttribute { key: pair.0.clone(), value: OtlpValue { stringValue: single_line(pair.1) } }) }
+    let span = std.json.encode(OtlpSpan {
+        traceId: trace_id.clone(),
+        spanId: span_id.clone(),
+        parentSpanId: parent_id.clone(),
+        name: single_line(name),
+        kind,
+        startTimeUnixNano: "$start",
+        endTimeUnixNano: "$end",
+        attributes: list,
+        status: OtlpStatus { code: if failed { 2 } else { 0 } },
+    })
+    let named = std.json.encode(single_line(service))
+    "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":$named}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"marrow\"},\"spans\":[$span]}]}]}"
+}
+
+/// Appends a span's line to the trace file, making its folder. A file that
+/// cannot be written is said on stderr, and never fails the caller.
+pub fn write_span(path: str, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        if !std.sys.Fs.exists(path)? {
+            if std.path.parent_view(path) is .Some(dir) {
+                if !dir.is_empty() { std.sys.Fs.make_dir_all(dir.to_owned())? }
+            }
+        }
+        append_to(path, line)?
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot write the trace file $path") }
+    }
+}
+
+/// The server span of a finished request. The path has no query string.
+fn write_request_span(log: LogOptions, span: TraceRef, method: str, path: str, route: str, status: u16, began: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !span.sampled { return }
+    let name = if route.is_empty() { method.clone() } else { "$method $route" }
+    let attributes: Vec<(str, str)> = [("http.request.method", method.clone()), ("url.path", path.clone()), ("http.response.status_code", "$status")]
+    if !route.is_empty() { attributes.push(("http.route", route.clone())) }
+    write_span(log.trace, span_line(log.service, span.trace_id, span.span_id, span.parent_id, name, SPAN_SERVER, began, std.sys.Clock.wall().ns, attributes, status >= 500))
+}

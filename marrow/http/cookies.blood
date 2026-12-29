@@ -1,0 +1,105 @@
+namespace marrow
+
+// Cookies queued on the session and written when it is saved, encrypted with the
+// application's keys unless asked otherwise, as Laravel's `Cookie::queue` and
+// `EncryptCookies`.
+
+/// The key label of queued cookies, so that none opens as the session cookie.
+const COOKIE_LABEL: str = "marrow/cookie/v1"
+/// Browsers stop at about 4096 bytes for a name and value.
+const MAX_COOKIE_BYTES: u64 = 4000
+
+/// A cookie waiting for the response.
+struct Queued {
+    name: str
+    value: str
+    path: str
+    max_age: Option<u64>
+    same_site: http.SameSite
+    http_only: bool
+    sealed: bool
+}
+
+/// What a session holds for one request only. None of it is saved in the
+/// session cookie.
+struct RequestState {
+    /// The application's keys, to read encrypted cookies. Empty for a session
+    /// made without the configuration.
+    key: str = ""
+    previous: Vec<str> = []
+    nonce: str = ""
+    cookies: Vec<Queued> = []
+    shared: Vec<Field> = []
+}
+
+fn request_state(config: SessionConfig) -> RequestState needs { std.sys.Random } fails { std.os.Errno } {
+    RequestState { key: config.key.clone(), previous: config.previous_keys.clone(), nonce: random_hex(16)? }
+}
+
+/// Queues an encrypted cookie for this request's response. It is `Secure` as the
+/// session cookie is, `HttpOnly` and `SameSite=Lax` unless said otherwise, and
+/// lasts until the browser closes without a `max_age` in seconds. A later one
+/// of the same name and path replaces it. False, queuing nothing, when the
+/// name or path is not allowed, the value is too long, or the session is not a
+/// browser's (under `/api/`, or a route without CSRF).
+pub fn Session.queue_cookie(mut s: Session, name: str, value: str, max_age: Option<u64> = .None, path: str = "/", same_site: http.SameSite = .Lax, http_only: bool = true) -> bool {
+    s.queue(Queued { name: name.clone(), value: value.clone(), path: path.clone(), max_age, same_site, http_only, sealed: true })
+}
+
+/// `queue_cookie` without encryption, for a value a script or another service
+/// must read. The visitor can read and change it: never trust it. The value may
+/// not hold a space, `"`, `,`, `;` or `\`.
+pub fn Session.queue_plain_cookie(mut s: Session, name: str, value: str, max_age: Option<u64> = .None, path: str = "/", same_site: http.SameSite = .Lax, http_only: bool = true) -> bool {
+    s.queue(Queued { name: name.clone(), value: value.clone(), path: path.clone(), max_age, same_site, http_only, sealed: false })
+}
+
+/// Tells the browser to drop a cookie. Give the path it was set with.
+pub fn Session.forget_cookie(mut s: Session, name: str, path: str = "/") -> bool {
+    s.queue(Queued { name: name.clone(), value: "", path: path.clone(), max_age: .Some(0), same_site: .Lax, http_only: true, sealed: false })
+}
+
+/// The value of an encrypted cookie the request sent, or `.None` when it is
+/// missing, altered, sealed under another name or with a key no longer listed.
+/// A cookie that is not encrypted is `.None` too: read those with
+/// `http.Cookie.get`.
+pub fn Session.read_cookie(s: Session, req: http.Request, name: str) -> Option<str> {
+    if s.request.key.is_empty() { return .None }
+    let sent = http.Cookie.get(req.header("cookie") ?? "", name) ?? return .None
+    open_with_keys(COOKIE_LABEL, s.request.key, s.request.previous, name, sent)
+}
+
+fn Session.queue(mut s: Session, move cookie: Queued) -> bool {
+    if s.request.key.is_empty() || cookie.name == COOKIE { return false }
+    // A sealed value is "v1:", a nonce, and the value and its tag as hex.
+    let size = cookie.name.len() + if cookie.sealed { 59 + 2 * cookie.value.len() } else { cookie.value.len() }
+    let checked = if cookie.sealed { "x" } else { cookie.value.clone() }
+    let options = http.CookieOptions { path: cookie.path.clone(), same_site: cookie.same_site }
+    if size > MAX_COOKIE_BYTES || http.Cookie.format(cookie.name, checked, options) is .None { return false }
+    let kept: Vec<Queued> = []
+    for old in std.mem.take(mut s.request.cookies) {
+        if old.name != cookie.name || old.path != cookie.path { kept.push(old.clone()) }
+    }
+    kept.push(cookie)
+    s.request.cookies = kept
+    true
+}
+
+/// Adds the queued cookies to a response. One that cannot be encrypted is left
+/// out rather than sent as it is.
+fn Session.with_queued(s: Session, move response: http.Response, config: SessionConfig) -> http.Response needs { std.sys.Random } {
+    for cookie in s.request.cookies {
+        let value = if cookie.sealed {
+            try { seal_value(COOKIE_LABEL, config.key, cookie.name, cookie.value)? } catch {
+                std.os.Errno { .. } => continue
+                std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => continue
+            }
+        } else {
+            cookie.value.clone()
+        }
+        let options = http.CookieOptions { http_only: cookie.http_only, secure: config.secure, same_site: cookie.same_site, path: cookie.path.clone(), max_age: cookie.max_age }
+        if http.Cookie.format(cookie.name, value, options) is .Some(line) {
+            response = response.with_added_header("Set-Cookie", line)
+        }
+    }
+    response
+}

@@ -56,9 +56,12 @@ pub fn Params.all(p: Params, key: str) -> Vec<str> {
 }
 
 /// The JSON body as a `T`. A body that is not JSON is a 400; JSON that does not
-/// fit `T` is a 422 naming the field. Nothing is trimmed.
+/// fit `T` is a 422 naming the field. Nothing is trimmed. As Laravel does, an
+/// empty string is read as `null`, so an `Option` field is `.None`; a field that
+/// is not optional keeps the empty text.
 pub fn json_body<T: std.Json>(req: http.Request) -> T fails { Abort } {
     let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    if nulled<T>(text) is .Some(found) { return found }
     try { std.json.decode<T>(text)? } catch {
         std.json.Bad { field, expected, .. } => {
             let valid = try { let _ = std.json.decode<std.json.Value>(text)?
@@ -103,4 +106,173 @@ pub fn json_params(req: http.Request) -> Params fails { Abort } {
         _ => fail Abort { status: 422, message: "Send a JSON object." }
     }
     Params { pairs }
+}
+
+/// `text` decoded with its empty strings as `null`, or `.None` when it has none
+/// or does not fit `T` that way. A top-level field that will not take `null`
+/// gets its empty text back.
+fn nulled<T: std.Json>(text: str) -> Option<T> {
+    if !text.contains("\"\"") { return .None }
+    let value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    let kept: Vec<str> = []
+    // Each turn restores one more field, and few structs have this many.
+    for _ in 0..32 {
+        let changed = value.clone()
+        match changed {
+            .Object { keys, values } => {
+                for i in 0..values.len() {
+                    if !kept.contains(keys[i]) { values[i] = without_empty(values[i], 0) }
+                }
+                let sent = std.json.Value.encode(std.json.Value.Object { keys, values })
+                try { return .Some(std.json.decode<T>(sent)?) } catch {
+                    std.json.Bad { field, .. } => {
+                        let name = field ?? return .None
+                        if kept.contains(name) || !holds_key(value, name) { return .None }
+                        kept.push(name)
+                    }
+                }
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+fn holds_key(value: std.json.Value, name: str) -> bool {
+    match value {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if keys[i] == name { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+fn without_empty(value: std.json.Value, depth: u64) -> std.json.Value {
+    if depth > 64 { return value.clone() }
+    match value.clone() {
+        .Str { value: text } => if text.is_empty() { .Null } else { .Str { value: text.clone() } }
+        .List { items } => {
+            for i in 0..items.len() { items[i] = without_empty(items[i], depth + 1) }
+            .List { items }
+        }
+        .Object { keys, values } => {
+            for i in 0..values.len() { values[i] = without_empty(values[i], depth + 1) }
+            .Object { keys, values }
+        }
+        other => other
+    }
+}
+
+/// The types of the `Accept` header in lower case, the most preferred first.
+/// Those it rules out with `q=0` are left out.
+pub fn acceptable_types(req: http.Request) -> Vec<str> {
+    let found: Vec<(str, u64)> = []
+    for item in (req.header("accept") ?? "").split(",") {
+        let parts = item.split(";")
+        let kind = std.text.lower((parts.get_cloned(0) ?? "").trim())
+        let weight: u64 = 1000
+        for i in 1..parts.len() {
+            let parameter = std.text.lower(parts[i].trim())
+            if !parameter.starts_with("q=") { continue }
+            weight = thousandths(parameter)
+            break
+        }
+        if !kind.is_empty() && weight > 0 { found.push((kind, weight)) }
+    }
+    let types: Vec<str> = []
+    // Highest first, keeping the header's order among equals.
+    let above: u64 = 1001
+    while true {
+        let next: u64 = 0
+        for pair in found {
+            if pair.1 < above && pair.1 > next { next = pair.1 }
+        }
+        if next == 0 { break }
+        for pair in found {
+            if pair.1 == next { types.push(pair.0.clone()) }
+        }
+        above = next
+    }
+    types
+}
+
+/// The weight of `q=0.8` in thousandths. One that is not a number counts as 1.
+fn thousandths(parameter: str) -> u64 {
+    let weight: u64 = 0
+    let unit: u64 = 1000
+    let point = false
+    for i in 2..parameter.len() {
+        let c = parameter.byte(i)
+        if c == '.' && !point {
+            point = true
+        } else if c >= '0' && c <= '9' {
+            let digit = (c - '0').to_u64()
+            if point {
+                unit /= 10
+                weight += digit * unit
+            } else {
+                weight = std.num.min(weight * 10 + digit * 1000, 1000)
+            }
+        } else {
+            return 1000
+        }
+    }
+    if parameter.len() == 2 { return 1000 }
+    std.num.min(weight, 1000)
+}
+
+/// The full type of a short name such as `json` or `csv`.
+fn full_type(kind: str) -> str {
+    if kind.contains("/") { return std.text.lower(kind) }
+    let name = std.text.lower(kind)
+    if name == "json" { return "application/json" }
+    if name == "html" { return "text/html" }
+    if name == "txt" || name == "text" { return "text/plain" }
+    if name == "csv" { return "text/csv" }
+    if name == "xml" { return "text/xml" }
+    if name == "md" || name == "markdown" { return "text/markdown" }
+    if name == "pdf" { return "application/pdf" }
+    name
+}
+
+/// Whether `accept`, which may end in `/*`, covers `kind`. `application/json`
+/// covers `application/vnd.api+json` too.
+fn matches_type(accept: str, kind: str) -> bool {
+    if accept == kind { return true }
+    let asked = accept.split("/")
+    let given = kind.split("/")
+    if asked.len() != 2 || given.len() != 2 || asked[0] != given[0] { return false }
+    asked[1] == "*" || given[1].ends_with("+${asked[1]}")
+}
+
+/// Whether the client accepts any of `types`, each a full type or a short name
+/// such as `json`. A request with no `Accept` header accepts anything.
+pub fn accepts(req: http.Request, types: [str]) -> bool {
+    if req.header("accept") is .None { return true }
+    for accept in acceptable_types(req) {
+        if accept == "*/*" || accept == "*" { return true }
+        for kind in types {
+            if matches_type(accept, full_type(kind)) { return true }
+        }
+    }
+    false
+}
+
+/// Which of `types` the `Accept` header prefers, or `.None` when it accepts none
+/// or was not sent. A client that asks first for `*/*` gets the first listed.
+pub fn prefers(req: http.Request, types: [str]) -> Option<str> {
+    for accept in acceptable_types(req) {
+        if accept == "*/*" || accept == "*" {
+            if types.len() == 0 { return .None }
+            return .Some(types[0].clone())
+        }
+        for kind in types {
+            let full = full_type(kind)
+            if matches_type(accept, full) || matches_type(full, accept) { return .Some(kind.clone()) }
+        }
+    }
+    .None
 }

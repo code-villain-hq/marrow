@@ -225,6 +225,35 @@ pub fn dispatch_unique(name: str, payload: str, id: str, unique_for: i64 = 0, de
     })?
 }
 
+/// Queues the job after `options.delay` seconds, replacing one with the same
+/// `name` and `id` that is still waiting to run, to run or to be tried again:
+/// of a burst of dispatches only the last runs. One a worker already has is
+/// left to finish. With `max_wait` above 0 a burst cannot put the job off for
+/// more than that many seconds from its first dispatch.
+pub fn dispatch_debounced(name: str, payload: str, id: str, move options: JobOptions, max_wait: i64 = 0) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let key = "debounce:$name:$id"
+            // Or two at once would each find nothing to replace.
+            if on_postgres() { lock_for_transaction(key)? }
+            // A job being run has no error and has been counted.
+            let replaced = sql"DELETE FROM jobs WHERE unique_key = $key AND (attempts = 0 OR (error <> '' AND attempts < max_tries))".exec()?
+            if max_wait > 0 {
+                let now = std.sys.Clock.wall().ns / 1_000_000_000
+                let since_key = "marrow_job:since:$key"
+                let kept: Option<str> = if replaced > 0 { cache_get(since_key)? } else { .None }
+                let since = match kept {
+                    .Some(at) => std.num.parse_i64(at) ?? now
+                    .None => now
+                }
+                cache_put(since_key, "$since", max_wait + options.delay + 300)?
+                options.delay = std.num.max(std.num.min(options.delay, since + max_wait - now), 0)
+            }
+            push_job(name, payload, options, key, "", 0)?
+        }
+    })?
+}
+
 /// Queues the first job; each of the others is queued when the one before it
 /// succeeds. A job that uses up its tries stops the chain there.
 pub fn dispatch_chain(jobs: Vec<QueuedJob>, queue: str = "default", context: str = "") needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -256,6 +285,8 @@ pub fn dispatch_batch(jobs: Vec<QueuedJob>, options: BatchOptions) -> i64 needs 
             for job in jobs {
                 push_job(job.name, job.payload, JobOptions { queue: options.queue.clone(), context: options.context.clone() }, "", "", id)?
             }
+            // A pruned batch's id can come round again.
+            cache_forget(skipped_key(id))?
             if has_column("job_batches", "created_at")? {
                 let now = std.sys.Clock.wall().ns / 1_000_000_000
                 let _ = sql"UPDATE job_batches SET created_at = $now WHERE id = $id".exec()?
@@ -271,6 +302,41 @@ pub fn dispatch_batch(jobs: Vec<QueuedJob>, options: BatchOptions) -> i64 needs 
 pub fn find_batch(id: i64) -> Option<Batch> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, total, pending, failed, cancelled, then_job, catch_job, finally_job, allow_failures FROM job_batches WHERE id = $id".query_opt<Batch>()?
 }
+
+/// Adds jobs to a batch that has not ended and was not cancelled, and says
+/// whether it did: `false` queues nothing. A job of the batch may add to it.
+/// They are added at once, so a run that fails afterwards adds them again when
+/// it is retried. `queue` and `context` are those of the added jobs.
+pub fn add_to_batch(id: i64, jobs: Vec<QueuedJob>, queue: str = "default", context: str = "") -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            let count = jobs.len().to_i64()
+            let open = sql"UPDATE job_batches SET total = total + $count, pending = pending + $count WHERE id = $id AND cancelled = 0 AND pending <> failed".exec()? == 1
+            if open {
+                for job in jobs {
+                    push_job(job.name, job.payload, JobOptions { queue: queue.clone(), context: context.clone() }, "", "", id)?
+                }
+            }
+            open
+        }
+    })?
+}
+
+/// The jobs that have succeeded or been skipped.
+pub fn Batch.processed(b: Batch) -> i64 { b.total - b.pending }
+
+/// `processed` as a percentage of the batch's jobs, from 0 to 100.
+pub fn Batch.progress(b: Batch) -> i64 {
+    if b.total <= 0 { 0 } else { b.processed() * 100 / b.total }
+}
+
+/// Every job has succeeded or failed for good.
+pub fn Batch.is_finished(b: Batch) -> bool { b.pending == b.failed }
+
+pub fn Batch.is_cancelled(b: Batch) -> bool { b.cancelled != 0 }
+
+/// Set once a job of a cancelled batch was skipped, so `then_job` is not queued.
+fn skipped_key(batch: i64) -> str { "marrow_job:skipped:$batch" }
 
 /// Marks a batch cancelled. Its jobs still run: one that should not has to ask
 /// `find_batch`.
@@ -290,7 +356,7 @@ fn fail_lost_jobs(named: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error
         sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout FROM jobs WHERE attempts >= max_tries AND available <= $now AND available <> 0 AND error = ''"
     }
     let lost = look.query_as<Job>()?
-    for job in lost { fail_job(job, "its worker stopped before it finished")? }
+    for job in lost { fail_unrun(job, "its worker stopped before it finished")? }
     fail_released_and_lost(named)?
 }
 
@@ -373,7 +439,8 @@ fn complete_job(job: Job, context: str) needs { sql.Db, std.sys.Clock } fails { 
     if job.batch == 0 { return }
     let _ = sql"UPDATE job_batches SET pending = pending - 1 WHERE id = $batch_id".exec()?
     if find_batch(batch_id)? is .Some(batch) {
-        if batch.pending == 0 && !batch.then_job.is_empty() { push_callback(batch.then_job, batch_id, job.queue, context)? }
+        // Not when some of the work was skipped: it was not all done.
+        if batch.pending == 0 && !batch.then_job.is_empty() && cache_get(skipped_key(batch_id))?.is_none() { push_callback(batch.then_job, batch_id, job.queue, context)? }
         // A batch with failures ended when its last other job did.
         if batch.pending == batch.failed && !batch.finally_job.is_empty() { push_callback(batch.finally_job, batch_id, job.queue, context)? }
     }
@@ -402,7 +469,7 @@ pub fn fail_job(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { s
     let _ = settle_job(job, .Some(reason.clone()))?
 }
 
-fn record_failure(job: Job, reason: str, context: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn record_failure(job: Job, reason: str, context: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let id = job.id
     // A job with no tries left is marked with 0: a running one holds the time
     // its reservation ends.
@@ -411,10 +478,10 @@ fn record_failure(job: Job, reason: str, context: str) needs { sql.Db, std.sys.C
     // since been finished, or taken again and counted one attempt more.
     let attempts = job.attempts
     // Nor is a job failed for good a second time.
-    if sql"UPDATE jobs SET error = $reason, available = $available WHERE id = $id AND attempts = $attempts AND (attempts < max_tries OR available <> 0)".exec()? == 0 { return }
-    if job.attempts < job.max_tries { return }
+    if sql"UPDATE jobs SET error = $reason, available = $available WHERE id = $id AND attempts = $attempts AND (attempts < max_tries OR available <> 0)".exec()? == 0 { return false }
+    if job.attempts < job.max_tries { return true }
     if !job.unique_key.is_empty() { force_release_lock(job.unique_key)? }
-    if job.batch == 0 { return }
+    if job.batch == 0 { return true }
     let batch_id = job.batch
     let _ = sql"UPDATE job_batches SET failed = failed + 1 WHERE id = $batch_id".exec()?
     if find_batch(batch_id)? is .Some(batch) {
@@ -422,6 +489,7 @@ fn record_failure(job: Job, reason: str, context: str) needs { sql.Db, std.sys.C
         if batch.failed == 1 && !batch.catch_job.is_empty() { push_callback(batch.catch_job, batch_id, job.queue, context)? }
         if batch.pending == batch.failed && !batch.finally_job.is_empty() { push_callback(batch.finally_job, batch_id, job.queue, context)? }
     }
+    true
 }
 
 /// The jobs that used up their tries, one line each. One whose worker still

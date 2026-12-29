@@ -44,13 +44,19 @@ struct LogLine {
     request: LoggedRequest
     status: u64
     duration_ms: u64
+    @std.Json(omit_empty)
+    trace_id: str
 }
 
 /// A finished request as one line of text, or of JSON. A server error is
 /// written at the `error` level.
-pub fn request_line(json: bool, time: str, id: str, method: str, path: str, status: u16, ms: u64) -> str {
+pub fn request_line(json: bool, time: str, id: str, method: str, path: str, status: u16, ms: u64, trace_id: str = "") -> str {
     let level = if status >= 500 { "error" } else { "info" }
-    if !json { return "$time $level $method ${single_line(path)} $status ${ms}ms id=$id" }
+    if !json {
+        let line = "$time $level $method ${single_line(path)} $status ${ms}ms id=$id"
+        if !trace_id.is_empty() { line.push(" trace_id=$trace_id") }
+        return line
+    }
     std.json.encode(LogLine {
         time: time.clone(),
         level,
@@ -58,6 +64,7 @@ pub fn request_line(json: bool, time: str, id: str, method: str, path: str, stat
         request: LoggedRequest { id: id.clone(), method: method.clone(), path: path.clone() },
         status: status.to_u64(),
         duration_ms: ms,
+        trace_id: trace_id.clone(),
     })
 }
 
@@ -68,34 +75,45 @@ pub fn log_context(req: http.Request) -> LogContext needs { std.sys.Random, std.
         id: request_id_for(req.header("x-request-id") ?? ""),
         method: "${req.method().name()}",
         path: std.text.from_utf8_slice(req.path()) ?? "?",
+        traceparent: kept_traceparent(req.header("traceparent") ?? ""),
     }
 }
 
-/// Writes a finished request's line to `log`'s channels, when its level is
-/// high enough.
-fn log_request(log: LogOptions, id: str, method: str, path: str, status: u16, started: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+/// Writes a finished request's line to `log`'s channels, when one of them
+/// takes its level.
+fn log_request(log: LogOptions, id: str, method: str, path: str, status: u16, started: u64, trace_id: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let level: std.log.Level = if status >= 500 { .Error } else { .Info }
-    if level.severity() < log.min.severity() { return }
+    if !log.wants(level) { return }
     let time = std.time.format_rfc3339(std.sys.Clock.wall())
     let ms = (std.sys.Clock.now() - started) / 1_000_000
-    write_log(log, request_line(log.json, time, id, method, path, status, ms))
+    write_log(log, level, request_line(log.json, time, id, method, path, status, ms, trace_id))
 }
 
 /// The app in scope, giving each response its request's ID and, when `write`,
 /// logging a line for it to `log`'s channels. With `streams`, an answer marked
 /// for the broadcast layer is not logged here: that layer logs what it sends.
+/// With `log.trace`, each request is also written as a server span.
 pub layer RequestLog(write: bool, log: LogOptions, streams: bool): http.App needs { http.App, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
         let started = std.sys.Clock.now()
         let context = log_context(req)
+        let tracing = !log.trace.is_empty()
+        let began: i64 = if tracing { std.sys.Clock.wall().ns } else { 0 }
         // The app may match the path again as it goes, so it is kept from before.
         let answer = http.App.handle(mut req)
         // The app's lines named the ID it answered with.
         let id = answer.header(REQUEST_ID) ?? context.id.clone()
         let marked = streams && answer.status == 501 && answer.header(BROADCAST_MARK) is .Some(_)
-        if write && !marked { log_request(log, id, context.method, context.path, answer.status, started) }
+        let trace_id = ""
+        if tracing && !marked {
+            let span = trace_of(id, context.traceparent)
+            trace_id = span.trace_id.clone()
+            let route = if req.route_pattern() is .Some(pattern) { pattern.to_owned() } else { "" }
+            write_request_span(log, span, context.method, context.path, route, answer.status, began)
+        }
+        if write && !marked { log_request(log, id, context.method, context.path, answer.status, started, trace_id) }
         if answer.header(REQUEST_ID) is .Some(_) { return answer }
         answer.with_header(REQUEST_ID, id)
     }

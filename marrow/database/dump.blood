@@ -1,0 +1,318 @@
+namespace marrow
+
+// Schema dumps. `schema:dump` writes the database's schema and the list of the
+// migrations that made it to `database/schema/sqlite-schema.sql` (or
+// `pgsql-schema.sql`). A database that no migration has run on is then made
+// from that file, and only the migrations after it run. That is how old
+// migrations are squashed: once every database has run them, dump, and take
+// their lines out of `database.migrations()`.
+//
+// Loading never drops or overwrites anything: it is done only into a database
+// with no tables. The dump holds no rows, so keep a migration that fills a
+// table with data.
+//
+// PostgreSQL is dumped and loaded with its own `pg_dump` and `psql`, which
+// have to be installed; SQLite needs no program.
+
+/// Where `schema:dump` writes and `migrate_from_schema` looks, for the database
+/// in use.
+pub fn schema_path() -> str needs { sql.Db } {
+    let kind = if on_postgres() { "pgsql" } else { "sqlite" }
+    "database/schema/$kind-schema.sql"
+}
+
+/// The line that ends each statement of a SQLite dump.
+const END: str = "\n--;\n"
+
+@derive(sql.Row)
+struct RecordedMigration {
+    version: i64
+    name: str
+    checksum: str
+}
+
+/// How many migrations the database says have run.
+fn recorded() -> u64 needs { sql.Db } fails { sql.Error } {
+    if !migrations_table()? { return 0 }
+    applied()?.len()
+}
+
+fn records() -> Vec<RecordedMigration> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT version, name, checksum FROM schema_migrations ORDER BY version".query_as<RecordedMigration>()?
+}
+
+/// Whether there is a table or view besides Marrow's own two records, which a
+/// database holds before its first migration.
+fn holds_tables() -> bool needs { sql.Db } fails { sql.Error } {
+    let count = if on_postgres() {
+        sql"SELECT (SELECT COUNT(*) FROM pg_tables WHERE schemaname = current_schema() AND tablename NOT IN ('schema_migrations', 'marrow_versions')) + (SELECT COUNT(*) FROM pg_views WHERE schemaname = current_schema())".scalar<i64>()?
+    } else {
+        sql"SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite^_%' ESCAPE '^' AND name NOT IN ('schema_migrations', 'marrow_versions')".scalar<i64>()?
+    }
+    count != 0
+}
+
+/// Whether the table is one a virtual table makes for itself, as full-text and
+/// R-tree search do.
+fn is_shadow(name: str, objects: Vec<Stored>) -> bool {
+    for object in objects {
+        if !object.sql.starts_with("CREATE VIRTUAL") { continue }
+        for suffix in ["data", "idx", "content", "docsize", "config", "segments", "segdir", "stat", "node", "rowid", "parent"] {
+            if name == "${object.name}_$suffix" { return true }
+        }
+    }
+    false
+}
+
+/// The first line of a dump made from a database like the one in use.
+fn dump_header() -> str needs { sql.Db } fails { sql.Error } {
+    if !on_postgres() { return "-- marrow schema dump: sqlite\n" }
+    // PostgreSQL's names are written with the schema they came from.
+    "-- marrow schema dump: pgsql ${current_schema()?}\n"
+}
+
+/// Refuses a file that is not a dump for this database.
+fn require_dump(file: str, text: str) needs { sql.Db, std.sys.Stdio } fails { sql.Error, BadDatabase } {
+    if text.starts_with(dump_header()?) { return }
+    let wanted = if on_postgres() { "the PostgreSQL schema `${current_schema()?}`" } else { "SQLite" }
+    refuse_database("$file is not a schema dump of $wanted")?
+}
+
+/// A SQLite database's schema. The page cache's table and triggers are left
+/// out, as it makes them itself.
+fn sqlite_dump() -> str needs { sql.Db } fails { sql.Error } {
+    let objects = sql"SELECT type AS kind, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite^_%' ESCAPE '^' AND name NOT LIKE 'marrow^_v^_%' ESCAPE '^' AND tbl_name NOT IN ('schema_migrations', 'marrow_versions') ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 WHEN 'index' THEN 2 ELSE 3 END, rowid".query_as<Stored>()?
+    let out = dump_header()?
+    for object in objects {
+        // Those come when the virtual table is made.
+        if is_shadow(object.name, objects) { continue }
+        out.push(object.sql)
+        out.push(END)
+    }
+    out.push("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL)")
+    out.push(END)
+    for row in records()? {
+        out.push("INSERT INTO schema_migrations (version, name, checksum) VALUES (${row.version}, ${sql_text(row.name)}, ${sql_text(row.checksum)})")
+        out.push(END)
+    }
+    out
+}
+
+/// A URL without its password, and the password, which goes to the client
+/// programs in the environment: every user of the machine can read arguments.
+fn without_password(url: str) -> (str, Option<str>) {
+    if !url.contains("://") { return (url.clone(), .None) }
+    let from: u64 = 0
+    while from + 3 < url.len() && text_of(url, from, from + 3) != "://" { from += 1 }
+    from += 3
+    let to = from
+    while to < url.len() && url.byte(to) != '/' && url.byte(to) != '?' { to += 1 }
+    let at: Option<u64> = .None
+    for i in from..to {
+        if url.byte(i) == '@' { at = .Some(i) }
+    }
+    let .Some(at) = at else { return (url.clone(), .None) }
+    let colon = from
+    while colon < at && url.byte(colon) != ':' { colon += 1 }
+    if colon == at { return (url.clone(), .None) }
+    let password = ""
+    std.enc.push_percent_decode_lossy(mut password, text_of(url, colon + 1, at))
+    ("${text_of(url, 0, colon)}${text_of(url, at, url.len())}", .Some(password))
+}
+
+/// Runs one of PostgreSQL's programs and gives what it printed.
+fn postgres_program(program: str, args: Vec<str>, password: Option<str>) -> str needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { BadDatabase } {
+    let command = std.sys.command(program)
+    for arg in args { std.sys.arg(mut command, arg) }
+    if password is .Some(secret) {
+        let env: Vec<str> = []
+        for (name, value) in std.sys.Env.vars() {
+            if name != "PGPASSWORD" { env.push("$name=$value") }
+        }
+        env.push("PGPASSWORD=$secret")
+        command.env = .Some(env)
+    }
+    command.stdout = .Capture
+    command.stderr = .Capture
+    let failed = ""
+    try {
+        let out = std.sys.Process.run_status(command)?
+        match out.status {
+            .Code { code } => {
+                if code == 0 { return out.stdout.clone() }
+                failed = "$program failed: ${out.stderr}"
+            }
+            _ => failed = "$program was stopped"
+        }
+    } catch {
+        e => failed = "$program could not be run: $e"
+    }
+    refuse_database(failed)?
+    ""
+}
+
+/// The URL given, else the one the settings name.
+fn dump_url(url: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BadDatabase } {
+    if !url.is_empty() { return url.clone() }
+    if postgres_url()? is .Some(found) { return found }
+    refuse_database("set DB_CONNECTION=pgsql and DB_URL")?
+    ""
+}
+
+fn current_schema() -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT CAST(current_schema() AS TEXT) AS name".query_one<Named>()?.name
+}
+
+/// The current schema as `pg_dump` writes it, with the migration records.
+fn postgres_dump(url: str) -> str needs { sql.Db, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { sql.Error, BadDatabase } {
+    let schema = current_schema()?
+    let (address, password) = without_password(url)
+    let quoted = quoted_id(schema)
+    let dumped = postgres_program("pg_dump", ["--schema-only", "--no-owner", "--no-privileges", "--schema=$quoted", "--exclude-table=$quoted.schema_migrations", "--dbname=$address"], password)?
+    let out = dump_header()?
+    let lines: Vec<str> = dumped.split("\n")
+    for line in lines {
+        // The schema is there already: it is where the load happens.
+        if line.starts_with("CREATE SCHEMA ") || line.starts_with("COMMENT ON SCHEMA ") { continue }
+        out.push(line)
+        out.push("\n")
+    }
+    let table = "$quoted.schema_migrations"
+    out.push("CREATE TABLE IF NOT EXISTS $table (version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL);\n")
+    for row in records()? {
+        out.push("INSERT INTO $table (version, name, checksum) VALUES (${row.version}, ${sql_text(row.name)}, ${sql_text(row.checksum)});\n")
+    }
+    out
+}
+
+/// Writes the schema of the database in use to `path`, or `schema_path()`, and
+/// says where. It refuses when no migration has run, so that a good dump is not
+/// replaced by an empty one. `url` is PostgreSQL's address, when it is not
+/// `DB_URL`'s.
+pub fn dump_schema(path: str = "", url: str = "") -> str needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { sql.Error, BadDatabase, std.sys.IoError } {
+    let file = if path.is_empty() { schema_path() } else { path.clone() }
+    if recorded()? == 0 { refuse_database("no migration has run on this database: there is nothing to dump")? }
+    let text = if on_postgres() { postgres_dump(dump_url(url)?)? } else { sqlite_dump()? }
+    if dump_folder_end(file) is .Some(end) { std.sys.Fs.make_dir_all(text_of(file, 0, end))? }
+    std.sys.Fs.write_atomic(file, text)?
+    file
+}
+
+fn dump_folder_end(path: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { found = .Some(i) }
+    }
+    found
+}
+
+/// Makes a database that no migration has run on from the dump at `path`, or
+/// `schema_path()`. False, with nothing changed, when there is no such file or
+/// the database has migrations already. It fails, with nothing changed, when
+/// the database has tables of its own: a dump is never loaded over data.
+pub fn load_schema(path: str = "", url: str = "") -> bool needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { sql.Error, BadDatabase, std.sys.IoError, std.Malformed } {
+    let file = if path.is_empty() { schema_path() } else { path.clone() }
+    if !std.sys.Fs.exists(file)? || recorded()? != 0 { return false }
+    let text = std.sys.Fs.read_text(file)?
+    if on_postgres() { load_postgres(file, text, dump_url(url)?)? } else { load_sqlite(file, text)? }
+}
+
+fn load_sqlite(file: str, text: str) -> bool needs { sql.Db, std.sys.Stdio } fails { sql.Error, BadDatabase } {
+    require_dump(file, text)?
+    let header = dump_header()?
+    let statements: Vec<str> = text_of(text, header.len(), text.len()).split(END)
+    // One transaction, and SQLite runs one at a time, so of several servers
+    // that start together one loads and the others see that it has.
+    // 0: loaded, 1: another did, 2: there are tables.
+    let outcome = sql.tx_write(|mut tx: sql.Tx| -> u8 {
+        provide { sql.InTx(tx.id()) } { load_statements(statements)? }
+    })?
+    if outcome == 2 { refuse_over_tables(file)? }
+    outcome == 0
+}
+
+fn load_statements(statements: Vec<str>) -> u8 needs { sql.Db } fails { sql.Error } {
+    if recorded()? != 0 { return 1 }
+    if holds_tables()? { return 2 }
+    for statement in statements {
+        if !statement.trim_view().is_empty() { run_statement(statement)? }
+    }
+    0
+}
+
+fn refuse_over_tables(file: str) needs { std.sys.Stdio } fails { BadDatabase } {
+    refuse_database("the database has tables but no migration has run on it: $file is not loaded over them")?
+}
+
+fn load_postgres(file: str, text: str, url: str) -> bool needs { sql.Db, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { sql.Error, BadDatabase } {
+    require_dump(file, text)?
+    let (address, password) = without_password(url)
+    // The lock `migrate` takes, held while `psql` works on its own connection.
+    // 0: loaded, 1: another did, 2: there are tables.
+    let problem = ""
+    let outcome = sql.tx_write(|mut tx: sql.Tx| -> u8 {
+        provide { sql.InTx(tx.id()) } {
+            lock_for_transaction("migrate")?
+            if recorded()? != 0 {
+                1u8
+            } else if holds_tables()? {
+                2u8
+            } else {
+                try { let _ = postgres_program("psql", ["-X", "-q", "-v", "ON_ERROR_STOP=1", "--single-transaction", "--file=$file", "--dbname=$address"], password)? } catch {
+                    BadDatabase { reason } => problem = reason.clone()
+                }
+                0u8
+            }
+        }
+    })?
+    if !problem.is_empty() { fail BadDatabase { reason: problem.clone() } }
+    if outcome == 2 { refuse_over_tables(file)? }
+    outcome == 0
+}
+
+/// `migrate`, loading the schema dump first when the database is new. Use it in
+/// place of `migrate` once there is a dump.
+pub fn migrate_from_schema(migrations: Vec<sql.Migration>, path: str = "", url: str = "") -> u64 needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { sql.Error, BadDatabase, std.sys.IoError, std.Malformed } {
+    if load_schema(path, url)? { std.sys.Stdio.eprintln("loaded the schema dump") }
+    migrate(migrations)?
+}
+
+/// `fresh` with the schema dump: **drops every table and all the data**, then
+/// loads the dump if there is one and runs the migrations after it.
+pub fn fresh_from_schema(migrations: Vec<sql.Migration>, path: str = "", url: str = "") -> u64 needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { sql.Error, BadDatabase, std.sys.IoError, std.Malformed } {
+    // Before anything is dropped, so that a wrong file costs nothing.
+    let file = if path.is_empty() { schema_path() } else { path.clone() }
+    if std.sys.Fs.exists(file)? { require_dump(file, std.sys.Fs.read_text(file)?)? }
+    drop_everything()?
+    migrate_from_schema(migrations, path, url)?
+}
+
+/// `schema:dump [--path=FILE]` and `schema:load [--path=FILE] [--force]`, given
+/// the program's arguments. Says what happened, and returns false when nothing
+/// was done. `schema:load` asks first in production.
+pub fn schema_command(args: Vec<str>) -> bool needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { sql.Error, BadDatabase, std.sys.IoError, std.Malformed } {
+    let command = args.get_cloned(0) ?? ""
+    let path = ""
+    for i in 1..args.len() {
+        let arg = args[i].clone()
+        if arg.starts_with("--path=") {
+            path = text_of(arg, 7, arg.len())
+        } else if !(arg == "--force" && command == "schema:load") {
+            std.sys.Stdio.eprintln("$command does not take `$arg`")
+            return false
+        }
+    }
+    if command == "schema:dump" {
+        let file = dump_schema(path)?
+        std.sys.Stdio.eprintln("wrote $file")
+        return true
+    }
+    if command != "schema:load" {
+        std.sys.Stdio.eprintln("unknown command `$command`")
+        return false
+    }
+    if !confirm_to_proceed(args) { return false }
+    let loaded = load_schema(path)?
+    std.sys.Stdio.eprintln(if loaded { "loaded the schema dump" } else { "nothing loaded: there is no dump, or the database has migrations already" })
+    loaded
+}

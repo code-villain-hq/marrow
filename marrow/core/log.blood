@@ -1,7 +1,8 @@
 namespace marrow
 
 // Levelled logging, as in laravel/rust-framework: `LOG_LEVEL`, `LOG_CHANNEL`
-// (`stderr`, `daily`, or both), `LOG_FORMAT`, `LOG_PATH` and `LOG_DAILY_DAYS`.
+// (`stderr`, `daily`, `single`, `syslog`, or several), `LOG_FORMAT`, `LOG_PATH`
+// and `LOG_DAILY_DAYS`, with `LOG_<CHANNEL>_LEVEL` for one channel.
 // `Logger` is a `std.Log`, so the app logs with `std.Log.info` and the like.
 // Every line is one line: control characters in what is logged become spaces.
 
@@ -9,6 +10,8 @@ namespace marrow
 const LOG_FILE_MODE: u32 = 384
 const LOG_PREFIX: str = "app."
 const LOG_SUFFIX: str = ".log"
+/// The `single` channel's file.
+const SINGLE_FILE: str = "app.log"
 
 /// Where log lines go. `log_options` fills it in from the settings.
 pub struct LogOptions {
@@ -21,6 +24,24 @@ pub struct LogOptions {
     pub path: str = "storage/logs"
     /// How many daily files are kept; 0 keeps every one.
     pub days: u64 = 14
+    /// One file, `app.log` in `path`, that is never rotated.
+    pub single: bool = false
+    /// Lines on stderr with a `<severity>` prefix, as systemd's journal and
+    /// syslog daemons read it.
+    pub syslog: bool = false
+    /// A channel's own level, instead of `min`.
+    pub stderr_min: Option<std.log.Level> = .None
+    pub daily_min: Option<std.log.Level> = .None
+    pub single_min: Option<std.log.Level> = .None
+    pub syslog_min: Option<std.log.Level> = .None
+    /// Log every statement's SQL and time, never its bound values: see `QueryLog`.
+    pub queries: bool = false
+    /// Warn of a statement that takes this many milliseconds or more; 0 is off.
+    pub slow_ms: u64 = 0
+    /// The file spans are written to; empty is no tracing: see `core/tracing`.
+    pub trace: str = ""
+    /// The `service.name` of the spans.
+    pub service: str = "marrow"
 }
 
 /// The request or job a line belongs to; empty outside one.
@@ -28,6 +49,10 @@ pub struct LogContext {
     pub id: str = ""
     pub method: str = ""
     pub path: str = ""
+    /// The request's `traceparent`, when it sent a valid one.
+    pub traceparent: str = ""
+    /// Written on each line when set; `Logger` sets it while tracing is on.
+    pub trace_id: str = ""
 }
 
 /// A level by its name, taking the syslog names too.
@@ -59,6 +84,10 @@ pub fn parse_log_options(level: str, channels: str, format: str, path: str, days
                 options.stderr = true
             } else if name == "daily" {
                 options.daily = true
+            } else if name == "single" {
+                options.single = true
+            } else if name == "syslog" {
+                options.syslog = true
             } else if !name.is_empty() {
                 fail std.Malformed { at: 0 }
             }
@@ -70,10 +99,41 @@ pub fn parse_log_options(level: str, channels: str, format: str, path: str, days
     options
 }
 
-/// The options from `LOG_LEVEL`, `LOG_CHANNEL`, `LOG_FORMAT`, `LOG_PATH` and
-/// `LOG_DAILY_DAYS`.
+/// A channel's own level by name; empty is none, and an unknown one is refused.
+fn channel_level(name: str) -> Option<std.log.Level> fails { std.Malformed } {
+    if name.is_empty() { return .None }
+    let .Some(found) = log_level(name) else { fail std.Malformed { at: 0 } }
+    .Some(found)
+}
+
+/// The options from `LOG_LEVEL`, `LOG_CHANNEL`, `LOG_FORMAT`, `LOG_PATH`,
+/// `LOG_DAILY_DAYS`, the `LOG_<CHANNEL>_LEVEL` of each channel, `LOG_QUERIES`,
+/// `LOG_SLOW_QUERIES_MS`, `TRACE_FILE` and `OTEL_SERVICE_NAME`.
 pub fn log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, std.Overflow } {
-    parse_log_options(setting("LOG_LEVEL", ""), setting("LOG_CHANNEL", ""), setting("LOG_FORMAT", ""), setting("LOG_PATH", ""), setting("LOG_DAILY_DAYS", ""))?
+    let options = parse_log_options(setting("LOG_LEVEL", ""), setting("LOG_CHANNEL", ""), setting("LOG_FORMAT", ""), setting("LOG_PATH", ""), setting("LOG_DAILY_DAYS", ""))?
+    options.stderr_min = channel_level(setting("LOG_STDERR_LEVEL", ""))?
+    options.daily_min = channel_level(setting("LOG_DAILY_LEVEL", ""))?
+    options.single_min = channel_level(setting("LOG_SINGLE_LEVEL", ""))?
+    options.syslog_min = channel_level(setting("LOG_SYSLOG_LEVEL", ""))?
+    options.queries = setting("LOG_QUERIES", "") == "true"
+    let slow = setting("LOG_SLOW_QUERIES_MS", "")
+    if !slow.is_empty() { options.slow_ms = std.num.parse_u64(slow)? }
+    options.trace = setting("TRACE_FILE", "")
+    options.service = setting("OTEL_SERVICE_NAME", "marrow")
+    options
+}
+
+/// Whether a channel with its own level `own`, or else `min`, takes `level`.
+fn takes(level: std.log.Level, min: std.log.Level, own: Option<std.log.Level>) -> bool {
+    level.severity() >= (own ?? min).severity()
+}
+
+/// Whether any channel writes lines of this level.
+pub fn LogOptions.wants(o: LogOptions, level: std.log.Level) -> bool {
+    (o.stderr && takes(level, o.min, o.stderr_min))
+        || (o.daily && takes(level, o.min, o.daily_min))
+        || (o.single && takes(level, o.min, o.single_min))
+        || (o.syslog && takes(level, o.min, o.syslog_min))
 }
 
 /// `text` as part of one line: no newline or other control character, so what is
@@ -128,6 +188,7 @@ pub fn log_line(json: bool, time: str, level: std.log.Level, message: str, field
         if !context.id.is_empty() { line.push(" id=${text_value(single_line(context.id))}") }
         if !context.method.is_empty() { line.push(" method=${text_value(single_line(context.method))}") }
         if !context.path.is_empty() { line.push(" path=${text_value(single_line(context.path))}") }
+        if !context.trace_id.is_empty() { line.push(" trace_id=${text_value(single_line(context.trace_id))}") }
         return line
     }
     let line = "{\"time\":${std.json.encode(time.clone())},\"level\":\"$name\",\"message\":${std.json.encode(text)}"
@@ -139,6 +200,7 @@ pub fn log_line(json: bool, time: str, level: std.log.Level, message: str, field
     if !context.id.is_empty() {
         line.push(",\"request\":{\"id\":${std.json.encode(single_line(context.id))},\"method\":${std.json.encode(single_line(context.method))},\"path\":${std.json.encode(single_line(context.path))}}")
     }
+    if !context.trace_id.is_empty() { line.push(",\"trace_id\":${std.json.encode(single_line(context.trace_id))}") }
     line.push("}")
     line
 }
@@ -180,41 +242,79 @@ fn prune_logs(dir: str, keep: u64) needs { std.sys.Fs } fails { std.sys.IoError 
     }
 }
 
-fn append_line(options: LogOptions, time: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let file = daily_file(options, time)
-    let new_day = !std.sys.Fs.exists(file)?
-    if new_day { std.sys.Fs.make_dir_all(options.path)? }
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .Append, LOG_FILE_MODE)?
+fn append_to(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, LOG_FILE_MODE)?
     // One write, so that lines from several threads do not mix.
     defer std.sys.Fs.close_quiet(move fd)
     let bytes = std.bytes.of_str("$line\n")
     std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
+fn append_daily(options: LogOptions, time: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = daily_file(options, time)
+    let new_day = !std.sys.Fs.exists(file)?
+    if new_day { std.sys.Fs.make_dir_all(options.path)? }
+    append_to(file, line)?
     if new_day && options.days > 0 { prune_logs(options.path, options.days)? }
 }
 
-/// Writes a finished line to the channels. A file that cannot be written is
-/// reported on stderr with the line, and never fails the caller.
-pub fn write_log(options: LogOptions, line: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
-    if options.stderr { std.sys.Stdio.eprintln(line) }
-    if !options.daily { return }
-    let time = std.time.format_rfc3339(std.sys.Clock.wall())
-    try { append_line(options, time, line)? } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("cannot write the log file in ${options.path}")
-            if !options.stderr { std.sys.Stdio.eprintln(line) }
+fn append_single(options: LogOptions, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "${options.path}/$SINGLE_FILE"
+    if !std.sys.Fs.exists(file)? { std.sys.Fs.make_dir_all(options.path)? }
+    append_to(file, line)?
+}
+
+/// The syslog severity of a level.
+fn syslog_severity(level: std.log.Level) -> str {
+    match level {
+        .Error => "3"
+        .Warn => "4"
+        .Info => "6"
+        _ => "7"
+    }
+}
+
+/// Writes a finished line to the channels that take its level. A file that
+/// cannot be written is reported on stderr with the line, and never fails the
+/// caller.
+pub fn write_log(options: LogOptions, level: std.log.Level, line: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let shown = false
+    if options.syslog && takes(level, options.min, options.syslog_min) {
+        std.sys.Stdio.eprintln("<${syslog_severity(level)}>$line")
+        shown = true
+    } else if options.stderr && takes(level, options.min, options.stderr_min) {
+        std.sys.Stdio.eprintln(line)
+        shown = true
+    }
+    let lost = false
+    if options.single && takes(level, options.min, options.single_min) {
+        try { append_single(options, line)? } catch {
+            std.sys.IoError { .. } => { lost = true }
         }
+    }
+    if options.daily && takes(level, options.min, options.daily_min) {
+        let time = std.time.format_rfc3339(std.sys.Clock.wall())
+        try { append_daily(options, time, line)? } catch {
+            std.sys.IoError { .. } => { lost = true }
+        }
+    }
+    if lost {
+        std.sys.Stdio.eprintln("cannot write the log file in ${options.path}")
+        if !shown { std.sys.Stdio.eprintln(line) }
     }
 }
 
 /// The `std.Log` of the app: provide it where `std.Log.info` and the like are
 /// called.
 pub layer Logger(options: LogOptions, context: LogContext): std.Log needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
-    fn enabled(level: std.log.Level, target: str) -> bool { level.severity() >= options.min.severity() }
+    fn enabled(level: std.log.Level, target: str) -> bool { options.wants(level) }
 
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        if level.severity() < options.min.severity() { return }
+        if !options.wants(level) { return }
         let time = std.time.format_rfc3339(std.sys.Clock.wall())
-        write_log(options, log_line(options.json, time, level, msg, fields, context))
+        let shown = context.clone()
+        if !options.trace.is_empty() { shown.trace_id = trace_of(context.id, context.traceparent).trace_id }
+        write_log(options, level, log_line(options.json, time, level, msg, fields, shown))
     }
 
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
@@ -233,8 +333,107 @@ pub service ErrorReporter {
     fn dont_report(kind: str) -> bool { false }
 }
 
+/// The most different errors a throttle counts at once.
+const MAX_THROTTLED: u64 = 256
+const MINUTE_NS: u64 = 60_000_000_000
+
+@derive(Copy)
+struct ReportWindow {
+    started: u64
+    sent: u64
+    held: u64
+}
+
+/// How often each error is reported, as Laravel's `throttle` for exceptions.
+/// Make one where the app starts, so that every request shares it, and provide
+/// `ThrottledReports` after the app's reporter.
+pub struct ReportThrottle {
+    priv per_minute: u64
+    priv windows: std.sync.Mutex<Map<str, ReportWindow>>
+}
+
+/// At most `per_minute` reports a minute of each error; errors that differ only
+/// in their numbers count as one.
+pub fn ReportThrottle.new(per_minute: u64) -> ReportThrottle {
+    ReportThrottle { per_minute, windows: std.sync.Mutex.new(Map.new()) }
+}
+
+pub fn ReportThrottle.close(move throttle: ReportThrottle) {
+    let ReportThrottle { per_minute, windows } = move throttle
+    let _ = std.sync.Mutex.into_inner(move windows)
+}
+
+/// What errors are counted by: the text with every run of digits as one `#`.
+fn throttle_key(error: str) -> str {
+    let out = ""
+    let kept: u64 = 0
+    let at: u64 = 0
+    while at < error.len() && at < 300 {
+        if error.byte(at) < '0' || error.byte(at) > '9' {
+            at += 1
+            continue
+        }
+        let before: view str = error[kept..at]
+        out.push(before.to_owned())
+        out.push("#")
+        while at < error.len() && error.byte(at) >= '0' && error.byte(at) <= '9' { at += 1 }
+        kept = at
+    }
+    if at < error.len() {
+        while at > kept && error.byte(at) >= 128 && error.byte(at) < 192 { at -= 1 }
+    }
+    let rest: view str = error[kept..at]
+    out.push(rest.to_owned())
+    out
+}
+
+/// `.Some` when this error is to be reported now, with how many like it were
+/// left out in the minute before.
+fn ReportThrottle.admit(t: ReportThrottle, error: str, now: u64) -> Option<u64> {
+    let key = throttle_key(error)
+    std.sync.Mutex.with(t.windows, |mut all: Map<str, ReportWindow>| -> Option<u64> {
+        // Past the limit of different errors, the new ones share one count.
+        if !all.contains(key) && all.len() >= MAX_THROTTLED {
+            let old: Vec<str> = []
+            all.for_each(|name: str, window: ReportWindow| { if now - window.started >= MINUTE_NS { old.push(name.clone()) } })
+            for name in old { let _ = all.remove(name) }
+            if all.len() >= MAX_THROTTLED { key = "" }
+        }
+        let window = all.lookup(key) ?? ReportWindow { started: now, sent: 0, held: 0 }
+        let left_out: u64 = 0
+        if now - window.started >= MINUTE_NS {
+            left_out = window.held
+            window = ReportWindow { started: now, sent: 0, held: 0 }
+        }
+        let send = window.sent < t.per_minute
+        if send { window.sent += 1 } else { window.held += 1 }
+        all.insert(key.clone(), window)
+        if send { .Some(left_out) } else { .None }
+    })
+}
+
+/// The `ErrorReporter` in scope, throttled. `throttle` is a parameter of the
+/// function that provides it:
+///
+///     provide { errors.Reporter, marrow.ThrottledReports(throttle) } { .. }
+pub layer ThrottledReports(throttle: ReportThrottle): ErrorReporter needs { ErrorReporter, std.sys.Clock } {
+    fn report(error: str) {
+        if throttle.admit(error, std.sys.Clock.now()) is .Some(left_out) {
+            ErrorReporter.report(if left_out == 0 { error.clone() } else { "$error ($left_out more like it not reported)" })
+        }
+    }
+
+    fn dont_report(kind: str) -> bool { ErrorReporter.dont_report(kind) }
+}
+
+/// The part of an error before its first ':', which names its kind.
+fn error_kind(error: str) -> str { (error.split(":").get_cloned(0) ?? "").trim() }
+
 /// Passes an error nothing handled to the app's `ErrorReporter`, on one line
 /// and with what looks like a secret blanked. `config`'s keys are blanked too.
+/// An error whose kind (what comes before the first ':') the hook's
+/// `dont_report` names is left out.
 pub fn report_error(config: SessionConfig, error: str) needs { ErrorReporter } {
+    if ErrorReporter.dont_report(error_kind(error)) { return }
     ErrorReporter.report(safe_error(single_line(error), config.key, config.previous_keys))
 }

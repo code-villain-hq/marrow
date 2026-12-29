@@ -1,0 +1,227 @@
+namespace marrow
+
+/// A job handed straight to a function.
+fn extras_job(name: str, payload: str) -> Job { Job { id: 1, name: name.clone(), payload: payload.clone(), attempts: 1, max_tries: 1, backoff: "", unique_key: "", chain: "", batch: 0 } }
+
+fn extras_ran() -> Option<str> { .Some("ran") }
+fn extras_down() -> Option<str> { .Some("down") }
+fn extras_worked() -> Option<str> { .None }
+
+fn extras_rules() -> Vec<JobMiddleware> { [throttles_exceptions("api", 2, 600)] }
+
+@derive(std.Json)
+struct QueueReport {
+    user: i64
+}
+
+test "typed data goes through the queue, and a payload that is not one fails the run" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        dispatch_data("report", QueueReport { user: 7 })?
+        let job = taken("report")?
+        assert with_data(job, { report: QueueReport => if report.user == 7 { .None } else { .Some("wrong") } }).is_none()
+        assert with_data(extras_job("report", "nope"), { _report: QueueReport => .None }).is_some()
+        assert queued_data("report", QueueReport { user: 1 }).payload == "{\"user\":1}"
+        assert dispatch_sync("log", "now", { job => .Some(job.payload.clone()) }) is .Some(said) && said == "now"
+    }
+}
+
+test "an encrypted payload opens only for its job and its keys, and none is stored in the clear" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        let key = "0123456789012345678901234567890a"
+        let e = Encrypter { key: key.clone(), previous: [] }
+        dispatch_encrypted(e, "charge", "card 42")?
+        let job = taken("charge")?
+        assert !job.payload.contains("card")
+        assert job_payload(job, e) is .Some(plain) && plain == "card 42"
+        let rotated = Encrypter { key: "another-key-another-key-another-k", previous: [key.clone()] }
+        assert job_payload(job, rotated).is_some()
+        assert job_payload(job, Encrypter { key: "another-key-another-key-another-k", previous: [] }).is_none()
+        assert job_payload(extras_job("refund", job.payload), e).is_none()
+        // A job queued before its app encrypted it is read as it is.
+        assert job_payload(extras_job("charge", "old"), e) is .Some(old) && old == "old"
+        let short = Encrypter { key: "short", previous: [] }
+        let refused = try { dispatch_encrypted(short, "charge", "card 43")?
+            false } catch {
+            NoAppKey { .. } => true
+            _ => false
+        }
+        assert refused
+        assert sql"SELECT COUNT(*) FROM jobs".scalar<i64>()? == 1
+    }
+}
+
+test "a debounced dispatch replaces the waiting one, not one being run" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        dispatch_debounced("index", "1", "a", JobOptions {})?
+        dispatch_debounced("index", "2", "a", JobOptions {})?
+        dispatch_debounced("index", "other", "b", JobOptions {})?
+        let first = taken("index")?
+        assert first.payload == "2"
+        dispatch_debounced("index", "3", "a", JobOptions {})?
+        assert sql"SELECT COUNT(*) FROM jobs".scalar<i64>()? == 3
+        // Waiting to be tried again, it is replaced too.
+        fail_job(first, "no")?
+        dispatch_debounced("index", "4", "a", JobOptions {})?
+        assert sql"SELECT COUNT(*) FROM jobs WHERE payload IN ('2', '3')".scalar<i64>()? == 0
+        assert sql"SELECT COUNT(*) FROM jobs".scalar<i64>()? == 2
+    }
+}
+
+test "max_wait stops a burst putting a job off for ever" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        dispatch_debounced("index", "1", "a", JobOptions { delay: 600 }, 60)?
+        assert nothing_ready()?
+        // As if the burst began over a minute ago.
+        let _ = sql"UPDATE cache SET value = '1' WHERE key = 'marrow_job:since:debounce:index:a'".exec()?
+        dispatch_debounced("index", "2", "a", JobOptions { delay: 600 }, 60)?
+        assert taken("index")?.payload == "2"
+    }
+}
+
+test "jobs are added to a batch until it ends, and progress counts them" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        let id = dispatch_batch([QueuedJob { name: "load", payload: "" }], BatchOptions { then_job: "done" })?
+        let load = taken("load")?
+        assert add_to_batch(id, [QueuedJob { name: "row", payload: "1" }])?
+        finish_job(load)?
+        assert find_batch(id)? is .Some(half) && half.total == 2 && half.progress() == 50 && !half.is_finished()
+        finish_job(taken("row")?)?
+        assert find_batch(id)? is .Some(all) && all.processed() == 2 && all.progress() == 100 && all.is_finished()
+        assert !add_to_batch(id, [QueuedJob { name: "row", payload: "2" }])?
+        finish_job(taken("done")?)?
+        assert nothing_ready()?
+    }
+}
+
+test "a cancelled batch's jobs are skipped and its then_job stays unqueued" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        let id = dispatch_batch([QueuedJob { name: "row", payload: "" }], BatchOptions { then_job: "done", finally_job: "ended" })?
+        cancel_batch(id)?
+        assert !add_to_batch(id, [QueuedJob { name: "row", payload: "2" }])?
+        let job = taken("row")?
+        let outcome = through(job, [skip_if_batch_cancelled()], extras_ran)?
+        assert outcome.is_none()
+        assert settle_job(job, outcome)?.outcome == .Deleted
+        finish_job(taken("ended")?)?
+        assert nothing_ready()?
+    }
+}
+
+test "failures in a row hold jobs back, a success forgets them, and skip_when removes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        for _ in 0..5 { dispatch_with("call", "", JobOptions { tries: 1 })? }
+        let first = taken("call")?
+        let _ = settle_job(first, through(first, extras_rules(), extras_down)?)?
+        let second = taken("call")?
+        let _ = settle_job(second, through(second, extras_rules(), extras_worked)?)?
+        for _ in 0..2 {
+            let job = taken("call")?
+            let answer = through(job, extras_rules(), extras_down)?
+            assert answer.is_some()
+            let _ = settle_job(job, answer)?
+        }
+        let held = taken("call")?
+        let answer = through(held, extras_rules(), extras_ran)?
+        assert answer.is_none()
+        assert settle_job(held, answer)?.outcome == .Released
+        dispatch("quiet", "", 0)?
+        let quiet = taken("quiet")?
+        assert through(quiet, [skip_when(true)], extras_ran)?.is_none()
+        assert settle_job(quiet, .None)?.outcome == .Deleted
+    }
+}
+
+test "runs that fail without answering are reported once" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        dispatch_with("lost", "", JobOptions { tries: 1 })?
+        let _ = taken("lost")?
+        make_ready()?
+        assert nothing_ready()?
+        let found = unrun_failures()?
+        assert found.len() == 1 && found[0].name == "lost" && found[0].outcome == .Failed && found[0].error.contains("worker stopped")
+        assert nothing_ready()?
+        assert unrun_failures()?.is_empty()
+        // A run that answered is not among them.
+        dispatch_with("told", "", JobOptions { tries: 1 })?
+        fail_job(taken("told")?, "no")?
+        assert unrun_failures()?.is_empty()
+    }
+}
+
+fn finish_background(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    while next_background_job(stop) is .Some(job) {
+        try { finish_job(job)? } catch { e => std.sys.Stdio.eprintln("$e") }
+    }
+}
+
+fn job_count() -> i64 needs { sql.Db } {
+    try { sql"SELECT COUNT(*) FROM jobs".scalar<i64>()? } catch { _ => -1 }
+}
+
+test "the background worker takes its own queue until it is told to stop" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.SystemStdio, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _ = sql.migrate(control_tables())?
+        dispatch_with("later", "", JobOptions { queue: BACKGROUND_QUEUE })?
+        dispatch("other", "", 0)?
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let worker = fork { finish_background(stop) }
+            let tries: i64 = 0
+            while tries < 500 && job_count() > 1 {
+                std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                tries += 1
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert job_count() == 1
+        assert sql"SELECT COUNT(*) FROM jobs WHERE name = 'other' AND attempts = 0".scalar<i64>()? == 1
+    }
+}
+
+test "PostgreSQL: debounce, added batch jobs, throttling and unrun failures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_pkg_queue")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let _ = migrate(control_tables())?
+            dispatch_debounced("index", "1", "a", JobOptions {}, 60)?
+            dispatch_debounced("index", "2", "a", JobOptions {}, 60)?
+            assert taken("index")?.payload == "2"
+            dispatch_debounced("index", "3", "a", JobOptions {})?
+            assert sql"SELECT COUNT(*) FROM jobs".scalar<i64>()? == 2
+            let _ = sql"DELETE FROM jobs".exec()?
+            let id = dispatch_batch([QueuedJob { name: "load", payload: "" }], BatchOptions {})?
+            assert add_to_batch(id, [QueuedJob { name: "row", payload: "1" }])?
+            assert find_batch(id)? is .Some(batch) && batch.total == 2 && batch.pending == 2
+            let _ = sql"DELETE FROM jobs".exec()?
+            dispatch_with("call", "", JobOptions { tries: 3 })?
+            let job = taken("call")?
+            let answer = through(job, [throttles_exceptions("api", 1, 600)], extras_down)?
+            let _ = settle_job(job, answer)?
+            let _ = sql"DELETE FROM jobs".exec()?
+            dispatch("held", "", 0)?
+            let held = taken("held")?
+            assert through(held, [throttles_exceptions("api", 1, 600)], extras_ran)?.is_none()
+            let _ = sql"DELETE FROM jobs".exec()?
+            dispatch_with("lost", "", JobOptions { tries: 1 })?
+            let _ = taken("lost")?
+            make_ready()?
+            assert nothing_ready()?
+            assert unrun_failures()?.len() == 1 && unrun_failures()?.is_empty()
+            drop_schema("marrow_pkg_queue")?
+        }
+    } }
+}
