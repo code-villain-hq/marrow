@@ -43,7 +43,7 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 - [x] After-response middleware and middleware parameters ("after" runs before the response is sent, as in Laravel Rust)
 - [x] Absolute URLs, query strings, signed URLs, typed URL functions from the generator
 - [x] Request helpers (query, JSON), downloads, cache headers, CORS
-- [ ] Prototype a typed input derive; adopt it only if it works
+- [x] Prototype a typed input derive; adopt it only if it works (adopted: `@derive(marrow.Input)`)
 
 ## 4. Accounts and API
 - [x] Abilities and policies with deny messages and 404 hiding
