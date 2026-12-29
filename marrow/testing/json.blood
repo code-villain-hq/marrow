@@ -1,0 +1,286 @@
+namespace marrow
+
+// Assertions on a JSON body. A path is dot-separated, with list items numbered
+// from 0 (`data.0.title`), and empty for the whole body. Expected documents are
+// JSON text:
+//
+//     marrow.tested(http.call(.Get, "/api/posts"))
+//         .assert_json_path("data.0.title", "Hello")
+//         .assert_json_count("data", 2)
+//         .assert_json_structure("""{"data": {"*": ["id", "title"]}}""")
+
+@derive(Copy)
+enum JsonMatch { Contains, Exact }
+
+priv fn parsed(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// The value at `path`, or `.None` when there is none. A `null` is a value.
+fn json_at(value: std.json.Value, path: str) -> Option<std.json.Value> {
+    if path.is_empty() { return .Some(value.clone()) }
+    let here = value.clone()
+    for part in path.split(".") {
+        let next: Option<std.json.Value> = match here {
+            .Object { .. } => match here.get_view(part) {
+                .Some(found) => Option.Some(found.to_owned())
+                .None => .None
+            }
+            .List { items } => {
+                let index = try { Option.Some(std.num.parse_u64(part)?) } catch {
+                    std.Malformed { .. } => .None
+                    std.Overflow { .. } => .None
+                }
+                match index {
+                    .Some(i) => if i < items.len() { Option.Some(items[i].clone()) } else { .None }
+                    .None => .None
+                }
+            }
+            _ => .None
+        }
+        match next {
+            .Some(found) => here = found
+            .None => return .None
+        }
+    }
+    .Some(here)
+}
+
+fn joined_path(path: str, key: str) -> str { if path.is_empty() { key.clone() } else { "$path.$key" } }
+
+fn named_path(path: str) -> str { if path.is_empty() { "the JSON response" } else { "`$path`" } }
+
+/// Where `actual` first fails to hold `expected`. `Contains` lets an object have
+/// further keys and a list further items; `Exact` does not.
+fn json_difference(actual: std.json.Value, expected: std.json.Value, path: str, matching: JsonMatch) -> Option<str> {
+    let exact = matching is .Exact
+    match expected {
+        .Object { keys, values } => {
+            match actual {
+                .Object { keys: have, .. } => {
+                    for i in 0..keys.len() {
+                        let below = joined_path(path, keys[i])
+                        match actual.get_view(keys[i]) {
+                            .Some(found) => {
+                                if json_difference(found, values[i], below, matching) is .Some(said) { return .Some(said) }
+                            }
+                            .None => return .Some("`$below` is missing")
+                        }
+                    }
+                    if exact {
+                        for i in 0..have.len() {
+                            if expected.get_view(have[i]) is .None { return .Some("it has `${joined_path(path, have[i])}` too") }
+                        }
+                    }
+                    .None
+                }
+                _ => .Some("${named_path(path)} is ${actual.encode()}")
+            }
+        }
+        .List { items: wanted } => {
+            match actual {
+                .List { items } => {
+                    for i in 0..wanted.len() {
+                        let below = joined_path(path, "$i")
+                        if i >= items.len() { return .Some("`$below` is missing") }
+                        if json_difference(items[i], wanted[i], below, matching) is .Some(said) { return .Some(said) }
+                    }
+                    if exact && items.len() > wanted.len() { return .Some("${named_path(path)} has ${items.len()} items, not ${wanted.len()}") }
+                    .None
+                }
+                _ => .Some("${named_path(path)} is ${actual.encode()}")
+            }
+        }
+        _ => if actual.encode() == expected.encode() { .None } else { .Some("${named_path(path)} is ${actual.encode()}") }
+    }
+}
+
+/// Whether `fragment` is held by `value` or by anything inside it.
+fn has_fragment(value: std.json.Value, fragment: std.json.Value) -> bool {
+    if json_difference(value, fragment, "", .Contains) is .None { return true }
+    match value {
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                if has_fragment(values[i], fragment) { return true }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if has_fragment(items[i], fragment) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// The first key that `structure` names and `actual` lacks. A list names keys
+/// and objects of keys, an object names keys with the structure below them,
+/// `null` names nothing and the key `*` stands for every item.
+fn structure_difference(actual: std.json.Value, structure: std.json.Value, path: str) -> Option<str> {
+    match structure {
+        .Null => .None
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i]
+                match item {
+                    .Str { value } => {
+                        if actual.get_view(value) is .None { return .Some("`${joined_path(path, value)}` is missing") }
+                    }
+                    .Object { .. } => {
+                        if structure_difference(actual, item, path) is .Some(said) { return .Some(said) }
+                    }
+                    _ => return .Some("a JSON structure lists keys and objects of keys, not ${item.encode()}")
+                }
+            }
+            .None
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "*" {
+                    match actual {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                if structure_difference(items[j], values[i], joined_path(path, "$j")) is .Some(said) { return .Some(said) }
+                            }
+                        }
+                        .Object { keys: names, values: below } => {
+                            for j in 0..names.len() {
+                                if structure_difference(below[j], values[i], joined_path(path, names[j])) is .Some(said) { return .Some(said) }
+                            }
+                        }
+                        _ => return .Some("${named_path(path)} is ${actual.encode()}, not a list or object")
+                    }
+                    continue
+                }
+                let below = joined_path(path, keys[i])
+                match actual.get_view(keys[i]) {
+                    .Some(found) => {
+                        if structure_difference(found, values[i], below) is .Some(said) { return .Some(said) }
+                    }
+                    .None => return .Some("`$below` is missing")
+                }
+            }
+            .None
+        }
+        _ => .Some("a JSON structure is a list or an object of keys, not ${structure.encode()}")
+    }
+}
+
+/// Fails with `problem` and the body, indented.
+priv fn TestResponse.check_json(t: TestResponse, problem: Option<str>) needs { std.test.Asserts } {
+    if problem is .Some(said) {
+        let body = body_text(t.response)
+        let shown = try { std.json.format_pretty(body)? } catch { std.json.Bad { .. } => body.clone() }
+        if shown.len() > 3000 {
+            let cut: view str = shown[0..shown.floor_char_boundary(3000)]
+            shown = "${cut.to_owned()}..."
+        }
+        std.test.fail_msg("$said\n\nstatus ${t.response.status}\n$shown")
+    }
+}
+
+priv fn TestResponse.body_json(t: TestResponse) -> Option<std.json.Value> { parsed(body_text(t.response)) }
+
+const NOT_JSON: str = "the response body is not JSON"
+
+fn TestResponse.path_problem(t: TestResponse, path: str, expected: str) -> Option<str> {
+    let body = t.body_json() ?? return .Some(NOT_JSON)
+    let wanted = parsed(expected) ?? return .Some("the expected value is not JSON: $expected")
+    match json_at(body, path) {
+        .Some(found) => if json_difference(found, wanted, path, .Exact) is .None { .None } else { .Some("expected ${named_path(path)} to be ${expected}, but it is ${found.encode()}") }
+        .None => .Some("expected ${named_path(path)} to be $expected, but it is missing")
+    }
+}
+
+/// The value at `path` is `expected`, with the same type: 1 is not "1".
+pub fn TestResponse.assert_json_path<T: std.Json>(t: TestResponse, path: str, expected: T) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check_json(t.path_problem(path, std.json.encode(expected)))
+    t
+}
+
+/// Nothing is at `path`; a `null` there counts as something.
+pub fn TestResponse.assert_json_missing_path(t: TestResponse, path: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let problem: Option<str> = match t.body_json() {
+        .Some(body) => match json_at(body, path) {
+            .Some(found) => .Some("expected nothing at `$path`, but it is ${found.encode()}")
+            .None => .None
+        }
+        .None => .Some(NOT_JSON)
+    }
+    t.check_json(problem)
+    t
+}
+
+fn TestResponse.count_problem(t: TestResponse, path: str, count: u64) -> Option<str> {
+    let body = t.body_json() ?? return .Some(NOT_JSON)
+    let found = json_at(body, path) ?? return .Some("expected ${named_path(path)} to have $count items, but it is missing")
+    let length: Option<u64> = match found {
+        .List { items } => .Some(items.len())
+        .Object { keys, .. } => .Some(keys.len())
+        _ => .None
+    }
+    match length {
+        .Some(n) => if n == count { .None } else { .Some("expected ${named_path(path)} to have $count items, but it has $n") }
+        .None => .Some("expected ${named_path(path)} to have $count items, but it is ${found.encode()}")
+    }
+}
+
+/// The list or object at `path` has `count` items.
+pub fn TestResponse.assert_json_count(t: TestResponse, path: str, count: u64) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check_json(t.count_problem(path, count))
+    t
+}
+
+fn TestResponse.document_problem(t: TestResponse, expected: str, matching: JsonMatch) -> Option<str> {
+    let body = t.body_json() ?? return .Some(NOT_JSON)
+    let wanted = parsed(expected) ?? return .Some("the expected value is not JSON: $expected")
+    match json_difference(body, wanted, "", matching) {
+        .Some(said) => .Some("the JSON response does not match $expected: $said")
+        .None => .None
+    }
+}
+
+/// The body holds at least what `expected` does.
+pub fn TestResponse.assert_json(t: TestResponse, expected: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check_json(t.document_problem(expected, .Contains))
+    t
+}
+
+/// The body is `expected` and nothing more; object keys may be in any order.
+pub fn TestResponse.assert_exact_json(t: TestResponse, expected: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check_json(t.document_problem(expected, .Exact))
+    t
+}
+
+fn TestResponse.fragment_problem(t: TestResponse, fragment: str, wanted: bool) -> Option<str> {
+    let body = t.body_json() ?? return .Some(NOT_JSON)
+    let part = parsed(fragment) ?? return .Some("the expected value is not JSON: $fragment")
+    if has_fragment(body, part) == wanted { return .None }
+    if wanted { .Some("expected the JSON response to contain $fragment") } else { .Some("expected the JSON response not to contain $fragment") }
+}
+
+/// Some object or list in the body, at any depth, holds `fragment`.
+pub fn TestResponse.assert_json_fragment(t: TestResponse, fragment: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check_json(t.fragment_problem(fragment, true))
+    t
+}
+
+/// `fragment` is nowhere in the body.
+pub fn TestResponse.assert_json_missing(t: TestResponse, fragment: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check_json(t.fragment_problem(fragment, false))
+    t
+}
+
+fn TestResponse.structure_problem(t: TestResponse, structure: str) -> Option<str> {
+    let body = t.body_json() ?? return .Some(NOT_JSON)
+    let wanted = parsed(structure) ?? return .Some("the structure is not JSON: $structure")
+    structure_difference(body, wanted, "")
+}
+
+/// The body has the keys `structure` names, whatever their values.
+pub fn TestResponse.assert_json_structure(t: TestResponse, structure: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check_json(t.structure_problem(structure))
+    t
+}

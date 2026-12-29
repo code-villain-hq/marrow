@@ -971,6 +971,30 @@ let replies = posts[0].has_replies(3)?
 
 `database/seeders.blood` lists seeders by name, one per resource, each saving ten records. `db:seed` runs all of them in order and `db:seed comments` just one, in one transaction. Add your own name to `seeders` and a branch to `seed`. Apps made earlier keep their `seed()` and its lines.
 
+## Testing responses, jobs and mail
+
+`marrow.tested(response)` wraps what `http.call` returned. Its assertions chain, and a failure says what was expected and what the response held instead: the status, `Location`, session errors and the start of the body.
+
+```blood
+let _ = marrow.tested(http.call(.Post, "/posts", marrow.acting_as(1), "_token=t&title="))
+    .assert_redirect_to("/posts/create")
+    .assert_invalid(["title"])
+    .assert_authenticated(1)
+let _ = marrow.tested(http.call(.Get, "/api/posts"))
+    .assert_ok()
+    .assert_json_path("data.0.title", "Hello")
+    .assert_json_path("data.0.id", 1i64)
+    .assert_json_structure("""{"data": {"*": ["id", "title"]}}""")
+```
+
+- Status and headers: `assert_status`, `assert_ok`, `assert_created`, `assert_no_content`, `assert_successful`, `assert_unauthorized`, `assert_forbidden`, `assert_not_found`, `assert_unprocessable`, `assert_header`, `assert_header_missing`, `assert_download`, `assert_cookie`, `assert_cookie_missing`, `assert_redirect`, `assert_redirect_to`.
+- Page: `assert_see`, `assert_dont_see`, `assert_see_in_order` (plain or HTML-escaped), `assert_see_text`, `assert_dont_see_text` (without tags).
+- Session, read from the response's cookie: `assert_session_has`, `assert_session_missing`, `assert_flashed`, `assert_old_input`, `assert_authenticated`, `assert_guest`. Pass the app's configuration as `tested`'s second argument when it is not `testing_config()`.
+- Validation, from the session or a JSON 422: `assert_invalid`, `assert_invalid_message`, `assert_valid`. A 422 HTML page has no list to read: use `assert_see`.
+- JSON: `assert_json_path`, `assert_json_missing_path`, `assert_json_count`, `assert_json`, `assert_exact_json`, `assert_json_fragment`, `assert_json_missing`, `assert_json_structure`. Documents are JSON text; a number given to `assert_json_path` needs its type (`1i64`).
+
+Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed and cannot be asserted, so set `queue_mail: true` in tests.
+
 ## Database assertions
 
 In tests, naming a row by some of its columns:
@@ -981,7 +1005,7 @@ assert marrow.database_missing("posts", [("user_id", sql.int(2))])?
 assert marrow.database_count("posts")? == 3
 ```
 
-`sql.null()` matches NULL, and a column the table does not have is an error rather than a missing row. For one record, `assert models.Post.find(id)? is .None`.
+`marrow.assert_database_has`, `assert_database_missing` and `assert_database_count` do the same and say what was found when they fail. `sql.null()` matches NULL, and a column the table does not have is an error rather than a missing row. For one record, `assert models.Post.find(id)? is .None`.
 
 **Upgrading.** `make:resource` and `make:pivot` now write code that needs the current framework: in an app made earlier, copy the new `vendor/marrow/` first. Models made earlier keep their derived `find`, `update` and `delete`, and have no hooks. A list made before keeps its Previous and Next handler code and gets the numbered links by itself; `Paging.links` now gives nothing for a single page. A child list added to a parent page made before is not paged.
 

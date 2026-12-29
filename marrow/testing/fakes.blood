@@ -14,7 +14,16 @@ pub fn queued_jobs(name: str = "") -> Vec<Job> needs { sql.Db } fails { sql.Erro
     try {
         sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout FROM jobs WHERE $wanted = '' OR name = $wanted ORDER BY id".query_as<Job>()?
     } catch {
-        // An app without `queue_name_migrations` has only the default queue.
+        _ => jobs_without_timeout(wanted)?
+    }
+}
+
+/// The jobs of an app without `job_timeout_migrations`, and then without
+/// `queue_name_migrations`, which has only the default queue.
+fn jobs_without_timeout(wanted: str) -> Vec<Job> needs { sql.Db } fails { sql.Error } {
+    try {
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, 0 AS timeout FROM jobs WHERE $wanted = '' OR name = $wanted ORDER BY id".query_as<Job>()?
+    } catch {
         _ => sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout FROM jobs WHERE $wanted = '' OR name = $wanted ORDER BY id".query_as<Job>()?
     }
 }
@@ -28,4 +37,197 @@ pub fn queued_mail() -> Vec<Mail> needs { sql.Db } fails { sql.Error } {
         }
     }
     found
+}
+
+// Assertions on what is waiting. A failure lists what is there. Jobs do not run
+// and mail is not sent until something works the queue, so these need no switch
+// to turn a fake on. Mail sent without the queue is only printed: queue it in
+// tests (`queue_mail: true`).
+//
+//     marrow.assert_pushed_with("posts.publish", "7")?
+//     marrow.assert_mail_queued("ada@example.com", "Verify your email address")?
+
+/// Marrow's own jobs, which `assert_nothing_pushed` leaves to the mail
+/// assertions.
+fn own_job(name: str) -> bool { name == MAIL_JOB || name == NOTIFICATION_JOB }
+
+fn listed_jobs(jobs: [Job]) -> str {
+    if jobs.len() == 0 { return "no jobs are waiting" }
+    let lines: Vec<str> = []
+    for job in jobs {
+        let on = if job.queue == "default" { "" } else { " on ${job.queue}" }
+        let payload = if job.payload.len() <= 120 { job.payload.clone() } else { "(${job.payload.len()} bytes)" }
+        lines.push("  ${job.name}$on: $payload")
+    }
+    "waiting:\n${std.text.join(lines, "\n")}"
+}
+
+fn matching_jobs(jobs: [Job], name: str, check: (Job) -> bool) -> u64 {
+    let found: u64 = 0
+    for job in jobs {
+        if job.name == name && check(job) { found += 1 }
+    }
+    found
+}
+
+fn any_job(_job: Job) -> bool { true }
+
+fn pushed_problem(jobs: [Job], name: str, times: Option<u64>, check: (Job) -> bool, such: str) -> Option<str> {
+    let found = matching_jobs(jobs, name, check)
+    let right = match times {
+        .Some(n) => found == n
+        .None => found > 0
+    }
+    if right { return .None }
+    let wanted = match times {
+        .Some(n) => "$n jobs `$name`$such, found $found"
+        .None => "a job `$name`$such to be pushed"
+    }
+    .Some("expected $wanted; ${listed_jobs(jobs)}")
+}
+
+priv fn report(problem: Option<str>) needs { std.test.Asserts } {
+    if problem is .Some(said) { std.test.fail_msg(said) }
+}
+
+pub fn assert_pushed(name: str) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    report(pushed_problem(queued_jobs()?, name, .None, any_job, ""))
+}
+
+pub fn assert_pushed_times(name: str, times: u64) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    report(pushed_problem(queued_jobs()?, name, .Some(times), any_job, ""))
+}
+
+/// A job `name` that `check` accepts.
+pub fn assert_pushed_where(name: str, check: (Job) -> bool) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    report(pushed_problem(queued_jobs()?, name, .None, check, " matching the check"))
+}
+
+pub fn assert_pushed_with(name: str, payload: str) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let jobs = queued_jobs()?
+    let found = false
+    for job in jobs {
+        if job.name == name && job.payload == payload { found = true }
+    }
+    report(if found { .None } else { .Some("expected a job `$name` with the payload `$payload`; ${listed_jobs(jobs)}") })
+}
+
+/// A job `name` waiting on the named queue `queue`.
+pub fn assert_pushed_on(queue: str, name: str) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let jobs = queued_jobs()?
+    let found = false
+    for job in jobs {
+        if job.name == name && job.queue == queue { found = true }
+    }
+    report(if found { .None } else { .Some("expected a job `$name` on the queue `$queue`; ${listed_jobs(jobs)}") })
+}
+
+pub fn assert_not_pushed(name: str) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let jobs = queued_jobs()?
+    report(if matching_jobs(jobs, name, any_job) == 0 { .None } else { .Some("expected no job `$name`; ${listed_jobs(jobs)}") })
+}
+
+/// No job is waiting, not counting queued mail and notifications.
+pub fn assert_nothing_pushed() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let jobs = queued_jobs()?
+    let quiet = true
+    for job in jobs {
+        if !own_job(job.name) { quiet = false }
+    }
+    report(if quiet { .None } else { .Some("expected nothing to be pushed; ${listed_jobs(jobs)}") })
+}
+
+fn chain_names(job: Job) -> Vec<str> {
+    let names: Vec<str> = [job.name.clone()]
+    let rest = try { std.json.decode<Vec<QueuedJob>>(job.chain)? } catch { std.json.Bad { .. } => Vec.new<QueuedJob>() }
+    for next in rest { names.push(next.name.clone()) }
+    names
+}
+
+/// A chain of exactly these jobs, the first of them waiting.
+pub fn assert_chained(names: [str]) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let jobs = queued_jobs()?
+    let wanted = joined_names(names)
+    let found = false
+    for job in jobs {
+        if joined_names(chain_names(job)) == wanted { found = true }
+    }
+    report(if found { .None } else { .Some("expected the chain $wanted; ${listed_jobs(jobs)}") })
+}
+
+fn joined_names(names: [str]) -> str {
+    let out = ""
+    for name in names {
+        if !out.is_empty() { out.push(" -> ") }
+        out.push(name)
+    }
+    out
+}
+
+/// A batch whose waiting jobs are these, in order.
+pub fn assert_batched(names: [str]) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let jobs = queued_jobs()?
+    let batches: Vec<i64> = []
+    for job in jobs {
+        if job.batch != 0 && !batches.contains(job.batch) { batches.push(job.batch) }
+    }
+    let wanted = joined_names(names)
+    let found = false
+    for batch in batches {
+        let members: Vec<str> = []
+        for job in jobs {
+            if job.batch == batch { members.push(job.name.clone()) }
+        }
+        if joined_names(members) == wanted { found = true }
+    }
+    report(if found { .None } else { .Some("expected a batch of $wanted; ${listed_jobs(jobs)}") })
+}
+
+fn listed_mail(mail: [Mail]) -> str {
+    if mail.len() == 0 { return "no mail is queued" }
+    let lines: Vec<str> = []
+    for one in mail { lines.push("  to ${one.to}: ${one.subject}") }
+    "queued:\n${std.text.join(lines, "\n")}"
+}
+
+/// How many messages are addressed `to` with `subject`; empty means any.
+fn matching_mail(mail: [Mail], to: str, subject: str) -> u64 {
+    let found: u64 = 0
+    for one in mail {
+        if (to.is_empty() || one.to == to) && (subject.is_empty() || one.subject == subject) { found += 1 }
+    }
+    found
+}
+
+fn described_mail(to: str, subject: str) -> str {
+    let out = "mail"
+    if !to.is_empty() { out.push(" to $to") }
+    if !subject.is_empty() { out.push(" with the subject `$subject`") }
+    out
+}
+
+pub fn assert_mail_queued(to: str = "", subject: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let mail = queued_mail()?
+    report(if matching_mail(mail, to, subject) > 0 { .None } else { .Some("expected ${described_mail(to, subject)} to be queued; ${listed_mail(mail)}") })
+}
+
+pub fn assert_mail_queued_times(times: u64, to: str = "", subject: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let mail = queued_mail()?
+    let found = matching_mail(mail, to, subject)
+    report(if found == times { .None } else { .Some("expected $times of ${described_mail(to, subject)}, found $found; ${listed_mail(mail)}") })
+}
+
+/// A queued message that `check` accepts, for its body, copies or files.
+pub fn assert_mail_queued_where(check: (Mail) -> bool) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let mail = queued_mail()?
+    let found = false
+    for one in mail {
+        if check(one) { found = true }
+    }
+    report(if found { .None } else { .Some("expected a queued mail matching the check; ${listed_mail(mail)}") })
+}
+
+pub fn assert_mail_not_queued(to: str = "", subject: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let mail = queued_mail()?
+    report(if matching_mail(mail, to, subject) == 0 { .None } else { .Some("expected no ${described_mail(to, subject)}; ${listed_mail(mail)}") })
 }
