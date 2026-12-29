@@ -1,0 +1,147 @@
+namespace marrow
+
+/// Echoes what it was sent, and checks sessions and CSRF as an app does.
+layer TestingEcho: http.App needs { std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/me", 1)?
+        b.add(.Post, "/me", 2)?
+        b.add(.Get, "/hop", 3)?
+        b.add(.Post, "/hop", 4)?
+        b.add(.Post, "/again", 5)?
+        b.add(.Get, "/loop", 6)?
+        b.add(.Get, "/away", 7)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = testing_config()
+        let session = try { Session.open(req, config)? } catch { std.os.Errno { .. } => return http.Response.status(500) }
+        if !session.allows(req) { return http.Response.status(403) }
+        let id = req.route_id()
+        let answer = if id == 3 || id == 4 {
+            let _ = session.put("seen", "hop")
+            http.Response.status(303).with_header("Location", "/me?x=1")
+        } else if id == 5 {
+            http.Response.status(307).with_header("Location", "/me")
+        } else if id == 6 {
+            http.Response.status(302).with_header("Location", "/loop")
+        } else if id == 7 {
+            http.Response.status(302).with_header("Location", "https://elsewhere.test/")
+        } else {
+            let sent = params(req)
+            let method = if req.method() == .Post { "POST" } else { "GET" }
+            let file = ""
+            let boundary = boundary_of(req.header("content-type") ?? "")
+            let raw = req.body_bytes()
+            for part in parts(raw, boundary) {
+                if !part.filename.is_empty() { file = "${part.filename}:${part.to - part.from}" }
+            }
+            let auth = req.header("authorization") ?? ""
+            let taste = req.header("cookie") ?? ""
+            let flavour = http.Cookie.get(taste, "flavour") ?? ""
+            let body = std.text.from_utf8_slice(raw) ?? ""
+            let text = "$method user=${session.user_id()} seen=${session.get("seen") ?? ""} name=${sent.text("name")} file=$file auth=$auth flavour=$flavour json=${body.starts_with("{")}"
+            http.Response.text(200, text)
+        }
+        session.save(answer, config)
+    }
+}
+
+test "the client signs in, fills forms, attaches files and sends headers and cookies" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, TestingEcho } {
+        client().get("/me").assert_ok().assert_see("GET user=0 seen= name= ").assert_cookie_missing("marrow_session")
+        let ada = client().acting_as(7).with_session("seen", "before")
+        ada.get("/me").assert_see("user=7 seen=before")
+        ada.field("name", "A & b=c").post("/me").assert_see("POST user=7 seen=before name=A & b=c")
+        client().field("name", "Zed").attach("image", "a\"b.bin", "12345").post("/me")
+            .assert_see("name=Zed file=a%22b.bin:5")
+        client().bearer("abc").cookie("flavour", "plum").get("/me").assert_see("auth=Bearer abc flavour=plum")
+        let _ = client().json("{\"name\":\"j\"}").post("/me").assert_see("json=true")
+    }
+}
+
+test "the client passes CSRF only with the token of its own session" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, TestingEcho } {
+        client().post("/me").assert_ok()
+        client().without_csrf_token().post("/me").assert_forbidden()
+        client().acting_as(1).without_csrf_token().post("/me").assert_forbidden()
+        // A session signed with another key is not read: nothing is bypassed.
+        let other = SessionConfig { key: "ffffffffffffffffffffffffffffffff", secure: false }
+        let _ = client(other).acting_as(1).post("/me").assert_forbidden()
+    }
+}
+
+test "redirects are followed with their cookies, and a loop or another site stops" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, TestingEcho } {
+        client().get("/hop").assert_redirect_to("/me?x=1")
+        client().follow_redirects().get("/hop").assert_ok().assert_see("GET user=0 seen=hop")
+        client().follow_redirects().field("name", "n").post("/hop").assert_see("GET user=0 seen=hop name= ")
+        client().follow_redirects().field("name", "n").post("/again").assert_see("POST user=0 seen= name=n")
+        client().follow_redirects().get("/away").assert_redirect_to("https://elsewhere.test/")
+        let first = client().acting_as(3).get("/hop")
+        let _ = client().with_cookies_from(first).get("/me").assert_see("user=3 seen=hop")
+    }
+}
+
+test "a job can be taken, run and recorded, or handed straight to a handler" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let all = service_migrations(1)
+        all.append_move(queue_migrations(3))
+        all.append_move(queue_name_migrations(5))
+        all.append_move(job_timeout_migrations(7))
+        let _ = sql.migrate(all)?
+        dispatch_chain([QueuedJob { name: "report", payload: "1" }, QueuedJob { name: "next", payload: "2" }])?
+        let job = take_job("report")?
+        assert job.attempts == 1 && job.payload == "1"
+        record_job(job, .None)?.assert_succeeded()
+        assert queued_jobs()?[0].name == "next"
+
+        dispatch_with("flaky", "", JobOptions { tries: 2, delay: 600 })?
+        record_job(take_job("flaky")?, .Some("no luck"))?.assert_released()
+        let second = take_job("flaky")?
+        assert second.attempts == 2
+        record_job(second, .Some("no luck again"))?.assert_failed("again")
+        let none_left = try { let _ = take_job("flaky")?
+            false
+        } catch { NoWaitingJob { .. } => true
+            _ => ? }
+        assert none_left
+        assert test_job("x", "y", 2).attempts == 2
+    }
+}
+
+test "notifications are read back whether stored or queued" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(auth_migrations(1))?
+        let _ = sql.migrate(service_migrations(3))?
+        let _ = sql.migrate(queue_migrations(24))?
+        let _ = sql.migrate(notification_migrations(30))?
+        let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', '')".exec()?
+        assert_nothing_notified()?
+        notify(1, "Stored", "/a")?
+        queue_notification(1, Notice { message: "Waiting" })?
+        assert_notified(1, "Stored")?
+        assert_notified(1, "Waiting")?
+        assert_notified_times(2, 1)?
+        assert_not_notified(2)?
+        assert_notified_where({ n => n.url == "/a" && !n.queued })?
+    }
+}
+
+fn greet() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if !confirm("Send it?") { return false }
+    std.sys.Stdio.eprintln("Greeted ${args.get_cloned(1) ?? ""}")
+    true
+}
+
+test "a command reads its arguments and answers and its output is asserted" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        assert_no_output()
+        command_args(["users:greet", "Ada"])
+        answer_prompts(["yes"])
+        assert greet()
+        assert_asked("Send it?")
+        assert_error_output("Greeted Ada")
+        assert_output_missing("Greeted")
+    }
+}

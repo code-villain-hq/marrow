@@ -1163,7 +1163,7 @@ let replies = posts[0].has_replies(3)?
 
 `database/seeders.blood` lists seeders by name, one per resource, each saving ten records. `db:seed` runs all of them in order and `db:seed comments` just one, in one transaction. Add your own name to `seeders` and a branch to `seed`. Apps made earlier keep their `seed()` and its lines.
 
-## Testing responses, jobs and mail
+## Testing requests, responses, jobs and mail
 
 `marrow.tested(response)` wraps what `http.call` returned. Its assertions chain, and a failure says what was expected and what the response held instead: the status, `Location`, session errors and the start of the body.
 
@@ -1186,6 +1186,49 @@ let _ = marrow.tested(http.call(.Get, "/api/posts"))
 - JSON: `assert_json_path`, `assert_json_missing_path`, `assert_json_count`, `assert_json`, `assert_exact_json`, `assert_json_fragment`, `assert_json_missing`, `assert_json_structure`. Documents are JSON text; a number given to `assert_json_path` needs its type (`1i64`).
 
 Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed and cannot be asserted, so set `queue_mail: true` in tests.
+
+### Building requests
+
+`marrow.client()` builds a request piece by piece and returns the same `TestResponse`. It sends only what a browser or API client could: a session signed with the key of the configuration you give it (`marrow.client(config)`, else `testing_config()`), and that session's CSRF token. Nothing in the app is switched off.
+
+```blood
+let _ = marrow.client().acting_as(1)
+    .field("title", "Hello")
+    .attach("image", "cat.png", bytes)
+    .follow_redirects()
+    .post("/posts")
+    .assert_ok()
+    .assert_see("Hello")
+```
+
+- Who: `acting_as`, `with_session`, `password_confirmed`, `bearer`, `without_csrf_token`.
+- What: `field`, `attach` (sends `multipart/form-data`), `json`, `json_value`, `body`, `header`, `accept_json`, `from`, `cookie`, `with_cookies_from(response)`.
+- Send: `get`, `head`, `post`, `put`, `patch`, `delete`, `send(method, path)`. `follow_redirects` follows up to ten within the app and keeps their cookies.
+
+### One job, commands and notifications
+
+```blood
+marrow.dispatch("report", "7", 0)?
+let job = marrow.take_job("report")?          // ignores its delay
+let outcome = jobs.handle(job)
+marrow.record_job(job, outcome)?.assert_succeeded()
+```
+
+`take_job` counts a try and `record_job` finishes or fails the job as a worker does; then `assert_succeeded`, `assert_released` or `assert_failed("reason")`. `marrow.test_job(name, payload, attempt)` makes a job to hand straight to a handler.
+
+```blood
+provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+    marrow.command_args(["users:greet", "Ada"])   // what std.os.args() answers
+    marrow.answer_prompts(["yes"])
+    assert commands.run("users:greet")?
+    marrow.assert_asked("Send it?")
+    marrow.assert_error_output("Greeted Ada")
+}
+```
+
+Also `assert_output`, `assert_output_missing`, `assert_error_output_missing` and `assert_no_output`. Secret prompts read the same input.
+
+Notifications need no switch either: `assert_notified(user, message)`, `assert_notified_times(times, user, message)`, `assert_notified_where`, `assert_not_notified` and `assert_nothing_notified` (each needs `?`) read both those stored by `notify` and those waiting in the queue; `marrow.notified()` lists them. A notice's mail is asserted with `assert_mail_queued`.
 
 ## Database assertions
 

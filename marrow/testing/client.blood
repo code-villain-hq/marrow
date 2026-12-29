@@ -1,0 +1,320 @@
+namespace marrow
+
+// A request built up a piece at a time, after Laravel's `$this->get()` and
+// `post()`. It builds only what a browser or an API client could send: a session
+// cookie signed with the key of the configuration it is given, and that
+// session's CSRF token. No check in the app is switched off.
+//
+//     marrow.client().acting_as(1)
+//         .field("title", "Hello")
+//         .follow_redirects()
+//         .post("/posts")
+//         .assert_ok()
+//         .assert_see("Hello")
+
+const MAX_REDIRECTS: u64 = 10
+const BOUNDARY: str = "marrow-test-boundary-7MA4YWxkTrZu0gW"
+
+struct TestFile {
+    field: str
+    filename: str
+    contents: Vec<u8>
+}
+
+/// A request under construction. Methods that add to it consume it and give it
+/// back; the ones that send it can be called again.
+pub struct TestClient {
+    priv config: SessionConfig
+    priv headers: Vec<(str, str)> = []
+    priv cookies: Vec<(str, str)> = []
+    priv user: i64 = 0
+    priv values: Vec<(str, str)> = []
+    priv confirmed: bool = false
+    priv fields: Vec<(str, str)> = []
+    priv files: Vec<TestFile> = []
+    priv raw: Option<str> = .None
+    priv token: bool = true
+    priv follow: bool = false
+}
+
+/// A request to the app. Give it the app's configuration when that is not
+/// `testing_config()`.
+pub fn client(move config: SessionConfig = testing_config()) -> TestClient {
+    TestClient { config }
+}
+
+pub fn TestClient.header(move c: TestClient, name: str, value: str) -> TestClient {
+    c.headers.push((name.clone(), value.clone()))
+    c
+}
+
+/// An API token, sent as `Authorization: Bearer`.
+pub fn TestClient.bearer(move c: TestClient, token: str) -> TestClient {
+    c.header("authorization", "Bearer $token")
+}
+
+/// Ask for JSON, as an API client does.
+pub fn TestClient.accept_json(move c: TestClient) -> TestClient { c.header("accept", "application/json") }
+
+/// The page the request comes from, sent as `Referer`.
+pub fn TestClient.from(move c: TestClient, page: str) -> TestClient { c.header("referer", page) }
+
+pub fn TestClient.cookie(move c: TestClient, name: str, value: str) -> TestClient {
+    keep_cookie(mut c.cookies, name, value)
+    c
+}
+
+/// The cookies `response` set, so this request follows on from it.
+pub fn TestClient.with_cookies_from(move c: TestClient, response: TestResponse) -> TestClient {
+    take_cookies(mut c.cookies, response.response)
+    c
+}
+
+/// Signed in as user `id`.
+pub fn TestClient.acting_as(move c: TestClient, id: i64) -> TestClient {
+    c.user = id
+    c
+}
+
+/// A value already in the session, as `Session.put` keeps it.
+pub fn TestClient.with_session(move c: TestClient, key: str, value: str) -> TestClient {
+    c.values.push((key.clone(), value.clone()))
+    c
+}
+
+/// The signed-in user has just given their password again.
+pub fn TestClient.password_confirmed(move c: TestClient) -> TestClient {
+    c.confirmed = true
+    c
+}
+
+/// Sends no CSRF token, to check that a write is refused without one.
+pub fn TestClient.without_csrf_token(move c: TestClient) -> TestClient {
+    c.token = false
+    c
+}
+
+/// Returns the page the redirects lead to, up to ten of them. A redirect to
+/// another site is returned as it is.
+pub fn TestClient.follow_redirects(move c: TestClient) -> TestClient {
+    c.follow = true
+    c
+}
+
+/// One form field.
+pub fn TestClient.field(move c: TestClient, name: str, value: str) -> TestClient {
+    c.fields.push((name.clone(), value.clone()))
+    c
+}
+
+/// An uploaded file. The request is then sent as `multipart/form-data`.
+pub fn TestClient.attach(move c: TestClient, field: str, filename: str, contents: [u8]) -> TestClient {
+    let bytes: Vec<u8> = []
+    for byte in contents { bytes.push(byte) }
+    c.files.push(TestFile { field: field.clone(), filename: filename.clone(), contents: bytes })
+    c
+}
+
+/// A body sent as it is, with its content type. It replaces the form fields.
+pub fn TestClient.body(move c: TestClient, content_type: str, text: str) -> TestClient {
+    c.raw = .Some(text.clone())
+    c.header("content-type", content_type)
+}
+
+/// A JSON body, asking for JSON back.
+pub fn TestClient.json(move c: TestClient, text: str) -> TestClient {
+    c.body("application/json", text).accept_json()
+}
+
+pub fn TestClient.json_value<T: std.Json>(move c: TestClient, value: T) -> TestClient {
+    c.json(std.json.encode(value))
+}
+
+pub fn TestClient.get(c: TestClient, path: str) -> TestResponse needs { http.App, std.test.Asserts } { c.send(.Get, path) }
+pub fn TestClient.head(c: TestClient, path: str) -> TestResponse needs { http.App, std.test.Asserts } { c.send(.Head, path) }
+pub fn TestClient.post(c: TestClient, path: str) -> TestResponse needs { http.App, std.test.Asserts } { c.send(.Post, path) }
+pub fn TestClient.put(c: TestClient, path: str) -> TestResponse needs { http.App, std.test.Asserts } { c.send(.Put, path) }
+pub fn TestClient.patch(c: TestClient, path: str) -> TestResponse needs { http.App, std.test.Asserts } { c.send(.Patch, path) }
+pub fn TestClient.delete(c: TestClient, path: str) -> TestResponse needs { http.App, std.test.Asserts } { c.send(.Delete, path) }
+
+/// Sends the request.
+pub fn TestClient.send(c: TestClient, method: http.Method, path: str) -> TestResponse needs { http.App, std.test.Asserts } {
+    let jar: Vec<(str, str)> = []
+    for pair in c.cookies { jar.push((pair.0.clone(), pair.1.clone())) }
+    c.prepare_session(method, mut jar)
+    let at = path.clone()
+    let verb = method
+    let with_body = true
+    let hops: u64 = 0
+    loop {
+        let response = c.exchange(verb, at, jar, with_body)
+        take_cookies(mut jar, response)
+        let next: Option<str> = if c.follow { redirect_target(response, c.config.url) } else { .None }
+        let .Some(target) = next else { return tested(response, c.config_copy()) }
+        hops += 1
+        if hops > MAX_REDIRECTS {
+            std.test.fail_msg("followed $MAX_REDIRECTS redirects without arriving at a page; the last led to $target")
+            return tested(response, c.config_copy())
+        }
+        // Only 307 and 308 repeat the method and the body.
+        if response.status != 307 && response.status != 308 {
+            if verb != .Head { verb = .Get }
+            with_body = false
+        }
+        at = target
+    }
+}
+
+fn TestClient.config_copy(c: TestClient) -> SessionConfig {
+    let k = c.config
+    SessionConfig { key: k.key.clone(), previous_keys: k.previous_keys.clone(), url: k.url.clone(), secure: k.secure }
+}
+
+/// Puts a session cookie in the jar when the request needs one: to sign in, to
+/// hold values, or to carry the CSRF token of a write.
+fn TestClient.prepare_session(c: TestClient, method: http.Method, mut jar: Vec<(str, str)>) {
+    let writes = method != .Get && method != .Head && method != .Options
+    let changes = c.user != 0 || !c.values.is_empty() || c.confirmed
+    let held = jar_value(jar, COOKIE)
+    if !changes && (held is .Some(_) || !writes) { return }
+    let data = match held {
+        .Some(cookie) => session_of(c.config, cookie) ?? SessionData { token: "t", expires: TEST_EXPIRY }
+        .None => SessionData { token: "t", expires: TEST_EXPIRY }
+    }
+    if c.user != 0 { data.user = c.user }
+    for pair in c.values { data.values = with_field(data.values, pair.0, pair.1) }
+    if c.confirmed { data.confirmed_at = TEST_EXPIRY }
+    keep_cookie(mut jar, COOKIE, http.Cookie.sign(c.config.key, std.json.encode(data)))
+}
+
+fn session_of(config: SessionConfig, cookie: str) -> Option<SessionData> {
+    let payload = session_payload(config, cookie)
+    try { .Some(std.json.decode<SessionData>(payload)?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn TestClient.exchange(c: TestClient, method: http.Method, target: str, jar: Vec<(str, str)>, with_body: bool) -> http.Response needs { http.App } {
+    let request = http.TestReq.new(method, target)
+    for pair in c.headers {
+        if !with_body && std.text.eq_ignore_ascii_case(pair.0, "content-type") { continue }
+        request = request.header(pair.0, pair.1)
+    }
+    if !jar.is_empty() {
+        let parts: Vec<str> = []
+        for pair in jar { parts.push("${pair.0}=${pair.1}") }
+        request = request.header("cookie", std.text.join(parts, "; "))
+    }
+    if c.token && jar_value(jar, COOKIE) is .Some(cookie) {
+        if session_of(c.config, cookie) is .Some(data) && method != .Get && method != .Head {
+            request = request.header("x-csrf-token", data.token)
+        }
+    }
+    if with_body {
+        if c.raw is .Some(text) {
+            request = request.body_text(text)
+        } else if !c.files.is_empty() {
+            let body = c.multipart()
+            request = request.header("content-type", "multipart/form-data; boundary=$BOUNDARY").body_bytes(body)
+        } else if !c.fields.is_empty() {
+            let text = ""
+            for pair in c.fields {
+                if !text.is_empty() { text.push("&") }
+                std.enc.push_percent(mut text, pair.0, .Form)
+                text.push("=")
+                std.enc.push_percent(mut text, pair.1, .Form)
+            }
+            request = request.header("content-type", "application/x-www-form-urlencoded").body_text(text)
+        }
+    }
+    let result = http.call_req(request)
+    let body: Vec<u8> = []
+    for byte in result.body { body.push(byte) }
+    let response = http.Response.bytes(result.status, body)
+    for header in result.headers {
+        let (name, value) = header
+        if std.text.eq_ignore_ascii_case(name, "content-length") { continue }
+        if std.text.eq_ignore_ascii_case(name, "content-type") {
+            response = response.with_content_type(value)
+        } else {
+            response = response.with_added_header(name, value)
+        }
+    }
+    response
+}
+
+/// A name in a part header, escaped as browsers do it.
+fn part_name(text: str) -> str { text.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A") }
+
+fn push_text(mut out: Vec<u8>, text: str) {
+    let bytes: [u8] = text
+    for byte in bytes { out.push(byte) }
+}
+
+fn TestClient.multipart(c: TestClient) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for pair in c.fields {
+        push_text(mut out, "--$BOUNDARY\r\nContent-Disposition: form-data; name=\"${part_name(pair.0)}\"\r\n\r\n${pair.1}\r\n")
+    }
+    for file in c.files {
+        push_text(mut out, "--$BOUNDARY\r\nContent-Disposition: form-data; name=\"${part_name(file.field)}\"; filename=\"${part_name(file.filename)}\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+        for byte in file.contents { out.push(byte) }
+        push_text(mut out, "\r\n")
+    }
+    push_text(mut out, "--$BOUNDARY--\r\n")
+    out
+}
+
+fn jar_value(jar: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in jar {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+fn keep_cookie(mut jar: Vec<(str, str)>, name: str, value: str) {
+    let kept: Vec<(str, str)> = []
+    for pair in jar {
+        if pair.0 != name { kept.push((pair.0.clone(), pair.1.clone())) }
+    }
+    kept.push((name.clone(), value.clone()))
+    let _ = std.mem.replace(mut jar, kept)
+}
+
+/// Keeps what the response's `Set-Cookie` headers set, and drops what they
+/// expire.
+fn take_cookies(mut jar: Vec<(str, str)>, response: http.Response) {
+    for line in response.headers.split("\n") {
+        let colon = try { Option.Some(line.find(":")?) } catch { NotFound => .None }
+        let at = colon ?? continue
+        let header: view str = line[0..at]
+        if !std.text.eq_ignore_ascii_case(header.to_owned(), "set-cookie") { continue }
+        let rest: view str = line[at + 1..line.len()]
+        let parts = rest.to_owned().trim().split(";")
+        let first = parts[0].clone()
+        let equals = try { Option.Some(first.find("=")?) } catch { NotFound => .None }
+        let split = equals ?? continue
+        let name: view str = first[0..split]
+        let value: view str = first[split + 1..first.len()]
+        let expired = false
+        for part in parts {
+            if std.text.eq_ignore_ascii_case(part.trim(), "max-age=0") { expired = true }
+        }
+        if expired {
+            let kept: Vec<(str, str)> = []
+            for pair in jar {
+                if pair.0 != name.to_owned() { kept.push((pair.0.clone(), pair.1.clone())) }
+            }
+            let _ = std.mem.replace(mut jar, kept)
+        } else {
+            keep_cookie(mut jar, name.to_owned(), value.to_owned())
+        }
+    }
+}
+
+/// The path a redirect within the app leads to.
+fn redirect_target(response: http.Response, origin: str) -> Option<str> {
+    let status = response.status
+    if status != 301 && status != 302 && status != 303 && status != 307 && status != 308 { return .None }
+    let location = response.header("Location") ?? return .None
+    let path = without_origin(location, origin)
+    if path.starts_with("/") && !path.starts_with("//") && !path.starts_with("/\\") { .Some(path) } else { .None }
+}

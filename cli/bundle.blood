@@ -994,6 +994,35 @@ test "assets are fingerprinted, kept for a year by that address, and revalidated
     }
 }
 "## },
+        File { path: "tests/client_tests.blood", text: r##"namespace app
+
+test "a visitor registers, and follows the redirect home signed in" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+        let _ = sql.migrate(database.migrations())?
+        let home = marrow.client()
+            .field("name", "Ada")
+            .field("email", "ada@example.com")
+            .field("password", "correct horse")
+            .field("password_confirmation", "correct horse")
+            .follow_redirects()
+            .post("/register")
+        let _ = home.assert_ok().assert_see("Signed in as Ada.")
+        // The session that registering made carries on.
+        let _ = marrow.client().with_cookies_from(home).get("/").assert_see("Signed in as Ada.")
+        // A write without its session's token is refused.
+        let _ = marrow.client().without_csrf_token().post("/register").assert_forbidden()
+    }
+}
+
+test "a command writes what it found" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+        let _ = sql.migrate(database.migrations())?
+        assert commands.run("users:count")?
+        marrow.assert_error_output("0 user(s)")
+        marrow.assert_output_missing("user")
+    }
+}
+"## },
         File { path: "tests/events_tests.blood", text: r##"namespace app
 
 test "a dispatched event can be faked" {
@@ -15772,6 +15801,397 @@ fn listed_errors(errors: [FieldError]) -> str {
     std.text.join(lines, ", ")
 }
 "## },
+        File { path: "vendor/marrow/testing/client.blood", text: r##"namespace marrow
+
+// A request built up a piece at a time, after Laravel's `$this->get()` and
+// `post()`. It builds only what a browser or an API client could send: a session
+// cookie signed with the key of the configuration it is given, and that
+// session's CSRF token. No check in the app is switched off.
+//
+//     marrow.client().acting_as(1)
+//         .field("title", "Hello")
+//         .follow_redirects()
+//         .post("/posts")
+//         .assert_ok()
+//         .assert_see("Hello")
+
+const MAX_REDIRECTS: u64 = 10
+const BOUNDARY: str = "marrow-test-boundary-7MA4YWxkTrZu0gW"
+
+struct TestFile {
+    field: str
+    filename: str
+    contents: Vec<u8>
+}
+
+/// A request under construction. Methods that add to it consume it and give it
+/// back; the ones that send it can be called again.
+pub struct TestClient {
+    priv config: SessionConfig
+    priv headers: Vec<(str, str)> = []
+    priv cookies: Vec<(str, str)> = []
+    priv user: i64 = 0
+    priv values: Vec<(str, str)> = []
+    priv confirmed: bool = false
+    priv fields: Vec<(str, str)> = []
+    priv files: Vec<TestFile> = []
+    priv raw: Option<str> = .None
+    priv token: bool = true
+    priv follow: bool = false
+}
+
+/// A request to the app. Give it the app's configuration when that is not
+/// `testing_config()`.
+pub fn client(move config: SessionConfig = testing_config()) -> TestClient {
+    TestClient { config }
+}
+
+pub fn TestClient.header(move c: TestClient, name: str, value: str) -> TestClient {
+    c.headers.push((name.clone(), value.clone()))
+    c
+}
+
+/// An API token, sent as `Authorization: Bearer`.
+pub fn TestClient.bearer(move c: TestClient, token: str) -> TestClient {
+    c.header("authorization", "Bearer $token")
+}
+
+/// Ask for JSON, as an API client does.
+pub fn TestClient.accept_json(move c: TestClient) -> TestClient { c.header("accept", "application/json") }
+
+/// The page the request comes from, sent as `Referer`.
+pub fn TestClient.from(move c: TestClient, page: str) -> TestClient { c.header("referer", page) }
+
+pub fn TestClient.cookie(move c: TestClient, name: str, value: str) -> TestClient {
+    keep_cookie(mut c.cookies, name, value)
+    c
+}
+
+/// The cookies `response` set, so this request follows on from it.
+pub fn TestClient.with_cookies_from(move c: TestClient, response: TestResponse) -> TestClient {
+    take_cookies(mut c.cookies, response.response)
+    c
+}
+
+/// Signed in as user `id`.
+pub fn TestClient.acting_as(move c: TestClient, id: i64) -> TestClient {
+    c.user = id
+    c
+}
+
+/// A value already in the session, as `Session.put` keeps it.
+pub fn TestClient.with_session(move c: TestClient, key: str, value: str) -> TestClient {
+    c.values.push((key.clone(), value.clone()))
+    c
+}
+
+/// The signed-in user has just given their password again.
+pub fn TestClient.password_confirmed(move c: TestClient) -> TestClient {
+    c.confirmed = true
+    c
+}
+
+/// Sends no CSRF token, to check that a write is refused without one.
+pub fn TestClient.without_csrf_token(move c: TestClient) -> TestClient {
+    c.token = false
+    c
+}
+
+/// Returns the page the redirects lead to, up to ten of them. A redirect to
+/// another site is returned as it is.
+pub fn TestClient.follow_redirects(move c: TestClient) -> TestClient {
+    c.follow = true
+    c
+}
+
+/// One form field.
+pub fn TestClient.field(move c: TestClient, name: str, value: str) -> TestClient {
+    c.fields.push((name.clone(), value.clone()))
+    c
+}
+
+/// An uploaded file. The request is then sent as `multipart/form-data`.
+pub fn TestClient.attach(move c: TestClient, field: str, filename: str, contents: [u8]) -> TestClient {
+    let bytes: Vec<u8> = []
+    for byte in contents { bytes.push(byte) }
+    c.files.push(TestFile { field: field.clone(), filename: filename.clone(), contents: bytes })
+    c
+}
+
+/// A body sent as it is, with its content type. It replaces the form fields.
+pub fn TestClient.body(move c: TestClient, content_type: str, text: str) -> TestClient {
+    c.raw = .Some(text.clone())
+    c.header("content-type", content_type)
+}
+
+/// A JSON body, asking for JSON back.
+pub fn TestClient.json(move c: TestClient, text: str) -> TestClient {
+    c.body("application/json", text).accept_json()
+}
+
+pub fn TestClient.json_value<T: std.Json>(move c: TestClient, value: T) -> TestClient {
+    c.json(std.json.encode(value))
+}
+
+pub fn TestClient.get(c: TestClient, path: str) -> TestResponse needs { http.App, std.test.Asserts } { c.send(.Get, path) }
+pub fn TestClient.head(c: TestClient, path: str) -> TestResponse needs { http.App, std.test.Asserts } { c.send(.Head, path) }
+pub fn TestClient.post(c: TestClient, path: str) -> TestResponse needs { http.App, std.test.Asserts } { c.send(.Post, path) }
+pub fn TestClient.put(c: TestClient, path: str) -> TestResponse needs { http.App, std.test.Asserts } { c.send(.Put, path) }
+pub fn TestClient.patch(c: TestClient, path: str) -> TestResponse needs { http.App, std.test.Asserts } { c.send(.Patch, path) }
+pub fn TestClient.delete(c: TestClient, path: str) -> TestResponse needs { http.App, std.test.Asserts } { c.send(.Delete, path) }
+
+/// Sends the request.
+pub fn TestClient.send(c: TestClient, method: http.Method, path: str) -> TestResponse needs { http.App, std.test.Asserts } {
+    let jar: Vec<(str, str)> = []
+    for pair in c.cookies { jar.push((pair.0.clone(), pair.1.clone())) }
+    c.prepare_session(method, mut jar)
+    let at = path.clone()
+    let verb = method
+    let with_body = true
+    let hops: u64 = 0
+    loop {
+        let response = c.exchange(verb, at, jar, with_body)
+        take_cookies(mut jar, response)
+        let next: Option<str> = if c.follow { redirect_target(response, c.config.url) } else { .None }
+        let .Some(target) = next else { return tested(response, c.config_copy()) }
+        hops += 1
+        if hops > MAX_REDIRECTS {
+            std.test.fail_msg("followed $MAX_REDIRECTS redirects without arriving at a page; the last led to $target")
+            return tested(response, c.config_copy())
+        }
+        // Only 307 and 308 repeat the method and the body.
+        if response.status != 307 && response.status != 308 {
+            if verb != .Head { verb = .Get }
+            with_body = false
+        }
+        at = target
+    }
+}
+
+fn TestClient.config_copy(c: TestClient) -> SessionConfig {
+    let k = c.config
+    SessionConfig { key: k.key.clone(), previous_keys: k.previous_keys.clone(), url: k.url.clone(), secure: k.secure }
+}
+
+/// Puts a session cookie in the jar when the request needs one: to sign in, to
+/// hold values, or to carry the CSRF token of a write.
+fn TestClient.prepare_session(c: TestClient, method: http.Method, mut jar: Vec<(str, str)>) {
+    let writes = method != .Get && method != .Head && method != .Options
+    let changes = c.user != 0 || !c.values.is_empty() || c.confirmed
+    let held = jar_value(jar, COOKIE)
+    if !changes && (held is .Some(_) || !writes) { return }
+    let data = match held {
+        .Some(cookie) => session_of(c.config, cookie) ?? SessionData { token: "t", expires: TEST_EXPIRY }
+        .None => SessionData { token: "t", expires: TEST_EXPIRY }
+    }
+    if c.user != 0 { data.user = c.user }
+    for pair in c.values { data.values = with_field(data.values, pair.0, pair.1) }
+    if c.confirmed { data.confirmed_at = TEST_EXPIRY }
+    keep_cookie(mut jar, COOKIE, http.Cookie.sign(c.config.key, std.json.encode(data)))
+}
+
+fn session_of(config: SessionConfig, cookie: str) -> Option<SessionData> {
+    let payload = session_payload(config, cookie)
+    try { .Some(std.json.decode<SessionData>(payload)?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn TestClient.exchange(c: TestClient, method: http.Method, target: str, jar: Vec<(str, str)>, with_body: bool) -> http.Response needs { http.App } {
+    let request = http.TestReq.new(method, target)
+    for pair in c.headers {
+        if !with_body && std.text.eq_ignore_ascii_case(pair.0, "content-type") { continue }
+        request = request.header(pair.0, pair.1)
+    }
+    if !jar.is_empty() {
+        let parts: Vec<str> = []
+        for pair in jar { parts.push("${pair.0}=${pair.1}") }
+        request = request.header("cookie", std.text.join(parts, "; "))
+    }
+    if c.token && jar_value(jar, COOKIE) is .Some(cookie) {
+        if session_of(c.config, cookie) is .Some(data) && method != .Get && method != .Head {
+            request = request.header("x-csrf-token", data.token)
+        }
+    }
+    if with_body {
+        if c.raw is .Some(text) {
+            request = request.body_text(text)
+        } else if !c.files.is_empty() {
+            let body = c.multipart()
+            request = request.header("content-type", "multipart/form-data; boundary=$BOUNDARY").body_bytes(body)
+        } else if !c.fields.is_empty() {
+            let text = ""
+            for pair in c.fields {
+                if !text.is_empty() { text.push("&") }
+                std.enc.push_percent(mut text, pair.0, .Form)
+                text.push("=")
+                std.enc.push_percent(mut text, pair.1, .Form)
+            }
+            request = request.header("content-type", "application/x-www-form-urlencoded").body_text(text)
+        }
+    }
+    let result = http.call_req(request)
+    let body: Vec<u8> = []
+    for byte in result.body { body.push(byte) }
+    let response = http.Response.bytes(result.status, body)
+    for header in result.headers {
+        let (name, value) = header
+        if std.text.eq_ignore_ascii_case(name, "content-length") { continue }
+        if std.text.eq_ignore_ascii_case(name, "content-type") {
+            response = response.with_content_type(value)
+        } else {
+            response = response.with_added_header(name, value)
+        }
+    }
+    response
+}
+
+/// A name in a part header, escaped as browsers do it.
+fn part_name(text: str) -> str { text.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A") }
+
+fn push_text(mut out: Vec<u8>, text: str) {
+    let bytes: [u8] = text
+    for byte in bytes { out.push(byte) }
+}
+
+fn TestClient.multipart(c: TestClient) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for pair in c.fields {
+        push_text(mut out, "--$BOUNDARY\r\nContent-Disposition: form-data; name=\"${part_name(pair.0)}\"\r\n\r\n${pair.1}\r\n")
+    }
+    for file in c.files {
+        push_text(mut out, "--$BOUNDARY\r\nContent-Disposition: form-data; name=\"${part_name(file.field)}\"; filename=\"${part_name(file.filename)}\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+        for byte in file.contents { out.push(byte) }
+        push_text(mut out, "\r\n")
+    }
+    push_text(mut out, "--$BOUNDARY--\r\n")
+    out
+}
+
+fn jar_value(jar: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in jar {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+fn keep_cookie(mut jar: Vec<(str, str)>, name: str, value: str) {
+    let kept: Vec<(str, str)> = []
+    for pair in jar {
+        if pair.0 != name { kept.push((pair.0.clone(), pair.1.clone())) }
+    }
+    kept.push((name.clone(), value.clone()))
+    let _ = std.mem.replace(mut jar, kept)
+}
+
+/// Keeps what the response's `Set-Cookie` headers set, and drops what they
+/// expire.
+fn take_cookies(mut jar: Vec<(str, str)>, response: http.Response) {
+    for line in response.headers.split("\n") {
+        let colon = try { Option.Some(line.find(":")?) } catch { NotFound => .None }
+        let at = colon ?? continue
+        let header: view str = line[0..at]
+        if !std.text.eq_ignore_ascii_case(header.to_owned(), "set-cookie") { continue }
+        let rest: view str = line[at + 1..line.len()]
+        let parts = rest.to_owned().trim().split(";")
+        let first = parts[0].clone()
+        let equals = try { Option.Some(first.find("=")?) } catch { NotFound => .None }
+        let split = equals ?? continue
+        let name: view str = first[0..split]
+        let value: view str = first[split + 1..first.len()]
+        let expired = false
+        for part in parts {
+            if std.text.eq_ignore_ascii_case(part.trim(), "max-age=0") { expired = true }
+        }
+        if expired {
+            let kept: Vec<(str, str)> = []
+            for pair in jar {
+                if pair.0 != name.to_owned() { kept.push((pair.0.clone(), pair.1.clone())) }
+            }
+            let _ = std.mem.replace(mut jar, kept)
+        } else {
+            keep_cookie(mut jar, name.to_owned(), value.to_owned())
+        }
+    }
+}
+
+/// The path a redirect within the app leads to.
+fn redirect_target(response: http.Response, origin: str) -> Option<str> {
+    let status = response.status
+    if status != 301 && status != 302 && status != 303 && status != 307 && status != 308 { return .None }
+    let location = response.header("Location") ?? return .None
+    let path = without_origin(location, origin)
+    if path.starts_with("/") && !path.starts_with("//") && !path.starts_with("/\\") { .Some(path) } else { .None }
+}
+"## },
+        File { path: "vendor/marrow/testing/console.blood", text: r##"namespace marrow
+
+// Testing console commands, after Laravel Rust's `console` testing. Run your
+// command under `std.sys.Stdio.Capture`, and `std.sys.Env.Test` when it reads
+// its arguments:
+//
+//     provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+//         marrow.command_args(["users:greet", "Ada", "--loud"])
+//         marrow.answer_prompts(["yes"])
+//         assert commands.run("users:greet")?
+//         marrow.assert_asked("Send it?")
+//         marrow.assert_error_output("Greeted Ada")
+//     }
+
+/// What `std.os.args` answers: the command's name, then its arguments.
+pub fn command_args(args: [str]) needs { std.sys.Env.TestControl } {
+    std.sys.Env.TestControl.clear_args()
+    for arg in args { std.sys.Env.TestControl.push_arg(arg) }
+}
+
+/// What will be typed at the command's prompts, one line each.
+pub fn answer_prompts(answers: [str]) needs { std.sys.Stdio.CaptureControl } {
+    for answer in answers { std.sys.Stdio.CaptureControl.feed_text("$answer\n") }
+}
+
+/// What the command wrote to standard output.
+pub fn command_output() -> str needs { std.sys.Stdio.CaptureControl } {
+    let bytes = std.sys.Stdio.CaptureControl.stdout_bytes()
+    (std.text.from_utf8_slice(bytes.view_of()) ?? "").clone()
+}
+
+/// What the command wrote to standard error.
+pub fn command_errors() -> str needs { std.sys.Stdio.CaptureControl } {
+    let bytes = std.sys.Stdio.CaptureControl.stderr_bytes()
+    (std.text.from_utf8_slice(bytes.view_of()) ?? "").clone()
+}
+
+fn output_problem(said: str, text: str, wanted: bool, stream: str) -> Option<str> {
+    if said.contains(text) == wanted { return .None }
+    let expected = if wanted { "to contain" } else { "not to contain" }
+    .Some("expected $stream $expected `$text`; it holds:\n$said")
+}
+
+pub fn assert_output(text: str) needs { std.sys.Stdio.CaptureControl, std.test.Asserts } {
+    report(output_problem(command_output(), text, true, "the output"))
+}
+
+pub fn assert_output_missing(text: str) needs { std.sys.Stdio.CaptureControl, std.test.Asserts } {
+    report(output_problem(command_output(), text, false, "the output"))
+}
+
+pub fn assert_error_output(text: str) needs { std.sys.Stdio.CaptureControl, std.test.Asserts } {
+    report(output_problem(command_errors(), text, true, "the error output"))
+}
+
+pub fn assert_error_output_missing(text: str) needs { std.sys.Stdio.CaptureControl, std.test.Asserts } {
+    report(output_problem(command_errors(), text, false, "the error output"))
+}
+
+/// Nothing was written to either.
+pub fn assert_no_output() needs { std.sys.Stdio.CaptureControl, std.test.Asserts } {
+    let said = "${command_output()}${command_errors()}"
+    report(if said.is_empty() { .None } else { .Some("expected no output; got:\n$said") })
+}
+
+/// The command asked this.
+pub fn assert_asked(question: str) needs { std.sys.Stdio.CaptureControl, std.test.Asserts } {
+    report(output_problem(command_output(), question, true, "the prompts"))
+}
+"## },
         File { path: "vendor/marrow/testing/disks.blood", text: r##"namespace marrow
 
 // Disk assertions, after Laravel's `Storage::fake`. The fake is Blood's own
@@ -16051,6 +16471,87 @@ pub fn assert_mail_queued_where(check: (Mail) -> bool) needs { sql.Db, std.test.
 pub fn assert_mail_not_queued(to: str = "", subject: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
     let mail = queued_mail()?
     report(if matching_mail(mail, to, subject) == 0 { .None } else { .Some("expected no ${described_mail(to, subject)}; ${listed_mail(mail)}") })
+}
+"## },
+        File { path: "vendor/marrow/testing/jobs.blood", text: r##"namespace marrow
+
+// Running one job in a test, after Laravel Rust's job testing. The handler is
+// your own, so what it needs stays in the test's `provide`:
+//
+//     marrow.dispatch("report", "7", 0)?
+//     let job = marrow.take_job("report")?
+//     let outcome = jobs.handle(job)
+//     marrow.record_job(job, outcome)?.assert_succeeded()
+
+/// A job to hand straight to a handler, without a queue or a database.
+pub fn test_job(name: str, payload: str = "", attempt: i64 = 1, tries: i64 = 3) -> Job {
+    Job { id: 1, name: name.clone(), payload: payload.clone(), attempts: attempt, max_tries: tries, backoff: "", unique_key: "", chain: "", batch: 0 }
+}
+
+/// No job of that name is waiting with a try left.
+pub struct NoWaitingJob {
+    pub name: str
+}
+
+/// Takes the oldest waiting job called `name` (any, when empty) as a worker
+/// does, counting the try. It does not wait for a delay or a retry to come due,
+/// and looks at every queue.
+pub fn take_job(name: str = "") -> Job needs { sql.Db, std.sys.Clock } fails { sql.Error, NoWaitingJob } {
+    for job in queued_jobs(name)? {
+        if job.attempts >= job.max_tries { continue }
+        let id = job.id
+        let until = now_seconds() + RESERVE_SECONDS
+        let _ = sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = $id".exec()?
+        for taken in queued_jobs(name)? {
+            if taken.id == id { return taken.clone() }
+        }
+    }
+    fail NoWaitingJob { name: name.clone() }
+}
+
+/// How a job run in a test ended.
+pub struct JobRun {
+    pub job: Job
+    /// What the handler answered: `.None` when it worked.
+    pub outcome: Option<str>
+}
+
+/// Records what the handler answered, as a worker does: the job is finished,
+/// with what follows it in its chain or batch, or failed.
+pub fn record_job(move job: Job, move outcome: Option<str>) -> JobRun needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    match outcome {
+        .None => finish_job(job)?
+        .Some(reason) => fail_job(job, reason)?
+    }
+    JobRun { job, outcome }
+}
+
+fn JobRun.ending(r: JobRun) -> str {
+    match r.outcome {
+        .None => "it succeeded"
+        .Some(reason) => if r.job.attempts < r.job.max_tries { "it was released to try again: $reason" } else { "it failed for good: $reason" }
+    }
+}
+
+pub fn JobRun.assert_succeeded(r: JobRun) needs { std.test.Asserts } {
+    if r.outcome is .Some(_) { std.test.fail_msg("expected the job `${r.job.name}` to succeed, but ${r.ending()}") }
+}
+
+/// The try failed and another will follow.
+pub fn JobRun.assert_released(r: JobRun) needs { std.test.Asserts } {
+    if r.outcome is .None || r.job.attempts >= r.job.max_tries { std.test.fail_msg("expected the job `${r.job.name}` to be released, but ${r.ending()}") }
+}
+
+/// The last try failed. With `reason`, the handler's answer contains it.
+pub fn JobRun.assert_failed(r: JobRun, reason: str = "") needs { std.test.Asserts } {
+    let matched = match r.outcome {
+        .None => false
+        .Some(said) => r.job.attempts >= r.job.max_tries && said.contains(reason)
+    }
+    if !matched {
+        let wanted = if reason.is_empty() { "" } else { " with `$reason`" }
+        std.test.fail_msg("expected the job `${r.job.name}` to fail$wanted, but ${r.ending()}")
+    }
 }
 "## },
         File { path: "vendor/marrow/testing/json.blood", text: r##"namespace marrow
@@ -16338,6 +16839,105 @@ fn TestResponse.structure_problem(t: TestResponse, structure: str) -> Option<str
 pub fn TestResponse.assert_json_structure(t: TestResponse, structure: str) -> view TestResponse from { t } needs { std.test.Asserts } {
     t.check_json(t.structure_problem(structure))
     t
+}
+"## },
+        File { path: "vendor/marrow/testing/notices.blood", text: r##"namespace marrow
+
+// Notification assertions, after Laravel's `Notification::fake()`. As with mail
+// and jobs, nothing has to be switched on: a notification is read back from the
+// test's database, whether `notify` stored it or `queue_notification` left it
+// waiting. Its mail is asserted with `assert_mail_queued`.
+//
+//     marrow.assert_notified(1, "Your post has a comment")?
+
+/// One notification a user got or will get.
+pub struct Notified {
+    pub user: i64
+    pub message: str
+    pub url: str
+    /// Still waiting for `queue:work`.
+    pub queued: bool
+}
+
+@derive(sql.Row)
+struct NotifiedRow {
+    user_id: i64
+    message: str
+    url: str
+}
+
+/// Every notification, the stored ones first.
+pub fn notified() -> Vec<Notified> needs { sql.Db } fails { sql.Error } {
+    let found: Vec<Notified> = []
+    for row in sql"SELECT user_id, message, url FROM notifications ORDER BY id".query_as<NotifiedRow>()? {
+        found.push(Notified { user: row.user_id, message: row.message.clone(), url: row.url.clone(), queued: false })
+    }
+    for job in queued_jobs(NOTIFICATION_JOB)? {
+        try {
+            let queued = std.json.decode<QueuedNotification>(job.payload)?
+            found.push(Notified { user: queued.user, message: queued.message.clone(), url: queued.url.clone(), queued: true })
+        } catch {
+            std.json.Bad { .. } => continue
+        }
+    }
+    found
+}
+
+/// How many are for `user` with `message`; 0 and empty mean any.
+fn matching_notices(all: [Notified], user: i64, message: str) -> u64 {
+    let found: u64 = 0
+    for one in all {
+        if (user == 0 || one.user == user) && (message.is_empty() || one.message == message) { found += 1 }
+    }
+    found
+}
+
+fn listed_notices(all: [Notified]) -> str {
+    if all.len() == 0 { return "no one was notified" }
+    let lines: Vec<str> = []
+    for one in all {
+        let state = if one.queued { "queued" } else { "stored" }
+        lines.push("  user ${one.user} ($state): ${one.message}")
+    }
+    "notified:\n${std.text.join(lines, "\n")}"
+}
+
+fn described_notice(user: i64, message: str) -> str {
+    let out = "a notification"
+    if user != 0 { out.push(" for user $user") }
+    if !message.is_empty() { out.push(" saying `$message`") }
+    out
+}
+
+pub fn assert_notified(user: i64, message: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let all = notified()?
+    report(if matching_notices(all, user, message) > 0 { .None } else { .Some("expected ${described_notice(user, message)}; ${listed_notices(all)}") })
+}
+
+pub fn assert_notified_times(times: u64, user: i64 = 0, message: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let all = notified()?
+    let found = matching_notices(all, user, message)
+    report(if found == times { .None } else { .Some("expected $times of ${described_notice(user, message)}, found $found; ${listed_notices(all)}") })
+}
+
+/// A notification that `check` accepts, for its link or whether it is queued.
+pub fn assert_notified_where(check: (Notified) -> bool) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let all = notified()?
+    let found = false
+    for one in all {
+        if check(one) { found = true }
+    }
+    report(if found { .None } else { .Some("expected a notification matching the check; ${listed_notices(all)}") })
+}
+
+pub fn assert_not_notified(user: i64, message: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let all = notified()?
+    report(if matching_notices(all, user, message) == 0 { .None } else { .Some("expected no ${described_notice(user, message)}; ${listed_notices(all)}") })
+}
+
+pub fn assert_nothing_notified() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let all = notified()?
+    report(if all.is_empty() { .None } else { .Some("expected no notification; ${listed_notices(all)}") })
 }
 "## },
         File { path: "vendor/marrow/testing/testing.blood", text: r##"namespace marrow
