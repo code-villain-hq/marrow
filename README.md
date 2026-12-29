@@ -52,6 +52,7 @@ blood run -- migrate             # also: migrate:status, migrate:rollback
 blood run -- db:seed             # or db:seed posts, one seeder
 blood run -- migrate:fresh --force   # delete every table and migrate again
 blood run -- queue:work          # or queue:drain
+blood run -- queue:restart       # after a deploy: workers stop, to be started again
 blood run -- schedule:run        # from cron, once a minute
 marrow make:resource comment author:string body:text rating:integer
 ```
@@ -769,7 +770,17 @@ marrow.query("posts").select(["user_id"]).select_count("total").select_sum("view
 - `blood run -- migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**. It can reverse creating a table or index, adding a column and renaming; a migration that drops or changes anything else is left for you.
 - `blood run -- migrate:fresh --force` **drops every table and view, with all their data**, and runs every migration again. Without `--force` it refuses and exits with a failure. Apps made earlier copy that branch, and `Unconfirmed`, from `starter/main.blood`.
 - `marrow make:migration <name> [column...]` adds a numbered file to `database/migrations/` and lists it. `create_tags name:string:unique` makes a table; `add_slug_to_posts slug:string:nullable:unique` adds columns, each of which must be nullable or have a default. Without columns, any other name gives a blank file whose line in `database/migrations.blood` is commented out until you have written it. It does not change your models: add the fields yourself.
-- `queue:failed` lists jobs that used up their tries; `queue:retry` queues them again. A job on its last try that a worker still has is left out of both.
+- `queue:failed` lists jobs that used up their tries. `queue:retry` queues all of them again, `queue:retry 4 9` those two. `queue:forget 4` deletes one for good and `queue:flush` all of them; `queue:flush --hours=48` only those that failed at least 48 hours ago, and `queue:prune-failed` (for cron) those older than a day, or `--hours=N`. A job on its last try that a worker still has is left out of all of these. Going by age needs `all.append_move(marrow.failed_time_migrations(n))` (one version); jobs that failed before it count as old. Apps made earlier copy the failed-jobs branch of `starter/main.blood`.
+
+### The worker
+
+`queue:work` runs jobs until it is told to stop; `queue:drain` stops once nothing is ready. SIGINT (Ctrl+C) and SIGTERM let the job in hand finish first; `kill -9` does not. Both take `--stop-when-empty`, `--sleep=3` (seconds between looks, 1 unless given), `--max-jobs=500` and `--max-time=3600`; a worker under a supervisor that restarts it can use the last two to start afresh now and then. Apps made earlier copy `work` and `run_job` from `starter/main.blood`.
+
+**After a deploy**, `queue:restart` tells every worker on the database to stop once its job is done, so that the supervisor starts it on the new code. It does not start anything itself. A worker started after the command is not affected.
+
+**Named queues.** `marrow.dispatch_with(name, payload, marrow.JobOptions { queue: "high" })` puts a job on the queue `high`; `dispatch_unique(name, payload, id, 0, 0, "high")`, `dispatch_chain(jobs, "high")` and `BatchOptions { queue: "high" }` do the same, and a chain's later jobs and a batch's callbacks stay there. `queue:work --queue=high,default` takes everything ready on `high` before anything on `default`. Without `--queue` a worker works only `default`, where `dispatch` and queued mail and notifications go, so name every queue you use in some worker. Apps made earlier add `all.append_move(marrow.queue_name_migrations(n))` and `all.append_move(marrow.job_timeout_migrations(n + 1))` to their migrations before they use this worker.
+
+**Timeouts.** `marrow.JobOptions { timeout: 60 }` limits one job, and `queue:work --timeout=60` every job without a limit of its own; there is none unless you say so. A job with a limit runs in a process of its own (`queue:run <id>`, started by the worker), which is killed when the time is up: the try counts as failed and is made again if tries are left, and the worker carries on. Starting that process costs a few milliseconds and a database connection, and what the job's handler holds in memory is not shared with the worker. Blood cannot stop a task that is running, only one that is waiting, so a limit cannot hold inside the worker's own process. Apps made earlier copy the `queue:run` branch, `work` and `run_job` from `starter/main.blood`. A limit does not undo what the job had already done outside a transaction.
 
 ### Retries, unique jobs, chains, batches and locks
 
@@ -780,6 +791,7 @@ Needs `marrow.queue_migrations(n)` (two versions); apps made earlier must add it
 - `marrow.dispatch_chain([marrow.QueuedJob { name, payload }, ...])` runs jobs one after another.
 - `marrow.dispatch_batch(jobs, marrow.BatchOptions { then_job: "report" })` counts jobs together; `find_batch`, `cancel_batch`. A cancelled batch's jobs still run unless they check.
 - A job dispatched inside a transaction is queued only if it commits.
+- A worker has a job for 5 minutes. A job whose worker dies is taken again after that; if that was its last try, the next worker to look fails it, which frees its unique claim and counts it against its batch.
 - `marrow.lock(name, seconds)` returns an owner token or `.None`; `release_lock(name, owner)`, `force_release_lock(name)`.
 
 Needs Blood 0.0.26 (`blood toolchain install 0.0.26`, then `blood toolchain default 0.0.26`).

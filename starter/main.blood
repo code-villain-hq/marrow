@@ -1,6 +1,6 @@
 namespace app
 
-const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry, db:seed [name], queue:work, queue:drain, schedule:run, build, route:list [-v] [--json] [--path=, --name=, --method=], user:admin <email>, token:create <email> <name> [days] [scopes], token:revoke <email>, token:prune, feature:on <name>, feature:off <name>, feature:purge <name>, and those in console/commands.blood"
+const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry [ids], queue:forget <id>, queue:flush [--hours=N], queue:prune-failed [--hours=N], db:seed [name], queue:work, queue:drain, queue:restart, schedule:run, build, route:list [-v] [--json] [--path=, --name=, --method=], user:admin <email>, token:create <email> <name> [days] [scopes], token:revoke <email>, token:prune, feature:on <name>, feature:off <name>, feature:purge <name>, and those in console/commands.blood"
 
 /// A destructive command was given without its confirmation flag.
 @derive(Copy, Show)
@@ -9,6 +9,10 @@ pub struct Unconfirmed {}
 /// `db:seed` was given a name no seeder has.
 @derive(Copy, Show)
 pub struct UnknownSeeder {}
+
+/// `queue:retry` or `queue:forget` was given an id no failed job has.
+@derive(Copy, Show)
+pub struct UnknownJob {}
 
 /// The signing key from `APP_KEY`, or a temporary one for development.
 fn app_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
@@ -25,7 +29,7 @@ fn mail_port() -> u16 needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, s
     port.to_u16()
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, marrow.BuildRefused, marrow.BadDatabase } {
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, marrow.BuildRefused, marrow.BadDatabase } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let command = std.os.args().get_cloned(0) ?? "serve"
         let port_text = marrow.setting("APP_PORT", "3000")
@@ -96,7 +100,7 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
 }
 
 /// Every command but `serve` and `build`.
-fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder } {
+fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob } {
     if command == "migrate" {
         let count = marrow.migrate(database.migrations())?
         std.sys.Stdio.eprintln("applied $count migration(s)")
@@ -162,41 +166,24 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         for name in chosen { std.sys.Stdio.eprintln("seeded $name") }
     } else if command == "queue:work" || command == "queue:drain" {
         let _ = marrow.migrate(database.migrations())?
-        loop {
-            if marrow.reserve_job()? is .Some(job) {
-                let outcome = if job.name == marrow.MAIL_JOB {
-                    marrow.deliver_job(job, mail_port()?, marrow.setting("MAIL_FROM", "app@localhost"))
-                } else if job.name == marrow.NOTIFICATION_JOB {
-                    marrow.deliver_notification(job)?
-                } else {
-                    jobs.handle(job)
-                }
-                match outcome {
-                    .None => marrow.finish_job(job)?
-                    .Some(reason) => {
-                        std.sys.Stdio.eprintln("job ${job.id} failed: $reason")
-                        marrow.fail_job(job, reason)?
-                    }
-                }
-                continue()
-            }
-            if command == "queue:drain" { break }
-            std.sys.Clock.sleep(std.time.seconds(1))
-            continue()
-        }
+        let worker = marrow.worker(std.os.args())?
+        work(mut worker)?
+    } else if command == "queue:restart" {
+        let _ = marrow.migrate(database.migrations())?
+        marrow.restart_workers()?
+        std.sys.Stdio.eprintln("every worker will stop after the job it has in hand")
+    } else if command == "queue:run" {
+        // Started by a worker, for one job it has reserved.
+        let id = std.num.parse_i64(std.os.args().get_cloned(1) ?? "")?
+        if marrow.reserved_job(id)? is .Some(job) { run_job(job)? }
     } else if command == "schedule:run" {
         let _ = marrow.migrate(database.migrations())?
         scheduled.run()?
     } else if command == "migrate:rollback" {
         std.sys.Stdio.eprintln(marrow.rollback(database.migrations())?)
-    } else if command == "queue:failed" || command == "queue:retry" {
+    } else if command == "queue:failed" || command == "queue:retry" || command == "queue:forget" || command == "queue:flush" || command == "queue:prune-failed" {
         let _ = marrow.migrate(database.migrations())?
-        if command == "queue:retry" {
-            let count = marrow.retry_failed()?
-            std.sys.Stdio.eprintln("$count job(s) queued again")
-        } else {
-            for line in marrow.failed_jobs()? { std.sys.Stdio.eprintln(line) }
-        }
+        if !marrow.failed_command(std.os.args())? { fail UnknownJob {} }
     } else if command == "feature:on" || command == "feature:off" {
         let _ = marrow.migrate(database.migrations())?
         let flag = std.os.args().get_cloned(1) ?? ""
@@ -218,5 +205,44 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
     } else {
         let _ = marrow.migrate(database.migrations())?
         if !commands.run(command)? { std.sys.Stdio.eprintln(USAGE) }
+    }
+}
+
+/// Works the queue until it is told to stop. SIGINT (Ctrl+C) and SIGTERM let
+/// the job in hand finish first.
+fn work(mut worker: marrow.Worker) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer marrow.close_signals(move signals)
+    let restarts = marrow.restart_signal()?
+    loop {
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { break }
+        if worker.is_spent() || marrow.restart_signal()? != restarts { break }
+        if marrow.reserve_from(worker.queues.clone())? is .Some(job) {
+            // A job with a timeout runs as `queue:run`, so it can be killed.
+            let timeout = worker.timeout_of(job)
+            if timeout > 0 { marrow.run_isolated(job, timeout)? } else { run_job(job)? }
+            worker.taken += 1
+            continue()
+        }
+        if worker.stop_when_empty { break }
+        if std.sys.Signals.wait(signals, .Some(worker.idle_ns()))? is .Some(_) { break }
+    }
+}
+
+/// Runs a reserved job and records how it ended.
+fn run_job(job: marrow.Job) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+    let outcome = if job.name == marrow.MAIL_JOB {
+        marrow.deliver_job(job, mail_port()?, marrow.setting("MAIL_FROM", "app@localhost"))
+    } else if job.name == marrow.NOTIFICATION_JOB {
+        marrow.deliver_notification(job)?
+    } else {
+        jobs.handle(job)
+    }
+    match outcome {
+        .None => marrow.finish_job(job)?
+        .Some(reason) => {
+            std.sys.Stdio.eprintln("job ${job.id} failed: $reason")
+            marrow.fail_job(job, reason)?
+        }
     }
 }
