@@ -265,6 +265,23 @@ pub fn run_queued(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
     }
 }
 "## },
+        File { path: "http/abilities.blood", text: r##"namespace abilities
+
+/// The roles your app has besides "user" and "admin", as `["editor"]`. Give one
+/// to an account with `blood run -- user:role <email> <role>`, and ask for it
+/// with the "role:editor" middleware or `user.has_role(["editor"])`.
+pub fn roles() -> Vec<str> { [] }
+
+/// Your abilities that belong to no model, for the "can:<name>" middleware and
+/// `abilities.gate().check(user, name)`. Add them with
+/// `gate.define("reports.view", reports_view)`, where `reports_view` is a
+/// function from a `marrow.User` to a `marrow.Access`, and hooks that run first
+/// with `gate.before(..)`.
+pub fn gate() -> marrow.Gate {
+    let gate = marrow.Gate.new()
+    gate
+}
+"## },
         File { path: "http/errors.blood", text: r##"namespace errors
 
 /// Every response passes through here on its way out: API clients get errors as
@@ -325,12 +342,15 @@ pub fn up() -> http.Response needs { sql.Db } fails { sql.Error } {
 
 /// The application's middleware, by the name routes use. Add your own names
 /// above the last line; it handles "auth", "admin", "verified", "guest",
-/// "password.confirm", "throttle:<max>[,<minutes>]" and, under /api/, "token",
-/// and refuses the rest.
+/// "password.confirm", "throttle:<max>[,<minutes>]", "role:<names>" and, under
+/// /api/, "token". "can:<names>" asks http/abilities.blood. The rest are refused.
 ///
 /// A name may carry parameters, as "role:editor,admin":
 /// `if marrow.parameters(name, "role") is .Some(roles) { .. }`.
 pub fn run(name: str, req: http.Request, mut session: marrow.Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if marrow.parameters(name, "can") is .Some(wanted) {
+        return abilities.gate().middleware(req, wanted.view_of(), mut session)?
+    }
     marrow.route_middleware(req, name, mut session)?
 }
 
@@ -356,7 +376,7 @@ pub fn handle(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
 "## },
         File { path: "main.blood", text: r##"namespace app
 
-const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry [ids], queue:forget <id>, queue:flush [--hours=N], queue:prune-failed [--hours=N], db:seed [name], queue:work, queue:drain, queue:restart, schedule:run, build, route:list [-v] [--json] [--path=, --name=, --method=], user:admin <email>, token:create <email> <name> [days] [scopes], token:revoke <email>, token:prune, feature:on <name>, feature:off <name>, feature:purge <name>, and those in console/commands.blood"
+const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry [ids], queue:forget <id>, queue:flush [--hours=N], queue:prune-failed [--hours=N], db:seed [name], queue:work, queue:drain, queue:restart, schedule:run, build, route:list [-v] [--json] [--path=, --name=, --method=], user:admin <email>, user:role <email> <role>, token:create <email> <name> [days] [scopes], token:revoke <email>, token:prune, feature:on <name>, feature:off <name>, feature:purge <name>, and those in console/commands.blood"
 
 /// A destructive command was given without its confirmation flag.
 @derive(Copy, Show)
@@ -478,6 +498,16 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
             std.sys.Stdio.eprintln("$email is now an admin")
         } else {
             std.sys.Stdio.eprintln("no account has the email `$email`")
+        }
+    } else if command == "user:role" {
+        let _ = marrow.migrate(database.migrations())?
+        let email = std.os.args().get_cloned(1) ?? ""
+        let role = std.os.args().get_cloned(2) ?? ""
+        let own = abilities.roles()
+        if marrow.set_role(email, role, own.view_of())? {
+            std.sys.Stdio.eprintln("$email now has the role $role")
+        } else {
+            std.sys.Stdio.eprintln("nothing changed: no account has the email `$email`, or `$role` is not user, admin or one of those in http/abilities.blood")
         }
     } else if command == "token:create" || command == "token:revoke" {
         let _ = marrow.migrate(database.migrations())?
@@ -989,6 +1019,128 @@ test "the home page is served from memory, with each visitor's own menu and mess
 *.o
 *.obj
 "## },
+        File { path: "vendor/marrow/auth/abilities.blood", text: r##"namespace marrow
+
+// Abilities that are not a model's: each has a name a route or a handler asks
+// by. A policy on a model stays an ordinary function (see access.blood).
+
+/// An application's named abilities and its `before` hook, built in code:
+///
+///     pub fn gate() -> marrow.Gate {
+///         let gate = marrow.Gate.new()
+///         gate.define("reports.view", reports_view)
+///         gate.before(super_admin)
+///         gate
+///     }
+///
+/// Abilities and hooks are functions that capture nothing and need no
+/// database. A decision that does goes through `Gate.decide`.
+pub struct Gate {
+    priv abilities: Vec<Ability>
+    priv hooks: Vec<fn(User, str) -> Option<bool>>
+}
+
+struct Ability {
+    name: str
+    decide: fn(User) -> Access
+}
+
+pub fn Gate.new() -> Gate { Gate { abilities: [], hooks: [] } }
+
+/// Names an ability and says who has it. Guests have none. Defining a name
+/// again replaces it.
+pub fn Gate.define(mut g: Gate, name: str, decide: fn(User) -> Access) {
+    for i in 0..g.abilities.len() {
+        if g.abilities[i].name == name {
+            g.abilities[i].decide = decide
+            return
+        }
+    }
+    g.abilities.push(Ability { name: name.clone(), decide })
+}
+
+/// Runs before every decision for a signed-in user, as Laravel's `before`:
+/// `.Some(true)` allows, `.Some(false)` denies and `.None` leaves the ability
+/// to decide. Hooks run in the order added, and the first to answer wins.
+pub fn Gate.before(mut g: Gate, hook: fn(User, str) -> Option<bool>) {
+    g.hooks.push(hook)
+}
+
+fn Gate.hooked(g: Gate, user: User, name: str) -> Option<bool> {
+    for hook in g.hooks {
+        let run = hook
+        if run(user, name) is .Some(allowed) { return .Some(allowed) }
+    }
+    .None
+}
+
+pub fn Gate.has(g: Gate, name: str) -> bool {
+    for ability in g.abilities {
+        if ability.name == name { return true }
+    }
+    false
+}
+
+/// What the named ability says of `user`. A guest is denied, and so is
+/// everyone for a name nothing defines, whatever `before` says.
+pub fn Gate.check(g: Gate, user: Option<User>, name: str) -> Access {
+    let .Some(found) = user else { return access_if(false) }
+    for ability in g.abilities {
+        if ability.name != name { continue }
+        if g.hooked(found, name) is .Some(allowed) { return access_if(allowed) }
+        let decide = ability.decide
+        return decide(found).clone()
+    }
+    access_if(false)
+}
+
+/// `before`, then `otherwise`: for a policy of a model, or a decision that
+/// asked the database. A guest gets `otherwise`.
+///
+///     pub fn Post.can_change(post: Post, user: Option<marrow.User>) -> marrow.Access {
+///         abilities.gate().decide(user, "posts.change", marrow.owner_access(user, post.user_id))
+///     }
+pub fn Gate.decide(g: Gate, user: Option<User>, name: str, otherwise: Access) -> Access {
+    if user is .Some(found) {
+        if g.hooked(found, name) is .Some(allowed) { return access_if(allowed) }
+    }
+    otherwise.clone()
+}
+
+/// The "can:<name>" middleware, for the `run` of the application's middleware:
+///
+///     if marrow.parameters(name, "can") is .Some(wanted) {
+///         return abilities.gate().middleware(req, wanted.view_of(), mut session)?
+///     }
+///
+/// Every name listed must be allowed. A guest is refused as by "auth". A name
+/// the gate does not define refuses with a 500, as an unknown middleware does.
+pub fn Gate.middleware(g: Gate, req: http.Request, names: [str], mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    if names.is_empty() {
+        std.sys.Stdio.eprintln("\"can:\" names no ability")
+        return .Some(server_error())
+    }
+    for name in names {
+        if !g.has(name) {
+            std.sys.Stdio.eprintln("unknown ability: $name")
+            return .Some(server_error())
+        }
+    }
+    let user = current_user(session)?
+    if user is .None {
+        session.flash("Sign in first.")
+        return .Some(refusal(req, mut session, redirect("/login")))
+    }
+    for name in names {
+        match g.check(user, name) {
+            .Allow => {}
+            .Deny(message) => return .Some(abort_response(req, 403, message, []))
+            .NotFound => return .Some(abort_response(req, 404, "", []))
+        }
+    }
+    .None
+}
+"## },
         File { path: "vendor/marrow/auth/access.blood", text: r##"namespace marrow
 
 /// What a policy decided. A policy is an ordinary function returning this, so
@@ -1162,13 +1314,12 @@ fn save_profile(user: User, name: str, email: str, config: SessionConfig) -> boo
 }
 
 /// Changes the password, ends every other sign-in and removes API tokens.
-fn update_password(req: http.Request, mut session: Session, user: User) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+fn update_password(req: http.Request, mut session: Session, user: User, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let form = params(req)
     let password = form.text("password")
     let id = user.id
     let errors = Errors.new()
-    errors.min_length("password", password, 8)
-    errors.max_length("password", password, 200)
+    errors.password("password", password, config.passwords)
     errors.confirmed("password", password, form.text("password_confirmation"))
     if errors.is_empty() {
         match guess_password(id, form.text("current_password"))? {
@@ -1338,11 +1489,20 @@ pub struct User {
     pub id: i64
     pub name: str
     pub email: str
-    /// "user" or "admin". Registration never sets it.
+    /// "user", "admin" or a role of the app's own. Registration never sets it.
     pub role: str
 }
 
 pub fn User.is_admin(u: User) -> bool { u.role == "admin" }
+
+/// Whether the account's role is one of `roles`. An account has one role, and
+/// an admin has only "admin".
+pub fn User.has_role(u: User, roles: [str]) -> bool {
+    for role in roles {
+        if u.role == role { return true }
+    }
+    false
+}
 
 /// The default policy: a record may be changed by its owner or an admin.
 pub fn owns_or_admin(user: Option<User>, owner: i64) -> bool {
@@ -1359,10 +1519,15 @@ pub fn role_migrations(version: i64) -> Vec<sql.Migration> {
     ]
 }
 
-/// Sets an account's role. False when no account has that email or the role
-/// is not one Marrow knows.
-pub fn set_role(email: str, role: str) -> bool needs { sql.Db } fails { sql.Error } {
-    if role != "user" && role != "admin" { return false }
+/// Sets an account's role: "user", "admin" or one of the app's own `roles`.
+/// False when no account has that email or the role is none of those, so a
+/// mistyped role is not saved.
+pub fn set_role(email: str, role: str, roles: [str] = []) -> bool needs { sql.Db } fails { sql.Error } {
+    let known = role == "user" || role == "admin"
+    for own in roles {
+        if !role.is_empty() && own == role { known = true }
+    }
+    if !known { return false }
     let stored = match stored_email(email)? {
         .Some(found) => found
         .None => return false
@@ -1509,7 +1674,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         let id = user.id
         if too_many("account:$id", 5, 60)? { return .Some(too_many_attempts()) }
         if route == AUTH + 21 { return .Some(update_profile(req, mut session, user, config)?) }
-        return .Some(update_password(req, mut session, user)?)
+        return .Some(update_password(req, mut session, user, config)?)
     }
     if route >= AUTH + 23 && route <= AUTH + 25 {
         let user = match current_user(session)? {
@@ -1551,7 +1716,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         return .Some(forgot(req, mut session, config)?)
     }
     if route == AUTH + 7 { return .Some(reset_form(req, mut session)?) }
-    if route == AUTH + 8 { return .Some(reset(req, mut session)?) }
+    if route == AUTH + 8 { return .Some(reset(req, mut session, config)?) }
     if route == AUTH + 4 {
         let leaving = current_user(session)?
         end_sign_in(session)?
@@ -1624,8 +1789,7 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
     errors.max_length("name", name, 100)
     errors.email("email", email)
     errors.max_length("email", email, 200)
-    errors.min_length("password", password, 8)
-    errors.max_length("password", password, 200)
+    errors.password("password", password, config.passwords)
     errors.confirmed("password", password, form.text("password_confirmation"))
     if errors.is_empty() && stored_email(email)? is .Some {
         errors.add("email", "is already registered")
@@ -1927,14 +2091,13 @@ fn reset_path(token: str, email: str) -> str {
     "/reset?token=${escape_segment(token)}&email=${escape_segment(email)}"
 }
 
-fn reset(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+fn reset(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let form = params(req)
     let token = form.text("token")
     let email = form.text("email")
     let password = form.text("password")
     let errors = Errors.new()
-    errors.min_length("password", password, 8)
-    errors.max_length("password", password, 200)
+    errors.password("password", password, config.passwords)
     errors.confirmed("password", password, form.text("password_confirmation"))
     if !errors.is_empty() { return back(req, mut session, reset_path(token, email), [], errors) }
     if !reset_password(email, token, password)? {
@@ -7066,16 +7229,22 @@ pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> O
         .Some(found) => found
         .None => return .None
     }
+    .Some(refusal(req, mut session, answer))
+}
+
+/// A middleware's refusal as this client should get it: a browser keeps the
+/// page it asked for, to return to, and an API client gets JSON.
+fn refusal(req: http.Request, mut session: Session, move answer: http.Response) -> http.Response {
     let location = answer.header("Location") ?? ""
     if !wants_json(req) {
         // Only a page can be returned to: a form's submission cannot be replayed.
         if (location == "/login" || location == "/verify") && req.method() == .Get { session.intend(current_path(req)) }
-        return .Some(answer)
+        return answer
     }
-    if location == "/login" { return .Some(api_error(401, "unauthenticated")) }
-    if location == "/verify" { return .Some(api_error(403, "your email address is not verified")) }
-    if answer.status < 400 { return .Some(api_error(403, "Forbidden")) }
-    .Some(json_error(answer))
+    if location == "/login" { return api_error(401, "unauthenticated") }
+    if location == "/verify" { return api_error(403, "your email address is not verified") }
+    if answer.status < 400 { return api_error(403, "Forbidden") }
+    json_error(answer)
 }
 "## },
         File { path: "vendor/marrow/http/api.blood", text: r##"namespace marrow
@@ -8068,7 +8237,8 @@ pub fn load_islands(text: str) -> str {
 "## },
         File { path: "vendor/marrow/http/middleware.blood", text: r##"namespace marrow
 
-/// The built-in middleware: "admin" lets only admins through, "auth" lets only signed-in users through,
+/// The built-in middleware: "admin" lets only admins through, "role:editor,writer"
+/// only accounts with one of those roles, "auth" lets only signed-in users through,
 /// "verified" only those who have also verified their email, and
 /// "guest" only visitors who are not. `.None` lets the request continue.
 ///
@@ -8083,6 +8253,18 @@ pub fn middleware(name: str, mut session: Session) -> Option<http.Response> need
         match current_user(session)? {
             .Some(user) => {
                 if user.is_admin() { return .None }
+                return .Some(forbidden())
+            }
+            .None => {
+                session.flash("Sign in first.")
+                return .Some(redirect("/login"))
+            }
+        }
+    }
+    if parameters(name, "role") is .Some(roles) {
+        match current_user(session)? {
+            .Some(user) => {
+                if user.has_role(roles.view_of()) { return .None }
                 return .Some(forbidden())
             }
             .None => {
@@ -10162,6 +10344,8 @@ pub struct SessionConfig {
     /// The scopes an API token can be limited to. With none, every token has
     /// full access.
     pub token_scopes: Vec<str> = []
+    /// What the register, reset and account pages ask of a new password.
+    pub passwords: PasswordRule = PasswordRule {}
     /// What new API tokens start with, so a secret scanner can recognize them.
     /// Letters, digits and `-._~+/`; anything else means "mt_".
     pub token_prefix: str = "mt_"
@@ -13828,6 +14012,191 @@ pub fn assert_database_count(table: str, count: i64) needs { sql.Db, std.test.As
     if found != count { std.test.fail_msg("expected $count rows in `$table`, found $found") }
 }
 "## },
+        File { path: "vendor/marrow/validation/format_rules.blood", text: r##"namespace marrow
+
+// Exact formats: dates written a given way, multiples of a number, and values
+// no other row holds.
+
+/// Rejects text that is not written exactly as one of `formats`, or names a
+/// date or time that does not exist. A format is made of `%Y` (four digits),
+/// `%y` (two, for 1969 to 2068), `%m`, `%d`, `%H`, `%M`, `%S` (two digits
+/// each), `%%` and other text, and describes a whole date, a time with its
+/// hour, or both. A format that does not rejects every value as `pattern`.
+///
+///     errors.date_format("birthday", value, ["%d.%m.%Y", "%Y-%m-%d"])
+pub fn Errors.date_format(mut e: Errors, field: str, value: str, formats: [str]) {
+    let usable = !formats.is_empty()
+    for format in formats {
+        if !date_format_usable(format) { usable = false }
+    }
+    if !usable {
+        e.reject(field, "pattern", "cannot be checked: unsupported date format")
+        return
+    }
+    for format in formats {
+        if written_as(value, format) { return }
+    }
+    e.reject_with(field, "date_format", "must match the format ${spelled_out(formats)}", [("format", spelled_out(formats))])
+}
+
+/// Whether `format` uses only known parts, each once, and says a whole date or
+/// an hour.
+fn date_format_usable(format: str) -> bool {
+    let year: u64 = 0
+    let month: u64 = 0
+    let day: u64 = 0
+    let hour: u64 = 0
+    let minute: u64 = 0
+    let second: u64 = 0
+    let i: u64 = 0
+    while i < format.len() {
+        if format.byte(i) != '%' {
+            i += 1
+            continue
+        }
+        if i + 1 == format.len() { return false }
+        let part = format.byte(i + 1)
+        if part == 'Y' || part == 'y' { year += 1 } else if part == 'm' { month += 1 } else if part == 'd' { day += 1 } else if part == 'H' { hour += 1 } else if part == 'M' { minute += 1 } else if part == 'S' { second += 1 } else if part != '%' { return false }
+        i += 2
+    }
+    if year > 1 || month > 1 || day > 1 || hour > 1 || minute > 1 || second > 1 { return false }
+    let dated = year + month + day
+    if dated != 0 && dated != 3 { return false }
+    if second == 1 && minute == 0 { return false }
+    if minute == 1 && hour == 0 { return false }
+    dated == 3 || hour == 1
+}
+
+fn written_as(value: str, format: str) -> bool {
+    let year: i64 = 2000
+    let month: i64 = 1
+    let day: i64 = 1
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < format.len() {
+        let part = format.byte(i)
+        if part != '%' || format.byte(i + 1) == '%' {
+            if at >= value.len() || value.byte(at) != part { return false }
+            at += 1
+            i += if part == '%' { 2 } else { 1 }
+            continue
+        }
+        let code = format.byte(i + 1)
+        let width: u64 = if code == 'Y' { 4 } else { 2 }
+        if at + width > value.len() { return false }
+        let number: i64 = 0
+        for k in at..at + width {
+            let c = value.byte(k)
+            if c < '0' || c > '9' { return false }
+            number = number * 10 + (c - '0').to_i64()
+        }
+        if code == 'Y' { year = number } else if code == 'y' { year = if number < 69 { 2000 + number } else { 1900 + number } } else if code == 'm' { month = number } else if code == 'd' { day = number } else if code == 'H' { if number > 23 { return false } } else if number > 59 { return false }
+        at += width
+        i += 2
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let days = if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+    at == value.len() && year >= 1 && month >= 1 && month <= 12 && day >= 1 && day <= days
+}
+
+/// A decimal number as its digits and how many of them are after the point,
+/// without the zeros a fraction ends in. The sign is left out.
+struct Exact {
+    digits: str
+    places: u64
+}
+
+/// `.None` for anything but digits with an optional sign and point, as
+/// `-12.50`. No exponents.
+fn exact(value: str) -> Option<Exact> {
+    let digits = ""
+    let places: u64 = 0
+    let point = false
+    let any = false
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if i == 0 && (c == '-' || c == '+') { continue }
+        if c == '.' && !point {
+            point = true
+            continue
+        }
+        if c < '0' || c > '9' { return .None }
+        any = true
+        let digit: view str = value[i..i + 1]
+        digits.push(digit.to_owned())
+        if point { places += 1 }
+    }
+    if !any { return .None }
+    let end = digits.len()
+    while places > 0 && digits.byte(end - 1) == '0' {
+        end -= 1
+        places -= 1
+    }
+    let kept: view str = digits[0..end]
+    .Some(Exact { digits: kept.to_owned(), places })
+}
+
+/// The largest divisor, written without its point, that can be worked with.
+const LARGEST_DIVISOR: u64 = 1_000_000_000_000_000_000
+
+fn is_multiple(value: Exact, divisor: Exact) -> bool {
+    let by: u64 = 0
+    for i in 0..divisor.digits.len() {
+        if by >= LARGEST_DIVISOR / 10 { return false }
+        by = by * 10 + (divisor.digits.byte(i) - '0').to_u64()
+    }
+    if by == 0 { return false }
+    // A value with more places than the divisor ends in a digit no multiple has.
+    if value.places > divisor.places { return value.digits.is_empty() }
+    let rest: u64 = 0
+    for i in 0..value.digits.len() {
+        rest = (rest * 10 + (value.digits.byte(i) - '0').to_u64()) % by
+    }
+    for _ in value.places..divisor.places { rest = rest * 10 % by }
+    rest == 0
+}
+
+/// Rejects anything but a whole number of times `divisor`, worked out on the
+/// digits, so `0.30` is a multiple of `0.1`. `divisor` is written in your code
+/// as `"5"` or `"0.25"`; zero, or something that is not a number, rejects
+/// every value.
+pub fn Errors.multiple_of(mut e: Errors, field: str, value: str, divisor: str) {
+    let fine = match exact(value) {
+        .Some(found) => match exact(divisor) {
+            .Some(by) => is_multiple(found, by)
+            .None => false
+        }
+        .None => false
+    }
+    if !fine { e.reject_with(field, "multiple_of", "must be a multiple of $divisor", [("value", divisor.clone())]) }
+}
+
+/// Rejects a value that a row already holds. `target` is `table.column`, or a
+/// table whose column has the field's name. The row with id `ignore` does not
+/// count, for a record that keeps its own value. Both names go into the query,
+/// so write them in your own code; `ignore` is the id of a record you loaded,
+/// never a number from the request.
+///
+/// Two requests can both pass before either writes: keep the unique index, and
+/// check inside the transaction that writes to answer with this message.
+///
+///     errors.unique("email", email, "users.email", user.id)?
+pub fn Errors.unique<T: sql.ToVal + Clone>(mut e: Errors, field: str, value: T, target: str, ignore: i64 = 0) needs { sql.Db } fails { sql.Error } {
+    e.unique_where(field, value, target, ignore, sql"1 = 1")?
+}
+
+/// `unique` among the rows that meet `condition`, such as those of one team:
+/// `sql"team_id = $team"`.
+pub fn Errors.unique_where<T: sql.ToVal + Clone>(mut e: Errors, field: str, value: T, target: str, ignore: i64, condition: sql.Query) needs { sql.Db } fails { sql.Error } {
+    let parts = target.split(".")
+    let table = sql.ident(parts.get_cloned(0) ?? "")
+    let column = sql.ident(parts.get_cloned(1) ?? field.clone())
+    let held = sql.bind(value.clone())
+    if sql"SELECT COUNT(*) FROM $table WHERE $column = $held AND id != $ignore AND ($condition)".scalar<i64>()? > 0 {
+        e.reject(field, "unique", "is already taken")
+    }
+}
+"## },
         File { path: "vendor/marrow/validation/more_rules.blood", text: r##"namespace marrow
 
 // Text, number, date and condition rules. A rule that compares with another
@@ -14190,6 +14559,74 @@ pub fn Params.list(p: Params, key: str) -> Vec<Params> {
     let entries: Vec<Params> = []
     for index in indexes { entries.push(inside.nested(index)) }
     entries
+}
+"## },
+        File { path: "vendor/marrow/validation/password_rules.blood", text: r##"namespace marrow
+
+// Rules for passwords: what a new one must contain, and whether one given is
+// the account's own.
+
+/// What a new password must hold, as Laravel Rust's `PasswordRule`: by default
+/// 8 to 200 characters of any kind. `SessionConfig.passwords` is what the
+/// register, reset and account pages ask for.
+///
+///     let rule = marrow.PasswordRule { min: 12, mixed_case: true, numbers: true }
+@derive(Copy)
+pub struct PasswordRule {
+    pub min: u64 = 8
+    pub max: u64 = 200
+    /// At least one letter of any language.
+    pub letters: bool = false
+    /// At least one uppercase and one lowercase letter.
+    pub mixed_case: bool = false
+    pub numbers: bool = false
+    /// At least one symbol: punctuation, a space or another sign.
+    pub symbols: bool = false
+}
+
+/// Rejects a password that misses what `rule` asks for, with a message for each
+/// thing it misses. They are recorded as `min_length`, `max_length`,
+/// `password_letters`, `password_mixed_case`, `password_numbers` and
+/// `password_symbols`. Nothing is looked up in a list of breached passwords.
+pub fn Errors.password(mut e: Errors, field: str, value: str, rule: PasswordRule = PasswordRule {}) {
+    // An empty password is never enough.
+    e.min_length(field, value, if rule.min == 0 { 1 } else { rule.min })
+    e.max_length(field, value, rule.max)
+    if rule.mixed_case && !(has_match(value, r"\p{Lu}") && has_match(value, r"\p{Ll}")) {
+        e.reject(field, "password_mixed_case", "must contain at least one uppercase and one lowercase letter")
+    }
+    if rule.letters && !has_match(value, r"\p{L}") { e.reject(field, "password_letters", "must contain at least one letter") }
+    if rule.symbols && !has_match(value, r"[\p{Z}\p{S}\p{P}]") { e.reject(field, "password_symbols", "must contain at least one symbol") }
+    if rule.numbers && !has_match(value, r"\p{N}") { e.reject(field, "password_numbers", "must contain at least one number") }
+}
+
+/// Whether `pattern` matches somewhere in `value`. A pattern the engine refuses
+/// matches nothing, so the rule that asked rejects.
+fn has_match(value: str, pattern: str) -> bool {
+    try {
+        let compiled = regex.Matcher.compile(pattern, regex.CompileOptions { budget: regex.BudgetMode.Runtime })?
+        regex.is_match(compiled, value)
+    } catch {
+        regex.Refused { .. } => false
+    }
+}
+
+/// Rejects text that is not the password of account `user` (0 for a guest,
+/// which no password satisfies). Wrong tries are limited, together with the
+/// account, confirmation and token pages: after five in a minute every answer
+/// is a rejection, recorded as `current_password_throttled`.
+///
+///     errors.current_password("current_password", form.text("current_password"), session.user_id())?
+pub fn Errors.current_password(mut e: Errors, field: str, value: str, user: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    let known = user > 0 && sql"SELECT COUNT(*) FROM users WHERE id = $user".scalar<i64>()? > 0
+    if !known {
+        e.reject(field, "current_password", "is not right")
+        return
+    }
+    match guess_password(user, value)? {
+        .Some(right) => { if !right { e.reject(field, "current_password", "is not right") } }
+        .None => e.reject(field, "current_password_throttled", "was wrong too often: try again in a minute")
+    }
 }
 "## },
         File { path: "vendor/marrow/validation/rules.blood", text: r##"namespace marrow

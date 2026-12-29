@@ -128,7 +128,7 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 
 ### Middleware parameters and after-middleware
 
-A middleware name may carry parameters. Built in are `scope:<name>`, `signed:<names>`, `throttle:<max>` and `password.confirm:<seconds>`; read your own in `http/middleware/app.blood`:
+A middleware name may carry parameters. Built in are `role:<names>`, `scope:<name>`, `signed:<names>`, `throttle:<max>` and `password.confirm:<seconds>`; read your own in `http/middleware/app.blood`:
 
 ```blood
 r.protect("posts.destroy", "role:admin")
@@ -500,8 +500,15 @@ errors.after("ends_on", ends_on, ("starts_on", starts)) // `before`, `after_or_e
 errors.required_unless("reason", reason, approved)      // `required_without`
 errors.prohibited_if("coupon", coupon, trial)           // `prohibited`
 errors.ip("address", address)                           // `json`
+errors.password("password", password, marrow.PasswordRule { min: 12, mixed_case: true, numbers: true })
+errors.current_password("current_password", given, session.user_id())?
+errors.unique("email", email, "users.email", record.id)?  // `unique_where` adds a condition
+errors.date_format("day", day, ["%d.%m.%Y"])            // %Y %y %m %d %H %M %S only
+errors.multiple_of("price", price, "0.05")
 errors.regex("sku", sku, r"^[A-Z]{3}-\d{4}$")           // `not_regex`
 ```
+
+`PasswordRule` asks for 8 to 200 characters unless told otherwise, and can ask for `letters`, `mixed_case`, `numbers` and `symbols`; there is no breached-password lookup. Set `SessionConfig { .., passwords: .. }` for what the register, reset and account pages ask. `current_password` shares the limit of five wrong tries a minute with the account pages. `unique` is for your own handlers: keep the unique index, and ask inside the transaction that writes.
 
 Lists and nested input name their fields by dot paths, as `items.0.name`. A form sends them as `tags[]` (read with `p.all("tags")`), `items[0][name]` (`p.list("items")`, one `Params` per entry) or `address[city]` (`p.nested("address")`):
 
@@ -579,6 +586,24 @@ pub fn Post.can_view(post: Post, user: Option<marrow.User>) -> marrow.Access {
 ```
 
 In your own handler write `post.can_view(user).authorize()?`; `marrow.access_if(condition)` turns a `bool` into an `Access`, and `marrow.owner_access(user, owner)` is the owner-or-admin rule.
+
+**Roles and named abilities.** List your roles in `http/abilities.blood` (`["editor"]`), give one with `blood run -- user:role ada@example.com editor` (or `marrow.set_role(email, "editor", ["editor"])`), and ask with `user.has_role(["editor"])` or the `role:editor,writer` middleware. An account has one role, and `role:` names exactly who passes: admins too only if listed. An ability that belongs to no model can be named in the same file:
+
+```blood
+fn reports_view(user: marrow.User) -> marrow.Access { marrow.access_if(user.has_role(["editor"])) }
+fn super_admin(user: marrow.User, ability: str) -> Option<bool> { if user.is_admin() { .Some(true) } else { .None } }
+
+pub fn gate() -> marrow.Gate {
+    let gate = marrow.Gate.new()
+    gate.define("reports.view", reports_view)
+    gate.before(super_admin)
+    gate
+}
+```
+
+`r.protect("reports", "can:reports.view")` guards a route, and `abilities.gate().check(user, "reports.view").authorize()?` asks in a handler. Guests are refused, and so is everyone for a name that is not defined. `before` runs for named abilities, not for model policies by itself: to put one under it, write `abilities.gate().decide(user, "posts.change", marrow.owner_access(user, post.user_id))` in the policy. These functions capture nothing and use no database; a decision that needs one goes through `decide`.
+
+Apps made earlier add `http/abilities.blood` as in `starter/`, and the `can:` branch in `http/middleware/app.blood`; `role:` needs neither, and a `role:` branch of your own still comes first.
 
 **Shared pages and policies.** A generated model also has `open()`, true at first: every guest may see every record, so its list and record pages are built once and shared. **When `can_view` refuses anyone, make `open()` return false.** The pages are then built for each visitor, sent `private, no-store`, and filtered by `can_view`; the list is filtered before it is split into pages, which reads every matching record, so for large tables put the rule into the model's `count` and `page` too. If you forget, nothing leaks into a shared page, because a shared page is built as a guest and leaves out what a guest may not see; but its owner cannot see it there either, and the page count still includes it.
 
