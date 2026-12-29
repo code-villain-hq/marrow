@@ -388,7 +388,7 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
 }
 
 /// Every command but `serve` and `build`.
-fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder } {
+fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder } {
     if command == "migrate" {
         let count = marrow.migrate(database.migrations())?
         std.sys.Stdio.eprintln("applied $count migration(s)")
@@ -454,28 +454,8 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         for name in chosen { std.sys.Stdio.eprintln("seeded $name") }
     } else if command == "queue:work" || command == "queue:drain" {
         let _ = marrow.migrate(database.migrations())?
-        loop {
-            if marrow.reserve_job()? is .Some(job) {
-                let outcome = if job.name == marrow.MAIL_JOB {
-                    marrow.deliver_job(job, mail_port()?, marrow.setting("MAIL_FROM", "app@localhost"))
-                } else if job.name == marrow.NOTIFICATION_JOB {
-                    marrow.deliver_notification(job)?
-                } else {
-                    jobs.handle(job)
-                }
-                match outcome {
-                    .None => marrow.finish_job(job)?
-                    .Some(reason) => {
-                        std.sys.Stdio.eprintln("job ${job.id} failed: $reason")
-                        marrow.fail_job(job, reason)?
-                    }
-                }
-                continue()
-            }
-            if command == "queue:drain" { break }
-            std.sys.Clock.sleep(std.time.seconds(1))
-            continue()
-        }
+        let worker = marrow.worker(std.os.args())?
+        work(mut worker)?
     } else if command == "schedule:run" {
         let _ = marrow.migrate(database.migrations())?
         scheduled.run()?
@@ -510,6 +490,42 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
     } else {
         let _ = marrow.migrate(database.migrations())?
         if !commands.run(command)? { std.sys.Stdio.eprintln(USAGE) }
+    }
+}
+
+/// Works the queue until it is told to stop. SIGINT (Ctrl+C) and SIGTERM let
+/// the job in hand finish first.
+fn work(mut worker: marrow.Worker) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer marrow.close_signals(move signals)
+    loop {
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { break }
+        if worker.is_spent() { break }
+        if marrow.reserve_job()? is .Some(job) {
+            run_job(job)?
+            worker.taken += 1
+            continue()
+        }
+        if worker.stop_when_empty { break }
+        if std.sys.Signals.wait(signals, .Some(worker.idle_ns()))? is .Some(_) { break }
+    }
+}
+
+/// Runs a reserved job and records how it ended.
+fn run_job(job: marrow.Job) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+    let outcome = if job.name == marrow.MAIL_JOB {
+        marrow.deliver_job(job, mail_port()?, marrow.setting("MAIL_FROM", "app@localhost"))
+    } else if job.name == marrow.NOTIFICATION_JOB {
+        marrow.deliver_notification(job)?
+    } else {
+        jobs.handle(job)
+    }
+    match outcome {
+        .None => marrow.finish_job(job)?
+        .Some(reason) => {
+            std.sys.Stdio.eprintln("job ${job.id} failed: $reason")
+            marrow.fail_job(job, reason)?
+        }
     }
 }
 "## },
@@ -10969,6 +10985,74 @@ pub fn failed_jobs() -> Vec<str> needs { sql.Db } fails { sql.Error } {
 pub fn retry_failed() -> i64 needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE job_batches SET failed = failed - (SELECT COUNT(*) FROM jobs WHERE jobs.batch = job_batches.id AND jobs.attempts >= jobs.max_tries)".exec()?
     sql"UPDATE jobs SET attempts = 0, available = 0 WHERE attempts >= max_tries".exec()?
+}
+"## },
+        File { path: "vendor/marrow/queue/worker.blood", text: r##"namespace marrow
+
+/// How `queue:work` runs, and how far it has got. `marrow.worker` reads one
+/// from the command line.
+pub struct Worker {
+    /// Stop once nothing is ready, as `queue:drain` does.
+    pub stop_when_empty: bool = false
+    /// Seconds to wait when nothing is ready.
+    pub sleep: i64 = 1
+    /// Stop after this many jobs; 0 is no limit.
+    pub max_jobs: i64 = 0
+    /// Stop after this many seconds, once the job in hand ends; 0 is no limit.
+    pub max_time: i64 = 0
+    /// Jobs taken so far.
+    pub taken: i64 = 0
+    pub started: i64 = 0
+}
+
+/// The worker asked for by `queue:work` or `queue:drain` and its flags:
+/// `--stop-when-empty`, `--sleep=N`, `--max-jobs=N` and `--max-time=N`. Any
+/// other argument, or a number that is not one, is refused.
+pub fn worker(args: Vec<str>) -> Worker needs { std.sys.Clock } fails { std.Malformed } {
+    let drain = (args.get_cloned(0) ?? "") == "queue:drain"
+    let made = Worker { stop_when_empty: drain, started: now_seconds() }
+    for i in 1..args.len() {
+        let arg = args[i].clone()
+        if arg == "--stop-when-empty" {
+            made.stop_when_empty = true
+            continue()
+        }
+        let parts = arg.split("=")
+        if parts.len() != 2 { fail std.Malformed { at: i } }
+        let flag = parts[0].clone()
+        let value = parts[1].clone()
+        let number: i64 = try { std.num.parse_i64(value)? } catch {
+            std.Overflow { .. } => fail std.Malformed { at: i }
+            std.Malformed { .. } => fail std.Malformed { at: i }
+        }
+        if number < 0 { fail std.Malformed { at: i } }
+        if flag == "--sleep" {
+            made.sleep = number
+        } else if flag == "--max-jobs" {
+            made.max_jobs = number
+        } else if flag == "--max-time" {
+            made.max_time = number
+        } else {
+            fail std.Malformed { at: i }
+        }
+    }
+    made
+}
+
+/// Whether the worker has taken as many jobs, or run as long, as it was told to.
+pub fn Worker.is_spent(w: Worker) -> bool needs { std.sys.Clock } {
+    (w.max_jobs > 0 && w.taken >= w.max_jobs) || (w.max_time > 0 && now_seconds() - w.started >= w.max_time)
+}
+
+/// How long an idle worker waits before it looks again, in nanoseconds. At
+/// least a tenth of a second, so `--sleep=0` does not spin.
+pub fn Worker.idle_ns(w: Worker) -> u64 {
+    if w.sleep > 0 { w.sleep.to_u64() * 1_000_000_000 } else { 100_000_000 }
+}
+
+/// Closes a worker's signal watcher, for `defer`.
+pub fn close_signals(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    try { std.sys.Signals.close(move watcher)? } catch { e => std.sys.Stdio.eprintln("closing the signal watcher: $e") }
 }
 "## },
         File { path: "vendor/marrow/schedule/schedule.blood", text: r##"namespace marrow
