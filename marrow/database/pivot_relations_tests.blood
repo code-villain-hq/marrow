@@ -1,0 +1,118 @@
+namespace marrow
+
+@derive(Copy, sql.Row)
+pub struct Label {
+    pub id: i64
+    pub rank: i64
+}
+
+@derive(Copy, sql.Row)
+pub struct LabelUse {
+    pub id: i64
+    pub label_id: i64
+    pub article_id: i64
+}
+
+fn tagged() needs { sql.Db } fails { sql.Error } {
+    let make = sql.Migration { version: 1, name: "tagged", up: "CREATE TABLE articles(id INTEGER PRIMARY KEY); CREATE TABLE labels(id INTEGER PRIMARY KEY, rank INTEGER NOT NULL, hidden INTEGER NOT NULL DEFAULT 0, deleted_at TEXT); CREATE TABLE article_label(article_id INTEGER NOT NULL, label_id INTEGER NOT NULL, position INTEGER NOT NULL, note TEXT); CREATE TABLE uses(id INTEGER PRIMARY KEY, label_id INTEGER NOT NULL, article_id INTEGER NOT NULL, deleted_at TEXT)" }
+    let _ = sql.migrate([make])?
+    let _ = sql"INSERT INTO articles(id) VALUES(1), (2), (3)".exec()?
+    let _ = sql"INSERT INTO labels(id, rank, hidden, deleted_at) VALUES(1, 30, 0, NULL), (2, 20, 0, NULL), (3, 10, 0, NULL), (4, 5, 0, 'gone'), (5, 1, 1, NULL)".exec()?
+    // Label 2 is linked to article 1 twice.
+    let _ = sql"INSERT INTO article_label(article_id, label_id, position, note) VALUES(1, 1, 2, NULL), (1, 2, 1, 'x'), (1, 3, 2, 'y'), (1, 4, 0, NULL), (1, 5, 0, NULL), (2, 3, 1, NULL), (2, 1, 3, 'z'), (1, 2, 9, NULL)".exec()?
+    let _ = sql"INSERT INTO uses(id, label_id, article_id, deleted_at) VALUES(1, 1, 1, NULL), (2, 2, 1, NULL), (3, 2, 2, 'gone'), (4, 3, 2, NULL), (5, 4, 2, NULL)".exec()?
+}
+
+fn labels() -> Select {
+    query("labels").soft_deleting().global_scope("shown", sql.eq(sql.ident("hidden"), 0i64))
+}
+fn labelled() -> Relation { belongs_to_many(labels(), "article_label", "article_id", "label_id") }
+
+fn label_ids(rows: Vec<Label>) -> str {
+    let out = ""
+    for row in rows { out.push("${row.id} ") }
+    out.trim().clone()
+}
+
+fn pivots() needs { sql.Db } fails { sql.Error } {
+    tagged()?
+    let ids: Vec<i64> = [1, 2, 3]
+    // Deleted and scoped-out labels stay out, a link held twice counts once.
+    let plain = labelled().order_by_pivot("position")
+    assert label_ids(plain.of(1).all<Label>()?) == "2 1 3"
+    assert label_ids(labelled().order_by_pivot_desc("position").of(1).all<Label>()?) == "2 1 3"
+    // The query's own order decides between equal links, and `take` still works.
+    let ranked = belongs_to_many(labels().order_by("rank"), "article_label", "article_id", "label_id").order_by_pivot("position")
+    assert label_ids(ranked.of(1).all<Label>()?) == "2 3 1"
+    assert label_ids(ranked.of(1).take(2).all<Label>()?) == "2 3"
+    assert ranked.of(1).count()? == 3
+    provide { sql.QueryBudget(2) } {
+        let found = ranked.load<Label>(ids, { l => l.id })?
+        assert label_ids(found.lookup(1) ?? []) == "2 3 1"
+        assert label_ids(found.lookup(2) ?? []) == "3 1"
+        assert found.lookup(3) is .None
+    }
+    let second = belongs_to_many(labels().skip(1).take(1), "article_label", "article_id", "label_id").order_by_pivot_desc("position")
+    let found = second.load<Label>(ids, { l => l.id })?
+    assert label_ids(found.lookup(1) ?? []) == "1" && label_ids(found.lookup(2) ?? []) == "3"
+
+    // Filtering, everywhere the relationship is read.
+    let noted = labelled().where_pivot_not_null("note")
+    assert label_ids(noted.of(1).order_by("id").all<Label>()?) == "2 3"
+    assert label_ids(noted.of(2).all<Label>()?) == "1"
+    assert label_ids(labelled().where_pivot("position", 2i64).of(1).order_by("id").all<Label>()?) == "1 3"
+    let positions: Vec<i64> = [1, 3]
+    assert label_ids(labelled().where_pivot_in("position", positions).order_by_pivot("position").of(2).all<Label>()?) == "3 1"
+    let none: Vec<i64> = []
+    assert labelled().where_pivot_in("position", none).of(1).count()? == 0
+    assert label_ids(labelled().where_pivot_null("note").of(2).all<Label>()?) == "3"
+    let least = 2i64
+    assert labelled().filter_pivot(sql"article_label.position > $least").of(2).count()? == 1
+    let filtered = noted.load<Label>(ids, { l => l.id })?
+    assert (filtered.lookup(1) ?? []).len() == 2 && (filtered.lookup(2) ?? []).len() == 1
+    assert query("articles").has(noted).count()? == 2
+    assert query("articles").has_count(noted, "=", 2).count()? == 1
+    assert query("articles").where_has(labelled().where_pivot("note", "z"), { move l => l.where_eq("rank", 30i64) }).count()? == 1
+    // Names are checked, and a join table is needed.
+    assert (try labelled().where_pivot("position; --", 1i64).of(1).count()).is_err()
+    assert (try labelled().order_by_pivot("position DESC").of(1).all<Label>()).is_err()
+    assert (try has_many(query("uses"), "label_id").where_pivot("position", 1i64).of(1).count()).is_err()
+    assert (try has_many(query("uses"), "label_id").order_by_pivot("position").of(1).count()).is_err()
+
+    // Nesting: a level a time, soft deletes and scopes at each, one query per level.
+    let used = has_many(query("uses").soft_deleting(), "label_id")
+    let owner = belongs_to(query("articles"), "article_id")
+    provide { sql.QueryBudget(4) } {
+        let first = labelled().load<Label>(ids, { l => l.id })?
+        let below = used.load_below<Label, LabelUse>(first, { l => l.id }, { u => u.label_id })?
+        assert (below.lookup(1) ?? []).len() == 1 && (below.lookup(2) ?? []).len() == 1
+        assert below.lookup(4) is .None
+        let back = owner.load_below<LabelUse, Counting>(below, { u => u.article_id }, { a => a.id })?
+        assert back.lookup(1) is .Some(_) && back.lookup(2) is .Some(_)
+        assert sql.QueryBudgetCtrl.used() == 4
+    }
+}
+
+@derive(Copy, sql.Row)
+pub struct Counting {
+    pub id: i64
+}
+
+test "pivot filtering and ordering, and nested loads" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } { pivots()? }
+}
+
+test "PostgreSQL: pivot filtering and ordering read the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_relations2_pivot")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool) } {
+            pivots()?
+            drop_schema("marrow_t_relations2_pivot")?
+        }
+    } }
+}
