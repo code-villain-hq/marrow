@@ -1,7 +1,5 @@
 namespace app
 
-const USAGE: str = "commands: serve (default), migrate, migrate:status, migrate:rollback, migrate:fresh --force, queue:failed, queue:retry [ids], queue:forget <id>, queue:flush [--hours=N], queue:prune-failed [--hours=N], db:seed [name], queue:work, queue:drain, queue:restart, schedule:run, build, route:list [-v] [--json] [--path=, --name=, --method=], user:admin <email>, user:role <email> <role>, token:create <email> <name> [days] [scopes], token:revoke <email>, token:prune, feature:on <name>, feature:off <name>, feature:purge <name>, and those in console/commands.blood"
-
 /// A destructive command was given without its confirmation flag.
 @derive(Copy, Show)
 pub struct Unconfirmed {}
@@ -9,6 +7,10 @@ pub struct Unconfirmed {}
 /// `db:seed` was given a name no seeder has.
 @derive(Copy, Show)
 pub struct UnknownSeeder {}
+
+/// A scheduled task failed, so `schedule:run` or `schedule:task` did too.
+@derive(Copy, Show)
+pub struct TaskFailed {}
 
 /// `queue:retry` or `queue:forget` was given an id no failed job has.
 @derive(Copy, Show)
@@ -29,7 +31,7 @@ fn mail_port() -> u16 needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, s
     port.to_u16()
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, marrow.BuildRefused, marrow.BadDatabase } {
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, TaskFailed, marrow.BuildRefused, marrow.BadDatabase } {
     provide { std.sys.Host, std.tasks.PoolTasks, marrow.Events.Live } {
         let command = std.os.args().get_cloned(0) ?? "serve"
         let port_text = marrow.setting("APP_PORT", "3000")
@@ -37,6 +39,21 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         if port == 0 || port > 65535 { fail std.Overflow {} }
         // Set APP_HTTPS=true behind HTTPS so the cookie is only sent there.
         let secure = marrow.setting("APP_HTTPS", "false") == "true"
+        // These two need no database.
+        if command == "list" {
+            std.sys.Stdio.write_out(std.bytes.of_str(marrow.command_list(commands.list())))?
+            return
+        }
+        // Printed only: put it in `APP_KEY` yourself.
+        if command == "key:generate" {
+            std.sys.Stdio.write_out(std.bytes.of_str("${marrow.generate_key()?}\n"))?
+            return
+        }
+        // The database is opened by each `schedule:run` it starts.
+        if command == "schedule:work" {
+            marrow.work_schedule()?
+            return
+        }
         // At deploy time, before there is a database.
         if command == "build" {
             for file in marrow.build_islands()? { std.sys.Stdio.eprintln("built $file") }
@@ -100,7 +117,7 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
 }
 
 /// Every command but `serve` and `build`.
-fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.Log } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob } {
+fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.Log } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, TaskFailed } {
     if command == "migrate" {
         let count = marrow.migrate(database.migrations())?
         std.sys.Stdio.eprintln("applied $count migration(s)")
@@ -188,7 +205,16 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         if marrow.reserved_job(id)? is .Some(job) { run_job(job)? }
     } else if command == "schedule:run" {
         let _ = marrow.migrate(database.migrations())?
-        scheduled.run()?
+        run_schedule()?
+    } else if command == "schedule:list" {
+        let _ = marrow.migrate(database.migrations())?
+        std.sys.Stdio.write_out(std.bytes.of_str(marrow.schedule_list(scheduled.tasks())?))?
+    } else if command == "schedule:task" {
+        // Started by `schedule:run`, for one task whose output it keeps.
+        if scheduled.run_task(std.os.args().get_cloned(1) ?? "")? is .Some(reason) {
+            std.sys.Stdio.eprintln(reason)
+            fail TaskFailed {}
+        }
     } else if command == "migrate:rollback" {
         std.sys.Stdio.eprintln(marrow.rollback(database.migrations())?)
     } else if command == "queue:failed" || command == "queue:retry" || command == "queue:forget" || command == "queue:flush" || command == "queue:prune-failed" {
@@ -198,7 +224,7 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         let _ = marrow.migrate(database.migrations())?
         let flag = std.os.args().get_cloned(1) ?? ""
         if flag.is_empty() {
-            std.sys.Stdio.eprintln(USAGE)
+            std.sys.Stdio.eprintln("usage: $command <name>")
         } else {
             marrow.set_feature(flag, command == "feature:on")?
             std.sys.Stdio.eprintln("$command $flag")
@@ -207,15 +233,36 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         let _ = marrow.migrate(database.migrations())?
         let flag = std.os.args().get_cloned(1) ?? ""
         if flag.is_empty() {
-            std.sys.Stdio.eprintln(USAGE)
+            std.sys.Stdio.eprintln("usage: $command <name>")
         } else {
             marrow.purge_feature(flag)?
             std.sys.Stdio.eprintln("purged $flag")
         }
     } else {
         let _ = marrow.migrate(database.migrations())?
-        if !commands.run(command)? { std.sys.Stdio.eprintln(USAGE) }
+        if !commands.run(command)? {
+            std.sys.Stdio.eprintln("unknown command `$command`\n\n${marrow.command_list(commands.list())}")
+        }
     }
+}
+
+/// Runs the tasks due this minute. One that fails does not stop the rest.
+fn run_schedule() needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { sql.Error, std.os.Errno, TaskFailed } {
+    let failed = false
+    for task in marrow.due_tasks(scheduled.tasks()) {
+        let .Some(started) = marrow.start_task(task)? else { continue }
+        let error: Option<str> = if scheduled.before(task.name) is .Some(reason) {
+            .Some(reason.clone())
+        } else if !task.output.is_empty() {
+            marrow.run_captured(task)
+        } else {
+            try { scheduled.run_task(task.name)? } catch { e => .Some("$e") }
+        }
+        let result = marrow.finish_task(started, error)?
+        if result.failed() { failed = true }
+        scheduled.after(result)
+    }
+    if failed { fail TaskFailed {} }
 }
 
 /// Works the queue until it is told to stop. SIGINT (Ctrl+C) and SIGTERM let
