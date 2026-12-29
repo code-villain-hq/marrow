@@ -722,6 +722,8 @@ marrow.query("posts").select(["user_id"]).select_count("total").select_sum("view
 
 `queue:work` runs jobs until it is told to stop; `queue:drain` stops once nothing is ready. SIGINT (Ctrl+C) and SIGTERM let the job in hand finish first; `kill -9` does not. Both take `--stop-when-empty`, `--sleep=3` (seconds between looks, 1 unless given), `--max-jobs=500` and `--max-time=3600`; a worker under a supervisor that restarts it can use the last two to start afresh now and then. Apps made earlier copy `work` and `run_job` from `starter/main.blood`.
 
+**Named queues.** `marrow.dispatch_with(name, payload, marrow.JobOptions { queue: "high" })` puts a job on the queue `high`; `dispatch_unique(name, payload, id, 0, 0, "high")`, `dispatch_chain(jobs, "high")` and `BatchOptions { queue: "high" }` do the same, and a chain's later jobs and a batch's callbacks stay there. `queue:work --queue=high,default` takes everything ready on `high` before anything on `default`. Without `--queue` a worker works only `default`, where `dispatch` and queued mail and notifications go, so name every queue you use in some worker. Apps made earlier add `all.append_move(marrow.queue_name_migrations(n))` to their migrations (one version) before they use this worker.
+
 ### Retries, unique jobs, chains, batches and locks
 
 Needs `marrow.queue_migrations(n)` (two versions); apps made earlier must add it before the worker runs.
