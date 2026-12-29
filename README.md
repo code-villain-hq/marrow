@@ -495,6 +495,16 @@ Lengths count characters, not bytes, and letters may be of any language. Rules r
 
 Set `APP_DEBUG=true` in `.env` and a failed page request on your own machine says why: the error, the method and the path, never the query, headers, cookies, body or environment. Keys, `name=value` pairs, addresses with credentials and long tokens in the error are blanked, as a precaution rather than a promise. It is off by default, and stays off when `APP_HTTPS`, `APP_TRUST_PROXY` or `APP_URL` shows a deployment, when `APP_ENV` is anything but `local` or `development`, and for a request that came through a proxy or names another host. API and JSON clients always get the plain answer. In your own app, answer a caught error with `marrow.failed(req, config, "$e")`.
 
+## Logging
+
+Give a function `needs { std.Log }`, add it to the `needs` of its callers, and write `std.Log.info("order placed", [.Int("order", id)])`; `trace`, `debug`, `warn` and `error` work the same. The app provides the logger while it handles a request (and `queue:work` while it runs a job), so each line names the request's `X-Request-Id`, method and path, or the job. In a test, `provide { std.Log.Null }`.
+
+`LOG_LEVEL` (default `info`) drops lower lines. `LOG_CHANNEL` is `stderr` (default), `daily` or `stderr,daily`; `daily` writes `app.YYYY-MM-DD.log` (UTC, readable by its owner only) in `LOG_PATH` (default `storage/logs`) and keeps `LOG_DAILY_DAYS` files (default 14, `0` for all). `LOG_FORMAT=json` writes one JSON object a line. An unknown level or channel stops the app. A logged line is always one line, and a field named like a password, token, secret, key or cookie is blanked. The message and other values are written as you give them, so never pass a secret, a request body or an environment value.
+
+An error nothing handled goes to the report hook, `errors.Reporter` in `http/errors.blood`, with secrets blanked as far as they can be recognised. It logs it; edit it to send it elsewhere too, adding what that takes to its `needs`. Call `marrow.report_error(config, "$e")` where you catch an error yourself. A panic is not reported: Blood 0.0.26 offers no way to catch one. A 500 that the built-in account routes answer themselves appears only as the request's line.
+
+Apps made earlier still build and get the request log's channels. For log calls and the hook, copy `app.blood`, `main.blood` and the end of `http/errors.blood` from `starter/`.
+
 ## Serving
 
 One process serves on several threads (on 12 CPUs, 60), so one slow request does not hold up the rest. The threads share one [page cache](#caching-and-public-pages); a write, by any of them or by another process, is seen by the next request.
@@ -508,8 +518,8 @@ One process serves on several threads (on 12 CPUs, 60), so one slow request does
 | `WEB_REQUEST_SECONDS` | 30 | time for a request to arrive, and for an idle connection to live |
 | `WEB_STALL_SECONDS` | 10 | longest silence while a request arrives |
 | `WEB_DRAIN_SECONDS` | 10 | time to finish open requests after Ctrl-C or SIGTERM |
-| `LOG_REQUESTS` | `true` | `false` stops the line written to stderr for each request |
-| `LOG_FORMAT` | `text` | `json` writes each request's line as one JSON object |
+| `LOG_REQUESTS` | `true` | `false` stops the line logged for each request |
+| `LOG_FORMAT` | `text` | `json` writes each log line as one JSON object; see [Logging](#logging) |
 
 Every response of the served app has an `X-Request-Id` header, and the request's line names it. An incoming `X-Request-Id` of 1 to 128 ASCII letters, digits, `-`, `_`, `.` or `:` is kept; otherwise a new one is made. The line has the path only: no query string, headers, cookies or body. On SIGINT or SIGTERM the server stops accepting and finishes requests in progress, for up to `WEB_DRAIN_SECONDS`.
 
