@@ -677,6 +677,8 @@ let seat = marrow.update_or_create<models.Seat>("seats", [("user_id", sql.int(id
 
 Calls that arrive at once make one row: the search and insert share a write transaction, with a lock on the table's name on PostgreSQL. Add a unique index on the columns you search too, which also holds against inserts made any other way. They run no model hooks and set no `updated_at`.
 
+**Distinct.** `marrow.query("posts").select(["user_id"]).distinct()` leaves out repeated rows. `count`, `sum`, `min`, `max` and `avg` are then over the rows that remain. `load_by` refuses `distinct` with `take` or `skip`.
+
 A scope is a function that narrows a query:
 
 ```blood
