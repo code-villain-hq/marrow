@@ -625,7 +625,18 @@ pub fn Post.titled(move q: marrow.Select) -> marrow.Select { q.filter(sql.ne(mod
 marrow.query("posts").scope(models.Post.titled).scope({ move q => models.Post.by(q, id) }).count()?
 ```
 
-Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no joins, groups, column lists or bulk updates here (write `sql"..."` or use `sql.Update`), no `where_<column>` methods made up from names, and no scopes applied to every query by themselves.
+Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no subqueries or bulk updates here (write `sql"..."` or use `sql.Update`), no `where_<column>` methods made up from names, and no scopes applied to every query by themselves.
+
+Joins and groups:
+
+```blood
+marrow.query("posts").join("users", "users.id", "posts.user_id").where_eq("users.role", "admin").all<models.Post>()?
+
+marrow.query("posts").select(["user_id"]).select_count("total").select_sum("views", "views")
+    .group_by(["user_id"]).having(sql"COUNT(*) > $least").all<Totals>()?
+```
+
+`left_join`, `join_on` and `left_join_on`, `select_as` and `select_min`, `_max` and `_avg` are there too. Unlike Laravel, a join without a `select` returns only the query's own table. Read counts as `i64` and sums as `marrow.Decimal`. `count()` of a grouped query counts the groups. `cursor_page` takes no joins or groups.
 
 ## Migrations and failed jobs
 
@@ -665,6 +676,12 @@ marrow.alter_table("notes").string("state").default_text("open").rename_column("
 
 - `marrow.step_result` and `marrow.finish_step` let a retried job skip finished steps. Needs `marrow.workflow_migrations(n)`.
 
+### Column types and changes
+
+Besides `string`, `text`, `integer`, `boolean`, `date` and `timestamp` there are `decimal(name, total, places)`, `json`, `jsonb`, `uuid` and `enumeration(name, ["draft", "live"])`. Read a decimal into `marrow.Decimal` (its `text` holds the digits; Blood has no decimal number to compute with) and the others into `str`. SQLite holds a decimal as a number that is exact to about 15 digits.
+
+`change()` replaces a column: `marrow.alter_table("notes").integer("rank").nullable().change()`. It needs `nullable` or a default. The values are copied, so the column moves to the end; drop its indexes first and add them again. SQLite keeps a value the new type cannot hold, PostgreSQL refuses. It cannot be rolled back by `migrate:rollback`.
+
 ## Account page and styles
 
 - `/account` changes name, email and password.
@@ -696,7 +713,19 @@ For a `reply` made with `post:references`:
 - With `post:references:unique` it is one to one: `post.reply()` returns an `Option`, and the post's page shows that one or a link to make it.
 - `Reply.find_or_fail(id)` ends the request with 404 when there is no record. It needs `marrow.Abort` in the `fails` row of each function on the way to `routes.dispatch`, which a new app already has.
 
-`marrow make:pivot post tag` links two resources many-to-many: `post.attach_tag(id)`, `post.detach_tag(id)`, `post.tags()` and `tag.posts()`. `post.sync_tags(ids)` links exactly those, and `post.toggle_tags(ids)` flips each; both run in a transaction and return the ids `attached` and `detached`. Forms for choosing are yours to write.
+**Eager loading** is one query per relationship, however many records there are. `load_by` reads a has-many of a whole list, and the query before it constrains and sorts; `take` applies to each parent on its own. To nest, give `marrow.loaded` of one load to the next:
+
+```
+let comments = marrow.query("comments").where_eq("rating", 5).order_by_desc("id").take(3).load_by<models.Comment>("story_id", ids, { c => c.story_id })?
+let below: Vec<i64> = []
+for comment in marrow.loaded(comments) { below.push(comment.id) }
+let replies = marrow.query("replies").load_by<models.Reply>("comment_id", below, { r => r.comment_id })?
+let of_one = comments.lookup(story.id) ?? []
+```
+
+**Has-many-through** reaches the records of a story's comments: `marrow.query("replies").through("comments", "comment_id").where_eq("comments.story_id", story.id)` for one, and `load_through<models.Reply>("comments", "comment_id", "story_id", ids, { r => r.comment_id })` for a whole list, in two queries. These are queries, not fields of the model: a Blood struct cannot gain a field per query and has no reflection to find a relationship by. They do not apply policies or, unless you filter, soft deletes.
+
+`marrow make:pivot post tag` links two resources many-to-many: `post.attach_tag(id)`, `post.detach_tag(id)`, `post.tags()` and `tag.posts()`. `post.sync_tags(ids)` links exactly those, and `post.toggle_tags(ids)` flips each; both run in a transaction and return the ids `attached` and `detached`. With extra columns (below), `post.sync_tags_with([(tag_id, [("note", sql.text("x"))])])` also sets them, on new and existing links, and returns the `updated` ids too. Forms for choosing are yours to write.
 
 A link can hold columns of its own:
 
