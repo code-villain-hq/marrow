@@ -1,0 +1,137 @@
+namespace marrow
+
+// Ways for a route under `/api/` to know who is asking besides "token":
+// "stateful", for your own pages' scripts, and "auth.basic".
+
+/// Lets in a bearer token, as "token", or the session cookie of a signed-in
+/// visitor, whose writes need the CSRF token.
+const STATEFUL: str = "stateful"
+/// Lets in an email and password sent with the request, and signs nobody in.
+const BASIC: str = "auth.basic"
+
+fn api_path(req: http.Request) -> bool {
+    (std.text.from_utf8_slice(req.path()) ?? "").starts_with("/api/")
+}
+
+/// Whether a browser says a page of another site made this request. Such a
+/// request carries what the browser remembers, so none of it is trusted.
+fn another_site(req: http.Request) -> bool {
+    (req.header("sec-fetch-site") ?? "") == "cross-site" || cross_site(req)
+}
+
+/// As Laravel's `statefulApi` with `auth:sanctum`. A request with an
+/// `Authorization` header is judged by its token alone and no cookie is read.
+/// The session is never saved from here.
+fn stateful_middleware(req: http.Request, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if req.header("authorization") is .Some(_) { return token_middleware(req, mut session)? }
+    if !api_path(req) {
+        std.sys.Stdio.eprintln("the stateful middleware only works on routes under /api/")
+        return .Some(server_error())
+    }
+    if another_site(req) { return .Some(api_error(401, "unauthenticated")) }
+    let .Some(links) = session.links else { return .Some(server_error()) }
+    let config = SessionConfig { key: links.key.clone(), previous_keys: links.previous.clone() }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let .Some(cookie) = Session.load(req, config, now) else { return .Some(api_error(401, "unauthenticated")) }
+    // Checked before anything of it is taken: a sign-in that was ended, or
+    // whose account changed, is nobody's.
+    let .Some(user) = current_user(cookie)? else { return .Some(api_error(401, "unauthenticated")) }
+    if !cookie.allows(req) { return .Some(api_error(403, "the CSRF token is missing or wrong")) }
+    let key = "api:${user.id}"
+    if limit_request(req, TOKEN, key, API_PER_MINUTE, 60, mut session)? is .Some(refused) { return .Some(refused) }
+    session.data = cookie.data
+    session.scopes = .None
+    .None
+}
+
+/// What `once` found.
+pub enum OnceSignIn {
+    /// The limit on tries stopped the password from being checked.
+    Limited
+    /// Wrong, or the account needs a second factor.
+    Refused
+    Right { user: User }
+}
+
+/// Laravel's `Auth::once`: whether an email and password are an account's,
+/// without signing anyone in. Limited as the sign-in page is, per address. An
+/// account with two-factor sign-in is always refused, as a password alone does
+/// not sign it in.
+pub fn once(email: str, password: str, cost: HashCost = HashCost {}) -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    let heard: Vec<AuthEvent> = []
+    once_heard(email, password, cost, mut heard)?
+}
+
+fn once_heard(email: str, password: str, cost: HashCost, mut heard: Vec<AuthEvent>) -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    match verify_credentials(email, password, false, cost, false, mut heard)? {
+        .Limited => .Limited
+        .Wrong => .Refused
+        .Right(account) => if two_factor_enabled(account.id)? { .Refused } else { .Right(account.user()) }
+    }
+}
+
+/// The email and password of an `Authorization: Basic` header. The password may
+/// hold colons; the email ends at the first one.
+fn basic_credentials(req: http.Request) -> Option<Credentials> {
+    let header = req.header("authorization") ?? ""
+    if header.len() <= 6 || header.len() > 2000 { return .None }
+    if !std.text.ascii_lower_str(header).starts_with("basic ") { return .None }
+    let rest: view str = header[6..]
+    let encoded = rest.to_owned()
+    let bytes = try { std.enc.base64_decode_vec(encoded.trim(), .Standard)? } catch { std.Malformed { .. } => return .None }
+    let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => return .None }
+    let at = match try text.find(":") {
+        .Ok(found) => found
+        .Err(_) => return .None
+    }
+    if at == 0 || at + 1 == text.len() { return .None }
+    let email: view str = text[0..at]
+    let address = email.to_owned()
+    let password: view str = text[at + 1..]
+    .Some(Credentials { email: address, password: password.to_owned() })
+}
+
+struct Credentials {
+    email: str
+    password: str
+}
+
+fn basic_challenge() -> http.Response {
+    api_error(401, "unauthenticated").with_header("WWW-Authenticate", "Basic realm=\"api\", charset=\"UTF-8\"")
+}
+
+/// HTTP Basic authentication for one request, as Laravel's `auth.basic.once`.
+/// Behind a trusted proxy it also shares the sign-in page's limit per client.
+fn basic_middleware(req: http.Request, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if !api_path(req) {
+        std.sys.Stdio.eprintln("the auth.basic middleware only works on routes under /api/")
+        return .Some(server_error())
+    }
+    // A browser sends a password it has remembered to any page's form.
+    if another_site(req) { return .Some(api_error(403, "Forbidden")) }
+    let .Some(given) = basic_credentials(req) else { return .Some(basic_challenge()) }
+    let .Some(links) = session.links else { return .Some(server_error()) }
+    let config = SessionConfig { key: "", trust_proxy: links.trust_proxy }
+    if client_limited(req, config, "login", CLIENT_LOGINS)? {
+        session.events.push(AuthEvent.LoginThrottled { login: given.email.clone() })
+        return .Some(too_many_basic())
+    }
+    let found = try { once_heard(given.email, given.password, links.hashing, mut session.events)? } catch {
+        std.crypto.Argon2Error.InvalidParallelism | std.crypto.Argon2Error.InvalidIterations | std.crypto.Argon2Error.MemoryTooSmall | std.crypto.Argon2Error.PasswordTooLong | std.crypto.Argon2Error.SaltTooShort | std.crypto.Argon2Error.SaltTooLong | std.crypto.Argon2Error.SecretTooLong | std.crypto.Argon2Error.AssociatedDataTooLong | std.crypto.Argon2Error.TagTooShort | std.crypto.Argon2Error.TagTooLong => return .Some(server_error())
+        _ => ?
+    }
+    match found {
+        .Limited => .Some(too_many_basic())
+        .Refused => .Some(basic_challenge())
+        .Right(user) => {
+            let key = "api:${user.id}"
+            if limit_request(req, BASIC, key, API_PER_MINUTE, 60, mut session)? is .Some(refused) { return .Some(refused) }
+            session.adopt(user, ALL_SCOPES)?
+            .None
+        }
+    }
+}
+
+fn too_many_basic() -> http.Response {
+    api_error(429, "too many attempts").with_header("Retry-After", "60")
+}

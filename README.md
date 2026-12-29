@@ -832,7 +832,7 @@ pub fn gate() -> marrow.Gate {
 }
 ```
 
-`r.protect("reports", "can:reports.view")` guards a route, and `abilities.gate().check(user, "reports.view").authorize()?` asks in a handler. Guests are refused, and so is everyone for a name that is not defined. `before` runs for named abilities, not for model policies by itself: to put one under it, write `abilities.gate().decide(user, "posts.change", marrow.owner_access(user, post.user_id))` in the policy. These functions capture nothing and use no database; a decision that needs one goes through `decide`.
+`r.protect("reports", "can:reports.view")` guards a route, and `abilities.gate().check(user, "reports.view").authorize()?` asks in a handler. Guests are refused, and so is everyone for a name that is not defined. `before` runs for named abilities, not for model policies by itself: to put one under it, write `abilities.gate().decide(user, "posts.change", marrow.owner_access(user, post.user_id))` in the policy. These functions capture nothing and use no database; a decision that needs one goes through `decide`. A route that asks about one record loads it in its middleware and returns `marrow.access_middleware(req, post.can_change(user), mut session)?`.
 
 Apps made earlier add `http/abilities.blood` as in `starter/`, and the `can:` branch in `http/middleware/app.blood`; `role:` needs neither, and a `role:` branch of your own still comes first.
 
@@ -858,6 +858,13 @@ r.group("/api", "api.", ["token"], api)
 - `errors.check()?` is a 422 listing each field's errors (below), and `marrow.found(record)?` a 404.
 
 The blog's `api.blood` shows all of these.
+
+Two more route middleware say who is asking, both only under `/api/`:
+
+- `stateful` is for scripts on your own pages. It takes a bearer token as `token` does, or else the session cookie of a signed-in visitor. Writes with the cookie need the CSRF token in `X-CSRF-Token` (put `session.token()` in the page), and a request another site made is refused. A request with an `Authorization` header is judged by that alone.
+- `auth.basic` takes an email and password with each request and signs nobody in. It is limited as the sign-in page is (5 tries a minute for an address, and by client behind a trusted proxy), accounts with two-factor sign-in are refused, and so is a request from another site. Use it over HTTPS only. `marrow.once(email, password)` is the same check for your own code.
+
+A guard of your own (an API key header, say) is middleware that sets `session = marrow.token_session(user, "*")`. There is one `users` table.
 
 ### API tokens
 
@@ -897,6 +904,9 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 **Apps made earlier** (breaking): `marrow.route_middleware` now needs the clock, so add `std.sys.Clock` to the `needs` of `middleware.run` and `routes.dispatch`. Their `api.blood` keeps working as it is. To move to route middleware, copy `dispatch` from `starter/routes/api.blood` and put the `/api/` routes in a `token` group; a route left out of it then has no user.
 
 ## Accounts and API
+
+- The register page can ask for more: list `marrow.RegisterField { name: "company", label: "Company" }` in `SessionConfig.register_fields` and add the column to `users` in a migration. Only listed fields are read, and never a column Marrow keeps (`role` among them). Pages of your own read them with `session.old("/register")`; editing them later is up to your app.
+- Passwords are Argon2id (19 MiB, 2 passes), the only algorithm. `SessionConfig { hashing: marrow.hash_cost(), .. }` reads `ARGON_MEMORY` (KiB) and `ARGON_TIME`; less than the default is ignored. Raise a cost and keep it raised: a hash costlier than new ones are tells by its timing that the account exists.
 
 - "Remember me" keeps a visitor signed in for 30 days. Signing out ends that device's sign-in; `/sessions` lists them and signs out the others. A sign-in lasts at most 90 days. Apps made earlier need `marrow.sign_in_migrations(n)`.
 - `/account/delete`, linked from `/account`, asks for the password again and then removes the account, its sign-ins, API tokens, reset link and recovery codes. Your own tables lose its rows where their foreign key cascades. `marrow.delete_account(id)` does the same from code.
@@ -994,7 +1004,7 @@ for event in session.auth_events() {
 
 Calling `marrow.delete_account` or the like yourself records nothing. Your code runs in the request, so queue slow work with `marrow.dispatch`. Events carry account ids and what was typed as the login, never a password, code or token.
 
-They can go to listeners like the app's own events: `marrow.emit(event, listeners(event), { name, heard => listen(name, heard)? })?` takes a `marrow.AuthEvent`.
+New apps give them to listeners like any event: `events.heard` wraps each as `events.Event.Auth`, and `.Auth { .. } => [marrow.listener("audit")]` in `events/listeners.blood` names who hears it, run at once or queued. `marrow.Events` fakes leave these alone. An app made earlier copies `Auth`, `heard` and its two calls from `starter/`.
 
 ## Two-factor and notifications
 

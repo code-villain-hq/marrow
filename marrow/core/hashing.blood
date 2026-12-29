@@ -19,9 +19,38 @@ fn digest(password: str, salt: str, mem: u32, rounds: u32) -> str fails { std.cr
     std.enc.hex_str(tag.view_of())
 }
 
+/// What a new password hash costs: memory in KiB and passes over it. Nothing
+/// below the default is used, whatever is asked, nor above what a stored hash
+/// may ask for.
+pub struct HashCost {
+    pub mem_kib: u32 = 19456
+    pub rounds: u32 = 2
+}
+
+fn HashCost.memory(c: HashCost) -> u32 {
+    if c.mem_kib < MEM_KIB { MEM_KIB } else if c.mem_kib.to_i64() > MAX_MEM_KIB { MAX_MEM_KIB.to_u32() } else { c.mem_kib }
+}
+
+fn HashCost.passes(c: HashCost) -> u32 {
+    if c.rounds < ROUNDS { ROUNDS } else if c.rounds.to_i64() > MAX_ROUNDS { MAX_ROUNDS.to_u32() } else { c.rounds }
+}
+
+/// The cost `ARGON_MEMORY` (KiB) and `ARGON_TIME` ask for, from the environment
+/// or `.env`, for `SessionConfig.hashing`. A value that is unset, not a number
+/// or below the default gives the default.
+pub fn hash_cost() -> HashCost needs { std.sys.Env, std.sys.Fs } {
+    let memory = std.num.parse_i64(setting("ARGON_MEMORY", "")) ?? 0
+    let passes = std.num.parse_i64(setting("ARGON_TIME", "")) ?? 0
+    let asked = HashCost {
+        mem_kib: if memory < 0 || memory > MAX_MEM_KIB { MAX_MEM_KIB.to_u32() } else { memory.to_u32() },
+        rounds: if passes < 0 || passes > MAX_ROUNDS { MAX_ROUNDS.to_u32() } else { passes.to_u32() },
+    }
+    HashCost { mem_kib: asked.memory(), rounds: asked.passes() }
+}
+
 /// A salted hash to store in place of the password.
-pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.Argon2Error } {
-    hash_at(password, MEM_KIB, ROUNDS)?
+pub fn hash_password(password: str, cost: HashCost = HashCost {}) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.Argon2Error } {
+    hash_at(password, cost.memory(), cost.passes())?
 }
 
 fn hash_at(password: str, mem: u32, rounds: u32) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.Argon2Error } {
@@ -64,10 +93,70 @@ pub fn verify_password(password: str, stored: str) -> bool fails { std.crypto.Ar
 
 /// Whether `stored` was made at a lower cost than new hashes are. A costlier
 /// one is left alone: rehashing never weakens a hash.
-pub fn needs_rehash(stored: str) -> bool {
+pub fn needs_rehash(stored: str, cost: HashCost = HashCost {}) -> bool {
     match read_hash(stored) {
-        .Some(found) => found.mem < MEM_KIB || found.rounds < ROUNDS
+        .Some(found) => found.mem < cost.memory() || found.rounds < cost.passes()
         .None => false
+    }
+}
+
+/// `cost`, raised to whatever `stored` already had, so that a new hash in its
+/// place is weaker in nothing.
+fn no_weaker(cost: HashCost, stored: str) -> HashCost {
+    match read_hash(stored) {
+        .Some(found) => HashCost {
+            mem_kib: if found.mem > cost.memory() { found.mem } else { cost.memory() },
+            rounds: if found.rounds > cost.passes() { found.rounds } else { cost.passes() },
+        }
+        .None => HashCost { mem_kib: cost.memory(), rounds: cost.passes() }
+    }
+}
+
+/// What a sign-in checks the password against when no account matches: a hash
+/// of nothing, which costs as much to check as a new one.
+fn absent_hash(cost: HashCost) -> str {
+    "argon2id:${cost.memory()}:${cost.passes()}:00000000000000000000000000000000:0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+/// The memory for one more run at `cost.passes()` that makes up what checking
+/// `stored` fell short of checking a new hash, or 0.
+fn shortfall(stored: str, cost: HashCost) -> u32 {
+    let .Some(found) = read_hash(stored) else { return 0 }
+    let wanted = cost.memory().to_i64() * cost.passes().to_i64()
+    let done = found.mem.to_i64() * found.rounds.to_i64()
+    if wanted <= done { return 0 }
+    let memory = (wanted - done) / cost.passes().to_i64()
+    if memory < 8 { 8 } else { memory.to_u32() }
+}
+
+/// `verify_password` for a sign-in form. A wrong password against a hash from
+/// before the cost was raised takes about as long as one against no account.
+fn verify_evenly(password: str, stored: str, cost: HashCost) -> bool fails { std.crypto.Argon2Error } {
+    let right = verify_password(password, stored)?
+    if !right {
+        let memory = shortfall(stored, cost)
+        if memory > 0 { let _ = digest(password, "00000000000000000000000000000000", memory, cost.passes())? }
+    }
+    right
+}
+
+test "a cost can be raised and never lowered" {
+    provide { std.sys.Random.Fixed } {
+        let low = HashCost { mem_kib: 8, rounds: 1 }
+        let asked = hash_password("secret", low)?
+        assert asked.starts_with("argon2id:") && !needs_rehash(asked) && asked.split(":").len() == 3
+        let costly = HashCost { mem_kib: 20000, rounds: 3 }
+        let stronger = hash_password("secret", costly)?
+        assert stronger.starts_with("argon2id:20000:3:")
+        assert verify_password("secret", stronger)? && !needs_rehash(stronger, costly)
+        assert needs_rehash(asked, costly) && !needs_rehash(stronger, low)
+        assert !needs_rehash(absent_hash(costly), costly) && !verify_password("secret", absent_hash(costly))?
+        assert shortfall(asked, costly) == 7_029 && shortfall(stronger, costly) == 0 && shortfall(asked, low) == 0
+        // More memory than asked stays when the passes are raised.
+        let wide = no_weaker(HashCost { rounds: 3 }, stronger)
+        assert wide.mem_kib == 20000 && wide.rounds == 3
+        assert HashCost { mem_kib: 4000000000, rounds: 99 }.memory() == 1048576
+        assert HashCost { rounds: 99 }.passes() == 16
     }
 }
 
