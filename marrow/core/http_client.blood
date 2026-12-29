@@ -13,6 +13,13 @@ namespace marrow
 // A 4xx or 5xx answer is a response, not a failure; `filter_status_ok` makes it
 // one. Failures are `http.ClientError`: no connection, a timeout, a bad URL.
 //
+// Redirects are followed, up to ten. To the same scheme, host and port the
+// request goes on with its headers and, unless the status turns it into a GET,
+// its body. To anywhere else only a GET or HEAD goes on, with no header the
+// caller added (tokens and API keys among them) and no body, and stays so for
+// the rest of the chain. A redirect that would send another method elsewhere is
+// not followed: the 3xx answer comes back. From https to http fails.
+//
 // The app provides the client at its root, and a test provides
 // `http.Client.Stub` instead (see the HTTP fake assertions):
 //
@@ -23,6 +30,7 @@ namespace marrow
 // URLs.
 
 const DEFAULT_TIMEOUT: i64 = 30
+const MAX_REMOTE_REDIRECTS: u8 = 10
 
 /// A request being built. The methods that send it can be called again.
 pub struct Http {
@@ -40,7 +48,9 @@ pub struct Http {
 
 pub fn Http.new() -> Http { Http {} }
 
-/// Put in front of every path that is not a full address.
+/// Put in front of every path that is not a full address. A full address
+/// ignores it and is sent the token and headers all the same, so never pass one
+/// that a visitor or another server chose.
 pub fn Http.base_url(move h: Http, url: str) -> Http {
     h.base = url.clone()
     h
@@ -144,15 +154,24 @@ pub fn Http.delete(h: Http, path: str) -> http.ClientResponse needs { http.Clien
 /// The request as it will be sent.
 pub fn Http.request(h: Http, method: http.Method, path: str) -> http.ClientRequest fails { http.ClientError } {
     let url = h.url_for(path)
+    h.build(method, url, true, true)?
+}
+
+/// A request to `url`: `headers` says whether the caller's go with it, `body`
+/// whether the body does.
+fn Http.build(h: Http, method: http.Method, url: str, headers: bool, body: bool) -> http.ClientRequest fails { http.ClientError } {
     let request = http.ClientRequest.new(method, url)
     for pair in h.headers {
+        let name = std.text.ascii_lower_str(pair.0)
+        // These describe a body that is not being sent.
+        if !headers || (!body && !h.kind.is_empty() && (name == "content-type" || name == "content-length" || name == "content-encoding")) { continue }
         try { request.headers.append(pair.0, pair.1)? } catch {
             err => fail http.ClientError.Request { method, url: url.clone(), kind: .InvalidHeader { err } }
         }
     }
-    if h.kind == "json" {
+    if body && h.kind == "json" {
         request = request.with_json_body(h.text)
-    } else if h.kind == "text" {
+    } else if body && h.kind == "text" {
         request = request.with_text_body(h.text)
     }
     let ms = (if h.seconds < 1 { 1 } else { h.seconds }).to_u64() * 1000
@@ -160,18 +179,58 @@ pub fn Http.request(h: Http, method: http.Method, path: str) -> http.ClientReque
     request
 }
 
-pub fn Http.send(h: Http, method: http.Method, path: str) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { http.ClientError } {
-    let request = h.request(method, path)?
+/// One request, tried as often as `retry` asked.
+fn Http.transmit(h: Http, move request: http.ClientRequest) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { http.ClientError } {
     if h.tries > 1 {
         let retry = http.RetryConfig.backoff(http.BackoffOptions { attempts: h.tries, base_ms: h.retry_ms, retry_non_idempotent: h.retry_writes })
-        if h.follow {
-            http.execute_with_retry_and_redirects(request, retry, http.RedirectConfig {})?
-        } else {
-            http.execute_with_retry(request, retry)?
-        }
-    } else if h.follow {
-        http.execute_with_redirects(request, http.RedirectConfig {})?
+        http.execute_with_retry(request, retry)?
     } else {
         http.Client.execute(request)?
+    }
+}
+
+/// Where `location`, in an answer from `url`, leads, and whether that is the
+/// same scheme, host and port.
+fn remote_redirect(method: http.Method, url: str, location: str) -> (str, bool) fails { http.ClientError } {
+    try {
+        let from = http.parse_url(url)?
+        let to = http.resolve_location(from, location)?
+        if from.scheme is .Https && to.scheme is .Http {
+            let target = http.url_text(to)
+            fail http.ClientError.Request { method, url: url.clone(), kind: .Downgrade { target } }
+        }
+        let same = http.same_origin(from, to)
+        (http.url_text(to), same)
+    } catch {
+        http.ClientError.Request { method: m, url: u, kind } => fail http.ClientError.Request { method: m, url: u, kind }
+        _ => fail http.ClientError.Request { method, url: url.clone(), kind: .BadRedirect { detail: location.clone() } }
+    }
+}
+
+// Followed here rather than by `http.execute_with_redirects`, which keeps the
+// caller's own headers and a 307's or 308's body when it goes to another host.
+pub fn Http.send(h: Http, method: http.Method, path: str) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { http.ClientError } {
+    let verb = method
+    let url = h.url_for(path)
+    let headers = true
+    let body = true
+    let followed: u8 = 0
+    loop {
+        let response = h.transmit(h.build(verb, url, headers, body)?)?
+        if !h.follow || !http.is_redirect(response.status) { return response }
+        let .Some(location) = response.header("location") else { return response }
+        let (next, same) = remote_redirect(verb, url, location)?
+        if http.redirects_to_get(response.status, verb) {
+            verb = .Get
+            body = false
+        }
+        if !same {
+            if verb != .Get && verb != .Head { return response }
+            headers = false
+            body = false
+        }
+        if followed == MAX_REMOTE_REDIRECTS { fail http.ClientError.Request { method: verb, url: next, kind: .TooManyRedirects { max: MAX_REMOTE_REDIRECTS } } }
+        followed += 1
+        url = next
     }
 }

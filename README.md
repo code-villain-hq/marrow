@@ -864,7 +864,7 @@ The blog's `api.blood` shows all of these.
 Two more route middleware say who is asking, both only under `/api/`:
 
 - `stateful` is for scripts on your own pages. It takes a bearer token as `token` does, or else the session cookie of a signed-in visitor. Writes with the cookie need the CSRF token in `X-CSRF-Token` (put `session.token()` in the page), and a request another site made is refused. A request with an `Authorization` header is judged by that alone.
-- `auth.basic` takes an email and password with each request and signs nobody in. It is limited as the sign-in page is (5 tries a minute for an address, and by client behind a trusted proxy), accounts with two-factor sign-in are refused, and so is a request from another site. Use it over HTTPS only. `marrow.once(email, password)` is the same check for your own code.
+- `auth.basic` takes an email and password with each request and signs nobody in. It is limited as the sign-in page is (5 tries a minute for an address, and by client behind a trusted proxy), accounts with two-factor sign-in are refused, and so is a request from another site. Only failed requests stay counted against the client's limit, though one still being checked counts too. Use it over HTTPS only. `marrow.once(email, password, config.hashing)` is the same check for your own code. It and `marrow.reset_password` take the app's hash cost.
 
 A guard of your own (an API key header, say) is middleware that sets `session = marrow.token_session(user, "*")`. There is one `users` table.
 
@@ -907,7 +907,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 
 ## Accounts and API
 
-- The register page can ask for more: list `marrow.RegisterField { name: "company", label: "Company" }` in `SessionConfig.register_fields` and add the column to `users` in a migration. Only listed fields are read, and never a column Marrow keeps (`role` among them). Pages of your own read them with `session.old("/register")`; editing them later is up to your app.
+- The register page can ask for more: list `marrow.RegisterField { name: "company", label: "Company" }` in `SessionConfig.register_fields` and add the column to `users` in a migration. Only listed fields are read, and never a column Marrow keeps (`role`, `id` and SQLite's `rowid` and `oid` among them). Pages of your own read them with `session.old("/register")`; editing them later is up to your app.
 - Passwords are Argon2id (19 MiB, 2 passes), the only algorithm. `SessionConfig { hashing: marrow.hash_cost(), .. }` reads `ARGON_MEMORY` (KiB) and `ARGON_TIME` (new apps have it; earlier ones add it to `main.blood`); less than the default is ignored. Raise a cost and keep it raised: a hash costlier than new ones are tells by its timing that the account exists.
 
 - "Remember me" keeps a visitor signed in for 30 days. Signing out ends that device's sign-in; `/sessions` lists them and signs out the others. A sign-in lasts at most 90 days. Apps made earlier need `marrow.sign_in_migrations(n)`.
@@ -1521,7 +1521,7 @@ let response = marrow.Http.new().base_url("https://api.example.com").with_token(
 let result = marrow.Process.new("git", ["log", "-1"]).in_dir(repo).timeout(30).run()?
 ```
 
-- `marrow.Http` returns Blood's `http.ClientResponse` (`is_ok`, `text`, `json<T>`, `header`, `filter_status_ok`). It times out after 30 seconds, follows redirects, and retries only methods safe to repeat unless told otherwise. No multipart, pools or response streaming; use `http.Client` itself for those.
+- `marrow.Http` returns Blood's `http.ClientResponse` (`is_ok`, `text`, `json<T>`, `header`, `filter_status_ok`). It times out after 30 seconds and retries only methods safe to repeat unless told otherwise. It follows redirects: to another scheme, host or port only a GET or HEAD goes on, without your headers or body, and another method gets the 3xx answer back. A full address ignores `base_url` but is still sent your token, so never pass one a visitor chose. No multipart, pools or response streaming; use `http.Client` itself for those.
 - Calls need `http.Client` and `std.sys.Clock`. New apps provide the client at their root (earlier ones add it): `provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live }`. `http.Client.Live` refuses `http://` and private addresses; for a service on your own network use `http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })`, and never for addresses users supply.
 - `marrow.Process` passes each argument as it is, with no shell. It stops a program after 60 seconds. `environment(pairs)` replaces the whole environment; without it the program inherits yours, secrets included. No input pipe, pools or background processes.
 
