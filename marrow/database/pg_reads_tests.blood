@@ -1,0 +1,97 @@
+namespace marrow
+
+// Soft deletes, paging and the builder's less travelled reads and writes, read
+// the same on SQLite and PostgreSQL.
+
+@derive(sql.Row)
+struct LedgerLine {
+    id: i64
+    team: i64
+    title: str
+}
+
+fn live_entries() -> Select { query("entries").soft_deleting().without_trashed() }
+
+fn entry_ids(rows: Vec<LedgerLine>) -> str {
+    let out = ""
+    for row in rows { out.push("${row.id};") }
+    out
+}
+
+fn check_reads() needs { sql.Db, std.sys.Clock } fails { sql.Error, Abort } {
+    sql.exec_script("CREATE TABLE entries(id INTEGER PRIMARY KEY, team INTEGER NOT NULL, title TEXT NOT NULL UNIQUE, views INTEGER, updated_at TEXT, deleted_at TEXT)")?
+    let rows: Vec<Vec<(str, sql.Val)>> = []
+    for i in 1i64..8 {
+        rows.push([("id", sql.int(i)), ("team", sql.int(i % 2)), ("title", sql.text("t$i"))])
+    }
+    assert insert_or_ignore("entries", rows)? == 7
+    assert insert_or_ignore("entries", [[("id", sql.int(1)), ("team", sql.int(1)), ("title", sql.text("again"))]])? == 0
+
+    // Soft deletes.
+    assert query("entries").soft_deleting().where_in("id", [2i64, 3]).delete()? == 2
+    assert live_entries().count()? == 5
+    assert query("entries").soft_deleting().only_trashed().count()? == 2
+    assert query("entries").soft_deleting().with_trashed().count()? == 7
+    assert count_by("entries", "team", [0, 1], true)?.lookup(0) is .Some(even) && even == 2
+    assert count_by("entries", "team", [0, 1])?.lookup(1) is .Some(odd) && odd == 4
+    assert sql"SELECT COUNT(*) FROM entries WHERE length(deleted_at) = 19".scalar<i64>()? == 2
+    assert query("entries").soft_deleting().only_trashed().where_eq("id", 2i64).update([("deleted_at", sql.null())])? == 1
+    assert live_entries().count()? == 6
+    assert query("entries").soft_deleting().only_trashed().force_delete()? == 1
+
+    // Pages by number and by cursor, over what is left: 1 2 4 5 6 7.
+    let paging = paging_for("2", live_entries().count()?, 4)
+    assert entry_ids(live_entries().order_by("id").skip(paging.offset()).take(4).all<LedgerLine>()?) == "6;7;"
+    assert entry_ids(live_entries().order_by("id").skip(4).all<LedgerLine>()?) == "6;7;"
+    let first = live_entries().cursor_page<LedgerLine>("", 4, { e => e.id })?
+    assert entry_ids(first.items.clone()) == "7;6;5;4;" && first.previous.is_empty()
+    let second = live_entries().cursor_page<LedgerLine>(first.next, 4, { e => e.id })?
+    assert entry_ids(second.items.clone()) == "2;1;" && second.next.is_empty() && second.exact
+    let back = live_entries().cursor_page<LedgerLine>(second.previous, 4, { e => e.id })?
+    assert entry_ids(back.items.clone()) == "7;6;5;4;"
+
+    // The newest two of each team, and one record or none.
+    let newest = live_entries().order_by_desc("id").take(2).load_by<LedgerLine>("team", [0, 1], { e => e.team })?
+    assert newest.lookup(0) is .Some(evens) && entry_ids(evens) == "6;4;"
+    assert newest.lookup(1) is .Some(odds) && entry_ids(odds) == "7;5;"
+    assert live_entries().where_eq("title", "t4").sole<LedgerLine>()?.id == 4
+    let many = try { live_entries().sole<LedgerLine>()?; false } catch {
+        Abort { status, .. } => status == 500
+        _ => ?
+    }
+    assert many
+    assert live_entries().order_by("id").value<str>("title")? is .Some(found) && found == "t1"
+    assert live_entries().where_eq("team", 0i64).order_by("id").pluck<i64>("id")? == [2i64, 4, 6]
+    assert live_entries().max<i64>("views")?.is_none()
+    assert live_entries().increment("views")? == 6
+    assert live_entries().sum<i64>("views")?.is_none()
+    assert live_entries().update([("views", sql.int(3))])? == 6
+    assert live_entries().decrement("views", 2)? == 6
+    assert live_entries().sum<i64>("views")? is .Some(total) && total == 6
+    assert live_entries().where_eq("id", 1i64).touch()? == 1
+    assert live_entries().where_in<i64>("id", []).count()? == 0
+    assert live_entries().where_like_title().count()? == 6
+    assert upsert("entries", ["title"], [("id", sql.int(20)), ("team", sql.int(1)), ("title", sql.text("t4"))])? == 1
+    assert live_entries().where_eq("title", "t4").sole<LedgerLine>()?.team == 1
+}
+
+fn Select.where_like_title(move q: Select) -> Select { q.filter(sql.like(sql.ident("title"), "T%")) }
+
+test "soft deletes, pages and single values" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } { check_reads()? }
+}
+
+test "PostgreSQL: soft deletes, pages and single values" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pgcover_reads")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            check_reads()?
+            drop_schema("marrow_t_pgcover_reads")?
+        }
+    } }
+}

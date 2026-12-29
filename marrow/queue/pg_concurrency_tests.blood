@@ -1,0 +1,229 @@
+namespace marrow
+
+// What several workers, schedulers and requests do to one PostgreSQL database
+// at the same moment. Skipped without `MARROW_TEST_PG`.
+
+const CONTEND_ROUNDS: u64 = 25
+
+fn every_table() -> Vec<sql.Migration> {
+    let all = all_migrations()
+    all.append_move(queue_name_migrations(27))
+    all.append_move(job_timeout_migrations(28))
+    all.append_move(failed_time_migrations(29))
+    all.append_move(job_control_migrations(30))
+    all
+}
+
+@derive(Copy)
+enum Contend {
+    Reserve
+    ReserveNamed
+    Unique
+    Finish
+    Fail
+    OneServer
+    Start
+    Lock
+    Add
+    Pull
+    Count
+    PutMany
+}
+
+fn attempt(what: Contend, name: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    match what {
+        .Reserve => {
+            let _ = reserve_job()?
+            true
+        }
+        .ReserveNamed => reserve_from(["high", "default"])?.is_some()
+        .Unique => dispatch_unique("report", "", name)?
+        .Finish => {
+            if reserve_job()? is .Some(job) { finish_job(job)? }
+            true
+        }
+        .Fail => {
+            if reserve_job()? is .Some(job) { fail_job(job, "no")? }
+            true
+        }
+        .OneServer => on_one_server(name)?
+        .Start => try {
+            start_task(Task { name: name.clone(), cron: "* * * * *", one_server: true, overlap: 60 })?.is_some()
+        } catch {
+            std.os.Errno { .. } => false
+            _ => ?
+        }
+        .Lock => try { lock(name, 60)?.is_some() } catch {
+            std.os.Errno { .. } => false
+            _ => ?
+        }
+        .Add => cache_add(name, "v", 60)?
+        .Pull => cache_pull(name)?.is_some()
+        .Count => {
+            let _ = cache_increment(name, 60)?
+            true
+        }
+        .PutMany => {
+            cache_put_many([("m1", "a"), ("m2", "b")], 60)?
+            true
+        }
+    }
+}
+
+/// How many of four attempts made at the same time answered yes.
+fn contend(what: Contend, name: str) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let a = fork { try attempt(what, name) }
+        let b = fork { try attempt(what, name) }
+        let c = fork { try attempt(what, name) }
+        let d = fork { try attempt(what, name) }
+        let yes: u64 = 0
+        for answer in [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move d)] {
+            assert answer.is_ok()
+            if answer.ok() ?? false { yes += 1 }
+        }
+        yes
+    }
+}
+
+test "PostgreSQL: named queues, unique jobs, batch counts and lost jobs under concurrency" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pgcover_queue")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let _ = migrate(every_table())?
+            for round in 0..CONTEND_ROUNDS {
+                for _ in 0..4 { dispatch_with("job", "", JobOptions { queue: "high" })? }
+                assert contend(.ReserveNamed, "") == 4
+                assert reserve_from(["high", "default"])? is .None
+                assert sql"SELECT COUNT(*) FROM jobs WHERE attempts = 1".scalar<i64>()? == 4
+                let _ = sql"DELETE FROM jobs".exec()?
+
+                let id = "$round"
+                assert contend(.Unique, id) == 1
+                assert database_count("jobs")? == 1
+                let _ = sql"DELETE FROM jobs".exec()?
+
+                // Four jobs of a batch end at once: it is counted off four
+                // times and its callback queued once.
+                let jobs: Vec<QueuedJob> = []
+                for _ in 0..4 { jobs.push(QueuedJob { name: "part", payload: "" }) }
+                let batch = dispatch_batch(jobs, BatchOptions { then_job: "then", finally_job: "finally" })?
+                let _ = contend(.Finish, "")
+                assert find_batch(batch)? is .Some(done) && done.pending == 0 && done.failed == 0
+                assert database_count("jobs", [("name", sql.text("then"))])? == 1
+                assert database_count("jobs", [("name", sql.text("finally"))])? == 1
+                let _ = sql"DELETE FROM jobs".exec()?
+
+                // The same when they all fail.
+                let broken: Vec<QueuedJob> = []
+                for _ in 0..4 { broken.push(QueuedJob { name: "part", payload: "" }) }
+                let failing = dispatch_batch(broken, BatchOptions { catch_job: "catch", finally_job: "finally", allow_failures: true })?
+                let _ = sql"UPDATE jobs SET max_tries = 1".exec()?
+                let _ = contend(.Fail, "")
+                assert find_batch(failing)? is .Some(failed) && failed.failed == 4
+                assert database_count("jobs", [("name", sql.text("catch"))])? == 1
+                assert database_count("jobs", [("name", sql.text("finally"))])? == 1
+                let _ = sql"DELETE FROM jobs".exec()?
+
+                // A worker died on the last try: the workers that find it
+                // fail it once.
+                let lost = dispatch_batch([QueuedJob { name: "part", payload: "" }], BatchOptions { catch_job: "catch" })?
+                let _ = sql"UPDATE jobs SET max_tries = 1".exec()?
+                assert reserve_job()? is .Some(_)
+                let _ = sql"UPDATE jobs SET available = 1".exec()?
+                let _ = contend(.Reserve, "")
+                assert find_batch(lost)? is .Some(once) && once.failed == 1
+                assert database_count("jobs", [("name", sql.text("catch"))])? == 1
+                let _ = sql"DELETE FROM jobs".exec()?
+            }
+            drop_schema("marrow_t_pgcover_queue")?
+        }
+    } }
+}
+
+test "PostgreSQL: one server claims, locks and cache values taken by one of many" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pgcover_locks")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let _ = migrate(all_migrations())?
+            for round in 0..CONTEND_ROUNDS {
+                let name = "n$round"
+                // A minute may turn between the four.
+                let claims = contend(.OneServer, name)
+                assert claims == 1 || claims == 2
+                assert contend(.Start, "task$round") == 1
+
+                assert contend(.Lock, name) == 1
+                let owner = lock_owner(name)? ?? ""
+                assert !refresh_lock(name, "somebody else", 60)? && !release_lock(name, "somebody else")?
+                assert refresh_lock(name, owner, 60)? && release_lock(name, owner)?
+                assert lock_owner(name)? is .None
+
+                // A lapsed lock goes to one of those that come for it.
+                assert lock(name, 60)? is .Some(_)
+                let _ = sql"UPDATE cache SET expires = 1".exec()?
+                assert contend(.Lock, name) == 1
+
+                assert contend(.Add, name) == 1
+                assert contend(.Pull, name) == 1
+                assert contend(.Count, name) == 4
+                assert cache_get(name)? is .Some(total) && total == "4"
+                assert cache_decrement(name, 60, 5)? == -1
+                assert contend(.PutMany, name) == 4
+                assert cache_many(["m2", "none", "m1"])? == [.Some("b"), .None, .Some("a")]
+                assert cache_touch("m1", 60)? && !cache_touch("none", 60)?
+
+                assert finish_step_once(name)? == "first"
+                assert feature_value(name, user_scope(1), || -> str { "blue" })? == "blue"
+                let _ = sql"DELETE FROM cache".exec()?
+            }
+            drop_schema("marrow_t_pgcover_locks")?
+        }
+    } }
+}
+
+fn finish_step_once(run: str) -> str needs { sql.Db } fails { sql.Error } {
+    finish_step(run, "one", "first")?
+    finish_step(run, "one", "second")?
+    step_result(run, "one")? ?? ""
+}
+
+test "PostgreSQL: servers that start together migrate once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pgcover_migrate")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let ran = scope {
+                let a = fork { try migrate(every_table()) }
+                let b = fork { try migrate(every_table()) }
+                let c = fork { try migrate(every_table()) }
+                let total: u64 = 0
+                for answer in [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c)] {
+                    assert answer.is_ok()
+                    total += answer.ok() ?? 0
+                }
+                total
+            }
+            assert ran == every_table().len()
+            assert has_table("jobs")? && has_column("jobs", "queue")? && !has_column("jobs", "nothing")?
+            assert has_index("jobs", "jobs_pkey")?
+            assert foreign_keys("user_sessions")?.len() == 1
+            assert tables()?.contains("job_batches")
+            drop_schema("marrow_t_pgcover_migrate")?
+        }
+    } }
+}
