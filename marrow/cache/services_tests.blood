@@ -33,3 +33,135 @@ test "add, pull, touch and remember" {
         assert cache_remember("n", 60, || -> i64 { 9 })? == 9
     }
 }
+
+test "many, put_many and decrement" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(service_migrations(1))?
+        cache_put_many([("a", "1"), ("b", "2"), ("a", "3")], 60)?
+        cache_put("old", "1", -1)?
+        let found = cache_many(["b", "old", "a", "none", "a"])?
+        assert found.len() == 5
+        assert found[0] is .Some(v) && v == "2"
+        assert found[1] is .None
+        assert found[2] is .Some(v) && v == "3"
+        assert found[3] is .None
+        assert found[4] is .Some(v) && v == "3"
+        cache_put_many([], 60)?
+        assert cache_many([])?.len() == 0
+        assert cache_decrement("n", 60)? == -1
+        assert cache_increment("n", 60, 10)? == 9
+        assert cache_decrement("n", 60, 4)? == 5
+    }
+}
+
+test "more keys than one statement takes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(service_migrations(1))?
+        let pairs: Vec<(str, str)> = []
+        let keys: Vec<str> = []
+        for i in 0..2501 {
+            pairs.push(("k$i", "$i"))
+            keys.push("k$i")
+        }
+        cache_put_many(pairs, -1)?
+        assert cache_prune()? == 2501
+        assert cache_prune()? == 0
+        pairs = []
+        for i in 0..2501 { pairs.push(("k$i", "$i")) }
+        cache_put_many(pairs, 60)?
+        let found = cache_many(keys.view_of())?
+        assert found.len() == 2501
+        assert found[2500] is .Some(v) && v == "2500"
+    }
+}
+
+test "clearing keeps locks and queue signals, pruning removes what expired" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+        let _ = sql.migrate(service_migrations(1))?
+        let owner = lock("report", 60)? ?? ""
+        cache_put("marrow_job:1:1", "delete", 60)?
+        restart_workers()?
+        let signal = restart_signal()?
+        cache_put("plain", "1", 60)?
+        cache_put("stale", "1", -1)?
+        assert cache_prune()? == 1
+        cache_command(["cache:clear"])?
+        assert !cache_has("plain")?
+        assert cache_has("marrow_job:1:1")?
+        assert restart_signal()? == signal
+        assert lock("report", 60)? is .None
+        assert release_lock("report", owner)?
+    }
+}
+
+test "a prefix keeps entries apart and clears only its own" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+        let _ = sql.migrate(service_migrations(1))?
+        let shop = prefixed_cache("shop=%_:")
+        shop.put("total", "1", 60)?
+        shop.put_many([("a", "2")], 60)?
+        cache_put("total", "9", 60)?
+        cache_put("SHOP=%_:x", "9", 60)?
+        cache_put("shop=ab:x", "9", 60)?
+        assert shop.get("total")? is .Some(v) && v == "1"
+        assert cache_get("shop=%_:total")? is .Some(_)
+        assert shop.many(["a", "none"])?[0] is .Some(v) && v == "2"
+        assert shop.decrement("n", 60)? == -1
+        assert shop.remember("r", 60, || -> i64 { 3 })? == 3
+        cache_command(["cache:clear", "--prefix=shop=%_:"])?
+        assert !shop.has("total")?
+        assert cache_has("total")?
+        assert cache_has("SHOP=%_:x")?
+        assert cache_has("shop=ab:x")?
+    }
+}
+
+test "a mistyped cache command clears nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+        let _ = sql.migrate(service_migrations(1))?
+        cache_put("a", "1", 60)?
+        for args in [["cache:clear", "--prefx=a"], ["cache:clear", "--prefix="], ["cache:clear", "a"], ["cache:prune", "x"]] {
+            let line: Vec<str> = [args[0].clone(), args[1].clone()]
+            let refused = try {
+                cache_command(line)?
+                false
+            } catch {
+                std.Malformed { .. } => true
+                _ => ?
+            }
+            assert refused
+        }
+        assert cache_has("a")?
+    }
+}
+
+test "PostgreSQL: the cache's lists, clearing and pruning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_cache_upkeep")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let _ = migrate(service_migrations(1))?
+            cache_put_many([("a", "1"), ("b", "2"), ("a", "3")], 60)?
+            let found = cache_many(["a", "none", "b"])?
+            assert found[0] is .Some(v) && v == "3"
+            assert found[1] is .None
+            assert cache_decrement("n", 60, 2)? == -2
+            cache_put("stale", "1", -1)?
+            assert cache_prune()? == 1
+            let shop = prefixed_cache("shop%:")
+            shop.put("x", "1", 60)?
+            assert shop.flush()? == 1
+            assert cache_has("a")?
+            let owner = lock("report", 60)? ?? ""
+            restart_workers()?
+            cache_command(["cache:clear"])?
+            assert !cache_has("a")?
+            assert restart_signal()? != ""
+            assert release_lock("report", owner)?
+        }
+    } }
+}

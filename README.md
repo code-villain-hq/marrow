@@ -372,7 +372,11 @@ let greeting = marrow.cache_get("greeting")?
 let total = marrow.cache_remember("posts:total", 3600, || -> i64 { 42 })?
 ```
 
-Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `cache_forget`, `cache_flush`, `cache_increment`, and `cache_put_json`/`cache_get_json` for types with `@derive(std.Json)`. The `make` closure of `cache_remember` cannot fail: handle errors inside it, or use `cache_get_json` and `cache_put_json`. As in Laravel Rust there is no forever and there are no tags.
+Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `cache_forget`, `cache_flush`, `cache_increment`, `cache_decrement`, `cache_many` (values in the order of the keys), `cache_put_many` (`(key, value)` pairs, one lifetime; up to 1000 are written as one statement), and `cache_put_json`/`cache_get_json` for types with `@derive(std.Json)`. The `make` closure of `cache_remember` cannot fail: handle errors inside it, or use `cache_get_json` and `cache_put_json`. As in Laravel Rust there is no forever and there are no tags.
+
+**Prefixes.** `marrow.prefixed_cache("shop:")` has `put`, `get`, `many`, `decrement`, `remember`, `flush` and the rest, under that prefix; its `flush` removes only its own entries. There is no app-wide prefix setting: each app keeps its cache in its own database.
+
+**Upkeep.** `blood run -- cache:clear [--prefix=P]` (or `cache_flush`) empties the cache. Held locks (`lock`, unique jobs, `without_overlapping`, scheduled tasks), what running jobs asked of the queue and a `queue:restart` stay; rate limits are in another table and are not touched. Expired entries are never read but stay in the table until `cache:prune` (or `cache_prune`) deletes them: run it from cron, or call `marrow.cache_prune` in a scheduled task. **Apps made earlier** add the two commands by copying the `cache:clear` branch from `starter/main.blood`.
 
 ## Notifications
 

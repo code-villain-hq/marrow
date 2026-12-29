@@ -635,6 +635,9 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         let _ = marrow.migrate(database.migrations())?
         let count = marrow.prune_tokens()?
         std.sys.Stdio.eprintln("removed $count expired API token(s)")
+    } else if command == "cache:clear" || command == "cache:prune" {
+        let _ = marrow.migrate(database.migrations())?
+        marrow.cache_command(std.os.args())?
     } else if command == "db:seed" {
         let _ = marrow.migrate(database.migrations())?
         let only = std.os.args().get_cloned(1) ?? ""
@@ -4130,6 +4133,34 @@ layer BroadcastTicks(stop: view std.sync.Atomic<bool>): http.Ticker needs { Stre
 
 fn stopping(stop: std.sync.Atomic<bool>) -> bool { stop.load(std.sync.Ordering.SeqCst) }
 "## },
+        File { path: "vendor/marrow/cache/commands.blood", text: r##"namespace marrow
+
+/// The commands about the application cache: `cache:clear [--prefix=P]` and
+/// `cache:prune`. Prints what was removed and what was kept. Anything else
+/// after the name fails, so a mistyped flag never clears everything.
+pub fn cache_command(args: Vec<str>) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.Malformed } {
+    let command = args.get_cloned(0) ?? ""
+    if command == "cache:prune" && args.len() == 1 {
+        std.sys.Stdio.eprintln("${cache_prune()?} expired cache row(s) removed")
+    } else if command == "cache:clear" && args.len() <= 2 {
+        let prefix = ""
+        if args.len() == 2 {
+            let flag = args[1].clone()
+            if !flag.starts_with("--prefix=") || flag == "--prefix=" { fail std.Malformed { at: 1 } }
+            let parts = flag.split("=")
+            prefix = parts[1].clone()
+            for i in 2..parts.len() { prefix = "$prefix=${parts[i]}" }
+        }
+        let cleared = flush_entries(prefix)?
+        let now = now_seconds()
+        let locks = sql"SELECT COUNT(*) FROM cache WHERE key LIKE 'marrow_lock:%' AND expires > $now".scalar<i64>()?
+        std.sys.Stdio.eprintln("$cleared cache entr(ies) cleared")
+        std.sys.Stdio.eprintln("kept $locks held lock(s), with queue signals; rate limits are not part of the cache")
+    } else {
+        fail std.Malformed { at: 1 }
+    }
+}
+"## },
         File { path: "vendor/marrow/cache/limits.blood", text: r##"namespace marrow
 
 /// The table rate limiting uses and the expiry of API tokens. Uses versions
@@ -4501,6 +4532,86 @@ fn add_postgres_triggers() needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO marrow_versions AS v (slot, version) VALUES (-1, 1) ON CONFLICT (slot) DO UPDATE SET version = v.version + 1".exec()?
 }
 "## },
+        File { path: "vendor/marrow/cache/prefixed.blood", text: r##"namespace marrow
+
+/// The cache under a key prefix: `marrow.prefixed_cache("shop:").put("total", ..)`
+/// keeps `shop:total`. Its `flush` removes only its own entries.
+pub struct PrefixedCache {
+    pub prefix: str
+}
+
+pub fn prefixed_cache(prefix: str) -> PrefixedCache {
+    PrefixedCache { prefix: prefix.clone() }
+}
+
+/// The key as the cache table holds it, to lock or to inspect.
+pub fn PrefixedCache.key(cache: PrefixedCache, key: str) -> str { "${cache.prefix}$key" }
+
+pub fn PrefixedCache.put(cache: PrefixedCache, key: str, value: str, seconds: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_put(cache.key(key), value, seconds)?
+}
+
+pub fn PrefixedCache.get(cache: PrefixedCache, key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_get(cache.key(key))?
+}
+
+pub fn PrefixedCache.has(cache: PrefixedCache, key: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_has(cache.key(key))?
+}
+
+pub fn PrefixedCache.add(cache: PrefixedCache, key: str, value: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_add(cache.key(key), value, seconds)?
+}
+
+pub fn PrefixedCache.pull(cache: PrefixedCache, key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_pull(cache.key(key))?
+}
+
+pub fn PrefixedCache.touch(cache: PrefixedCache, key: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_touch(cache.key(key), seconds)?
+}
+
+pub fn PrefixedCache.forget(cache: PrefixedCache, key: str) needs { sql.Db } fails { sql.Error } {
+    cache_forget(cache.key(key))?
+}
+
+pub fn PrefixedCache.increment(cache: PrefixedCache, key: str, seconds: i64, by: i64 = 1) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_increment(cache.key(key), seconds, by)?
+}
+
+pub fn PrefixedCache.decrement(cache: PrefixedCache, key: str, seconds: i64, by: i64 = 1) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_decrement(cache.key(key), seconds, by)?
+}
+
+pub fn PrefixedCache.many(cache: PrefixedCache, keys: [str]) -> Vec<Option<str>> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let full: Vec<str> = []
+    for i in 0..keys.len() { full.push(cache.key(keys[i].clone())) }
+    cache_many(full.view_of())?
+}
+
+pub fn PrefixedCache.put_many(cache: PrefixedCache, values: Vec<(str, str)>, seconds: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let full: Vec<(str, str)> = []
+    for pair in values { full.push((cache.key(pair.0.clone()), pair.1.clone())) }
+    cache_put_many(full, seconds)?
+}
+
+pub fn PrefixedCache.put_json<T: std.Json>(cache: PrefixedCache, key: str, value: T, seconds: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_put_json(cache.key(key), value, seconds)?
+}
+
+pub fn PrefixedCache.get_json<T: std.Json>(cache: PrefixedCache, key: str) -> Option<T> needs { sql.Db, std.sys.Clock } fails { sql.Error, std.json.Bad } {
+    cache_get_json<T>(cache.key(key))?
+}
+
+pub fn PrefixedCache.remember<T: std.Json>(cache: PrefixedCache, key: str, seconds: i64, make: () -> T) -> T needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_remember(cache.key(key), seconds, make)?
+}
+
+/// `cache_flush` for this prefix's entries only, saying how many went.
+pub fn PrefixedCache.flush(cache: PrefixedCache) -> i64 needs { sql.Db } fails { sql.Error } {
+    flush_entries(cache.prefix.clone())?
+}
+"## },
         File { path: "vendor/marrow/cache/services.blood", text: r##"namespace marrow
 
 /// The tables the cache and queue need, using versions `first` and `first + 1`.
@@ -4545,9 +4656,85 @@ pub fn cache_increment(key: str, seconds: i64, by: i64 = 1) -> i64 needs { sql.D
     sql"INSERT INTO cache(key, value, expires) VALUES($key, $by, $expires) ON CONFLICT(key) DO UPDATE SET value = CASE WHEN cache.expires > $now THEN CAST(cache.value AS INTEGER) + $by ELSE $by END, expires = CASE WHEN cache.expires > $now THEN cache.expires ELSE $expires END RETURNING CAST(value AS INTEGER) AS number".returning_one<CachedNumber>()?.number
 }
 
-/// Empties the cache. Held locks stay.
+/// `cache_increment` the other way: a missing or expired key starts from zero,
+/// so it becomes `-by`.
+pub fn cache_decrement(key: str, seconds: i64, by: i64 = 1) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_increment(key, seconds, -by)?
+}
+
+/// The most entries one statement of `cache_many`, `cache_put_many` and
+/// `cache_prune` handles, which keeps it within what the databases take.
+const CACHE_BATCH: u64 = 1000
+
+/// The value under each of `keys`, in the same order: `.None` for one that has
+/// expired or was never put.
+pub fn cache_many(keys: [str]) -> Vec<Option<str>> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_seconds()
+    let found = Map<str, str>.new()
+    let at: u64 = 0
+    while at < keys.len() {
+        let batch: Vec<str> = []
+        while at < keys.len() && batch.len() < CACHE_BATCH {
+            batch.push(keys[at].clone())
+            at += 1
+        }
+        let wanted = sql.in_list(sql.ident("key"), batch.view_of())
+        let rows: Vec<CachedEntry> = sql"SELECT key, value FROM cache WHERE expires > $now AND $wanted".query_as<CachedEntry>()?
+        for row in rows { found.insert(row.key.clone(), row.value.clone()) }
+    }
+    let values: Vec<Option<str>> = []
+    for i in 0..keys.len() { values.push(found.get_cloned(keys[i].clone())) }
+    values
+}
+
+/// Keeps every `(key, value)` pair for `seconds`. A key given twice keeps its
+/// last value. Up to 1000 keys are written by one statement, so all or none.
+pub fn cache_put_many(values: Vec<(str, str)>, seconds: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let expires = now_seconds() + seconds
+    // One statement cannot change a row twice.
+    let last = Map<str, str>.new()
+    for pair in values { last.insert(pair.0.clone(), pair.1.clone()) }
+    let keys: Vec<str> = last.keys()
+    keys.sort()
+    let rows: Vec<sql.Query> = []
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let value = last.get_cloned(key.clone()) ?? ""
+        rows.push(sql"($key, $value, $expires)")
+        if rows.len() == CACHE_BATCH || i + 1 == keys.len() {
+            let all = sql.join_queries(rows, ", ")
+            let _ = sql"INSERT INTO cache(key, value, expires) VALUES $all ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires".exec()?
+            rows = []
+        }
+    }
+}
+
+/// Empties the cache. Held locks, what running jobs have asked of the queue and
+/// a `queue:restart` stay. Rate limits live in their own table and are not
+/// touched.
 pub fn cache_flush() needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM cache WHERE key NOT LIKE 'marrow_lock:%' AND key NOT LIKE 'marrow_job:%'".exec()?
+    let _ = flush_entries("")?
+}
+
+/// `cache_flush` for the keys starting with `prefix`, saying how many went.
+fn flush_entries(prefix: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let restart = RESTART_KEY
+    sql"DELETE FROM cache WHERE key NOT LIKE 'marrow_lock:%' AND key NOT LIKE 'marrow_job:%' AND key <> $restart AND substr(key, 1, length($prefix)) = $prefix".exec()?
+}
+
+/// Deletes the rows that have expired, locks among them, and says how many.
+/// Reads ignore them already; this gives back their space.
+pub fn cache_prune() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_seconds()
+    let limit = CACHE_BATCH.to_i64()
+    let total: i64 = 0
+    loop {
+        // In batches, so no statement holds the table for long. The second
+        // test spares a key put again since it was picked.
+        let gone = sql"DELETE FROM cache WHERE key IN (SELECT key FROM cache WHERE expires <= $now LIMIT $limit) AND expires <= $now".exec()?
+        total += gone
+        if gone < limit { return total }
+    }
 }
 
 /// Takes the lock `name` for `seconds` (0 keeps it until released) and returns
@@ -4594,6 +4781,12 @@ pub struct CachedNumber {
 
 @derive(sql.Row)
 pub struct CachedValue {
+    pub value: str
+}
+
+@derive(sql.Row)
+pub struct CachedEntry {
+    pub key: str
     pub value: str
 }
 
@@ -4880,6 +5073,8 @@ fn built_in() -> Vec<(str, str)> {
         ("serve", "Serve the application (the default)"),
         ("build", "Build the islands and the fixed public pages"),
         ("list", "List the commands"),
+        ("cache:clear", "Empty the application cache; locks stay: [--prefix=P]"),
+        ("cache:prune", "Delete expired cache rows"),
         ("db:seed", "Add the sample data, or one seeder: [name]"),
         ("feature:off", "Turn a feature off: <name>"),
         ("feature:on", "Turn a feature on: <name>"),
