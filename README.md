@@ -448,7 +448,7 @@ stream.addEventListener("shipped", (e) => { const { channel, data } = JSON.parse
 
 A stream holds a connection, not a thread, so other requests carry on. `BROADCAST_CONNECTIONS` (1000) bounds the streams in all, never more than half of `WEB_MAX_CONNECTIONS`; guests may fill half of them, and one user `BROADCAST_PER_USER` (10). Past a bound the answer is 503. Blood does not give the client's address, so one visitor can fill the guests' half. A reader more than 64 KiB behind is dropped.
 
-Each serving thread with a stream reads the table four times a second, so a message takes up to about a quarter of a second. Sending writes to the database, so on a site with live public pages it also makes them render again.
+Each serving thread with a stream reads the table four times a second, so a message takes up to about a quarter of a second. Sending does not make cached public pages render again.
 
 ## Cache headers
 
