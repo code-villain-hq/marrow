@@ -287,7 +287,27 @@ Check first that the visitor may have the file. `download_file`'s path may come 
 
 ## File storage
 
-`marrow.disk("storage/app")` is a folder of the app's own files: `put`, `get`, `exists`, `delete`, `list` and `download`. Paths are relative; `..`, absolute paths, backslashes and symbolic links are refused with `BadPath`. There is no cloud driver.
+`marrow.disk("storage/app")` is a folder of the app's own files. Paths are relative; `..`, `.`, empty segments, absolute paths, backslashes and symbolic links are refused with `BadPath`, for a source and a destination alike. There is no cloud driver.
+
+| | |
+|---|---|
+| Files | `put`, `get`, `exists`, `delete`, `append`, `prepend`, `size`, `last_modified`, `download` |
+| Copy and move | `copy_to(from, to)`, `move_to(from, to)`, `copy_to_disk(other, from, to)`, `move_to_disk(other, from, to)`; an existing destination is replaced |
+| Folders | `list`, `all_files`, `directories`, `all_directories`, `make_directory`, `directory_exists`, `delete_directory` |
+
+`size`, `last_modified` and a copy or move of a file that is not there fail with `std.sys.IoError`. `append` and `prepend` rewrite the whole file, so writers at the same moment can lose a line.
+
+`marrow.filesystems()` holds the named disks `local` (`storage/app/private`) and `public` (`storage/app/public`); `FILESYSTEM_DISK` names the default. Add your own with `add_disk(name, folder)` and pick one with `disk(name)` or `disk()`:
+
+```blood
+pub fn filesystems() -> marrow.Filesystems needs { std.sys.Env, std.sys.Fs } {
+    let files = marrow.filesystems()
+    files.add_disk("reports", "storage/app/reports")
+    files
+}
+```
+
+In a test, `provide { std.sys.MemFs }` fakes every disk: each starts empty and nothing reaches the real files. Check it with `disk.assert_exists(path)`, `assert_missing(path)` and `assert_contents(path, bytes)`.
 
 `marrow.UploadRules { max_bytes, types }` sets your own upload limits: check with `errors.file_within(field, file, rules)`, then `disk.store(dir, file, rules)`. The request body limit still applies.
 

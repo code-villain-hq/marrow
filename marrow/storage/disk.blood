@@ -2,13 +2,15 @@ namespace marrow
 
 // A disk is a folder of the app's own files, after Laravel's local disk. Paths
 // are relative to its root and may come from a visitor: absolute paths, `.` and
-// `..` segments, backslashes, control characters and symbolic links are refused.
-// There is no cloud driver.
+// `..` segments, empty segments, backslashes, control characters and symbolic
+// links below the root are refused, for a source and for a destination. A
+// listing leaves links out. There is no cloud driver.
 //
 //     let reports = marrow.disk("storage/app")
 //     reports.put("invoices/1.txt", std.bytes.of_str("Paid"))?
 
-/// The path leaves the disk, or goes through a symbolic link.
+/// The path leaves the disk, goes through a symbolic link, is not a file where
+/// one is needed, or names the source as its own destination.
 @derive(Copy, Show)
 pub struct BadPath {}
 
@@ -53,13 +55,18 @@ fn Disk.place(d: Disk, path: str) -> str needs { std.sys.Fs } fails { BadPath } 
 /// whole.
 pub fn Disk.put(d: Disk, path: str, bytes: [u8]) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
     let full = d.place(path)?
+    d.make_parent(full)?
+    std.sys.Fs.write_atomic(full, bytes)?
+}
+
+/// Makes the folders above the full path `full`.
+fn Disk.make_parent(_d: Disk, full: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let cut = full.len()
     while cut > 0 && full.byte(cut - 1) != '/' { cut -= 1 }
     if cut > 1 {
         let folder: view str = full[0..cut - 1]
         std.sys.Fs.make_dir_all(folder.to_owned())?
     }
-    std.sys.Fs.write_atomic(full, bytes)?
 }
 
 /// A file's bytes, or `.None` when there is no such file.
@@ -83,15 +90,158 @@ pub fn Disk.delete(d: Disk, path: str) needs { std.sys.Fs } fails { BadPath, std
 
 /// The paths of the files directly in `dir` (the root when empty), sorted.
 pub fn Disk.list(d: Disk, dir: str = "") -> Vec<str> needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
-    let full = if dir.is_empty() { d.root.clone() } else { d.place(dir)? }
+    d.walk(dir, false, false)?
+}
+
+/// `list`, with the files of every folder below `dir`.
+pub fn Disk.all_files(d: Disk, dir: str = "") -> Vec<str> needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    d.walk(dir, true, false)?
+}
+
+/// The paths of the folders directly in `dir` (the root when empty), sorted.
+pub fn Disk.directories(d: Disk, dir: str = "") -> Vec<str> needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    d.walk(dir, false, true)?
+}
+
+/// `directories`, with every folder below `dir`.
+pub fn Disk.all_directories(d: Disk, dir: str = "") -> Vec<str> needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    d.walk(dir, true, true)?
+}
+
+/// What is in `dir`: folders or files, as paths on the disk. Links are neither,
+/// so they are not listed and not entered. A folder that is not there is empty.
+priv fn Disk.walk(d: Disk, dir: str, recursive: bool, folders: bool) -> Vec<str> needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    let start = if dir.is_empty() { d.root.clone() } else { d.place(dir)? }
     let found: Vec<str> = []
-    if !std.sys.Fs.exists(full)? { return found }
-    for entry in std.sys.Fs.list(full)? {
-        if !(entry.kind is .File) { continue }
-        found.push(if dir.is_empty() { entry.name.clone() } else { "$dir/${entry.name}" })
+    if !std.sys.Fs.exists(start)? { return found }
+    let waiting: Vec<str> = [dir.clone()]
+    // The folders still to read; the list grows as they are found.
+    let next: u64 = 0
+    while next < waiting.len() {
+        let at = waiting[next].clone()
+        next += 1
+        let full = if at.is_empty() { d.root.clone() } else { d.place(at)? }
+        for entry in std.sys.Fs.list(full)? {
+            let path = if at.is_empty() { entry.name.clone() } else { "$at/${entry.name}" }
+            // A name a path cannot hold, such as one with a backslash, is left out.
+            let usable = try { d.place(path)?; true } catch { BadPath {} => false }
+            if !usable { continue }
+            if entry.kind is .Dir {
+                if folders { found.push(path.clone()) }
+                if recursive { waiting.push(path) }
+            } else if entry.kind is .File && !folders {
+                found.push(path)
+            }
+        }
     }
     found.sort()
     found
+}
+
+/// Makes a folder and the ones above it. One already there is not a failure.
+pub fn Disk.make_directory(d: Disk, path: str) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(d.place(path)?)?
+}
+
+/// Whether `path` is a folder on the disk.
+pub fn Disk.directory_exists(d: Disk, path: str) -> bool needs { std.sys.Fs } fails { BadPath } {
+    let full = d.place(path)?
+    try { std.sys.Fs.lstat(full)?.kind is .Dir } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Removes a folder and everything in it; a link inside is removed, not followed.
+/// One that is not there is not a failure. The disk's root cannot be removed, and
+/// a file is refused.
+pub fn Disk.delete_directory(d: Disk, path: str) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    let full = d.place(path)?
+    if !std.sys.Fs.exists(full)? { return }
+    if !(std.sys.Fs.lstat(full)?.kind is .Dir) { fail BadPath {} }
+    std.sys.Fs.remove_tree(full)?
+}
+
+/// What is known about the file at `path`. One that is not there is an
+/// `IoError`, and a folder is `BadPath`.
+fn Disk.file_stat(d: Disk, path: str) -> std.sys.Stat needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(d.place(path)?)?
+    if !(stat.kind is .File) { fail BadPath {} }
+    stat
+}
+
+/// A file's size in bytes.
+pub fn Disk.size(d: Disk, path: str) -> u64 needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    d.file_stat(path)?.len
+}
+
+/// When a file was last written.
+pub fn Disk.last_modified(d: Disk, path: str) -> std.time.Timestamp needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    d.file_stat(path)?.modified
+}
+
+/// Writes `bytes` after what a file holds, with `separator` between, making the
+/// file when there is none. The whole file is read and replaced, so two writers
+/// at once can lose a line: use `std.Log` for logs.
+pub fn Disk.append(d: Disk, path: str, bytes: [u8], separator: str = "\n") needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    d.join(path, bytes, separator, false)?
+}
+
+/// `append` before what the file holds.
+pub fn Disk.prepend(d: Disk, path: str, bytes: [u8], separator: str = "\n") needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    d.join(path, bytes, separator, true)?
+}
+
+fn Disk.join(d: Disk, path: str, bytes: [u8], separator: str, first: bool) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    match d.get(path)? {
+        .None => { d.put(path, bytes)? }
+        .Some(old) => {
+            let between: [u8] = separator
+            let head: [u8] = if first { bytes } else { old.view_of() }
+            let tail: [u8] = if first { old.view_of() } else { bytes }
+            let all: Vec<u8> = Vec.with_capacity(head.len() + between.len() + tail.len())
+            for part in [head, between, tail] {
+                for i in 0..part.len() { all.push(part[i]) }
+            }
+            d.put(path, all.view_of())?
+        }
+    }
+}
+
+/// Copies a file, replacing what is at `to` and making its folders.
+pub fn Disk.copy_to(d: Disk, from: str, to: str) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    d.copy_to_disk(d, from, to)?
+}
+
+/// Moves a file, replacing what is at `to` and making its folders.
+pub fn Disk.move_to(d: Disk, from: str, to: str) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    let source = d.other_file(d, from, to)?
+    let target = d.place(to)?
+    d.make_parent(target)?
+    std.sys.Fs.rename(source, target)?
+}
+
+/// `copy` onto `other`, such as from a private disk to a public one.
+pub fn Disk.copy_to_disk(d: Disk, other: Disk, from: str, to: str) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    let source = d.other_file(other, from, to)?
+    other.put(to, std.sys.Fs.read(source)?.view_of())?
+}
+
+/// `move_to` onto `other`. The source is removed only once the copy is whole.
+pub fn Disk.move_to_disk(d: Disk, other: Disk, from: str, to: str) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    d.copy_to_disk(other, from, to)?
+    d.delete(from)?
+}
+
+/// The full path of the source of a copy or move, once both ends are allowed and
+/// are not one file, which a transfer would destroy.
+fn Disk.other_file(d: Disk, other: Disk, from: str, to: str) -> str needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    let source = d.file_stat(from)?
+    let target = other.place(to)?
+    if std.sys.Fs.exists(target)? {
+        let there = std.sys.Fs.lstat(target)?
+        if there.dev == source.dev && there.inode == source.inode && there.inode_hi == source.inode_hi { fail BadPath {} }
+    }
+    d.place(from)?
 }
 
 /// Saves an upload in `dir` under a random name with its allowed extension and
@@ -109,6 +259,8 @@ pub fn Disk.store(d: Disk, dir: str, file: Upload, rules: UploadRules) -> str ne
 /// A file as a download named `name` (its own name when empty), or a 404. Check
 /// first that this visitor may have it.
 pub fn Disk.download(d: Disk, req: http.Request, path: str, name: str = "") -> http.Response needs { std.sys.Fs } {
+    let allowed = try { d.exists(path)? } catch { BadPath {} => false }
+    if !allowed { return not_found() }
     download_file(req, d.root, path, name)
 }
 
