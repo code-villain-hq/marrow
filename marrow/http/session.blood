@@ -5,6 +5,8 @@ const SESSION_SECONDS: i64 = 7200
 /// How long a "remember me" session lasts: 30 days.
 const REMEMBER_SECONDS: i64 = 2_592_000
 const COOKIE: str = "marrow_session"
+/// The key label and context of the session cookie.
+const SESSION_LABEL: str = "marrow/session-cookie/v1"
 /// The cookie carries the data as hex, and browsers stop at about 4096 bytes.
 const MAX_SESSION_BYTES: u64 = 1800
 
@@ -12,6 +14,10 @@ const MAX_SESSION_BYTES: u64 = 1800
 pub struct SessionConfig {
     /// Secret signing key, at least 32 bytes.
     pub key: str
+    /// Keys `key` replaced, from `APP_PREVIOUS_KEYS`. What they signed or
+    /// encrypted is still read; nothing is written with them. Never list a key
+    /// that leaked: its holder could still make sessions.
+    pub previous_keys: Vec<str> = []
     /// Send the cookie only over HTTPS. Turn off for local development.
     pub secure: bool = true
     /// The address visitors use, for links sent by mail. Never taken from a request.
@@ -27,6 +33,9 @@ pub struct SessionConfig {
     /// Write a line to stderr for every request. It costs a system call each
     /// time; a proxy's access log records the same.
     pub log_requests: bool = true
+    /// Show why a request failed, on this machine only: see `marrow.failed`.
+    /// Set it from `marrow.debug_setting()`, which reads `APP_DEBUG`.
+    pub debug: bool = false
 }
 
 /// One submitted field, kept so a form can be filled in again.
@@ -63,8 +72,8 @@ pub struct SessionData {
     pub confirmed_at: i64 = -1
 }
 
-/// The visitor's session. It lives in a signed cookie: the visitor can read it
-/// but cannot change it, so never put a secret in it.
+/// The visitor's session. It lives in an encrypted cookie: the visitor can
+/// neither read nor change it.
 pub struct Session {
     priv data: SessionData
     /// Whether the browser already holds this session in a cookie.
@@ -122,7 +131,7 @@ pub fn token_session(user: User, scopes: str = "") -> Session needs { sql.Db } f
 
 /// Lets the "signed" middleware check this request's URL.
 fn Session.trust_links(mut s: Session, config: SessionConfig) {
-    s.links = .Some(Links { key: config.key.clone(), url: config.url.clone(), trust_proxy: config.trust_proxy })
+    s.links = .Some(Links { key: config.key.clone(), previous: config.previous_keys.clone(), url: config.url.clone(), trust_proxy: config.trust_proxy })
 }
 
 /// Signs this request in as `token`, a `token_session`, holds.
@@ -146,10 +155,23 @@ pub fn Session.has_scope(s: Session, scope: str) -> bool {
 pub fn Session.load(req: http.Request, config: SessionConfig, now: i64) -> Option<Session> {
     let header = req.header("cookie") ?? ""
     let signed = http.Cookie.get(header, COOKIE) ?? ""
-    let payload = http.Cookie.verify(config.key, signed) ?? ""
+    let payload = session_payload(config, signed)
     let data = try { std.json.decode<SessionData>(payload)? } catch { std.json.Bad { .. } => return .None }
     if data.expires < now { return .None }
     .Some(Session { data, stored: true })
+}
+
+/// What a session cookie holds, or "" when no listed key made it.
+fn session_payload(config: SessionConfig, value: str) -> str {
+    if value.starts_with(SEALED) {
+        return open_with_keys(SESSION_LABEL, config.key, config.previous_keys, COOKIE, value) ?? ""
+    }
+    // Signed and not encrypted, as written by earlier versions.
+    if http.Cookie.verify(config.key, value) is .Some(found) { return found }
+    for old in config.previous_keys {
+        if http.Cookie.verify(old, value) is .Some(found) { return found }
+    }
+    ""
 }
 
 /// The request's session, or a new one with a fresh random token.
@@ -174,14 +196,24 @@ pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno }
 }
 
 /// The `Set-Cookie` value for this session, or `.None` when it cannot be written.
-pub fn Session.cookie(s: Session, config: SessionConfig) -> Option<str> {
+pub fn Session.cookie(s: Session, config: SessionConfig) -> Option<str> needs { std.sys.Random } {
+    let sealed = try { seal_value(SESSION_LABEL, config.key, COOKIE, std.json.encode(s.data))? } catch {
+        std.os.Errno { .. } => return .None
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => return .None
+    }
+    http.Cookie.format(COOKIE, sealed, http.CookieOptions { secure: config.secure, max_age: .Some(s.lifetime().to_u64()) })
+}
+
+/// The cookie of earlier versions, for the test helpers. It is read like any
+/// other, and the next save encrypts it.
+fn Session.signed_cookie(s: Session, config: SessionConfig) -> Option<str> {
     let signed = http.Cookie.sign(config.key, std.json.encode(s.data))
     http.Cookie.format(COOKIE, signed, http.CookieOptions { secure: config.secure, max_age: .Some(s.lifetime().to_u64()) })
 }
 
 /// Adds the session cookie to a response, when there is something to keep: a
 /// visitor who only reads gets no cookie.
-pub fn Session.save(s: Session, move response: http.Response, config: SessionConfig) -> http.Response {
+pub fn Session.save(s: Session, move response: http.Response, config: SessionConfig) -> http.Response needs { std.sys.Random } {
     if !s.worth_keeping(response) { return response }
     match s.cookie(config) {
         .Some(cookie) => response.with_added_header("Set-Cookie", cookie)
@@ -403,6 +435,15 @@ priv fn Session.forget_form(mut s: Session) {
     s.data.form = ""
     s.data.input = []
     s.data.errors = []
+}
+
+/// Encrypts columns with the application's keys in a route's handler. `.None`
+/// for a session made without the configuration, as a plain `Session.guest`.
+pub fn Session.encrypter(s: Session) -> Option<Encrypter> {
+    match s.links {
+        .Some(links) => .Some(Encrypter { key: links.key.clone(), previous: links.previous.clone() })
+        .None => .None
+    }
 }
 
 /// The hidden field every form that writes must include.

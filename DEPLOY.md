@@ -23,7 +23,7 @@ Set these in the environment or in `.env` (never commit it):
 
 | Name | Value |
 |---|---|
-| `APP_KEY` | 32 or more random characters, kept the same across restarts: `openssl rand -hex 32`. It signs sessions and links and encrypts two-factor secrets |
+| `APP_KEY` | 32 or more random characters, kept the same across restarts: `openssl rand -hex 32`. It encrypts sessions, two-factor secrets and your encrypted values, and signs links. To replace it, put the old one in `APP_PREVIOUS_KEYS` |
 | `APP_HTTPS` | `true`, so the cookie is only sent over HTTPS |
 | `APP_TRUST_PROXY` | `true` once your proxy sets `X-Forwarded-For`, to limit sign-in, register and forgot-password by client address |
 | `APP_URL` | the address visitors use, for mailed links |
@@ -72,7 +72,7 @@ A prebuilt page with an island also needs `script-src 'self' 'wasm-unsafe-eval'`
 
 Back up the database (the SQLite file, or `pg_dump` for PostgreSQL) and `storage/` together. The database holds password hashes and encrypted two-factor secrets, so protect the backups.
 
-Keep `APP_KEY` too, apart from the database. If it is lost or changed, users with two-factor on can only sign in with a recovery code, and must set it up again.
+Keep `APP_KEY` too, apart from the database. If it is lost, or changed without listing the old one in `APP_PREVIOUS_KEYS`, encrypted values cannot be read and users with two-factor on can only sign in with a recovery code, and must set it up again.
 
 ## Upgrading
 

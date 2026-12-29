@@ -413,6 +413,10 @@ errors.exists("team_id", team_id, "teams")?             // or "teams.slug"
 
 Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`. Replace a message before the rules run: `errors.message("title.presence", "Give it a title")` for one field, or `errors.message("presence", ":field is needed")` for every field. A message that starts with a capital or the field's name is shown on its own, and any other follows the name.
 
+### Debug page
+
+Set `APP_DEBUG=true` in `.env` and a failed page request on your own machine says why: the error, the method and the path, never the query, headers, cookies, body or environment. Keys, `name=value` pairs, addresses with credentials and long tokens in the error are blanked, as a precaution rather than a promise. It is off by default, and stays off when `APP_HTTPS`, `APP_TRUST_PROXY` or `APP_URL` shows a deployment, when `APP_ENV` is anything but `local` or `development`, and for a request that came through a proxy or names another host. API and JSON clients always get the plain answer. In your own app, answer a caught error with `marrow.failed(req, config, "$e")`.
+
 ## Serving
 
 One process serves on several threads (on 12 CPUs, 60), so one slow request does not hold up the rest. The threads share one [page cache](#caching-and-public-pages); a write, by any of them or by another process, is seen by the next request.
@@ -549,7 +553,7 @@ Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting 
 ## Two-factor and notifications
 
 - Signed-in users turn on two-factor sign-in at `/two-factor`. Recovery codes are shown once. Turning it off signs out the account's other sessions.
-- Secrets are stored encrypted under a key derived from `APP_KEY`, so set it to something permanent. After it changes, codes from the app are refused (the second step is still asked for): sign in with a recovery code, turn two-factor off and set it up again.
+- Secrets are stored encrypted under a key derived from `APP_KEY`, so set it to something permanent. After it changes without the old key in `APP_PREVIOUS_KEYS`, codes from the app are refused (the second step is still asked for): sign in with a recovery code, turn two-factor off and set it up again.
 - A secret saved by an earlier version still works and is encrypted the first time it is used.
 - `marrow.notify(user_id, message, url)` adds to the user's `/notifications` page.
 - Apps made earlier need `marrow.notification_migrations(n)` and `marrow.two_factor_migrations(m)` (four versions).
@@ -786,13 +790,27 @@ assert marrow.database_count("posts")? == 3
 
 ## Sessions and CSRF
 
-- Sessions live in a cookie signed with `APP_KEY` (at least 32 bytes). Without it the app uses a temporary key and sessions end on restart. The cookie is signed, not encrypted: never put a secret in it.
+- Sessions live in a cookie encrypted with `APP_KEY` (at least 32 bytes). Without it the app uses a temporary key and sessions end on restart. The cookie is encrypted (AES-256-GCM), so the visitor can neither read nor change it. Cookies that earlier versions only signed still work and are encrypted when next saved.
 - `session.flash("Saved.")` shows a message on the next page that calls `session.take_notice()`.
 - `session.put("cart", "3")` keeps a value; `get`, `pull` and `forget` read and remove it. `session.flash_value("status", "sent")` keeps one until `session.take_flash("status")` reads it (it does not expire after one request, as Laravel's does).
 - Values are text, the visitor can read them, and the whole session must stay under 1.8 KB: `put` and `flash_value` return false, and keep nothing new, when there is no room. Signing out forgets them, as does signing in as a different account.
 - After a rejected form, `session.remember(..)` keeps the errors and input and `session.old(..)` brings them back.
 - Every write needs the session's token: add `marrow.csrf_field(session.token())` to each form, or send an `X-CSRF-Token` header.
 - The blog sends the cookie over plain HTTP for localhost. Set `secure: true` in `SessionConfig` behind HTTPS.
+
+## Encryption and key rotation
+
+```blood
+let secrets = session.encrypter()          // or config.encrypter()
+if secrets is .Some(e) {
+    let stored = e.encrypt("users.api_secret:$id", secret)?   // needs std.sys.Random
+    let back = e.decrypt("users.api_secret:$id", stored)      // Option<str>
+}
+```
+
+Keep the result in a `TEXT` column; there is no encrypted column type, so encrypt before writing and decrypt after reading. The first argument names the place and is authenticated: a value copied to another row or column does not open there.
+
+To replace `APP_KEY`, set the new one and list the old one in `APP_PREVIOUS_KEYS` (comma-separated, each at least 32 bytes). Sessions, signed URLs, verification links, two-factor secrets and encrypted values made with a previous key are still read; everything new is written with the current key. A two-factor secret moves to the current key when next used. Your own columns move only when you write them again, so keep the old key listed until then. Never list a key that leaked: whoever holds it could still make sessions and links.
 
 ## Layout
 
