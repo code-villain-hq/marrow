@@ -692,6 +692,18 @@ For a `reply` made with `post:references`:
 - With `post:references:unique` it is one to one: `post.reply()` returns an `Option`, and the post's page shows that one or a link to make it.
 - `Reply.find_or_fail(id)` ends the request with 404 when there is no record. It needs `marrow.Abort` in the `fails` row of each function on the way to `routes.dispatch`, which a new app already has.
 
+**Eager loading** is one query per relationship, however many records there are. `load_by` reads a has-many of a whole list, and the query before it constrains and sorts; `take` applies to each parent on its own. To nest, give `marrow.loaded` of one load to the next:
+
+```
+let comments = marrow.query("comments").where_eq("rating", 5).order_by_desc("id").take(3).load_by<models.Comment>("story_id", ids, { c => c.story_id })?
+let below: Vec<i64> = []
+for comment in marrow.loaded(comments) { below.push(comment.id) }
+let replies = marrow.query("replies").load_by<models.Reply>("comment_id", below, { r => r.comment_id })?
+let of_one = comments.lookup(story.id) ?? []
+```
+
+These are queries, not fields of the model: a Blood struct cannot gain a field per query and has no reflection to find a relationship by. They do not apply policies or, unless you filter, soft deletes.
+
 `marrow make:pivot post tag` links two resources many-to-many: `post.attach_tag(id)`, `post.detach_tag(id)`, `post.tags()` and `tag.posts()`. `post.sync_tags(ids)` links exactly those, and `post.toggle_tags(ids)` flips each; both run in a transaction and return the ids `attached` and `detached`. Forms for choosing are yours to write.
 
 A link can hold columns of its own:
