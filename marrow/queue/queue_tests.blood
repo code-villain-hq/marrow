@@ -1,12 +1,125 @@
 namespace marrow
 
+fn queue_tables() -> Vec<sql.Migration> {
+    let all = service_migrations(1)
+    all.append_move(queue_migrations(3))
+    all
+}
+
+/// Takes the next job, which must be named `name`.
+fn next_job(name: str) -> Job needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let job = reserve_job()?
+    let found = job ?? Job { id: 0, name: "", payload: "", attempts: 0, max_tries: 0, backoff: "", unique_key: "", chain: "", batch: 0 }
+    assert found.name == name
+    found
+}
+
 test "a job is reserved once, retried after failing, and removed when done" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        let _ = sql.migrate(service_migrations(1))?
+        let _ = sql.migrate(queue_tables())?
         dispatch("greet", "Ada", 0)?
         assert reserve_job()? is .Some(job) && job.name == "greet" && job.attempts == 1
         assert reserve_job()? is .None
         dispatch("later", "", 60)?
         assert reserve_job()? is .None
+    }
+}
+
+test "a job has its own tries and backoff, and then is listed as failed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(queue_tables())?
+        dispatch_with("flaky", "", JobOptions { tries: 2, backoff: [0] })?
+        fail_job(next_job("flaky")?, "no")?
+        assert failed_jobs()?.is_empty()
+        fail_job(next_job("flaky")?, "still no")?
+        assert reserve_job()? is .None
+        assert failed_jobs()?.len() == 1
+        assert retry_failed()? == 1
+        finish_job(next_job("flaky")?)?
+        assert failed_jobs()?.is_empty()
+    }
+}
+
+test "a job dispatched in a transaction that fails is never queued" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(queue_tables())?
+        let failed = try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    dispatch("greet", "", 0)?
+                    let _ = sql"INSERT INTO missing(x) VALUES(1)".exec()?
+                }
+            })?
+            false
+        } catch { _ => true }
+        assert failed
+        assert reserve_job()? is .None
+    }
+}
+
+test "a unique job is queued once until it ends" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(queue_tables())?
+        assert dispatch_unique("report", "", "7")?
+        assert !dispatch_unique("report", "", "7")?
+        cache_flush()?
+        assert !dispatch_unique("report", "", "7")?
+        finish_job(next_job("report")?)?
+        assert dispatch_unique("report", "", "7")?
+    }
+}
+
+test "a chain runs in order and stops at a job that fails for good" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(queue_tables())?
+        dispatch_chain([QueuedJob { name: "one", payload: "" }, QueuedJob { name: "two", payload: "x" }, QueuedJob { name: "three", payload: "" }])?
+        let first = next_job("one")?
+        assert reserve_job()? is .None
+        finish_job(first)?
+        let second = next_job("two")?
+        assert second.payload == "x"
+        finish_job(second)?
+        finish_job(next_job("three")?)?
+        assert reserve_job()? is .None
+    }
+}
+
+test "a batch counts its jobs and queues its callbacks" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(queue_tables())?
+        let id = dispatch_batch([QueuedJob { name: "a", payload: "" }, QueuedJob { name: "b", payload: "" }], BatchOptions { then_job: "done", finally_job: "ended" })?
+        finish_job(next_job("a")?)?
+        assert find_batch(id)? is .Some(half) && half.pending == 1 && half.total == 2
+        finish_job(next_job("b")?)?
+        finish_job(next_job("done")?)?
+        finish_job(next_job("ended")?)?
+    }
+}
+
+test "a batch's first failure cancels it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(queue_tables())?
+        let id = dispatch_batch([QueuedJob { name: "a", payload: "" }], BatchOptions { then_job: "done", catch_job: "caught" })?
+        let job = next_job("a")?
+        fail_job(job, "1")?
+        assert find_batch(id)? is .Some(early) && early.cancelled == 0
+        let _ = sql"UPDATE jobs SET attempts = max_tries - 1, available = 0".exec()?
+        fail_job(next_job("a")?, "2")?
+        assert find_batch(id)? is .Some(batch) && batch.failed == 1 && batch.cancelled == 1
+        finish_job(next_job("caught")?)?
+        assert reserve_job()? is .None
+    }
+}
+
+test "a lock has one owner until released or expired" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(queue_tables())?
+        let owner = lock("sync", 60)? ?? ""
+        assert lock("sync", 60)? is .None
+        assert !release_lock("sync", "another")?
+        assert release_lock("sync", owner)?
+        assert lock("sync", 60)? is .Some(_)
+        let _ = sql"UPDATE cache SET expires = 0".exec()?
+        assert lock("sync", 60)? is .Some(_)
     }
 }

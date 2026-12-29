@@ -519,6 +519,9 @@ Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting 
 - Behind your own proxy, set `APP_TRUST_PROXY=true` to also limit each client address: 20 sign-ins, 5 registrations and 5 reset requests a minute. The address is the last one in `X-Forwarded-For`, so the proxy must append or set that header. The server cannot see the connection's own address, so without the setting there is no per-client limit. Never set it if visitors can reach the server directly: they would choose their own address. Apps made earlier add `trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true"` to the `SessionConfig` in `main.blood`.
 - `token:create <email> <name> <days>` makes a token that expires.
 - In `console/schedule.blood`: `marrow.due(n)`, `hourly_at`, `daily_at`, `weekly_on`, all UTC.
+- To stop a task overlapping its last run, hold a lock in it: `if marrow.lock("report", 86400)? is .Some(owner) { defer try { let _ = marrow.release_lock("report", owner)? } catch { _ => () }  ... }`. `marrow.block_lock(name, seconds, wait)` waits for it.
+- With cron on several servers, `if marrow.on_one_server("report")? { ... }` runs a task on one of them each minute.
+- A new app's `scheduled.run` needs `std.sys.Random` added to its `needs` to take locks.
 - Apps made earlier need `marrow.limit_migrations(n)`.
 
 ## Flags, commands, pages and languages
@@ -595,6 +598,17 @@ Names are checked and quoted and values are bound, so neither can inject SQL; a 
 - `blood run -- migrate:fresh --force` **drops every table and view, with all their data**, and runs every migration again. Without `--force` it refuses and exits with a failure. Apps made earlier copy that branch, and `Unconfirmed`, from `starter/main.blood`.
 - `marrow make:migration <name> [column...]` adds a numbered file to `database/migrations/` and lists it. `create_tags name:string:unique` makes a table; `add_slug_to_posts slug:string:nullable:unique` adds columns, each of which must be nullable or have a default. Without columns, any other name gives a blank file whose line in `database/migrations.blood` is commented out until you have written it. It does not change your models: add the fields yourself.
 - `queue:failed` lists jobs that used up their tries; `queue:retry` queues them again.
+
+### Retries, unique jobs, chains, batches and locks
+
+Needs `marrow.queue_migrations(n)` (two versions); apps made earlier must add it before the worker runs.
+
+- `marrow.dispatch_with(name, payload, marrow.JobOptions { tries: 5, backoff: [10, 60] })`: the last wait repeats.
+- `marrow.dispatch_unique(name, payload, id, unique_for)` queues nothing (and answers `false`) while the same job is waiting or running.
+- `marrow.dispatch_chain([marrow.QueuedJob { name, payload }, ...])` runs jobs one after another.
+- `marrow.dispatch_batch(jobs, marrow.BatchOptions { then_job: "report" })` counts jobs together; `find_batch`, `cancel_batch`. A cancelled batch's jobs still run unless they check.
+- A job dispatched inside a transaction is queued only if it commits.
+- `marrow.lock(name, seconds)` returns an owner token or `.None`; `release_lock(name, owner)`, `force_release_lock(name)`.
 
 Needs Blood 0.0.26 (`blood toolchain install 0.0.26`, then `blood toolchain default 0.0.26`).
 
