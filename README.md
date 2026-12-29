@@ -276,6 +276,18 @@ marrow.download_file(req, "storage/reports", name, "Report.pdf")  // a file on d
 
 Check first that the visitor may have the file. `download_file`'s path may come from a visitor: `..`, a leading `/`, a backslash, control characters, names starting with a dot and symbolic links all answer 404. The download name is safe in the header whatever it holds. Downloads are `private, no-store`.
 
+## File storage
+
+`marrow.disk("storage/app")` is a folder of the app's own files: `put`, `get`, `exists`, `delete`, `list` and `download`. Paths are relative; `..`, absolute paths, backslashes and symbolic links are refused with `BadPath`. There is no cloud driver.
+
+`marrow.UploadRules { max_bytes, types }` sets your own upload limits: check with `errors.file_within(field, file, rules)`, then `disk.store(dir, file, rules)`. The request body limit still applies.
+
+`marrow.temporary_download_url(config, "/files", path, expires)` signs a link to a route such as `/files/*path` with the `signed` middleware, whose handler answers `disk.download(req, path)`.
+
+## Mail extras
+
+`marrow.Mail` also takes `cc`, `bcc`, `reply_to` and `inline`: `inline: [marrow.attach("logo.png", bytes, "image/png")]` shows as `<img src="cid:logo.png">`. An address holding spaces, line breaks, commas or angle brackets stops the message.
+
 ## Cache headers
 
 Responses are `private, no-store` unless you say otherwise. Let a route be cached in `routes.table`:
@@ -578,6 +590,7 @@ Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting 
 - Add your own commands in `console/commands.blood`.
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`.
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
+- Set `SessionConfig { .., languages: marrow.languages(["en", "pl"]) }` and rejected forms and flash messages follow `Accept-Language`. In `lang/pl.txt`, a rule's line is `validation.min_length=:Attribute: co najmniej :min` (or `validation.field.rule`), a name is `validation.attributes.email=adres`, and any other message is keyed by its English text (`Signed out.=Wylogowano.`). Start translated messages with a capital. `session.t(key, values)` and `session.t_choice(key, count)` (`plik|pliki|plików`, `{0}`, `[5,*]`) translate your own pages. Headings and labels of the built-in pages stay English.
 
 ## Authentication events
 
@@ -927,6 +940,8 @@ The framework in `marrow/` is grouped into `core`, `database`, `http`, `validati
 `marrow make:resource` does all four in apps made by `marrow new`.
 
 ## Command arguments and prompts
+
+`marrow.signature(name, about, arguments, options)` describes a command: `help()` writes its usage, `wants_help(std.os.args())` spots `--help`, and `params(std.os.args(), mut errors)` reads the arguments and refuses unknown options. An option is `("days=", help)` when it takes a value, `("weekly", help)` when it is a flag. Plain `command_params` accepts any option.
 
 In `console/commands.blood`, read arguments by type with a `@derive(marrow.Input)` struct (`str`, `i64` and `bool` fields):
 

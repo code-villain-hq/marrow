@@ -54,18 +54,18 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Console | Partial | your own commands in `console/commands.blood`, arguments typed through `marrow.Input` (no generated help, unknown options are ignored), `ask`, `confirm` and `choice` prompts (no hidden input); `marrow make:resource` (with `api` for JSON API routes) |
+| Console | Partial | your own commands in `console/commands.blood`, arguments typed through `marrow.Input`, and a `marrow.signature` that writes a command's help and refuses unknown options (no list of your commands, short or repeated options; the built-in commands do not use it), `ask`, `confirm` and `choice` prompts (no hidden input); `marrow make:resource` (with `api` for JSON API routes) |
 | Cache | Partial | database driver: put, get, forget, increment, flush, owner locks; an in-memory page cache for public routes, used by the home page and generated resources and warmed at startup; no remember or stale-while-revalidate |
 | Queues | Partial | database queue, tries and backoff per job, unique jobs, chains, batches, sent only after commit, `queue:failed` and `queue:retry`; one handler file, one queue, no job middleware or timeouts |
 | Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC; overlap protection by holding a cache lock, `on_one_server`; no cron expressions, sub-minute tasks or output handling |
 | Rate limiting | Partial | `throttle:<max>[,<minutes>[,<bucket>]]` route middleware with `Retry-After` and `X-RateLimit-*` headers, sliding window; guests share one count without a trusted proxy; atomic on SQLite and, under an advisory lock, on PostgreSQL; sign-in by email, API by account, `marrow.too_many` for your own; sign-in, register and forgot by client address behind a trusted proxy only |
 | Static files | Done | `public/`, content-fingerprinted links, `ETag` and `304` |
-| File storage | Partial | local disk uploads up to 5 MB, several per field with `marrow.uploads` (6 MB a request), fixed types; call `marrow.remove_upload` when a record drops its file |
+| File storage | Partial | local disks (put, get, exists, delete, list, download), uploads with your own size limit and types (6 MB a request), temporary signed download links; call `marrow.remove_upload` when a record drops its file. No cloud drivers, streaming, copy or move, visibility or upload URLs |
 | HTTP client | Blood | `pkg/http` |
 | WebSockets | Blood | `pkg/http` |
 | Concurrency and tasks, Processes | Partial | requests are served on several threads with connection and time limits; `std.tasks` and `marrow.together` run work beside each other, only as far as threads are spare; no async, so hashing and queries hold their thread |
 | Feature flags | Partial | on or off for everyone, `feature:on` and `feature:off` |
-| Localization | Partial | `lang/<locale>.txt` and `Accept-Language`; built-in pages and messages stay English |
+| Localization | Partial | `lang/<locale>.txt` and `Accept-Language`; placeholders and plural forms; validation errors and flash messages of built-in and generated forms are translated once `SessionConfig.languages` is set, with a fallback language. No translated headings or labels of built-in pages, emails or error pages, no JSON or nested language files, no locale switch kept in the session |
 | Events | Blood | call a function, or `marrow.dispatch` a job; the sign-in pages record authentication events for the app to read, with no registered listeners |
 | Workflows | Partial | recorded steps a retried job skips; no timers or signals |
 | Broadcasting | Blood | `pkg/http` server-sent events and WebSockets |
@@ -107,7 +107,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
 | Mail and queue fakes | Partial | `queued_mail` and `queued_jobs` read what a test queued; no assertion helpers or faked job handlers |
-| Mail | Partial | queued and sent by `queue:work` to a mail server on the same machine; plain text, HTML in one built-in layout, and attachments from bytes (no inline images, cc, bcc or own templates). Skipped: signing in to a remote provider (needs an account) |
+| Mail | Partial | queued and sent by `queue:work` to a mail server on the same machine; plain text, HTML in one built-in layout, attachments and inline images from bytes, cc, bcc and reply-to (one `to` address, no display names, own templates or other headers). Skipped: signing in to a remote provider (needs an account) |
 | Notifications | Partial | stored per user with a `/notifications` page; mail them yourself with `send_mail` |
 | Slack, SMS, AI SDK | No | skipped: need outside accounts |
 | Dates and time, Strings | Blood | `std.time`, `std.text` |
