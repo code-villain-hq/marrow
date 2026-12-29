@@ -532,6 +532,8 @@ A token is shown once, when it is made; only its digest is stored. There are thr
 api.protect("posts.store", "scope:posts.write")
 ```
 
+Resources made with `make:resource ... api` ask for `<name>.read` to list and show and `<name>.write` to create, update and delete, and add both to `routes.token_scopes()`. Tokens with full access (the default, and every token made before scopes) keep doing everything; a token limited to other scopes can no longer use those routes, and one with only `.write` cannot read. Resources generated earlier are not changed: add the `api.protect` lines yourself.
+
 A token without it gets 403 with `WWW-Authenticate: Bearer error="insufficient_scope", scope="posts.write"`. Several `scope:` middleware on a route ask for all of them. `scope:` only checks the token; put it after `token`, and keep your [policy](#policies) checks. **A route with no `scope:` is open to every token, even one with no scopes.** In a handler, `session.has_scope("posts.write")` asks the same; someone signed in by a browser session has every scope.
 
 No token can widen its own scopes: a token does not open `/tokens`, `/api/tokens` asks for the password, and nothing changes a token once made. If your own API handler calls `marrow.create_token`, you give that up.
