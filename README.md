@@ -66,7 +66,7 @@ marrow make:job send_report      # jobs/send_report.blood
 
 Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH` (or [PostgreSQL](#postgresql)'s `DB_CONNECTION` and `DB_URL`), `LOG_REQUESTS`, and the [server settings](#serving).
 
-Form fields are trimmed of leading and trailing whitespace, except `password`, `password_confirmation` and `current_password`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
+Form fields are trimmed of leading and trailing whitespace, except `password`, `password_confirmation` and `current_password`, also in a group such as `user[password]`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
 
 Sign-in is at `/register` and `/login`. Guests can read a resource but must sign in to change it. Every record has an owner (`user_id`). The model's [policy](#policies) decides who may see, make, edit and delete it: by default anyone sees it, and the owner or an admin changes it. Make an admin with `blood run -- user:admin ada@example.com`; the `admin` middleware limits a route to admins.
 
@@ -1035,7 +1035,7 @@ let id: i64 = marrow.transaction<i64>(3, { mut work => try {
 - The first argument is how many times the body may run in all. It runs again after a deadlock, a serialization failure or a busy database, and after nothing else.
 - A retry runs the whole body again, so the body must change nothing but the database. Send mail and call other servers in the last closure: it gets each `after_commit` name and payload once, after the commit, and never after a rollback. If it fails, the data stays and the rest are not run. A job queued with `marrow.dispatch` inside the body is part of the transaction and is the safer choice for work that must happen.
 - The body returns a `Result`; `try` makes it from database failures. A body that can also `fail marrow.Abort` passes that on and keeps the rest: `try { .. } catch { marrow.Abort { status, message, errors, failure } => fail marrow.Abort { status, message, errors, failure }, e => .Err(e) }` around `.Ok(..)`.
-- Failures that may be caught by the caller, and `after_commit` with them, are rolled back alone with `marrow.nested(mut work, { mut work => .. })`, inside the `provide`.
+- Failures that may be caught by the caller, and `after_commit` with them, are rolled back alone with `marrow.nested(mut work, { mut work => try { .. } })`, inside the `provide`. Its body returns a `Result` as the transaction's does, and `.Err` rolls that part back.
 - `marrow.transaction` inside a transaction fails with `sql.Error.Transaction`, since what it ran after its commit could still be rolled back. Use `nested`.
 
 ## Writes that arrive at once
