@@ -149,6 +149,26 @@ The parameters are text, split at `,`. `parameters` answers `.None` for a bare `
 
 Apps made earlier keep working without it. To add it, copy `after` into your middleware and the new `dispatch` and `answer` from `starter/routes/web.blood` and `api.blood`, keeping your handlers in `answer`.
 
+### Optional parameters
+
+A `?` makes the last segments of a `get`, `post` or `delete` route optional:
+
+```blood
+r.get("archive", "/archive/{year?}/{month?}", ARCHIVE)
+```
+
+`/archive`, `/archive/2026` and `/archive/2026/10` all reach `ARCHIVE`; `req.param(0)` is `.None` when that part is missing. `routes.url("archive", [])`, `["2026"]` and `["2026", "10"]` build each form. The id must be below 1,000,000. Blood's router gives each pattern its own id, so the shorter ones get an internal id, which `marrow.spoof_method` (web) and `table.fall_back` (`/api/`) turn back before anything reads it; `starter/app.blood` calls both.
+
+### Route model binding
+
+Laravel Rust hands a handler the model its route names. Blood cannot read a handler's arguments to do that, so generated models have the lookup to call first:
+
+```blood
+let comment = models.Comment.viewable(id, user)?     // also changeable, deletable
+```
+
+It answers 404 when there is no such record, and the policy's 403 or 404 when `user` may not. For your own models, `find_or_fail` then `can_view(user).authorize()?` does the same. A nested route still has to check that the record belongs to its parent.
+
 ### Partial and nested resources
 
 ```blood

@@ -5560,6 +5560,7 @@ pub fn Routes.fallback(mut r: Routes, name: str, id: u32) {
 /// route. A path that takes other methods (405), and a write to a missing
 /// path, are left as they are.
 pub fn Routes.fall_back(r: Routes, mut req: http.Request) -> bool {
+    r.restore(mut req)
     let method = req.method()
     if (method != .Get && method != .Head) || req.match_status != 404 { return false }
     let path = std.text.from_utf8_slice(req.path()) ?? ""
@@ -5867,7 +5868,9 @@ pub struct RouteInfo {
 pub fn Routes.describe(r: Routes) -> Vec<RouteInfo> {
     let rows: Vec<RouteInfo> = []
     for route in r.list {
-        let uri = if route.fallback { "${route.pattern}/{fallback}" } else { route.pattern.clone() }
+        // One line for an optional pattern, as declared.
+        if route.alias_of is .Some(_) { continue }
+        let uri = if route.fallback { "${route.pattern}/{fallback}" } else if !route.declared.is_empty() { route.declared.clone() } else { route.pattern.clone() }
         let name = if route.status == 0 { route.name.clone() } else { "redirect ${route.status} to ${route.target}" }
         let method = if route.fallback { "GET" } else { route.method.name() }
         let joined = false
@@ -6007,6 +6010,11 @@ pub struct Route {
     pub resource: str = ""
     /// Set with `cache_headers`.
     pub cache: Option<CacheHeaders> = .None
+    /// The pattern as declared, when it has optional `{name?}` parts.
+    pub declared: str = ""
+    /// On the route for a shorter form of an optional pattern, the id the
+    /// application knows: the router wants an id of its own for each pattern.
+    pub alias_of: Option<u32> = .None
 }
 
 /// An application's routes: registered with the router, and used to build URLs.
@@ -6019,8 +6027,65 @@ pub struct Routes {
 
 pub fn Routes.new() -> Routes { Routes { list: [] } }
 
+/// The ids of the shorter forms of optional patterns, apart from those of
+/// redirects and, below `MAX_OPTIONAL_ID`, from each other.
+const OPTIONAL_IDS: u32 = 0x60000000
+const MAX_OPTIONAL_ID: u32 = 1000000
+
 fn Routes.add(mut r: Routes, method: http.Method, name: str, pattern: str, id: u32, uploads: bool = false) {
-    r.list.push(Route { method, pattern: pattern.clone(), id, name: name.clone(), middleware: [], uploads })
+    let optional = optional_parts(pattern)
+    // Too many, or too high an id: left as written, which `register` refuses.
+    if optional == 0 || optional > 15 || id >= MAX_OPTIONAL_ID {
+        r.list.push(Route { method, pattern: pattern.clone(), id, name: name.clone(), middleware: [], uploads })
+        return
+    }
+    let full = pattern.replace("?}", "}")
+    r.list.push(Route { method, pattern: full.clone(), id, name: name.clone(), middleware: [], uploads, declared: pattern.clone() })
+    let shorter = full
+    for k in 0..optional {
+        let slash = last_slash(shorter)
+        let kept: view str = shorter[0..slash]
+        shorter = kept.to_owned()
+        let path = if shorter.is_empty() { "/" } else { shorter.clone() }
+        r.list.push(Route { method, pattern: path, id: OPTIONAL_IDS + id * 16 + k.to_u32(), name: name.clone(), middleware: [], uploads, declared: pattern.clone(), alias_of: .Some(id) })
+    }
+}
+
+/// How many `{name?}` segments the pattern ends in. 0 when there are none, or
+/// when one is not at the end.
+fn optional_parts(pattern: str) -> u64 {
+    let count: u64 = 0
+    let rest = pattern.clone()
+    while rest.ends_with("?}") {
+        let slash = last_slash(rest)
+        let segment: view str = rest[slash..]
+        if !segment.to_owned().starts_with("/{") { return 0 }
+        let kept: view str = rest[0..slash]
+        rest = kept.to_owned()
+        count += 1
+    }
+    if rest.contains("?}") { 0 } else { count }
+}
+
+fn last_slash(text: str) -> u64 {
+    let at: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '/' { at = i }
+    }
+    at
+}
+
+/// Gives a request matched by a shorter form of an optional pattern its
+/// route's own id. `spoof_method` and `fall_back` call it, so an application
+/// that calls those need not.
+pub fn Routes.restore(r: Routes, mut req: http.Request) {
+    let id = req.route_id()
+    for route in r.list {
+        if route.id == id && route.alias_of is .Some(own) {
+            req.route_id = own
+            return
+        }
+    }
 }
 
 pub fn Routes.get(mut r: Routes, name: str, pattern: str, id: u32) { r.add(.Get, name, pattern, id) }
@@ -6171,7 +6236,7 @@ pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inne
         for m in middleware { chain.push(m.clone()) }
         for m in route.middleware { chain.push(m.clone()) }
         let pattern = if route.pattern == "/" && !path.is_empty() { path.clone() } else { "$path${route.pattern}" }
-        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone(), target: route.target.clone(), status: route.status, fallback: route.fallback, cache: route.cache, resource: if route.resource.is_empty() { "" } else { "$name${route.resource}" } })
+        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone(), target: route.target.clone(), status: route.status, fallback: route.fallback, cache: route.cache, declared: if route.declared.is_empty() { "" } else { "$path${route.declared}" }, alias_of: route.alias_of, resource: if route.resource.is_empty() { "" } else { "$name${route.resource}" } })
     }
 }
 
@@ -6183,6 +6248,9 @@ pub fn Routes.register(r: Routes, mut b: http.RouterBuilder) fails { http.RouteC
     }
     for i in 0..r.list.len() {
         r.check(i)?
+        if r.list[i].pattern.contains("?}") {
+            fail http.RouteConflict.InvalidPattern { index: i, path: r.list[i].pattern.clone(), reason: "optional parameters must end the path of a get, post or delete route" }
+        }
         let route = r.list.get_cloned(i) ?? continue
         if route.fallback { continue }
         // Room for one file of `store_upload`'s limit and the other fields.
@@ -6237,7 +6305,6 @@ pub fn Routes.url(r: Routes, name: str, args: [str]) -> str {
             }
         }
         if used == args.len() { return out }
-        break
     }
     "/missing-route/$name"
 }
@@ -6288,6 +6355,7 @@ fn escape_rest(text: str) -> str {
 /// never turns a write into a read. When no route takes the method at this
 /// path, the request is left unmatched rather than handled as a plain POST.
 pub fn spoof_method(mut req: http.Request, routes: Routes) {
+    routes.restore(mut req)
     if req.method() != .Post { return }
     let kind = req.header("content-type") ?? ""
     if !kind.starts_with("application/x-www-form-urlencoded") && !kind.starts_with("multipart/form-data") { return }
@@ -6340,6 +6408,7 @@ pub fn spoof_method(mut req: http.Request, routes: Routes) {
     for i in 0u64..count.to_u64() {
         req.params[i] = std.bytes.Span { off: (from + spans[i].off.to_u64()).to_u32(), len: spans[i].len }
     }
+    routes.restore(mut req)
 }
 
 /// The hidden field that makes a form's POST reach a PUT, PATCH or DELETE route.
