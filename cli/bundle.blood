@@ -12443,6 +12443,139 @@ pub fn Session.failed_page(session: Session, req: http.Request, status: u16, mes
     abort_page(req, session, status, message, errors)
 }
 "## },
+        File { path: "vendor/marrow/http/form_request.blood", text: r##"namespace marrow
+
+// Form requests: a typed input that says who may send it and what else must
+// hold, checked in one call.
+
+/// Beside `@derive(marrow.Input)`, what a submitted struct needs, as Laravel's
+/// form requests:
+///
+///     @derive(marrow.Input)
+///     struct NewPost {
+///         @marrow.Input(max: 80)
+///         title: str
+///         body: str
+///     }
+///
+///     impl marrow.FormRequest for NewPost {
+///         fn authorize(user: Option<marrow.User>) -> bool { user is .Some(_) }
+///         fn rules(post: NewPost, input: marrow.Params, mut errors: marrow.Errors) {
+///             errors.different("body", post.body, ("title", post.title.clone()))
+///         }
+///     }
+///
+///     let checked = marrow.validated_with<NewPost, sql.Error>(req, mut session, "/posts/new") { post: NewPost, mut errors: marrow.Errors =>
+///         errors.unique("title", post.title, "posts.title")?
+///     }?
+///     let post = match checked {
+///         .Ok(input) => input
+///         .Err(response) => return response
+///     }
+///
+/// A trait's methods cannot use the database, so rules that do (`unique`,
+/// `exists`, `current_password`) are the closure of `validated_with`, and a
+/// decision about one record stays with its policy.
+pub trait FormRequest {
+    /// Who may submit it; a guest is `.None`. It runs before the input is read,
+    /// and `false` is a 403.
+    fn authorize(user: Option<User>) -> bool;
+
+    /// Runs before any rule: `errors.message`, `errors.bail` and
+    /// `errors.stop_on_first_failure` go here.
+    fn prepare(mut errors: Errors) {}
+
+    /// Rules beyond the field attributes, run on what was read. A field that
+    /// was wrong holds "" or 0. `input` is everything submitted.
+    fn rules(made: Self, input: Params, mut errors: Errors) {}
+}
+
+/// A submission read as a `T`, with what was wrong with it so far.
+struct Read<T> {
+    made: T
+    input: Params
+    errors: Errors
+}
+
+priv fn read_request<T: Input + FormRequest>(req: http.Request, session: Session) -> Read<T> needs { sql.Db } fails { sql.Error, Abort } {
+    if !FormRequest.authorize<T>(current_user(session)?) { fail Abort { status: 403 } }
+    let input = if (req.header("content-type") ?? "").contains("json") { nested_json_params(req)? } else { params(req) }
+    let errors = Errors.new()
+    FormRequest.prepare<T>(mut errors)
+    let made: T = Input.from_params<T>(input, mut errors)
+    FormRequest.rules(made, input, mut errors)
+    Read { made, input, errors }
+}
+
+priv fn finish<T>(req: http.Request, mut session: Session, form: str, move read: Read<T>) -> Result<T, http.Response> {
+    if read.errors.is_empty() { return .Ok(read.made) }
+    .Err(back(req, mut session, form, kept_fields(read.input), read.errors))
+}
+
+/// The request's form or JSON body as a `T`, once `T` allows the visitor and
+/// every rule holds. `.Err` is the answer to a rejected submission: a browser
+/// is sent back to `form` with the errors and what it typed (never a password),
+/// and an API client gets a 422.
+pub fn validated<T: Input + FormRequest>(req: http.Request, mut session: Session, form: str) -> Result<T, http.Response> needs { sql.Db } fails { sql.Error, Abort } {
+    let read: Read<T> = read_request(req, session)?
+    finish(req, mut session, form, read)
+}
+
+/// `validated` with more rules, which may use the database. Name both types at
+/// the call: the input's, and the closure's error, as
+/// `validated_with<NewPost, sql.Error>`.
+pub fn validated_with<T: Input + FormRequest, E>(req: http.Request, mut session: Session, form: str, more: (T, mut Errors) -> () fails E) -> Result<T, http.Response> needs { sql.Db } fails { sql.Error, Abort, E } {
+    let read: Read<T> = read_request(req, session)?
+    more(read.made, mut read.errors)?
+    finish(req, mut session, form, read)
+}
+
+/// The fields worth showing again: all but passwords and the form's own.
+fn kept_fields(p: Params) -> Vec<str> {
+    let names: Vec<str> = []
+    for pair in p.pairs {
+        let name = pair.0.clone()
+        if name.starts_with("_") || std.text.lower(name).contains("password") || holds(names, name) { continue }
+        names.push(name)
+    }
+    names
+}
+
+/// The fields of a JSON object, nested ones named as a form names them:
+/// `address[city]`, `items[0][name]`, `tags[0]`. Text is trimmed and values read
+/// as in `json_params`. A key with `[` or `]`, or more than 16 levels, is a 422.
+pub fn nested_json_params(req: http.Request) -> Params fails { Abort } {
+    let value = try { std.json.Value.parse_bytes(req.body_bytes())? } catch {
+        std.json.Bad { .. } => fail Abort { status: 400, message: "The body is not valid JSON." }
+    }
+    let pairs: Vec<(str, str)> = []
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { flatten(keys[i], keys[i], values[i], mut pairs, 0)? }
+        }
+        _ => fail Abort { status: 422, message: "Send a JSON object." }
+    }
+    Params { pairs }
+}
+
+fn flatten(name: str, key: str, value: std.json.Value, mut pairs: Vec<(str, str)>, depth: u64) fails { Abort } {
+    if depth > 16 || key.contains("[") || key.contains("]") { fail Abort { status: 422, message: INVALID } }
+    match value {
+        .Object { keys, values } => {
+            // An empty object in a list is still one of its items.
+            if keys.len() == 0 && key.is_empty() { pairs.push((name.clone(), "")) }
+            for i in 0..keys.len() { flatten("$name[${keys[i]}]", keys[i], values[i], mut pairs, depth + 1)? }
+        }
+        .List { items } => {
+            for i in 0..items.len() { flatten("$name[$i]", "", items[i], mut pairs, depth + 1)? }
+        }
+        .Null => pairs.push((name.clone(), ""))
+        .Bool { value: ticked } => pairs.push((name.clone(), if ticked { "on" } else { "" }))
+        .Str { value: text } => pairs.push((name.clone(), tidy(key, text)))
+        .Number { .. } => pairs.push((name.clone(), std.json.Value.encode(value)))
+    }
+}
+"## },
         File { path: "vendor/marrow/http/hints.blood", text: r##"namespace marrow
 
 /// The most pages one page asks the browser to fetch ahead.
@@ -16218,11 +16351,17 @@ pub fn route_after(name: str, mut session: Session, move response: http.Response
 /// fills each field from the input of the same name and adds what is wrong to
 /// `errors`. `str` fields are required, `i64` fields must be whole numbers from
 /// 0, and `bool` fields are checkboxes. `Option<str>` and `Option<i64>` may be
-/// left out or blank, and are then `.None`. Other types are refused.
+/// left out or blank, and are then `.None`.
+///
+/// A field whose type also derives `Input` reads `field[name]` and names its
+/// errors `field.name`; `Option` of one is `.None` when nothing was sent under
+/// it. `Vec<str>` reads a list, and a `Vec` of an `Input` struct reads
+/// `field[0][name]`, `field[1][name]`. Other types are refused.
 ///
 /// `@marrow.Input(..)` on a field adds rules: `min` and `max` (characters of
-/// text, or the value of a number), and `email: true` or `url: true` for text.
-@deriver(derive_input, uses: [input_str, input_int, input_opt_str, input_opt_int, Params.boolean], attrs: InputRules)
+/// text, the value of a number, or the items of a list), and `email: true` or
+/// `url: true` for text.
+@deriver(derive_input, uses: [input_str, input_int, input_opt_str, input_opt_int, input_nested, input_opt_nested, input_strings, input_list, Params.boolean], attrs: InputRules)
 pub trait Input {
     fn from_params(p: Params, mut errors: Errors) -> Self from {};
 }
@@ -16273,6 +16412,47 @@ pub fn input_opt_int(p: Params, mut errors: Errors, key: str, min: i64, max: i64
     let text = p.text(key)
     if text.trim().is_empty() { return .None }
     .Some(input_int(p, mut errors, key, min, max))
+}
+
+/// A struct inside a derived `Input`, read from `key[..]`.
+pub fn input_nested<T: Input>(p: Params, mut errors: Errors, key: str) -> T {
+    errors.within(key)
+    let made = T.from_params(p.nested(key), mut errors)
+    errors.leave()
+    made
+}
+
+/// A struct that may be left out altogether.
+pub fn input_opt_nested<T: Input>(p: Params, mut errors: Errors, key: str) -> Option<T> {
+    if p.nested(key).pairs.is_empty() { return .None }
+    let made: T = input_nested(p, mut errors, key)
+    .Some(made)
+}
+
+/// A list of text in a derived `Input`.
+pub fn input_strings(p: Params, mut errors: Errors, key: str, min: u64, max: u64) -> Vec<str> {
+    let values = p.all(key)
+    check_count(mut errors, key, values.len(), min, max)
+    values
+}
+
+/// A list of structs in a derived `Input`.
+pub fn input_list<T: Input>(p: Params, mut errors: Errors, key: str, min: u64, max: u64) -> Vec<T> {
+    let indexes = p.indexes(key)
+    check_count(mut errors, key, indexes.len(), min, max)
+    let inside = p.nested(key)
+    let made: Vec<T> = []
+    for index in indexes {
+        errors.within("$key.$index")
+        made.push(T.from_params(inside.nested(index), mut errors))
+        errors.leave()
+    }
+    made
+}
+
+priv fn check_count(mut errors: Errors, key: str, count: u64, min: u64, max: u64) {
+    if count < min { errors.reject_with(key, "min_items", "must have at least $min items", [("min", "$min")]) }
+    if max < INPUT_MAX && count > max { errors.reject_with(key, "max_items", "must not have more than $max items", [("max", "$max")]) }
 }
 
 /// The number a field's attribute gives for `key`, or `fallback`.
@@ -16329,7 +16509,25 @@ pub fn derive_input(s: std.meta.Schema) -> std.meta.DerivePlan {
                 if optional { return std.meta.DerivePlan.Refuse { field: name, reason: "a checkbox is never absent: use bool" } }
                 quote { marrow.Params.boolean($p, $key) }
             }
-            _ => return std.meta.DerivePlan.Refuse { field: name, reason: "Input fields are str, i64, bool, Option<str> or Option<i64>" }
+            std.meta.TyNode.Named { .. } => {
+                if std.meta.is_instance(s, ty, "std.Vec", 1) {
+                    if optional { return std.meta.DerivePlan.Refuse { field: name, reason: "a list that was not sent is empty: use Vec" } }
+                    let item = ty
+                    if std.meta.ty_node(s, ty) is std.meta.TyNode.Named { args, .. } { item = args[0] }
+                    let min = std.meta.uint_lit(mut b, bound(fields[i].attrs, "min", 0))
+                    let max = std.meta.uint_lit(mut b, bound(fields[i].attrs, "max", INPUT_MAX))
+                    if std.meta.ty_node(s, item) is std.meta.TyNode.Str {
+                        quote { marrow.input_strings($p, mut $errors, $key, $min, $max) }
+                    } else {
+                        quote { marrow.input_list($p, mut $errors, $key, $min, $max) }
+                    }
+                } else if optional {
+                    quote { marrow.input_opt_nested($p, mut $errors, $key) }
+                } else {
+                    quote { marrow.input_nested($p, mut $errors, $key) }
+                }
+            }
+            _ => return std.meta.DerivePlan.Refuse { field: name, reason: "Input fields are str, i64, bool, an Input struct, Option of one of these but bool, or a Vec of str or Input structs" }
         }
         inits.push(std.meta.FieldInit { name, value })
     }
@@ -22482,6 +22680,62 @@ pub fn assert_database_count(table: str, count: i64) needs { sql.Db, std.test.As
     if found != count { std.test.fail_msg("expected $count rows in `$table`, found $found") }
 }
 "## },
+        File { path: "vendor/marrow/validation/custom_rules.blood", text: r##"namespace marrow
+
+// Rules of the application's own, and stopping after the first failure.
+
+/// A rule to be used on many fields, as Laravel's rule objects:
+///
+///     pub struct Even {}
+///     impl marrow.ValidationRule for Even {
+///         fn name(rule: Self) -> str { "even" }
+///         fn check(rule: Self, value: str) -> Option<str> {
+///             if (std.num.parse_i64(value) ?? 1) % 2 == 0 { .None } else { .Some("must be even") }
+///         }
+///     }
+///
+///     errors.rule("seats", form.text("seats"), Even {})
+///
+/// A rule that reads the database is written as a function that takes the
+/// `Errors` and calls `reject`.
+pub trait ValidationRule {
+    /// What custom messages and translations call the rule, as `required`.
+    fn name(rule: Self) -> str;
+    /// `.None` when the value passes, otherwise what is wrong with it.
+    fn check(rule: Self, value: str) -> Option<str>;
+}
+
+/// Runs one of the application's rules on a value.
+pub fn Errors.rule<R: ValidationRule>(mut e: Errors, field: str, value: str, rule: R) {
+    let name = rule.name()
+    if rule.check(value) is .Some(message) { e.reject(field, name, message) }
+}
+
+/// Keeps only the first rule that fails for `field`, as Laravel's `bail`; the
+/// database rules after it are not run. Call it before the rules.
+/// `items.*.name` stands for every item. `Errors.add` is not affected.
+pub fn Errors.bail(mut e: Errors, field: str) { e.bailed.push(e.full_name(field)) }
+
+/// Stops at the first rule that fails, on any field, as Laravel's
+/// `stopOnFirstFailure`. Call it before the rules.
+pub fn Errors.stop_on_first_failure(mut e: Errors) { e.first_only = true }
+
+/// Whether a rule for the field named `name` in full would say nothing.
+fn Errors.skips(e: Errors, name: str) -> bool {
+    if e.first_only && !e.list.is_empty() { return true }
+    if e.bailed.is_empty() { return false }
+    let any = any_item(name)
+    for bailed in e.bailed {
+        if bailed == name || bailed == any {
+            for found in e.list {
+                if found.field == name { return true }
+            }
+            return false
+        }
+    }
+    false
+}
+"## },
         File { path: "vendor/marrow/validation/format_rules.blood", text: r##"namespace marrow
 
 // Exact formats: dates written a given way, multiples of a number, and values
@@ -22658,12 +22912,156 @@ pub fn Errors.unique<T: sql.ToVal + Clone>(mut e: Errors, field: str, value: T, 
 /// `unique` among the rows that meet `condition`, such as those of one team:
 /// `sql"team_id = $team"`.
 pub fn Errors.unique_where<T: sql.ToVal + Clone>(mut e: Errors, field: str, value: T, target: str, ignore: i64, condition: sql.Query) needs { sql.Db } fails { sql.Error } {
+    if e.skips(e.full_name(field)) { return }
     let parts = target.split(".")
     let table = sql.ident(parts.get_cloned(0) ?? "")
     let column = sql.ident(parts.get_cloned(1) ?? field.clone())
     let held = sql.bind(value.clone())
     if sql"SELECT COUNT(*) FROM $table WHERE $column = $held AND id != $ignore AND ($condition)".scalar<i64>()? > 0 {
         e.reject(field, "unique", "is already taken")
+    }
+}
+"## },
+        File { path: "vendor/marrow/validation/list_rules.blood", text: r##"namespace marrow
+
+// More rules for lists and objects. A list is what `Params.all` gives; an
+// object is the fields sent as `field[name]`.
+
+/// Rejects a list that lacks one of `required`.
+pub fn Errors.contains(mut e: Errors, field: str, values: Vec<str>, required: [str]) {
+    for wanted in required {
+        if !holds(values, wanted) {
+            e.reject_with(field, "contains", "is missing a required value", [("values", spelled_out(required))])
+            return
+        }
+    }
+}
+
+/// Rejects a list that holds one of `refused`.
+pub fn Errors.doesnt_contain(mut e: Errors, field: str, values: Vec<str>, refused: [str]) {
+    for unwanted in refused {
+        if holds(values, unwanted) {
+            e.reject_with(field, "doesnt_contain", "must not contain ${spelled_out(refused)}", [("values", spelled_out(refused))])
+            return
+        }
+    }
+}
+
+/// Rejects an object with a key other than `allowed`, or a plain value.
+pub fn Errors.allowed_keys(mut e: Errors, p: Params, field: str, allowed: [str]) {
+    let fine = !p.has(field)
+    for pair in p.pairs {
+        if below(pair.0, field) is .Some(parts) {
+            let known = false
+            for key in allowed {
+                if key == parts.0 { known = true }
+            }
+            if !known { fine = false }
+        }
+    }
+    if !fine { e.reject_with(field, "allowed_keys", "may hold only ${spelled_out(allowed)}", [("values", spelled_out(allowed))]) }
+}
+
+/// Rejects an object that lacks one of `keys`.
+pub fn Errors.required_keys(mut e: Errors, p: Params, field: str, keys: [str]) {
+    for key in keys {
+        let found = false
+        for pair in p.pairs {
+            if below(pair.0, field) is .Some(parts) && parts.0 == key { found = true }
+        }
+        if !found {
+            e.reject_with(field, "required_keys", "must hold ${spelled_out(keys)}", [("values", spelled_out(keys))])
+            return
+        }
+    }
+}
+"## },
+        File { path: "vendor/marrow/validation/more_formats.blood", text: r##"namespace marrow
+
+/// Rejects a value that starts with one of `prefixes`.
+pub fn Errors.doesnt_start_with(mut e: Errors, field: str, value: str, prefixes: [str]) {
+    for prefix in prefixes {
+        if !prefix.is_empty() && value.starts_with(prefix) {
+            e.reject_with(field, "doesnt_start_with", "must not start with ${spelled_out(prefixes)}", [("values", spelled_out(prefixes))])
+            return
+        }
+    }
+}
+
+/// Rejects a value that ends with one of `suffixes`.
+pub fn Errors.doesnt_end_with(mut e: Errors, field: str, value: str, suffixes: [str]) {
+    for suffix in suffixes {
+        if !suffix.is_empty() && value.ends_with(suffix) {
+            e.reject_with(field, "doesnt_end_with", "must not end with ${spelled_out(suffixes)}", [("values", spelled_out(suffixes))])
+            return
+        }
+    }
+}
+
+/// Rejects anything but a number with `min` to `max` digits after the point,
+/// counting zeros: `12.50` has two. Leave `max` out for exactly `min`.
+pub fn Errors.decimal(mut e: Errors, field: str, value: str, min: u64, max: u64 = 0) {
+    let most = std.num.max(min, max)
+    let places: u64 = 0
+    let point = false
+    let digits = false
+    let fine = true
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if i == 0 && (c == '-' || c == '+') { continue }
+        if c == '.' && !point {
+            point = true
+        } else if c >= '0' && c <= '9' {
+            digits = true
+            if point { places += 1 }
+        } else {
+            fine = false
+        }
+    }
+    if !fine || !digits || places < min || places > most {
+        let wanted = if most == min { "$min" } else { "$min to $most" }
+        e.reject_with(field, "decimal", "must have $wanted decimal places", [("decimal", wanted)])
+    }
+}
+
+/// Rejects a date (with or without a time) other than that of `other`.
+pub fn Errors.date_equals(mut e: Errors, field: str, value: str, other: (str, str)) {
+    let name = other.0.clone()
+    if (order_of_moments(value, other.1) ?? 1) != 0 { e.reject_with(field, "date_equals", "must be the same date as $name", [("other", name), ("date", other.1.clone())]) }
+}
+
+const ZONES: str = "/usr/share/zoneinfo"
+
+/// Rejects anything but the name of a time zone this machine knows, such as
+/// `Europe/Oslo` or `UTC`, spelled with its capitals. It reads the system's
+/// time zone files, which a minimal container may not have.
+pub fn Errors.timezone(mut e: Errors, field: str, value: str) needs { std.sys.Fs } {
+    if value != "UTC" && !zone_file(value) { e.reject(field, "timezone", "must be a time zone") }
+}
+
+fn zone_file(name: str) -> bool needs { std.sys.Fs } {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let fits = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '-' || c == '+'
+        if !fits { return false }
+    }
+    try {
+        // Each part is looked up in its folder's listing, so that case counts
+        // and nothing outside the folder can be named.
+        let path = ZONES.clone()
+        for part in name.split("/") {
+            let found = false
+            for entry in std.sys.Fs.list(path)? {
+                if entry.name == part { found = true }
+            }
+            if !found { return false }
+            path = "$path/$part"
+        }
+        let bytes = std.sys.Fs.read(path)?
+        bytes.len() > 4 && bytes[0] == 'T' && bytes[1] == 'Z' && bytes[2] == 'i' && bytes[3] == 'f'
+    } catch {
+        std.sys.IoError { .. } => false
     }
 }
 "## },
@@ -23019,16 +23417,21 @@ fn holds(seen: Vec<str>, value: str) -> bool {
 /// The entries of a list sent as `key[0][name]`, `key[1][name]`, one `Params`
 /// per index, in the order the indexes first appear.
 pub fn Params.list(p: Params, key: str) -> Vec<Params> {
-    let indexes: Vec<str> = []
-    for pair in p.pairs {
-        if below(pair.0, key) is .Some(parts) && is_index(parts.0) && !holds(indexes, parts.0) {
-            indexes.push(parts.0.clone())
-        }
-    }
     let inside = p.nested(key)
     let entries: Vec<Params> = []
-    for index in indexes { entries.push(inside.nested(index)) }
+    for index in p.indexes(key) { entries.push(inside.nested(index)) }
     entries
+}
+
+/// The indexes of the list `key`, in the order they first appear.
+fn Params.indexes(p: Params, key: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for pair in p.pairs {
+        if below(pair.0, key) is .Some(parts) && is_index(parts.0) && !holds(found, parts.0) {
+            found.push(parts.0.clone())
+        }
+    }
+    found
 }
 "## },
         File { path: "vendor/marrow/validation/password_rules.blood", text: r##"namespace marrow
@@ -23088,6 +23491,7 @@ fn has_match(value: str, pattern: str) -> bool {
 ///
 ///     errors.current_password("current_password", form.text("current_password"), session.user_id())?
 pub fn Errors.current_password(mut e: Errors, field: str, value: str, user: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    if e.skips(e.full_name(field)) { return }
     let known = user > 0 && sql"SELECT COUNT(*) FROM users WHERE id = $user".scalar<i64>()? > 0
     if !known {
         e.reject(field, "current_password", "is not right")
@@ -23097,6 +23501,160 @@ pub fn Errors.current_password(mut e: Errors, field: str, value: str, user: i64)
         .Some(right) => { if !right { e.reject(field, "current_password", "is not right") } }
         .None => e.reject(field, "current_password_throttled", "was wrong too often: try again in a minute")
     }
+}
+"## },
+        File { path: "vendor/marrow/validation/presence_rules.blood", text: r##"namespace marrow
+
+// Rules about whether a field was filled in, or sent at all, and what that
+// depends on. A rule that looks at other fields takes each as `(name, value)`.
+// A rule that must tell an empty field from one not sent takes the `Params`;
+// inside `Errors.within`, pass that level's own, as `p.nested("address")`.
+
+fn is_accepted(value: str) -> bool { checked(value) || value == "yes" }
+
+fn is_declined(value: str) -> bool { value == "off" || value == "0" || value == "false" || value == "no" }
+
+fn filled(value: str) -> bool { !value.trim().is_empty() }
+
+fn names(others: [(str, str)]) -> str {
+    let out = ""
+    for other in others {
+        if !out.is_empty() { out.push(", ") }
+        out.push(other.0)
+    }
+    out
+}
+
+fn filled_count(others: [(str, str)]) -> u64 {
+    let count: u64 = 0
+    for other in others {
+        if filled(other.1) { count += 1 }
+    }
+    count
+}
+
+/// Requires a value when every one of `others` has one.
+pub fn Errors.required_with_all(mut e: Errors, field: str, value: str, others: [(str, str)]) {
+    if !others.is_empty() && filled_count(others) == others.len() && !filled(value) {
+        e.reject_with(field, "required_with_all", "can't be blank", [("values", names(others))])
+    }
+}
+
+/// Requires a value when none of `others` has one.
+pub fn Errors.required_without_all(mut e: Errors, field: str, value: str, others: [(str, str)]) {
+    if !others.is_empty() && filled_count(others) == 0 && !filled(value) {
+        e.reject_with(field, "required_without_all", "can't be blank", [("values", names(others))])
+    }
+}
+
+/// Requires a value when the box `other` is ticked (`yes`, `on`, `1`, `true`).
+pub fn Errors.required_if_accepted(mut e: Errors, field: str, value: str, other: (str, str)) {
+    let name = other.0.clone()
+    if is_accepted(other.1) && !filled(value) { e.reject_with(field, "required_if_accepted", "can't be blank", [("other", name)]) }
+}
+
+/// Requires a value when `other` says `no`, `off`, `0` or `false`.
+pub fn Errors.required_if_declined(mut e: Errors, field: str, value: str, other: (str, str)) {
+    let name = other.0.clone()
+    if is_declined(other.1) && !filled(value) { e.reject_with(field, "required_if_declined", "can't be blank", [("other", name)]) }
+}
+
+/// Rejects any value unless `condition` holds.
+pub fn Errors.prohibited_unless(mut e: Errors, field: str, value: str, condition: bool) {
+    if !condition && filled(value) { e.reject(field, "prohibited_unless", "is not allowed") }
+}
+
+/// Rejects any value when the box `other` is ticked.
+pub fn Errors.prohibited_if_accepted(mut e: Errors, field: str, value: str, other: (str, str)) {
+    let name = other.0.clone()
+    if is_accepted(other.1) && filled(value) { e.reject_with(field, "prohibited_if_accepted", "is not allowed", [("other", name)]) }
+}
+
+/// Rejects any value when `other` says no.
+pub fn Errors.prohibited_if_declined(mut e: Errors, field: str, value: str, other: (str, str)) {
+    let name = other.0.clone()
+    if is_declined(other.1) && filled(value) { e.reject_with(field, "prohibited_if_declined", "is not allowed", [("other", name)]) }
+}
+
+/// When this field has a value, none of `others` may have one. The error is on
+/// this field.
+pub fn Errors.prohibits(mut e: Errors, field: str, value: str, others: [(str, str)]) {
+    if filled(value) && filled_count(others) > 0 {
+        e.reject_with(field, "prohibits", "can't be sent together with ${names(others)}", [("other", names(others))])
+    }
+}
+
+/// Requires a ticked box when `condition` holds.
+pub fn Errors.accepted_if(mut e: Errors, field: str, value: str, condition: bool) {
+    if condition && !is_accepted(value) { e.reject(field, "accepted_if", "must be accepted") }
+}
+
+/// Rejects anything but `no`, `off`, `0` or `false`.
+pub fn Errors.declined(mut e: Errors, field: str, value: str) {
+    if !is_declined(value) { e.reject(field, "declined", "must be declined") }
+}
+
+/// `declined` when `condition` holds.
+pub fn Errors.declined_if(mut e: Errors, field: str, value: str, condition: bool) {
+    if condition && !is_declined(value) { e.reject(field, "declined_if", "must be declined") }
+}
+
+/// Whether the field was sent, as one value or as a list or object.
+fn sent(p: Params, field: str) -> bool {
+    for pair in p.pairs {
+        if pair.0 == field || below(pair.0, field) is .Some(_) { return true }
+    }
+    false
+}
+
+fn sent_count(p: Params, others: [str]) -> u64 {
+    let count: u64 = 0
+    for other in others {
+        if sent(p, other) { count += 1 }
+    }
+    count
+}
+
+priv fn Errors.present_when(mut e: Errors, p: Params, field: str, wanted: bool, rule: str, others: [str]) {
+    if wanted && !sent(p, field) { e.reject_with(field, rule, "must be present", [("values", spelled_out(others))]) }
+}
+
+priv fn Errors.missing_when(mut e: Errors, p: Params, field: str, wanted: bool, rule: str, others: [str]) {
+    if wanted && sent(p, field) { e.reject_with(field, rule, "must not be sent", [("values", spelled_out(others))]) }
+}
+
+/// Rejects a field that was not sent. An empty one counts as sent.
+pub fn Errors.present(mut e: Errors, p: Params, field: str) { e.present_when(p, field, true, "present", []) }
+
+pub fn Errors.present_if(mut e: Errors, p: Params, field: str, condition: bool) { e.present_when(p, field, condition, "present_if", []) }
+
+pub fn Errors.present_unless(mut e: Errors, p: Params, field: str, condition: bool) { e.present_when(p, field, !condition, "present_unless", []) }
+
+/// Requires the field to be sent when any of `others` is.
+pub fn Errors.present_with(mut e: Errors, p: Params, field: str, others: [str]) {
+    e.present_when(p, field, sent_count(p, others) > 0, "present_with", others)
+}
+
+/// Requires the field to be sent when all of `others` are.
+pub fn Errors.present_with_all(mut e: Errors, p: Params, field: str, others: [str]) {
+    e.present_when(p, field, !others.is_empty() && sent_count(p, others) == others.len(), "present_with_all", others)
+}
+
+/// Rejects a field that was sent at all, even empty.
+pub fn Errors.missing(mut e: Errors, p: Params, field: str) { e.missing_when(p, field, true, "missing", []) }
+
+pub fn Errors.missing_if(mut e: Errors, p: Params, field: str, condition: bool) { e.missing_when(p, field, condition, "missing_if", []) }
+
+pub fn Errors.missing_unless(mut e: Errors, p: Params, field: str, condition: bool) { e.missing_when(p, field, !condition, "missing_unless", []) }
+
+/// Rejects the field when any of `others` is sent too.
+pub fn Errors.missing_with(mut e: Errors, p: Params, field: str, others: [str]) {
+    e.missing_when(p, field, sent_count(p, others) > 0, "missing_with", others)
+}
+
+/// Rejects the field when all of `others` are sent too.
+pub fn Errors.missing_with_all(mut e: Errors, p: Params, field: str, others: [str]) {
+    e.missing_when(p, field, !others.is_empty() && sent_count(p, others) == others.len(), "missing_with_all", others)
 }
 "## },
         File { path: "vendor/marrow/validation/rules.blood", text: r##"namespace marrow
@@ -23118,6 +23676,7 @@ pub fn Errors.reject(mut e: Errors, field: str, rule: str, default: str) {
 /// `reject` with the values a translation may name, as `:max`.
 pub fn Errors.reject_with(mut e: Errors, field: str, rule: str, default: str, values: [(str, str)]) {
     let name = e.full_name(field)
+    if e.skips(name) { return }
     let exact = "$name.$rule"
     let any = "${any_item(name)}.$rule"
     let chosen: Option<str> = .None
@@ -23223,6 +23782,7 @@ pub fn Errors.required_with(mut e: Errors, field: str, value: str, other_value: 
 /// or `table.column`. It goes into the query, so write it in your own code and
 /// never take it from a request. An `id` is a whole number.
 pub fn Errors.exists(mut e: Errors, field: str, value: str, target: str) needs { sql.Db } fails { sql.Error } {
+    if e.skips(e.full_name(field)) { return }
     let parts = target.split(".")
     let table = parts.get_cloned(0) ?? ""
     let column = parts.get_cloned(1) ?? "id"
@@ -23263,6 +23823,9 @@ pub struct Errors {
     priv path: Vec<str>
     /// Which rule gave which error, for translating it.
     priv told: Vec<Told>
+    /// The fields that keep only their first error, set with `Errors.bail`.
+    priv bailed: Vec<str> = []
+    priv first_only: bool = false
 }
 
 struct Told {
@@ -23365,7 +23928,7 @@ pub fn Errors.alpha_dash(mut e: Errors, field: str, value: str) {
 
 /// Rejects a checkbox that was not ticked.
 pub fn Errors.accepted(mut e: Errors, field: str, value: str) {
-    if value != "on" && value != "1" && value != "true" { e.reject(field, "accepted", "must be accepted") }
+    if !is_accepted(value) { e.reject(field, "accepted", "must be accepted") }
 }
 
 /// Whether a checkbox or a flag sent with a form is on.
