@@ -418,6 +418,37 @@ provide { marrow.Events.Fake } {
 
 Code that dispatches lists `marrow.Events` in its `needs`, and so does everything up to it: from a handler that is `routes.answer`, `routes.dispatch`, `App.Web` in `app.blood` and `serve_app` in `main.blood`. `main` already provides `marrow.Events.Live`; a test that dispatches, or that provides `App.Web`, has to provide it or a fake. A listener is a branch of `listen`, so what any listener needs is in the rows of `listen` and `dispatch`, and `run_queued`. Apps made earlier copy `events/listeners.blood` from a new project, provide `marrow.Events.Live` in `main` and add `if job.name == marrow.LISTENER_JOB { return events.run_queued(job) }` to `jobs/handle.blood`.
 
+## Broadcasting
+
+The server can push events to open pages on public and private channels, over [server-sent events](https://developer.mozilla.org/docs/Web/API/EventSource). It is off until three things are done.
+
+1. Add the table to `database/migrations.blood`, at a version of your own: `all.append_move(marrow.broadcast_migrations(30))`.
+2. Say who may listen to private channels. `channel` is the name without `private-`, and anything not allowed is refused:
+
+```blood
+pub layer App.Channels: marrow.Channels needs { sql.Db } {
+    fn allows(user: marrow.User, channel: str) -> bool fails { sql.Error } {
+        if marrow.channel_params("orders.{user}", channel) is .Some(found) { return found[0] == "${user.id}" }
+        false
+    }
+}
+```
+
+3. In `serve_app` in `main.blood`, call `provide { App.Channels } { marrow.serve_broadcasting(options, config)? }` instead of `marrow.serve(options)?`. An app with public channels only provides `marrow.Channels.Refuse`.
+
+Send with `marrow.broadcast("news", "posted", json)?` or `marrow.broadcast_private("orders.7", "shipped", json)?`, from a handler or a queued job. Inside a transaction it is sent only if the transaction commits. Listen in the page:
+
+```js
+const stream = new EventSource("/broadcasting?channel=news,private-orders.7");
+stream.addEventListener("shipped", (e) => { const { channel, data } = JSON.parse(e.data); });
+```
+
+`data` is the text that was sent, so parse it again if it is JSON. A stream needs one refused channel to be refused whole (403), and then the browser stops trying. Requests from another origin are refused. A private stream needs a signed-in browser session: it is checked before each message and every 5 seconds, and signing out, "sign out everywhere else" or a password change ends it. Every stream ends after an hour and the browser opens a new one. Messages sent while a page is not connected are not sent again. Channel and event names are 1 to 100 letters, digits, `_`, `-`, `.`, `:` or `|`; data is at most 16 KiB.
+
+A stream holds a connection, not a thread, so other requests carry on. `BROADCAST_CONNECTIONS` (1000) bounds the streams in all, never more than half of `WEB_MAX_CONNECTIONS`; guests may fill half of them, and one user `BROADCAST_PER_USER` (10). Past a bound the answer is 503. Blood does not give the client's address, so one visitor can fill the guests' half. A reader more than 64 KiB behind is dropped.
+
+Each serving thread with a stream reads the table four times a second, so a message takes up to about a quarter of a second. Sending writes to the database, so on a site with live public pages it also makes them render again.
+
 ## Cache headers
 
 Responses are `private, no-store` unless you say otherwise. Let a route be cached in `routes.table`:
