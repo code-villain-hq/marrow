@@ -51,8 +51,8 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 - [x] Token page: list, revoke one, `last_used_at`, pruning
 - [x] Token scopes
 - [x] Token sign-in for mobile apps, including two-factor
-- [ ] Password confirmation; intended redirect after sign-in
-- [ ] Rate limit middleware with `Retry-After` and `X-RateLimit` headers
+- [x] Password confirmation; intended redirect after sign-in
+- [x] Rate limit middleware with `Retry-After` and `X-RateLimit` headers
 - [ ] Recovery codes can be regenerated; QR code for two-factor
 - [ ] Account deletion; rehash passwords on sign-in; check a reset link before showing the form
 - [ ] Authentication events
