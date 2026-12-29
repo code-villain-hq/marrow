@@ -335,7 +335,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
             return
         }
         if command == "serve" {
-            let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: mail_port()? != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", log_requests: marrow.setting("LOG_REQUESTS", "true") == "true" }
+            let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: mail_port()? != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", log_requests: marrow.setting("LOG_REQUESTS", "true") == "true", token_scopes: routes.token_scopes() }
             let options = marrow.server_options(port.to_u16())?
             // `DB_CONNECTION=pgsql` and `DB_URL` pick PostgreSQL. Its pool holds
             // up to ten connections.
@@ -639,6 +639,14 @@ pub fn table() -> marrow.Routes {
     r.public_fixed("about")
     // marrow:routes
     r
+}
+
+/// The scopes an API token can be limited to: `/tokens` offers them and
+/// `POST /api/tokens` accepts them. `make:resource --api` adds its own.
+pub fn token_scopes() -> Vec<str> {
+    let scopes: Vec<str> = []
+    // marrow:scopes
+    scopes
 }
 
 /// The path of a named route.
@@ -950,6 +958,22 @@ fn remove_account(id: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM users WHERE id = $id".exec()?
 }
 
+/// Wrong passwords a minute for a signed-in account, over every form that asks
+/// for it again: confirming, `/account`, `/tokens` and `/two-factor`.
+const PASSWORD_GUESSES: i64 = 5
+
+/// Whether `password` is the account's, or `.None` when too many were wrong.
+/// A right one is not counted, so using the forms is never limited by this.
+fn guess_password(user: i64, password: str) -> Option<bool> needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    let key = "password:$user"
+    // Counted before the check, which is slow: guesses that arrive meanwhile
+    // must already see this one.
+    if too_many(key, PASSWORD_GUESSES, 60)? { return .None }
+    if !password_matches(user, password)? { return .Some(false) }
+    take_back(key)?
+    .Some(true)
+}
+
 fn password_matches(user: i64, password: str) -> bool needs { sql.Db } fails { sql.Error, std.crypto.Argon2Error } {
     let stored = sql"SELECT password FROM users WHERE id = $user".scalar<str>()?
     verify_password(password, stored)?
@@ -971,8 +995,11 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
     errors.email("email", email)
     errors.max_length("email", email, 200)
     let moved = email != user.email
-    if moved && errors.is_empty() && !password_matches(id, form.text("current_password"))? {
-        errors.add("current_password", "is not right")
+    if moved && errors.is_empty() {
+        match guess_password(id, form.text("current_password"))? {
+            .Some(right) => { if !right { errors.add("current_password", "is not right") } }
+            .None => return too_many_attempts()
+        }
     }
     if !errors.is_empty() { return account_page(user, session.token(), html"", error_list(errors)) }
     if !change_profile(user, name, email, config)? {
@@ -1028,7 +1055,12 @@ fn update_password(req: http.Request, mut session: Session, user: User) -> http.
     errors.min_length("password", password, 8)
     errors.max_length("password", password, 200)
     errors.confirmed("password", password, form.text("password_confirmation"))
-    if errors.is_empty() && !password_matches(id, form.text("current_password"))? { errors.add("current_password", "is not right") }
+    if errors.is_empty() {
+        match guess_password(id, form.text("current_password"))? {
+            .Some(right) => { if !right { errors.add("current_password", "is not right") } }
+            .None => return too_many_attempts()
+        }
+    }
     if !errors.is_empty() { return account_page(user, session.token(), html"", error_list(errors)) }
     let hashed = hash_password(password)?
     let email = user.email
@@ -1255,7 +1287,7 @@ pub fn auth_migrations(first: i64) -> Vec<sql.Migration> {
 }
 
 /// Registers `/register`, `/login`, `/logout`, `/forgot`, `/reset`, `/verify`, `/notifications`, `/two-factor`, `/tokens`, `/confirm-password`,
-/// and `POST /api/tokens` for `auth_api`.
+/// and `POST /api/tokens` and `DELETE /api/tokens/current` for `auth_api`.
 pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     auth_table().register(mut b)?
 }
@@ -1295,6 +1327,7 @@ pub fn auth_table() -> Routes {
     r.get("account.delete", "/account/delete", AUTH + 29)
     r.post("account.destroy", "/account/delete", AUTH + 30)
     r.post("two-factor.recovery-codes", "/two-factor/recovery-codes", AUTH + 31)
+    r.delete("api.tokens.current", "/api/tokens/current", AUTH + 32)
     r
 }
 
@@ -1606,8 +1639,11 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
         let id = user.id
         if codes_limited(mut session.events, id)? { return too_many_attempts() }
         let form = params(req)
-        let stored = sql"SELECT password FROM users WHERE id = $id".scalar<str>()?
-        if !verify_password(form.text("password"), stored)? {
+        let right = match guess_password(id, form.text("password"))? {
+            .Some(answer) => answer
+            .None => return too_many_attempts()
+        }
+        if !right {
             session.flash("That password is not right.")
             return redirect("/two-factor")
         }
@@ -1863,8 +1899,11 @@ fn confirm_form(mut session: Session) -> http.Response {
 fn confirm_password(req: http.Request, mut session: Session, user: User) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
     // Each attempt may guess the password, so they are limited.
     let id = user.id
-    if too_many("confirm:$id", 5, 60)? { return too_many_attempts() }
-    if !password_matches(id, params(req).text("password"))? {
+    let right = match guess_password(id, params(req).text("password"))? {
+        .Some(answer) => answer
+        .None => return too_many_attempts()
+    }
+    if !right {
         let errors = Errors.new()
         errors.add("password", "is not right")
         return back(req, mut session, "/confirm-password", [], errors)
@@ -2339,16 +2378,16 @@ fn tokens_route(req: http.Request, mut session: Session, user: User, config: Ses
         return tokens_page(200, user.id, session.token(), config, flash, "")?
     }
     let id = user.id
-    let key = "tokens:$id"
-    if too_many(key, 5, 60)? { return too_many_attempts() }
     let form = params(req)
     let errors = Errors.new()
-    if !password_matches(id, form.text("current_password"))? {
+    let right = match guess_password(id, form.text("current_password"))? {
+        .Some(answer) => answer
+        .None => return too_many_attempts()
+    }
+    if !right {
         errors.add("current_password", "is not right")
         return tokens_page(422, id, session.token(), config, error_list(errors), form.text("name"))?
     }
-    // Only wrong passwords count towards the limit.
-    let _ = sql"DELETE FROM rate_hits WHERE key = $key".exec()?
     if route == AUTH + 25 {
         let token = std.num.parse_i64(form.text("id")) ?? 0
         session.flash(if revoke_token(id, token)? { "Token revoked." } else { "There is no such token." })
@@ -2357,6 +2396,10 @@ fn tokens_route(req: http.Request, mut session: Session, user: User, config: Ses
     let name = form.text("name")
     errors.presence("name", name)
     errors.max_length("name", name, MAX_TOKEN_NAME)
+    // Empty is no expiry; anything else must be a number of days.
+    let typed = form.text("expires_in_days")
+    let days = std.num.parse_i64(typed) ?? 0
+    if !typed.is_empty() && (days < 1 || days > MAX_TOKEN_DAYS) { errors.add("expires_in_days", "is not a number of days from 1 to $MAX_TOKEN_DAYS") }
     if !errors.is_empty() { return tokens_page(422, id, session.token(), config, error_list(errors), name)? }
     // Only scopes the application declares can be picked.
     let picked: Vec<str> = []
@@ -2365,7 +2408,7 @@ fn tokens_route(req: http.Request, mut session: Session, user: User, config: Ses
     }
     let full = config.token_scopes.is_empty() || form.text("full_access") == "on"
     let scopes = if full { ALL_SCOPES.clone() } else { std.text.join(picked, " ") }
-    let token = match issue_token(id, session.version(), name, scopes)? {
+    let token = match issue_token(id, session.version(), name, scopes, days, config.token_prefix)? {
         .Some(made) => made
         .None => return redirect("/tokens")
     }
@@ -2403,8 +2446,10 @@ fn tokens_page(status: u16, user: i64, csrf_token: str, config: SessionConfig, n
     }
     if !choices.is_empty() { choices.push(check_field("full_access", "Full access")) }
     let name_field = text_field("name", "Name", name)
+    // Constant markup: `html"..."` leaves it out of a `<select>`.
+    let expiry = html.Html.raw_trusted("<label>Expires<select name=\"expires_in_days\"><option value=\"\">Never</option><option value=\"7\">In 7 days</option><option value=\"30\">In 30 days</option><option value=\"90\">In 90 days</option><option value=\"365\">In a year</option></select></label>")
     let body = html"""
-        $note<h1>API tokens</h1>$list<h2>New token</h2><form method="post" action="/tokens">$csrf$name_field$choices$password<button>Create token</button></form>
+        $note<h1>API tokens</h1>$list<h2>New token</h2><form method="post" action="/tokens">$csrf$name_field$expiry$choices$password<button>Create token</button></form>
         <p><a href="/">Home</a></p>
         """
     page(status, "API tokens", body)
@@ -2430,6 +2475,8 @@ struct TokenRequest {
     code: str
     /// `.None` when not sent, which asks for full access.
     scopes: Option<Vec<str>>
+    /// `.None` when not sent: the token does not expire.
+    expires_in_days: Option<i64>
 }
 
 fn read_token_request(body: [u8]) -> TokenRequest fails { std.json.Bad } {
@@ -2441,12 +2488,18 @@ fn read_token_request(body: [u8]) -> TokenRequest fails { std.json.Bad } {
         while list.next_elem()? is .Some(one) { names.push(one.as_str()?) }
         scopes = .Some(names)
     }
+    let expires_in_days: Option<i64> = .None
+    if json.opt_field("expires_in_days")? is .Some(found) {
+        let value = found
+        expires_in_days = .Some(value.as_i64()?)
+    }
     TokenRequest {
         email: json.str_or("email", "")?,
         password: json.str_or("password", "")?,
         device_name: json.str_or("device_name", "")?,
         code: json.str_or("code", "")?,
         scopes,
+        expires_in_days,
     }
 }
 
@@ -2458,7 +2511,8 @@ pub struct IssuedToken {
 }
 
 /// Answers `POST /api/tokens`, where an app without a browser session trades an
-/// email, password and, if two-factor is on, a code for a token. `.None` when
+/// email, password and, if two-factor is on, a code for a token, and
+/// `DELETE /api/tokens/current`, which revokes the token that asks. `.None` when
 /// the request is for something else. Call it for `/api/` requests before your
 /// own handler.
 pub fn auth_api(req: http.Request, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
@@ -2468,13 +2522,33 @@ pub fn auth_api(req: http.Request, config: SessionConfig) -> Option<http.Respons
 
 /// `auth_api`, adding the authentication events of the request to `heard`.
 pub fn auth_api_heard(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEvent>) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    if req.route_id() != AUTH + 26 || req.method() != .Post || (std.text.from_utf8_slice(req.path()) ?? "") != "/api/tokens" { return .None }
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    if req.route_id() == AUTH + 32 && req.method() == .Delete && path == "/api/tokens/current" {
+        return try { .Some(revoke_current(req)?) } catch {
+            e => {
+                std.sys.Stdio.eprintln("token revocation failed")
+                .Some(api_error(500, "server error"))
+            }
+        }
+    }
+    if req.route_id() != AUTH + 26 || req.method() != .Post || path != "/api/tokens" { return .None }
     try { .Some(token_sign_in(req, config, mut heard)?) } catch {
         e => {
             std.sys.Stdio.eprintln("token sign-in failed")
             .Some(api_error(500, "server error"))
         }
     }
+}
+
+/// `DELETE /api/tokens/current`: an app signing out removes the token it sent,
+/// whatever its scopes, and no other.
+fn revoke_current(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let found = match bearer(req)? {
+        .Some(known) => known
+        .None => return unauthenticated()
+    }
+    let _ = revoke_token(found.user.id, found.token)?
+    no_content()
 }
 
 fn token_sign_in(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEvent>) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError } {
@@ -2502,6 +2576,11 @@ fn token_sign_in(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEv
         }
         scopes = std.text.join(asked, " ")
     }
+    let days: i64 = 0
+    if input.expires_in_days is .Some(asked) {
+        if asked < 1 || asked > MAX_TOKEN_DAYS { errors.add("expires_in_days", "is not a number of days from 1 to $MAX_TOKEN_DAYS") }
+        days = asked
+    }
     if !errors.is_empty() { return invalid(errors) }
     let account = match check_password(input.email, input.password, false, mut heard)? {
         .Limited => return api_error(429, "too many attempts")
@@ -2524,7 +2603,7 @@ fn token_sign_in(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEv
             return invalid(errors)
         }
     }
-    let token = match issue_token(id, account.session_version, input.device_name, scopes)? {
+    let token = match issue_token(id, account.session_version, input.device_name, scopes, days, config.token_prefix)? {
         .Some(made) => made
         .None => return api_error(409, "the account changed, try again")
     }
@@ -2587,12 +2666,15 @@ fn tidy_scopes(scopes: str) -> str {
     std.text.join(kept, " ")
 }
 
-/// A new API token for a user, expiring after `days` (never when 0), limited to
+/// The longest a token may be asked to last.
+const MAX_TOKEN_DAYS: i64 = 3650
+
+/// A new API token for a user, starting with `prefix` and expiring after `days` (never when 0), limited to
 /// `scopes`, which are separated by spaces. It is shown once: only its digest is
 /// kept. Never call it on behalf of a request that a token signed in: that
 /// token could then give itself more.
-pub fn create_token(user: i64, name: str, days: i64 = 0, scopes: str = "*") -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
-    let token = new_token()?
+pub fn create_token(user: i64, name: str, days: i64 = 0, scopes: str = "*", prefix: str = "mt_") -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let token = new_token(prefix)?
     let hash = token_digest(token)
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let expires = if days > 0 { now + days * 86400 } else { 0 }
@@ -2601,22 +2683,35 @@ pub fn create_token(user: i64, name: str, days: i64 = 0, scopes: str = "*") -> s
     token
 }
 
-fn new_token() -> str needs { std.sys.Random } fails { std.os.Errno } { "mt_${random_hex(32)?}" }
+fn new_token(prefix: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let start = if prefix_allowed(prefix) { prefix.clone() } else { "mt_" }
+    "$start${random_hex(32)?}"
+}
+
+/// Whether every character of `prefix` may stand in a bearer token.
+fn prefix_allowed(prefix: str) -> bool {
+    for c in prefix.chars() {
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !letter && c != '-' && c != '.' && c != '_' && c != '~' && c != '+' && c != '/' { return false }
+    }
+    true
+}
 
 /// `create_token` for someone who has just given their password. `.None` when
 /// the account's session counter moved since it was checked, as a password
 /// change in between does: that change removed every token.
-fn issue_token(user: i64, version: i64, name: str, scopes: str) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
-    let token = new_token()?
+fn issue_token(user: i64, version: i64, name: str, scopes: str, days: i64, prefix: str) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let token = new_token(prefix)?
     let hash = token_digest(token)
     let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let expires = if days > 0 { now + days * 86400 } else { 0 }
     let kept = tidy_scopes(scopes)
     // On PostgreSQL the account is locked, so a password change waits for this
     // token and then removes it, or goes first and leaves none to make.
     let insert = if on_postgres() {
-        sql"INSERT INTO api_tokens(user_id, name, hash, scopes, created_at) SELECT id, $name, $hash, $kept, $now FROM users WHERE id = $user AND session_version = $version FOR SHARE"
+        sql"INSERT INTO api_tokens(user_id, name, hash, expires, scopes, created_at) SELECT id, $name, $hash, $expires, $kept, $now FROM users WHERE id = $user AND session_version = $version FOR SHARE"
     } else {
-        sql"INSERT INTO api_tokens(user_id, name, hash, scopes, created_at) SELECT id, $name, $hash, $kept, $now FROM users WHERE id = $user AND session_version = $version"
+        sql"INSERT INTO api_tokens(user_id, name, hash, expires, scopes, created_at) SELECT id, $name, $hash, $expires, $kept, $now FROM users WHERE id = $user AND session_version = $version"
     }
     let made = insert.exec()?
     if made == 1 { .Some(token) } else { .None }
@@ -3032,6 +3127,16 @@ fn count_use(key: str, max: i64, seconds: i64) -> bool needs { sql.Db, std.sys.C
     let since = now - seconds
     let _ = sql"DELETE FROM rate_hits WHERE key = $key AND at <= $since".exec()?
     sql"INSERT INTO rate_hits(key, at) SELECT $key, $now WHERE (SELECT COUNT(*) FROM rate_hits WHERE key = $key) < $max".exec()? == 0
+}
+
+/// Removes the newest use of `key`, and only that one: earlier ones stay.
+fn take_back(key: str) needs { sql.Db } fails { sql.Error } {
+    let delete = if on_postgres() {
+        sql"DELETE FROM rate_hits WHERE ctid = (SELECT ctid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)"
+    } else {
+        sql"DELETE FROM rate_hits WHERE rowid = (SELECT rowid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)"
+    }
+    let _ = delete.exec()?
 }
 
 /// The last address in `X-Forwarded-For`: the one the nearest proxy added.
@@ -4456,14 +4561,15 @@ pub fn sync_links(table: str, own: str, id: i64, other: str, wanted: [i64]) -> C
 /// keep with the join table's columns to set, on new links and existing ones.
 /// Columns not named keep what they hold. All of it happens or none does.
 /// `stamped` also sets `updated_at`. Naming `own` or `other` fails with
-/// `sql.Error.Usage`.
+/// `sql.Error.Usage`, however it is capitalised, as SQL reads it.
 pub fn sync_links_with(table: str, own: str, id: i64, other: str, links: [(i64, [(str, sql.Val)])], stamped: bool = false) -> Changes needs { sql.Db } fails { sql.Error } {
     let wanted: Vec<i64> = []
     for link in links {
         let (key, values) = link
         for pair in values {
             let (column, _) = pair
-            if column == own || column == other { fail sql.Error.Usage }
+            let named = std.text.lower(column)
+            if named == std.text.lower(own) || named == std.text.lower(other) { fail sql.Error.Usage }
         }
         wanted.push(key)
     }
@@ -5860,7 +5966,7 @@ fn invalid_response(status: u16, errors: Vec<FieldError>) -> http.Response {
 }
 
 /// `middleware`, the "token" middleware and "scope:<name>", which lets through
-/// only a request that has that scope. An API client that is refused gets 401
+/// only a request that has that scope ("scope:a|b": one of them). An API client that is refused gets 401
 /// or 403 as JSON instead of being sent to a page.
 pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if name == TOKEN { return token_middleware(req, mut session)? }
@@ -5878,8 +5984,12 @@ pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> O
         } else {
             let rest: view str = name[SCOPE.len()..]
             let scope = rest.to_owned()
-            if session.has_scope(scope) { return .None }
-            return .Some(insufficient_scope(req, scope))
+            // "scope:a|b" lets through a token with any one of them.
+            let wanted = scope.split("|")
+            for one in wanted {
+                if session.has_scope(one) { return .None }
+            }
+            return .Some(insufficient_scope(req, std.text.join(wanted, " "), wanted.len() > 1))
         }
     }
     let answer = match middleware(gate, mut session)? {
@@ -5938,8 +6048,8 @@ fn token_middleware(req: http.Request, mut session: Session) -> Option<http.Resp
 }
 
 /// A 403 for a token that was not given the scope a route asks for.
-fn insufficient_scope(req: http.Request, scope: str) -> http.Response {
-    let message = "this token does not have the scope $scope"
+fn insufficient_scope(req: http.Request, scope: str, any: bool) -> http.Response {
+    let message = if any { "this token has none of the scopes $scope" } else { "this token does not have the scope $scope" }
     if !wants_json(req) { return forbidden() }
     api_error(403, message).with_header("WWW-Authenticate", "Bearer error=\"insufficient_scope\", scope=\"$scope\"")
 }
@@ -8811,6 +8921,9 @@ pub struct SessionConfig {
     /// The scopes an API token can be limited to. With none, every token has
     /// full access.
     pub token_scopes: Vec<str> = []
+    /// What new API tokens start with, so a secret scanner can recognize them.
+    /// Letters, digits and `-._~+/`; anything else means "mt_".
+    pub token_prefix: str = "mt_"
     /// Write a line to stderr for every request. It costs a system call each
     /// time; a proxy's access log records the same.
     pub log_requests: bool = true
