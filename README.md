@@ -179,13 +179,15 @@ let comment = models.Comment.viewable(id, user)?     // also changeable, deletab
 
 For your own models, `find_or_fail` then `can_view(user).authorize()?` does the same.
 
+To bind by something other than the id, a resource's `:unique`, `uuid` and `ulid` columns also get `find_by_<column>`, `viewable_by_<column>`, `changeable_by_<column>` and `deletable_by_<column>`, for a route of your own such as `/p/{slug}`: `models.Page.viewable_by_slug(req.param(0) ?? "", user)?`. The generated pages still use the id.
+
 A `@derive` on a handler could generate that line, since Blood lets a deriver read a function's signature and write another function. Marrow has none: you still write the route and its dispatch, so it would only move `viewable` from that line into an attribute.
 
 Apps made earlier keep their handlers as they are. `make:resource` needs the current `vendor/marrow`, and says so if it is older.
 
 ### Typed URL functions
 
-`marrow make:resource comment ..` adds `comments_index_url()`, `comments_show_url(id)`, and the same for `create`, `store`, `edit`, `update` and `destroy` to `routes/web.blood`. Call them as `routes.comments_show_url(comment.id)`: a misspelt name or a missing id does not compile. An action dropped with `only` or `except` still has its function, which then gives `/missing-route/..`. For routes you write yourself, add a function beside them in the same way. The generator does this only for resources it makes from now on.
+`marrow make:resource comment ..` adds `comments_index_url()`, `comments_show_url(id)`, and the same for `create`, `store`, `edit`, `update` and `destroy` to `routes/web.blood`. Call them as `routes.comments_show_url(comment.id)`: a misspelt name or a missing id does not compile. An action dropped with `only` or `except` still has its function, which then gives `/missing-route/..`. With `api` it also adds `comments_api_show_url(id)` and the other four. For routes you write yourself, add a function beside them in the same way. The generator does this only for resources it makes from now on.
 
 ### Partial and nested resources
 
@@ -1301,12 +1303,41 @@ marrow.alter_table("posts").drop_foreign("user_id").drop_check("posts_rank_posit
 marrow make:resource event title:string venue:references:nullable done:boolean due:date starts:timestamp seats:integer:nullable:default=10 timestamps
 ```
 
-- A column is `name:type` (`string`, `text`, `integer`, `boolean`, `date`, `timestamp`) or `other:references`, followed by `:nullable`, `:unique` and, last, `:default=value`. `timestamps` adds `created_at` and `updated_at`.
+- A column is `name:type` (`string`, `text`, `integer`, `boolean`, `date`, `timestamp`) or `other:references`, followed by `:nullable`, `:unique`, `:hidden` and, last, `:default=value`. `timestamps` adds `created_at` and `updated_at`.
 - `name:uuid` or `name:ulid` adds a unique key the model fills when a record is saved; see [UUID and ULID keys](#uuid-and-ulid-keys).
 - Forms use number, checkbox, date and date-and-time inputs, and each value is validated. Nullable columns are `Option` fields in the model, and may be left blank. A default fills the new-record form and the database column.
 - Times are UTC, stored as `YYYY-MM-DD HH:MM:SS`; the form says so and does not convert from the visitor's time zone.
 - With `timestamps`, `update` moves `updated_at` and leaves `created_at` alone, whatever the struct holds. (This changed: new models have no `revise`, and older ones keep theirs.)
 - A boolean cannot be nullable or unique, and SQL keywords such as `order` or `on` cannot name columns. A default may not contain quotes, backslashes, `$`, braces, `;`, `?` or `__`.
+
+### Hidden columns, fill, hooks and casts
+
+`api_key:string:hidden` keeps a column out of everything the generated code sends: the list and record pages, the search, the labels in drop-downs, the API's JSON and the values put back into forms. The create form can set it; the edit form shows it blank and a blank box keeps the stored value, as does a `PUT` without it, so a nullable one cannot be emptied that way. A reference or boolean cannot be hidden. Your own pages, `Show` output and logs are not covered. Laravel's `$hidden` affects serialization only; this also covers the pages.
+
+`record.fill(form)` sets the fields that were sent and that `Model.fillable()` names, and nothing else. The list is written in the model: it starts as the plain columns, without `id`, `user_id`, references, keys, timestamps and hidden columns. It checks and saves nothing, so follow it with your validation and `update`.
+
+`retrieved` runs for each record read by `find`, `find_many`, the finders, the lists and `trashed`, not by `query()` or relationships. `create_quietly`, `update_quietly` and `delete_quietly` write with no hooks, Laravel's `without_events`; `deleting` cannot refuse a quiet delete. `restoring` and `restored` are in soft-deleting models, and the hooks together are the model's observer.
+
+A field's type is its cast. Beside `bool`, `i64`, `str`, `Option` and `marrow.Decimal`:
+
+- `marrow.Json<T>` keeps a `T` as JSON text: `tags: marrow.Json<Vec<str>>`, made as `marrow.Json { value: ["a"] }`.
+- `marrow.Encrypted` is a sealed `TEXT` column: `marrow.encrypted(crypt, "users.secret:7", plain)?` to write and `user.secret.reveal(crypt, "users.secret:7")` to read, with `crypt` from `config.encrypter()` or `session.encrypter()`. It prints as `[encrypted]`, has no `std.Json`, and cannot be searched. Old keys still read.
+- Your own type needs `impl sql.FromVal` and `impl sql.ToVal`. Accessors and mutators are methods on the model, and `saving` changes what is stored.
+
+`make:resource` does not write these two types; add such a column with a migration and edit the model and its statements.
+
+### Custom and composite keys
+
+A table may have any key (`marrow.create_table("enrollments").integer("student_id").integer("course_id").primary(["student_id", "course_id"])`). `where_key` picks its row, for `first`, `update` and `delete`, and `marrow.upsert` writes it:
+
+```blood
+let key: Vec<(str, sql.Val)> = [("student_id", sql.int(1)), ("course_id", sql.int(2))]
+let seat = marrow.query("enrollments").where_key(key).first<models.Enrollment>()?
+```
+
+An empty key or a null in it fails with `sql.Error.Usage` rather than matching every row. `marrow.uuid()` and `marrow.ulid()` make text keys for such a table. Generated resources, and `latest`, cursors and relationships, still expect an integer `id`.
+
+To read something beside the columns, `select_raw(sql"..", "name")` takes an expression with bound values and `select_sub(query, "name")` a subquery; `select_as` renames a column.
 
 ### Relationships
 
