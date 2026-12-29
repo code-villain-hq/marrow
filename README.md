@@ -725,6 +725,8 @@ errors.contains("tags", tags, ["public"])               // `doesnt_contain`
 errors.allowed_keys(form, "prefs", ["theme", "size"])   // `required_keys`
 ```
 
+In `exists` and `unique`, text that a number or UUID column cannot read, such as `seven`, matches no row, on PostgreSQL as on SQLite.
+
 `PasswordRule` asks for 8 to 200 characters unless told otherwise, and can ask for `letters`, `mixed_case`, `numbers` and `symbols`; there is no breached-password lookup. Set `SessionConfig { .., passwords: .. }` for what the register, reset and account pages ask. `current_password` shares the limit of five wrong tries a minute with the account pages. `unique` is for your own handlers: keep the unique index, and ask inside the transaction that writes.
 
 Lists and nested input name their fields by dot paths, as `items.0.name`. A form sends them as `tags[]` (read with `p.all("tags")`), `items[0][name]` (`p.list("items")`, one `Params` per entry) or `address[city]` (`p.nested("address")`):
