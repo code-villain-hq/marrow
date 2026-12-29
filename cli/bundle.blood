@@ -264,8 +264,19 @@ pub fn up() -> http.Response needs { sql.Db } fails { sql.Error } {
 /// The application's middleware, by the name routes use. Add your own names
 /// above the last line; it handles "auth", "admin", "verified", "guest" and, under /api/, "token",
 /// and refuses the rest.
+///
+/// A name may carry parameters, as "role:editor,admin":
+/// `if marrow.parameters(name, "role") is .Some(roles) { .. }`.
 pub fn run(name: str, req: http.Request, mut session: marrow.Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     marrow.route_middleware(req, name, mut session)?
+}
+
+/// Runs after the handler, for each middleware of the route that let the
+/// request through, last first. Return the response, changed or not. A name
+/// that only does something here still needs a branch in `run` that returns
+/// `.None`, or `run` refuses it.
+pub fn after(name: str, req: http.Request, mut session: marrow.Session, move response: http.Response) -> http.Response fails { sql.Error } {
+    response
 }
 "## },
         File { path: "jobs/handle.blood", text: r##"namespace jobs
@@ -555,10 +566,32 @@ pub fn handle(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock,
 fn dispatch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
     // Nobody is signed in until a middleware of the route says so.
     let session = marrow.Session.guest()
-    for name in routes.table().middleware(req.route_id()) {
-        if middleware.run(name, req, mut session)? is .Some(answer) { return answer }
+    let names = routes.table().middleware(req.route_id())
+    let passed: u64 = 0
+    let refused: Option<http.Response> = .None
+    for name in names {
+        refused = middleware.run(name, req, mut session)?
+        if refused is .Some(_) { break }
+        passed += 1
     }
-    if routes.table().redirected(req) is .Some(answer) { return answer }
+    let response = match refused {
+        .Some(refusal) => refusal
+        .None => try { answer(req, session)? } catch {
+            marrow.Abort { status, message, errors } => marrow.abort_response(req, status, message, errors)
+            e => { fail e }
+        }
+    }
+    // The same middleware on the way out, last first.
+    let public = marrow.is_public(response)
+    while passed > 0 {
+        passed -= 1
+        response = middleware.after(names[passed], req, mut session, response)?
+    }
+    marrow.no_wider_cache(public, response)
+}
+
+fn answer(req: http.Request, session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
+    if routes.table().redirected(req) is .Some(moved) { return moved }
     if req.route_id() == routes.API_ME {
         let user = marrow.signed_in(session)?
         return http.Response.json(200, Me { id: user.id, name: user.name.clone(), email: user.email.clone() })
@@ -610,12 +643,37 @@ pub fn web(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     table().register(mut b)?
 }
 
-/// Runs the route's middleware, then its handler.
+/// Runs the route's middleware, then its handler, then the middleware again on
+/// the way out: `middleware.after`, last first, for each that let the request
+/// through. They also see an error status from a refusal or an `abort`, but not
+/// a failed database query.
 pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
-    for name in table().middleware(req.route_id()) {
-        if middleware.run(name, req, mut session)? is .Some(answer) { return answer }
+    let names = table().middleware(req.route_id())
+    let passed: u64 = 0
+    let refused: Option<http.Response> = .None
+    for name in names {
+        refused = middleware.run(name, req, mut session)?
+        if refused is .Some(_) { break }
+        passed += 1
     }
-    if table().redirected(req) is .Some(answer) { return answer }
+    let response = match refused {
+        .Some(refusal) => refusal
+        .None => try { answer(req, mut session)? } catch {
+            marrow.Abort { status, message, errors } => marrow.abort_response(req, status, message, errors)
+            e => { fail e }
+        }
+    }
+    let public = marrow.is_public(response)
+    while passed > 0 {
+        passed -= 1
+        response = middleware.after(names[passed], req, mut session, response)?
+    }
+    marrow.no_wider_cache(public, response)
+}
+
+/// The handler of the request's route.
+fn answer(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
+    if table().redirected(req) is .Some(moved) { return moved }
     if req.route_id() == HEALTH { return home.up()? }
     // marrow:dispatch
     fail marrow.Abort { status: 404 }
@@ -4546,6 +4604,29 @@ pub fn middleware(name: str, mut session: Session) -> Option<http.Response> need
     }
     std.sys.Stdio.eprintln("unknown middleware: $name")
     .Some(server_error())
+}
+
+/// The parameters of a middleware named with some, as `["editor", "admin"]`
+/// for `parameters("role:editor,admin", "role")`, or `.None` when `name` is
+/// another middleware. A bare `role` is `.None` too, so a route that forgets
+/// its parameters falls through to the refusal of unknown names.
+pub fn parameters(name: str, middleware: str) -> Option<Vec<str>> {
+    let start = "$middleware:"
+    if !name.starts_with(start) || name.len() == start.len() { return .None }
+    let rest: view str = name[start.len()..]
+    .Some(rest.to_owned().split(","))
+}
+
+/// Whether a response says shared caches may keep it.
+pub fn is_public(response: http.Response) -> bool {
+    (response.header("Cache-Control") ?? "").starts_with("public")
+}
+
+/// What after-middleware gave back: it may not make a response public that
+/// was not before, since the route's middleware decided who sees it.
+pub fn no_wider_cache(was_public: bool, move response: http.Response) -> http.Response {
+    if was_public || !is_public(response) { return response }
+    response.with_header("Cache-Control", "private, no-store")
 }
 "## },
         File { path: "vendor/marrow/http/pagination.blood", text: r##"namespace marrow

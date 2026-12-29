@@ -28,7 +28,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 |---|---|---|
 | Routing | Partial | named resource and plain routes, partial, nested and shallow resources, redirect and fallback routes, groups, `_method` spoofing, `route:list`; a terminal `*name` wildcard; no optional parameters, no route model binding (a nested route does not check the child belongs to the parent), no single resources, redirects do not carry the query |
 | Handlers | Partial | plain functions; arguments are not injected |
-| Middleware | Partial | per-route and per-group, on web and `/api/` routes, run before the handler only; CSRF, security headers and log are fixed |
+| Middleware | Partial | per-route and per-group, on web and `/api/` routes, run before the handler and again on the response before it is sent, with text parameters (`role:admin`); no typed parameters, no excluding a group's middleware beyond CSRF, no global middleware; CSRF, security headers and log are fixed |
 | Requests | Partial | urlencoded and multipart forms, trimmed except passwords, one or several files per field |
 | Validation | Partial | presence, length, email, url, date, alpha-dash, accepted, confirmed, same, different, one of, integer, boolean, timestamp, numeric bounds, uuid, exists, required if/with, unique (generated); custom messages; written as calls, no nested or array rules |
 | Responses | Partial | pages, redirects (back and to the intended page), error pages, JSON under `/api/` and for clients that ask, `created` and `no_content` |

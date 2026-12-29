@@ -125,6 +125,30 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 - Middleware runs on `/api/` routes too, where a refusal is 401 or 403 as JSON. The `token` middleware signs the request in (see [API](#api)); the ones after it see that account. The session there is thrown away, so `flash` and `put` do nothing lasting.
 - `r.get`, `r.post` and `r.delete` add one route.
 
+### Middleware parameters and after-middleware
+
+A middleware name may carry parameters. Built in are `scope:<name>` and `signed:<names>`; read your own in `http/middleware/app.blood`:
+
+```blood
+r.protect("posts.destroy", "role:admin")
+
+pub fn run(name: str, ..) -> Option<http.Response> .. {
+    if marrow.parameters(name, "role") is .Some(roles) { .. }   // "role:editor,admin" gives both
+    marrow.route_middleware(req, name, mut session)?
+}
+```
+
+The parameters are text, split at `,`. `parameters` answers `.None` for a bare `role`, which is then refused as an unknown name.
+
+`middleware.after(name, req, mut session, response)` runs once the response is ready, for each of the route's middleware that let the request through, last first; return the response, changed or not. It is still before the response is sent: nothing runs after sending.
+
+- It sees redirects, `abort`s and refusals by later middleware, but not a failed database query (a 500), a CSRF refusal, or anything outside `dispatch`: sign-in routes, public pages and files.
+- A name used only on the way out still needs a branch in `run` that returns `.None`.
+- It cannot make a response public: `marrow.no_wider_cache` turns that back to `private, no-store`.
+- Your error pages in `http/errors.blood` replace the whole response for a 403, 404 or 500 without a message, so headers added to one are lost.
+
+Apps made earlier keep working without it. To add it, copy `after` into your middleware and the new `dispatch` and `answer` from `starter/routes/web.blood` and `api.blood`, keeping your handlers in `answer`.
+
 ### Partial and nested resources
 
 ```blood
