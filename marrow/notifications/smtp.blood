@@ -1,0 +1,570 @@
+namespace marrow
+
+/// How the connection to the mail server is protected. Over TLS the server's
+/// certificate is always checked; there is no way to turn that off.
+@derive(Copy, Eq)
+pub enum MailSecurity {
+    /// Nothing: for a mail server on this machine.
+    Plain
+    /// Plain to begin with, then TLS after `STARTTLS` (usually port 587). A
+    /// server that does not offer it is refused.
+    StartTls
+    /// TLS from the first byte (usually port 465).
+    Tls
+}
+
+/// Where mail goes and how to sign in. Never printed or logged.
+pub struct MailConfig {
+    pub port: u16
+    pub host: str = "127.0.0.1"
+    pub security: MailSecurity = .Plain
+    pub username: str = ""
+    pub password: str = ""
+    /// The sender's address.
+    pub from: str = "app@localhost"
+    pub from_name: str = ""
+    /// A PEM file of the only certificate authorities to trust, for a mail
+    /// server with a private one. Empty trusts the system's.
+    pub ca_file: str = ""
+    /// The longest one delivery may take.
+    pub timeout_ms: u64 = 30000
+}
+
+/// Whether `host` names this machine.
+pub fn this_machine(host: str) -> bool {
+    if host == "localhost" || host == "::1" { return true }
+    let ip = try { std.sys.Ipv4Addr.parse(host)? } catch {
+        std.Malformed { .. } => return false
+    }
+    std.sys.Ipv4Addr.octets(ip)[0] == 127
+}
+
+/// The mail settings. `MAIL_PORT` 0, the default, prints mail instead.
+/// `MAIL_ENCRYPTION` is `starttls`, `tls` or `none`; left empty it is `tls`
+/// for port 465, `none` for a server on this machine and `starttls` otherwise.
+pub fn mail_config() -> MailConfig needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, std.Overflow } {
+    let port = std.num.parse_u64(setting("MAIL_PORT", "0"))?
+    if port > 65535 { fail std.Malformed { at: 0 } }
+    let host = setting("MAIL_HOST", "127.0.0.1")
+    let chosen = setting("MAIL_ENCRYPTION", "")
+    let security: MailSecurity = if chosen == "starttls" {
+        .StartTls
+    } else if chosen == "tls" {
+        .Tls
+    } else if chosen == "none" {
+        .Plain
+    } else if !chosen.is_empty() {
+        // A misspelling must not quietly mean something weaker.
+        fail std.Malformed { at: 0 }
+    } else if port == 465 {
+        .Tls
+    } else if this_machine(host) {
+        .Plain
+    } else {
+        .StartTls
+    }
+    MailConfig {
+        host: host.clone(),
+        security,
+        port: port.to_u16(),
+        username: setting("MAIL_USERNAME", ""),
+        password: setting("MAIL_PASSWORD", ""),
+        from: setting("MAIL_FROM", "app@localhost"),
+        from_name: setting("MAIL_FROM_NAME", ""),
+        ca_file: setting("MAIL_CA_FILE", ""),
+    }
+}
+
+/// The connection, before or after TLS.
+linear enum Link {
+    Open { fd: std.os.Fd }
+    Secure { stream: tls.io.Stream }
+}
+
+/// Why a delivery stopped. Fixed text and status numbers only, so nothing a
+/// server echoes back, such as a password, reaches a log.
+struct Stopped { why: str }
+
+/// One complete reply: its status, its text and how many bytes it took.
+struct Reply { status: u64, text: str, end: u64 }
+
+/// Sleeps until the socket is ready or the deadline passes.
+fn wait_ready(fd: std.os.BorrowedFd, writing: bool, deadline: u64) needs { std.sys.Poll, std.sys.Clock } fails { Stopped } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail Stopped { why: "the mail server took too long" } }
+    try {
+        let poller = std.sys.Poll.open()?
+        let interest = std.sys.Interest.of(if writing { .Writable } else { .Readable })
+        std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, interest)?
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))?
+        std.sys.Poll.close(mut poller)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Stopped { why: "waiting for the mail server failed: $kind" }
+    }
+}
+
+/// Reads what has arrived into `into`. `.None` means nothing yet.
+fn receive(move link: Link, mut into: std.bytes.Bytes) -> (Link, Result<bool, str>) needs { std.sys.Net } {
+    let lost = "the mail server closed the connection"
+    match move link {
+        .Open { fd } => {
+            let got: Result<bool, str> = try {
+                if std.sys.Net.recv(fd, mut into)? == 0 { .Err(lost) } else { .Ok(true) }
+            } catch {
+                std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Ok(false) } else { .Err("the mail server connection failed: $kind") }
+            }
+            (.Open { fd }, got)
+        }
+        .Secure { stream } => {
+            let (next, flow) = tls.io.Stream.read(move stream, mut into)
+            let got: Result<bool, str> = match flow {
+                .Moved { .. } => .Ok(true)
+                .Blocked => .Ok(false)
+                .Ended => .Err(lost)
+                .Failed { .. } => .Err("the TLS connection failed")
+            }
+            (.Secure { stream: next }, got)
+        }
+    }
+}
+
+fn waiting(link: Link, deadline: u64) needs { std.sys.Poll, std.sys.Clock } fails { Stopped } {
+    match link {
+        .Open { fd } => wait_ready(std.os.Fd.borrow(fd), false, deadline)?
+        .Secure { stream } => wait_ready(tls.io.Stream.borrow_fd(stream), tls.io.Stream.wants_write(stream), deadline)?
+    }
+}
+
+fn close_link(move link: Link) needs { std.sys.Net } {
+    match move link {
+        .Open { fd } => std.sys.Net.close_quiet(fd)
+        .Secure { stream } => tls.io.Stream.close(move stream)
+    }
+}
+
+fn send_plain(fd: std.os.Fd, data: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
+    let from: u64 = 0
+    while from < data.len() {
+        try {
+            from += std.sys.Net.send_from(fd, data, from)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { fail Stopped { why: "the mail server connection failed: $kind" } }
+                wait_ready(std.os.Fd.borrow(fd), true, deadline)?
+            }
+        }
+    }
+}
+
+fn send_secure(move stream: tls.io.Stream, data: std.bytes.Bytes, deadline: u64) -> (tls.io.Stream, Option<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let current = stream
+    let from: u64 = 0
+    loop {
+        if from < data.len() {
+            let all = data.view_of()
+            let part: view [u8] = all[from..]
+            let (next, flow) = tls.io.Stream.write(move current, part)
+            current = next
+            match flow {
+                .Moved { n } => from += n
+                .Blocked => {}
+                .Ended => return (current, .Some("the mail server closed the connection"))
+                .Failed { .. } => return (current, .Some("the TLS connection failed"))
+            }
+        }
+        match tls.io.Stream.flush(mut current) {
+            .Done => if from >= data.len() { return (current, .None) }
+            .Pending => {
+                let failed: Option<str> = try {
+                    wait_ready(tls.io.Stream.borrow_fd(current), true, deadline)?
+                    .None
+                } catch {
+                    Stopped { why } => .Some(why)
+                }
+                if failed is .Some(why) { return (current, .Some(why.clone())) }
+            }
+            .Failed { .. } => return (current, .Some("the TLS connection failed"))
+        }
+    }
+}
+
+/// Writes all of `text`.
+fn write_all(move link: Link, text: str, deadline: u64) -> (Link, Option<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let data = std.bytes.Bytes.new()
+    data.push_str(text)
+    match move link {
+        .Open { fd } => {
+            let failed: Option<str> = try {
+                send_plain(fd, data, deadline)?
+                .None
+            } catch {
+                Stopped { why } => .Some(why)
+            }
+            (.Open { fd }, failed)
+        }
+        .Secure { stream } => {
+            let (next, failed) = send_secure(move stream, data, deadline)
+            (.Secure { stream: next }, failed)
+        }
+    }
+}
+
+/// The first complete reply in `seen`, `.None` while more is coming.
+fn first_reply(seen: [u8]) -> Option<Reply> {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < seen.len() {
+        if seen[i] == 10 {
+            // "250-..." is followed by more lines; "250 ..." is the last.
+            if i >= start + 4 && seen[start + 3] == 32 {
+                let text = std.text.from_utf8_slice(seen[0..i + 1]) ?? ""
+                let status = smtp_code(text) ?? 0
+                return .Some(Reply { status, text: text.clone(), end: i + 1 })
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Reads one whole reply, keeping what follows it in `seen`.
+fn read_reply(move link: Link, mut seen: std.bytes.Bytes, deadline: u64) -> (Link, Result<Reply, str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let current = link
+    loop {
+        if first_reply(seen.view_of()) is .Some(reply) {
+            seen.consume(reply.end)
+            return (current, .Ok(reply))
+        }
+        if seen.len() > 65536 { return (current, .Err("the mail server sent too much")) }
+        let (next, got) = receive(move current, mut seen)
+        current = next
+        match move got {
+            .Ok(true) => {}
+            .Ok(false) => {
+                let failed: Option<str> = try {
+                    waiting(current, deadline)?
+                    .None
+                } catch {
+                    Stopped { why } => .Some(why)
+                }
+                if failed is .Some(why) { return (current, .Err(why.clone())) }
+            }
+            .Err(why) => return (current, .Err(why.clone()))
+        }
+    }
+}
+
+/// Sends a command, or nothing for the greeting, and checks the status of the
+/// answer. `refused` names what went wrong, without quoting the server.
+fn exchange(move link: Link, mut seen: std.bytes.Bytes, line: str, status: u64, refused: str, deadline: u64) -> (Link, Result<str, str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let current = link
+    if !line.is_empty() {
+        let (next, failed) = write_all(move current, line, deadline)
+        current = next
+        if failed is .Some(why) { return (current, .Err(why.clone())) }
+    }
+    let (next, reply) = read_reply(move current, mut seen, deadline)
+    match move reply {
+        .Err(why) => (next, .Err(why))
+        .Ok(answer) => {
+            // 251 is "will forward", as good as 250 for a recipient.
+            if answer.status == status || (status == 250 && answer.status == 251) {
+                (next, .Ok(answer.text))
+            } else {
+                (next, .Err("$refused (${answer.status})"))
+            }
+        }
+    }
+}
+
+/// The words the server's `EHLO` answer offers after `name`, `.None` when it
+/// does not offer `name` at all.
+fn offered(ehlo: str, name: str) -> Option<str> {
+    for line in ehlo.split("\r\n") {
+        if line.len() < 4 { continue() }
+        let rest: view str = line[4..]
+        let upper = rest.to_owned().upper()
+        if upper == name { return .Some("") }
+        if upper.starts_with("$name ") { return .Some("$upper ") }
+    }
+    .None
+}
+
+fn base64_of(text: str) -> str { std.enc.base64_str(std.bytes.of_str(text), .Standard) }
+
+/// Signs in with `AUTH PLAIN`, or `AUTH LOGIN` where only that is offered.
+fn authenticate(move link: Link, mut seen: std.bytes.Bytes, ehlo: str, config: MailConfig, deadline: u64) -> (Link, Option<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let refused = "the mail server refused the sign-in"
+    let methods = offered(ehlo, "AUTH") ?? ""
+    if methods.contains(" PLAIN ") {
+        let data = std.bytes.Bytes.new()
+        data.push_byte(0)
+        data.push_str(config.username)
+        data.push_byte(0)
+        data.push_str(config.password)
+        let token = std.enc.base64_str(data.view_of(), .Standard)
+        let (next, answer) = exchange(move link, mut seen, "AUTH PLAIN $token\r\n", 235, refused, deadline)
+        match answer {
+            .Ok(_) => (next, .None)
+            .Err(why) => (next, .Some(why))
+        }
+    } else if methods.contains(" LOGIN ") {
+        let current = link
+        let steps = [("AUTH LOGIN\r\n", 334u64), ("${base64_of(config.username)}\r\n", 334u64), ("${base64_of(config.password)}\r\n", 235u64)]
+        for i in 0..steps.len() {
+            let (line, status) = steps[i].clone()
+            let (next, answer) = exchange(move current, mut seen, line, status, refused, deadline)
+            current = next
+            if answer is .Err(why) { return (current, .Some(why.clone())) }
+        }
+        (current, .None)
+    } else {
+        (link, .Some("the mail server offers no sign-in method that is supported"))
+    }
+}
+
+fn certificate_fault(fault: tls.CertError) -> str {
+    match fault {
+        .UnknownIssuer => "it is not signed by a trusted authority"
+        .NameMismatch => "it is for another host"
+        .Expired => "it has expired"
+        .NotYetValid => "it is not valid yet"
+        _ => "it is not valid"
+    }
+}
+
+fn trusted(config: MailConfig) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { Stopped } {
+    if config.ca_file.is_empty() {
+        try { tls.TrustStore.system()? } catch {
+            _ => fail Stopped { why: "the system's certificate authorities cannot be read" }
+        }
+    } else {
+        let pem = try { std.sys.Fs.read_text(config.ca_file)? } catch {
+            std.sys.IoError { .. } => fail Stopped { why: "MAIL_CA_FILE cannot be read" }
+            std.Malformed { .. } => fail Stopped { why: "MAIL_CA_FILE is not a PEM file" }
+        }
+        try { tls.TrustStore.from_pem(std.bytes.of_str(pem))? } catch {
+            _ => fail Stopped { why: "MAIL_CA_FILE holds no usable certificate" }
+        }
+    }
+}
+
+fn client_config(config: MailConfig) -> tls.ClientConfig needs { std.sys.Fs, std.sys.TlsRoots } fails { Stopped } {
+    let server_name = try { tls.ServerName.parse(config.host)? } catch {
+        tls.BadServerName { .. } => fail Stopped { why: "MAIL_HOST is not a host name" }
+    }
+    tls.ClientConfig { server_name, roots: trusted(config)? }
+}
+
+fn handshake(move hs: tls.io.Handshake, deadline: u64) -> Result<tls.io.Stream, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let current = hs
+    loop {
+        let drive = try { tls.io.Handshake.advance(move current)? } catch {
+            tls.Error.Cert { fault, .. } => return .Err("the mail server's certificate was refused: ${certificate_fault(fault)}")
+            _ => return .Err("the TLS handshake with the mail server failed")
+        }
+        match move drive {
+            .Open { stream } => return .Ok(stream)
+            .Waiting { hs: next } => {
+                let failed: Option<str> = try {
+                    wait_ready(tls.io.Handshake.borrow_fd(next), tls.io.Handshake.wants_write(next), deadline)?
+                    .None
+                } catch {
+                    Stopped { why } => .Some(why)
+                }
+                if failed is .Some(why) {
+                    tls.io.Handshake.close(move next)
+                    return .Err(why)
+                }
+                current = next
+            }
+        }
+    }
+}
+
+/// Starts TLS on a connected socket, which is closed when that fails.
+fn encrypt(move fd: std.os.Fd, config: MailConfig, deadline: u64) -> Result<Link, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
+    let settings: Result<tls.ClientConfig, str> = try {
+        .Ok(client_config(config)?)
+    } catch {
+        Stopped { why } => .Err(why)
+    }
+    match move settings {
+        .Err(why) => {
+            std.sys.Net.close_quiet(fd)
+            .Err(why)
+        }
+        .Ok(cfg) => {
+            let seed = try { std.sys.Random.bytes(32)? } catch {
+                std.os.Errno { .. } => {
+                    std.sys.Net.close_quiet(fd)
+                    return .Err("no random bytes for TLS")
+                }
+            }
+            let hs = tls.io.Handshake.client_manual(move cfg, move fd, tls.array32(seed.view_of()), std.sys.Clock.wall())
+            match handshake(move hs, deadline) {
+                .Ok(stream) => .Ok(.Secure { stream })
+                .Err(why) => .Err(why)
+            }
+        }
+    }
+}
+
+/// Connects to the first address of the host that answers.
+fn reach(config: MailConfig, deadline: u64) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Stopped } {
+    // `localhost` is never looked up, so no name server can send it elsewhere.
+    let names: Vec<str> = if config.host == "localhost" { ["127.0.0.1"] } else {
+        let literal = try {
+            let _ = std.sys.IpAddr.parse(config.host)?
+            true
+        } catch {
+            std.Malformed { .. } => false
+        }
+        if literal { [config.host.clone()] } else {
+            try { std.sys.Dns.resolve(config.host)? } catch {
+                _ => fail Stopped { why: "the mail server's name cannot be resolved" }
+            }
+        }
+    }
+    let why = "no mail server on port ${config.port}"
+    for name in names {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail Stopped { why: "the mail server took too long" } }
+        let left = deadline - now
+        let ip = try { std.sys.IpAddr.parse(name)? } catch {
+            std.Malformed { .. } => continue()
+        }
+        let fd = try {
+            std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, config.port), .Some(std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }))?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                why = "no mail server on port ${config.port}: $kind"
+                continue()
+            }
+        }
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Net.close_quiet(fd)
+                fail Stopped { why: "the mail server connection failed: $kind" }
+            }
+        }
+        return fd
+    }
+    fail Stopped { why: why.clone() }
+}
+
+/// The greeting and `EHLO`, with `STARTTLS` before a second `EHLO` when asked
+/// for. Returns the connection and what the server offers.
+fn open_session(move fd: std.os.Fd, mut seen: std.bytes.Bytes, config: MailConfig, deadline: u64) -> Result<(Link, str), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
+    let link: Link = if config.security is .Tls {
+        match encrypt(move fd, config, deadline) {
+            .Ok(secured) => secured
+            .Err(why) => return .Err(why)
+        }
+    } else {
+        .Open { fd }
+    }
+    let (greeted, greeting) = exchange(move link, mut seen, "", 220, "the mail server did not greet", deadline)
+    if greeting is .Err(why) {
+        close_link(move greeted)
+        return .Err(why)
+    }
+    let (hello, answer) = exchange(move greeted, mut seen, "EHLO localhost\r\n", 250, "EHLO was refused", deadline)
+    let ehlo = match answer {
+        .Ok(text) => text
+        .Err(why) => {
+            close_link(move hello)
+            return .Err(why)
+        }
+    }
+    if !(config.security is .StartTls) { return .Ok((hello, ehlo)) }
+    // Without this a server, or somebody between, could keep the mail in the
+    // clear by leaving the offer out.
+    if offered(ehlo, "STARTTLS") is .None {
+        close_link(move hello)
+        return .Err("the mail server does not offer STARTTLS")
+    }
+    let (ready, go) = exchange(move hello, mut seen, "STARTTLS\r\n", 220, "STARTTLS was refused", deadline)
+    if go is .Err(why) {
+        close_link(move ready)
+        return .Err(why)
+    }
+    // Anything already here was sent in the clear and would pass as protected.
+    if seen.len() != 0 {
+        close_link(move ready)
+        return .Err("the mail server sent data before TLS started")
+    }
+    match move ready {
+        .Secure { stream } => {
+            tls.io.Stream.close(move stream)
+            .Err("STARTTLS inside TLS")
+        }
+        .Open { fd: plain } => {
+            let secured = match encrypt(move plain, config, deadline) {
+                .Ok(secured) => secured
+                .Err(why) => return .Err(why)
+            }
+            // What was offered before TLS cannot be believed; ask again.
+            let (again, fresh) = exchange(move secured, mut seen, "EHLO localhost\r\n", 250, "EHLO was refused", deadline)
+            match fresh {
+                .Ok(text) => .Ok((again, text))
+                .Err(why) => {
+                    close_link(move again)
+                    .Err(why)
+                }
+            }
+        }
+    }
+}
+
+/// Signs in when asked to and hands the message over.
+fn hand_over(move link: Link, mut seen: std.bytes.Bytes, ehlo: str, to: [str], message: str, config: MailConfig, deadline: u64) -> (Link, Option<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let current = link
+    if !config.username.is_empty() {
+        let (next, failed) = authenticate(move current, mut seen, ehlo, config, deadline)
+        current = next
+        if failed is .Some(why) { return (current, .Some(why.clone())) }
+    }
+    let steps: Vec<(str, u64, str)> = [("MAIL FROM:<${config.from}>\r\n", 250u64, "the sender was refused")]
+    for one in to { steps.push(("RCPT TO:<$one>\r\n", 250u64, "a recipient was refused")) }
+    steps.push(("DATA\r\n", 354u64, "DATA was refused"))
+    steps.push((message.clone(), 250u64, "the message was refused"))
+    for i in 0..steps.len() {
+        let (line, status, refused) = steps[i].clone()
+        let (next, answer) = exchange(move current, mut seen, line, status, refused, deadline)
+        current = next
+        if answer is .Err(why) { return (current, .Some(why.clone())) }
+    }
+    // The message is accepted, whatever becomes of the goodbye.
+    let (done, _) = write_all(move current, "QUIT\r\n", deadline)
+    (done, .None)
+}
+
+/// Hands a message to the mail server. `.None` means accepted; `.Some` says
+/// why not. Signing in needs TLS unless the server is on this machine.
+pub fn smtp_send(mail: Mail, config: MailConfig) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
+    let signs_in = !config.username.is_empty() || !config.password.is_empty()
+    if signs_in && config.security is .Plain && !this_machine(config.host) {
+        return .Some("refusing to send a password unencrypted to another machine; set MAIL_ENCRYPTION")
+    }
+    let .Some(message) = smtp_message(mail, config.from, config.from_name) else {
+        return .Some("an address, a name, the subject or a file is not allowed")
+    }
+    let deadline = std.sys.Clock.now() + config.timeout_ms * 1_000_000
+    let fd = try { reach(config, deadline)? } catch {
+        Stopped { why } => return .Some(why)
+    }
+    let seen = std.bytes.Bytes.new()
+    match move open_session(move fd, mut seen, config, deadline) {
+        .Err(why) => .Some(why)
+        .Ok(opened) => {
+            let (link, ehlo) = opened
+            // `smtp_message` has checked every address.
+            let (done, failed) = hand_over(move link, mut seen, ehlo, envelope(mail).view_of(), message, config, deadline)
+            close_link(move done)
+            failed
+        }
+    }
+}

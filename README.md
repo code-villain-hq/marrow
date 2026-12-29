@@ -319,9 +319,22 @@ In a test, `provide { std.sys.MemFs }` fakes every disk: each starts empty and n
 
 `marrow.temporary_download_url(config, "/files", path, expires)` signs a link to a route such as `/files/*path` with the `signed` middleware, whose handler answers `disk.download(req, path)`.
 
+## Sending mail
+
+| Setting | Meaning |
+|---|---|
+| `MAIL_HOST` | the server, `127.0.0.1` unless set |
+| `MAIL_PORT` | 0 (the default) prints mail |
+| `MAIL_ENCRYPTION` | `starttls`, `tls` or `none`. Unset: `tls` for port 465, `none` for this machine, else `starttls` |
+| `MAIL_USERNAME`, `MAIL_PASSWORD` | sign in with `AUTH PLAIN` or `AUTH LOGIN` |
+| `MAIL_FROM`, `MAIL_FROM_NAME` | the sender |
+| `MAIL_CA_FILE` | a PEM file trusted **instead of** the system's authorities, for a private mail server |
+
+Certificates are always checked. `starttls` fails when the server does not offer it, and a password is never sent unencrypted to another machine. A delivery is given up after 30 seconds. Blood's TLS speaks **TLS 1.3 only**, so a server limited to TLS 1.2 is refused; it is also unaudited. For such a server, or one needing another sign-in method (OAuth, CRAM-MD5), keep a relay on this machine. There is no HTTP provider transport.
+
 ## Mail extras
 
-`marrow.Mail` also takes `cc`, `bcc`, `reply_to` and `inline`: `inline: [marrow.attach("logo.png", bytes, "image/png")]` shows as `<img src="cid:logo.png">`. An address holding spaces, line breaks, commas or angle brackets stops the message.
+`marrow.Mail` also takes `cc`, `bcc`, `reply_to` and `inline`: `inline: [marrow.attach("logo.png", bytes, "image/png")]` shows as `<img src="cid:logo.png">`. For display names write `Name <address>`, which `marrow.mail_to(name, address)` does, and `and_to: [..]` adds recipients to the `To` header. An address holding spaces, line breaks, commas or angle brackets, or a name holding line breaks or angle brackets, stops the message.
 
 ## Application cache
 
@@ -708,7 +721,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - `/forgot` makes a one-hour reset link. A link that is used up or expired shows no form. Set `APP_URL` to the address visitors use. A reset for an address that was never verified also turns two-factor sign-in off, so whoever registered with someone else's address cannot keep them out. A verified account keeps it. Changing the email makes the account unverified until the new address is verified.
 - Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
-- **Mail is printed to the terminal** until `MAIL_PORT` names a mail server on the same machine (for example a local relay). Then it is queued, and `blood run -- queue:work` delivers it. `MAIL_FROM` sets the sender. There is no TLS or sign-in, so remote providers go through your relay.
+- **Mail is printed to the terminal** until `MAIL_PORT` names a mail server. Then it is queued, and `blood run -- queue:work` delivers it. See [Sending mail](#sending-mail).
 - For HTML mail set `html` on the `Mail`, usually `marrow.mail_layout(title, html"<p>$text</p>", footer)`; `body` stays the plain-text version. Attach files with `attachments: [marrow.attach("invoice.pdf", bytes, "application/pdf")]`, at most 25 MiB together. File names must be plain ASCII.
 - In tests nothing is sent: with `queue_mail: true`, `marrow.queued_mail()?` reads back the messages waiting, and `marrow.queued_jobs(name)?` the jobs.
 - [API](#api) requests sign in with a bearer token.

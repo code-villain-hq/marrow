@@ -107,7 +107,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
 | Mail and queue fakes | Partial | `assert_pushed*`, `assert_chained`, `assert_batched` and `assert_mail_queued*` check what waits in the test's database; unqueued mail cannot be asserted, and there are no faked job handlers, notification or event fakes |
-| Mail | Partial | queued and sent by `queue:work` to a mail server on the same machine; plain text, HTML in one built-in layout, attachments and inline images from bytes, cc, bcc and reply-to (one `to` address, no display names, own templates or other headers). Skipped: signing in to a remote provider (needs an account) |
+| Mail | Partial | queued and sent by `queue:work` over SMTP, plain to a local server or STARTTLS / implicit TLS with certificate checks and `AUTH PLAIN`/`LOGIN`; plain text, HTML in one built-in layout, attachments and inline images from bytes, several recipients, display names, cc, bcc and reply-to. TLS 1.3 only (Blood). No HTTP provider transports, other sign-in methods, own templates or other headers |
 | Notifications | Partial | stored per user with a `/notifications` page, unread count and mark one or all read; `queue_notification` sends the stored and mail channels as one delayable job each. No notification types or per-notifiable channel method, no immediate send over both channels, no custom channels or locale; Slack and SMS skipped. (The stored channel is Marrow's own: Laravel Rust has mail, SMS, Slack and package channels) |
 | Slack, SMS, AI SDK | No | skipped: need outside accounts |
 | Dates and time, Strings | Blood | `std.time`, `std.text` |
