@@ -1,0 +1,161 @@
+namespace marrow
+
+// Faked programs, after Laravel's `Process::fake`. Under `marrow.FakeProcess`
+// nothing is started. A command is matched as its program and arguments joined
+// by spaces, where `*` stands for any text; one that matches nothing succeeds
+// with no output, unless stray commands are refused.
+//
+//     provide { marrow.FakeProcess } {
+//         marrow.ProcessFake.respond("git log *", 0, "abc123\n", "")
+//         ...
+//         marrow.assert_ran("git", ["log", "-1"])
+//     }
+
+struct FakeReply {
+    pattern: str
+    exit_code: u8
+    output: str
+    error_output: str
+}
+
+struct FakeProcesses {
+    replies: Vec<FakeReply>
+    ran: Vec<std.sys.Command>
+    strict: bool
+}
+
+pub shareable service ProcessFake {
+    /// What commands matching `pattern` answer; the first match wins.
+    fn respond(pattern: str, exit_code: u8, output: str, error_output: str)
+    /// A command that matches nothing now fails to start.
+    fn refuse_strays()
+    /// Every command so far, oldest first.
+    fn ran() -> Vec<std.sys.Command>
+}
+
+fn ran_line(command: std.sys.Command) -> str {
+    let line = command.program.clone()
+    for arg in command.args {
+        line.push(" ")
+        line.push(arg)
+    }
+    line
+}
+
+fn fake_processes() -> std.sync.Shared<std.sync.Mutex<FakeProcesses>> {
+    std.sync.Shared.new_mutex<FakeProcesses>(FakeProcesses { replies: [], ran: [], strict: false })
+}
+
+fn fake_reply(state: std.sync.Shared<std.sync.Mutex<FakeProcesses>>, pattern: str, exit_code: u8, output: str, error_output: str) {
+    std.sync.Shared.with_mutex<FakeProcesses, ()>(state, |mut st: FakeProcesses| {
+        st.replies.push(FakeReply { pattern: pattern.clone(), exit_code, output: output.clone(), error_output: error_output.clone() })
+    })
+}
+
+fn fake_strict(state: std.sync.Shared<std.sync.Mutex<FakeProcesses>>) {
+    std.sync.Shared.with_mutex<FakeProcesses, ()>(state, |mut st: FakeProcesses| { st.strict = true })
+}
+
+fn fake_ran(state: std.sync.Shared<std.sync.Mutex<FakeProcesses>>) -> Vec<std.sys.Command> {
+    let out: Vec<std.sys.Command> = []
+    std.sync.Shared.with_mutex<FakeProcesses, ()>(state, |mut st: FakeProcesses| {
+        for command in st.ran { out.push(command.clone()) }
+    })
+    out
+}
+
+/// What the command answers, or `.None` when it may not start.
+fn fake_run(state: std.sync.Shared<std.sync.Mutex<FakeProcesses>>, command: std.sys.Command) -> Option<std.sys.Output> {
+    let answer: Option<std.sys.Output> = .None
+    std.sync.Shared.with_mutex<FakeProcesses, ()>(state, |mut st: FakeProcesses| {
+        st.ran.push(command.clone())
+        let line = ran_line(command)
+        for reply in st.replies {
+            if Str.matches(line, reply.pattern) {
+                answer = .Some(std.sys.Output { status: std.sys.Exit.Code { code: reply.exit_code }, stdout: reply.output.clone(), stderr: reply.error_output.clone() })
+                return
+            }
+        }
+        if !st.strict { answer = .Some(std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" }) }
+    })
+    answer
+}
+
+pub layer FakeProcess: std.sys.Process, ProcessFake {
+    let state: std.sync.Shared<std.sync.Mutex<FakeProcesses>> = fake_processes()
+
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        match fake_run(state, cmd) {
+            .Some(output) => output
+            .None => fail std.sys.io(std.sys.IoKind.NotFound, cmd.program)
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+    fn respond(pattern: str, exit_code: u8, output: str, error_output: str) { fake_reply(state, pattern, exit_code, output, error_output) }
+    fn refuse_strays() { fake_strict(state) }
+    fn ran() -> Vec<std.sys.Command> { fake_ran(state) }
+}
+
+fn listed_commands(commands: [std.sys.Command]) -> str {
+    if commands.len() == 0 { return "no command was run" }
+    let lines: Vec<str> = []
+    for command in commands { lines.push("  ${ran_line(command)}") }
+    "run:\n${std.text.join(lines, "\n")}"
+}
+
+fn times_ran(commands: [std.sys.Command], program: str, args: [str]) -> u64 {
+    let found: u64 = 0
+    for command in commands {
+        if command.program != program || command.args.len() != args.len() { continue }
+        let same = true
+        for i in 0..args.len() {
+            if command.args[i] != args[i] { same = false }
+        }
+        if same { found += 1 }
+    }
+    found
+}
+
+/// The program ran with exactly these arguments.
+pub fn assert_ran(program: str, args: [str] = []) needs { ProcessFake, std.test.Asserts } {
+    let commands = ProcessFake.ran()
+    report(if times_ran(commands.view_of(), program, args) > 0 { .None } else { .Some("expected `$program` to run with these arguments; ${listed_commands(commands.view_of())}") })
+}
+
+pub fn assert_ran_times(times: u64, program: str, args: [str] = []) needs { ProcessFake, std.test.Asserts } {
+    let commands = ProcessFake.ran()
+    let found = times_ran(commands.view_of(), program, args)
+    report(if found == times { .None } else { .Some("expected `$program` to run $times times, ran $found; ${listed_commands(commands.view_of())}") })
+}
+
+/// A command whose line matches `pattern`, such as `git push *`.
+pub fn assert_ran_matching(pattern: str) needs { ProcessFake, std.test.Asserts } {
+    let commands = ProcessFake.ran()
+    let found = false
+    for command in commands {
+        if Str.matches(ran_line(command), pattern) { found = true }
+    }
+    report(if found { .None } else { .Some("expected a command matching `$pattern`; ${listed_commands(commands.view_of())}") })
+}
+
+pub fn assert_not_ran(pattern: str) needs { ProcessFake, std.test.Asserts } {
+    let commands = ProcessFake.ran()
+    let found = false
+    for command in commands {
+        if Str.matches(ran_line(command), pattern) { found = true }
+    }
+    report(if !found { .None } else { .Some("expected no command matching `$pattern`; ${listed_commands(commands.view_of())}") })
+}
+
+pub fn assert_nothing_ran() needs { ProcessFake, std.test.Asserts } {
+    let commands = ProcessFake.ran()
+    report(if commands.is_empty() { .None } else { .Some("expected nothing to run; ${listed_commands(commands.view_of())}") })
+}

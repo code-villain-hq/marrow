@@ -515,3 +515,48 @@ test "PostgreSQL: releases, job limits, middleware and batch pruning" {
         }
     } }
 }
+
+/// What `retry_workflow` does to a run, held for a moment before it commits.
+fn revive_slowly() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql"UPDATE workflow_runs SET status = 'pending', finished_at = 0 WHERE id = 1".exec()?
+            std.sys.Clock.sleep(std.time.millis(500))
+        }
+    })?
+}
+
+test "PostgreSQL: pruning leaves a run that a retry revives meanwhile" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(url) = scratch_schema("marrow_t_datafix_prune")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let _ = migrate(run_tables())?
+            let _ = sql"INSERT INTO workflow_runs(id, name, input, status, queue, tries, ticket, lease, created_at) VALUES(1, 'order', '', 'failed', 'default', 1, 1, 60, 0)".exec()?
+            let _ = sql"INSERT INTO workflow_signals(run_id, name, payload) VALUES(1, 'approval', '')".exec()?
+            scope {
+                let retry = fork { try revive_slowly() }
+                // Wait until the retry holds the row.
+                let held = false
+                for _ in 0..200 {
+                    if (try sql"SELECT id FROM workflow_runs WHERE id = 1 FOR UPDATE NOWAIT".scalar<i64>()).is_err() {
+                        held = true
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                assert held
+                let pruned = try prune_workflows(0)
+                assert std.tasks.Task.join_ok(move retry).is_ok()
+                assert pruned.ok() == .Some(0i64)
+            }
+            assert sql"SELECT COUNT(*) FROM workflow_runs WHERE status = 'pending'".scalar<i64>()? == 1
+            assert sql"SELECT COUNT(*) FROM workflow_signals".scalar<i64>()? == 1
+            drop_schema("marrow_t_datafix_prune")?
+        }
+    }
+}

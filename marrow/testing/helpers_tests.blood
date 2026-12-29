@@ -1,0 +1,135 @@
+namespace marrow
+
+fn helper_tables() -> Vec<sql.Migration> {
+    let all = service_migrations(1)
+    all.append_move(queue_migrations(3))
+    all.append_move(queue_name_migrations(5))
+    all.append_move(job_timeout_migrations(6))
+    all.append_move(workflow_migrations(7))
+    all.append_move(workflow_run_migrations(8))
+    all.push(sql.Migration { version: 10, name: "create_notes", up: create_table("notes").id().string("title").string("deleted_at").nullable().build() })
+    all
+}
+
+fn helper_flow(mut flow: Flow) -> str needs { sql.Db, std.sys.Clock } {
+    if flow.name != "pay" { return flow.unknown() }
+    let .Some(charge) = flow.step("charge", { => .Err("the real charge ran") }) else { return "" }
+    if !flow.sleep("cooling", 3600) { return "" }
+    let .Some(answer) = flow.wait_for("approval", 86400) else { return "" }
+    match answer {
+        .Signal { payload } => "$charge by $payload"
+        .TimedOut => "$charge by nobody"
+    }
+}
+
+fn workflows_are_tested() needs { sql.Db, std.sys.Clock, TimeControl, std.test.Asserts } fails { sql.Error } {
+    let _ = sql.migrate(helper_tables())?
+    assert_no_workflows_started()?
+    let id = start_workflow("pay")?
+    assert_workflow_started("pay")?
+    assert_workflow_started_times("pay", 1)?
+    fake_step(id, "charge", "receipt")?
+    assert work_workflows({ flow => helper_flow(mut flow) })? == 1
+    assert_workflow_status(id, "waiting")?
+    assert_step_ran(id, "charge")?
+    // The sleep is not due: nothing to work until time passes.
+    assert work_workflows({ flow => helper_flow(mut flow) })? == 0
+    TimeControl.travel(3600)
+    assert work_workflows({ flow => helper_flow(mut flow) })? == 1
+    assert_workflow_waiting_for(id, "approval")?
+    assert signal_workflow(id, "approval", "ann")?
+    let _ = work_workflows({ flow => helper_flow(mut flow) })?
+    assert_workflow_completed(id, .Some("receipt by ann"))?
+
+    let late = start_workflow("pay")?
+    fake_step(late, "charge", "r2")?
+    let _ = work_workflows({ flow => helper_flow(mut flow) })?
+    TimeControl.travel(3600)
+    let _ = work_workflows({ flow => helper_flow(mut flow) })?
+    TimeControl.travel(86400)
+    let _ = work_workflows({ flow => helper_flow(mut flow) })?
+    assert_workflow_completed(late, .Some("r2 by nobody"))?
+
+    let broken = start_workflow("pay", "", WorkflowOptions { tries: 1 })?
+    let _ = work_workflows({ flow => helper_flow(mut flow) })?
+    assert_workflow_failed(broken, "the real charge ran")?
+    assert_step_not_ran(broken, "charge")?
+}
+
+fn report_handler(job: Job) -> Option<str> {
+    if job.payload == "bad" { .Some("broken") } else { .None }
+}
+
+fn jobs_and_rows_are_tested() needs { sql.Db, std.sys.Clock, std.test.Asserts } fails { sql.Error, NoWaitingJob } {
+    let _ = sql.migrate(helper_tables())?
+    dispatch("report", "7", 0)?
+    run_job("report", { job => report_handler(job) })?.assert_succeeded()
+    dispatch("report", "bad", 0)?
+    run_job("report", { job => report_handler(job) })?.assert_released()
+    let missing = try { let _ = run_job("other", { job => report_handler(job) })?
+        false } catch {
+        NoWaitingJob { .. } => true
+        _ => ?
+    }
+    assert missing
+
+    assert_database_empty("notes")?
+    let _ = sql"INSERT INTO notes(title) VALUES('kept')".exec()?
+    let _ = sql"INSERT INTO notes(title, deleted_at) VALUES('gone', '2026-01-01')".exec()?
+    let id = sql"SELECT id FROM notes WHERE title = 'kept'".scalar<i64>()?
+    assert_model_exists("notes", id)?
+    assert_model_missing("notes", id + 100)?
+    assert_soft_deleted("notes", [("title", sql.text("gone"))])?
+    assert_not_soft_deleted("notes", [("title", sql.text("kept"))])?
+}
+
+fn clock_moves() needs { sql.Db, std.sys.Clock, TimeControl, std.test.Asserts } fails { sql.Error, std.Malformed } {
+    let _ = sql.migrate(service_migrations(1))?
+    assert Moment.now().to_datetime_string() == "2026-01-01 00:00:00"
+    cache_put("greeting", "hi", 60)?
+    TimeControl.travel(61)
+    assert cache_get("greeting")?.is_none()
+    TimeControl.travel_to(Moment.parse("2025-06-01")?.seconds)
+    assert Moment.now().to_date_string() == "2025-06-01"
+    assert_never_slept()
+    let before = std.sys.Clock.now()
+    std.sys.Clock.sleep(std.time.seconds(90))
+    assert_slept(90)
+    assert std.sys.Clock.now() - before == 90_000_000_000
+    assert Moment.now().to_datetime_string() == "2025-06-01 00:01:30"
+}
+
+test "workflows are started, faked, travelled past and asserted" {
+    provide { TestTime(1_767_225_600), std.sys.Random.Fixed, sql.sqlite.Memory } { workflows_are_tested()? }
+}
+
+test "one job is run, and rows are asserted" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } { jobs_and_rows_are_tested()? }
+}
+
+test "time travels and sleeps pass at once" {
+    provide { TestTime(1_767_225_600), sql.sqlite.Memory } { clock_moves()? }
+}
+
+test "PostgreSQL: workflow, job and row helpers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pkg_testing")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres, TestTime(1_767_225_600) } {
+            workflows_are_tested()?
+            fresh_helper_tables()?
+            jobs_and_rows_are_tested()?
+            drop_schema("marrow_t_pkg_testing")?
+        }
+    } }
+}
+
+fn fresh_helper_tables() needs { sql.Db } fails { sql.Error } {
+    let schema = sql"SELECT CAST(current_schema() AS TEXT) AS name".query_one<Named>()?.name
+    assert schema.starts_with("marrow_t_pkg_testing_")
+    sql.Db.exec_script("DROP SCHEMA $schema CASCADE; CREATE SCHEMA $schema")?
+}
