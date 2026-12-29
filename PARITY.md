@@ -92,7 +92,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Authentication | Partial | register, sign in, sign out, remember me, `/account` to change name, email and password; no account deletion |
+| Authentication | Partial | register, sign in, sign out, remember me, `password.confirm` middleware, return to the intended page after sign-in and verification, `/account` to change name, email and password; no account deletion |
 | Hashing | Done | Argon2id |
 | Authorization | Partial | policies per model (view, create, change, delete) that allow, deny with a message or answer 404, and filter shared pages; `user` and `admin` roles only; no gate-wide `before` hook |
 | API authentication | Partial | `token` route middleware for bearer tokens with optional expiry, 60 requests a minute; `scope:` middleware and `has_scope`; a `/tokens` page to make, list and revoke with last use; `POST /api/tokens` for mobile apps, with two-factor; pruning of expired tokens. No way for an app to revoke its own token, no any-of scopes, no token prefix setting or checksum, no expiry choice on the page or for apps |

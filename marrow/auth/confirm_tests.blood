@@ -1,0 +1,81 @@
+namespace marrow
+
+/// The sign-in pages, and a page and a form behind "password.confirm".
+layer ConfirmPages: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth_routes(mut b)?
+        b.add(.Get, "/secret", 1)?
+        b.add(.Post, "/secret", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = testing_config()
+        let session = try { Session.open(req, config)? } catch { e => {
+            std.sys.Stdio.eprintln("$e")
+            return server_error()
+        } }
+        if !session.allows(req) { return forbidden() }
+        if auth(req, mut session, config) is .Some(answer) { return session.save(answer, config) }
+        let answer = try {
+            route_middleware(req, "password.confirm", mut session)? ?? http.Response.text(200, "secret")
+        } catch { e => {
+            std.sys.Stdio.eprintln("$e")
+            server_error()
+        } }
+        session.save(answer, config)
+    }
+}
+
+fn confirm_setup() needs { sql.Db } fails { sql.Error, std.crypto.Argon2Error, std.os.Errno } {
+    let all = auth_migrations(1)
+    all.append_move(role_migrations(3))
+    all.append_move(account_migrations(4))
+    all.append_move(sign_in_migrations(10))
+    all.append_move(limit_migrations(11))
+    let _ = sql.migrate(all)?
+    let hashed = provide { std.sys.Random.Fixed } { hash_password("correct horse")? }
+    let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', $hashed)".exec()?
+}
+
+test "the password is asked for again, then the page is returned to" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, ConfirmPages } {
+        confirm_setup()?
+        let asked = http.call(.Get, "/secret?tab=2", acting_as(1))
+        assert asked.header("Location") is .Some(at) && at == "/confirm-password"
+        let wrong = http.call(.Post, "/confirm-password", headers_after(asked), "_token=t&password=nope")
+        assert wrong.header("Location") is .Some(at) && at == "/confirm-password"
+        let right = http.call(.Post, "/confirm-password", headers_after(wrong), "_token=t&password=correct+horse")
+        assert right.header("Location") is .Some(at) && at == "/secret?tab=2"
+        assert body_text(http.call(.Get, "/secret", headers_after(right))) == "secret"
+    }
+}
+
+test "a refused form goes back to its page, never off the site" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, ConfirmPages } {
+        confirm_setup()?
+        for (from, to) in [("http://localhost/edit", "/edit"), ("https://evil.com/x", "/"), ("http://localhost//evil.com", "/")] {
+            let asked = http.call(.Post, "/secret", "${acting_as(1)}host: localhost\r\nreferer: $from\r\n", "_token=t")
+            assert asked.header("Location") is .Some(at) && at == "/confirm-password"
+            let right = http.call(.Post, "/confirm-password", headers_after(asked), "_token=t&password=correct+horse")
+            assert right.header("Location") is .Some(at) && at == to
+        }
+        assert http.call(.Get, "/secret", "${acting_as(1)}accept: application/json\r\n").status == 423
+        let guest = http.call(.Get, "/secret", guest_headers())
+        assert guest.header("Location") is .Some(at) && at == "/login"
+    }
+}
+
+test "a confirmation lapses, and signing in or out forgets it" {
+    let s = Session.new("t", 100)
+    assert !s.password_confirmed(50)
+    s.confirm(1000)
+    assert s.password_confirmed(1000 + CONFIRM_SECONDS - 1)
+    assert !s.password_confirmed(1000 + CONFIRM_SECONDS)
+    provide { std.sys.Random.Fixed } {
+        s.logout()?
+        assert !s.password_confirmed(1000)
+        s.confirm(1000)
+        s.login(2, 0)?
+        assert !s.password_confirmed(1000)
+    }
+}

@@ -1208,7 +1208,7 @@ pub fn auth_migrations(first: i64) -> Vec<sql.Migration> {
     ]
 }
 
-/// Registers `/register`, `/login`, `/logout`, `/forgot`, `/reset`, `/verify`, `/notifications`, `/two-factor` and `/tokens`,
+/// Registers `/register`, `/login`, `/logout`, `/forgot`, `/reset`, `/verify`, `/notifications`, `/two-factor`, `/tokens`, `/confirm-password`,
 /// and `POST /api/tokens` for `auth_api`.
 pub fn auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     auth_table().register(mut b)?
@@ -1244,6 +1244,8 @@ pub fn auth_table() -> Routes {
     r.post("tokens.store", "/tokens", AUTH + 24)
     r.post("tokens.revoke", "/tokens/revoke", AUTH + 25)
     r.post("api.tokens", "/api/tokens", AUTH + 26)
+    r.get("password.confirm", "/confirm-password", AUTH + 27)
+    r.post("password.confirm.store", "/confirm-password", AUTH + 28)
     r
 }
 
@@ -1311,6 +1313,14 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
             .None => return .Some(to_login(req, mut session))
         }
         return .Some(tokens_route(req, mut session, user, config)?)
+    }
+    if route == AUTH + 27 || route == AUTH + 28 {
+        let user = match current_user(session)? {
+            .Some(found) => found
+            .None => return .Some(to_login(req, mut session))
+        }
+        if route == AUTH + 27 { return .Some(confirm_form(mut session)) }
+        return .Some(confirm_password(req, mut session, user)?)
     }
     if route == AUTH + 9 { return .Some(verify(req, mut session, config)?) }
     if route == AUTH + 10 {
@@ -1574,8 +1584,8 @@ fn verify(req: http.Request, mut session: Session, config: SessionConfig) -> htt
         let user = match current_user(session)? {
             .Some(found) => found
             .None => {
-                session.flash("Sign in, then open the verification link again.")
-                return redirect("/login")
+                session.flash("Sign in to verify your address.")
+                return to_login(req, mut session)
             }
         }
         if user.id != id {
@@ -1584,7 +1594,7 @@ fn verify(req: http.Request, mut session: Session, config: SessionConfig) -> htt
         }
         if verify_email(config.key, id, expires, signature)? {
             session.flash("Email address verified.")
-            return redirect("/")
+            return redirect(session.take_intended("/"))
         }
         session.flash("That verification link is invalid or has expired.")
         return redirect("/verify")
@@ -1675,6 +1685,60 @@ pub fn back(req: http.Request, mut session: Session, form: str, fields: [str], e
     if wants_json(req) { return invalid(errors) }
     if session.remember(form, req, fields, errors) { return redirect(form) }
     page(422, "Invalid", error_list(errors))
+}
+"## },
+        File { path: "vendor/marrow/auth/confirm.blood", text: r##"namespace marrow
+
+/// The middleware that asks for the password again. A name may say for how
+/// many seconds a confirmation counts, as "password.confirm:900".
+const CONFIRM: str = "password.confirm"
+/// How long one counts otherwise: three hours.
+const CONFIRM_SECONDS: i64 = 10800
+
+/// Lets a signed-in visitor through who gave their password recently enough,
+/// and sends anyone else to `/confirm-password`, to come back afterwards.
+fn confirm_middleware(req: http.Request, name: str, mut session: Session) -> Option<http.Response> needs { std.sys.Clock, std.sys.Stdio } {
+    let within = if name == CONFIRM {
+        CONFIRM_SECONDS
+    } else {
+        let start = CONFIRM.len() + 1
+        let rest: view str = name[start..]
+        std.num.parse_i64(rest.to_owned()) ?? 0
+    }
+    if within <= 0 {
+        std.sys.Stdio.eprintln("unknown middleware: $name")
+        return .Some(server_error())
+    }
+    if session.password_confirmed(std.sys.Clock.wall().ns / 1_000_000_000, within) { return .None }
+    if wants_json(req) { return .Some(api_error(423, "password confirmation required")) }
+    // A form's submission cannot be replayed, so it goes back to the form.
+    let back_to = if req.method() == .Get { current_path(req) } else { referer_path(req) ?? "" }
+    session.intend(back_to)
+    .Some(redirect("/confirm-password"))
+}
+
+fn confirm_form(mut session: Session) -> http.Response {
+    let old = session.old("/confirm-password")
+    let errors = error_list(old.errors)
+    let csrf = csrf_field(session.token())
+    let password = password_field("password", "Password")
+    let body = html"""
+        <h1>Confirm your password</h1><p>Enter your password to continue.</p>$errors<form method="post" action="/confirm-password">$csrf$password<button>Confirm</button></form>
+        """
+    page(200, "Confirm your password", body)
+}
+
+fn confirm_password(req: http.Request, mut session: Session, user: User) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    // Each attempt may guess the password, so they are limited.
+    let id = user.id
+    if too_many("confirm:$id", 5, 60)? { return too_many_attempts() }
+    if !password_matches(id, params(req).text("password"))? {
+        let errors = Errors.new()
+        errors.add("password", "is not right")
+        return back(req, mut session, "/confirm-password", [], errors)
+    }
+    session.confirm(std.sys.Clock.wall().ns / 1_000_000_000)
+    redirect(session.take_intended("/"))
 }
 "## },
         File { path: "vendor/marrow/auth/sign_ins.blood", text: r##"namespace marrow
@@ -4217,7 +4281,11 @@ pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> O
     if name == TOKEN { return token_middleware(req, mut session)? }
     if name == SIGNED || name.starts_with(SIGNED_IGNORING) { return signed_middleware(req, name, session) }
     let gate = name.clone()
-    if name.starts_with(SCOPE) && name.len() > SCOPE.len() {
+    if name == CONFIRM || name.starts_with("$CONFIRM:") {
+        // A guest is refused as by "auth".
+        if current_user(session)? is .Some(_) { return confirm_middleware(req, name, mut session) }
+        gate = "auth"
+    } else if name.starts_with(SCOPE) && name.len() > SCOPE.len() {
         // A guest is refused as by "auth".
         if current_user(session)? is .None {
             gate = "auth"
@@ -4235,7 +4303,7 @@ pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> O
     let location = answer.header("Location") ?? ""
     if !wants_json(req) {
         // Only a page can be returned to: a form's submission cannot be replayed.
-        if location == "/login" && req.method() == .Get { session.intend(current_path(req)) }
+        if (location == "/login" || location == "/verify") && req.method() == .Get { session.intend(current_path(req)) }
         return .Some(answer)
     }
     if location == "/login" { return .Some(api_error(401, "unauthenticated")) }
@@ -5842,9 +5910,8 @@ pub fn current_path(req: http.Request) -> str {
     if query.is_empty() { path } else { "$path?$query" }
 }
 
-/// Sends the browser back to the page it came from, when its `Referer` names a
-/// page on this site, and to `fallback` otherwise.
-pub fn redirect_back(req: http.Request, fallback: str) -> http.Response {
+/// The path of the request's `Referer`, when that names a page on this site.
+pub fn referer_path(req: http.Request) -> Option<str> {
     let from = req.header("referer") ?? ""
     let host = req.header("host") ?? ""
     if !host.is_empty() {
@@ -5852,10 +5919,16 @@ pub fn redirect_back(req: http.Request, fallback: str) -> http.Response {
             if !from.starts_with(origin) { continue }
             let rest: view str = from[origin.len()..]
             let path = rest.to_owned()
-            if local_path(path) { return redirect(path) }
+            if local_path(path) { return .Some(path) }
         }
     }
-    redirect(fallback)
+    .None
+}
+
+/// Sends the browser back to the page it came from, when its `Referer` names a
+/// page on this site, and to `fallback` otherwise.
+pub fn redirect_back(req: http.Request, fallback: str) -> http.Response {
+    redirect(referer_path(req) ?? fallback.clone())
 }
 "## },
         File { path: "vendor/marrow/http/route_list.blood", text: r##"namespace marrow
@@ -6723,6 +6796,8 @@ pub struct SessionData {
     pub flashes: Vec<Field> = []
     /// The page a guest asked for before being sent to sign in.
     pub intended: str = ""
+    /// When this sign-in last gave its password again, or -1.
+    pub confirmed_at: i64 = -1
 }
 
 /// The visitor's session. It lives in a signed cookie: the visitor can read it
@@ -6871,10 +6946,19 @@ pub fn Session.login(mut s: Session, user: i64, version: i64, remember: bool = f
     s.data.token = random_hex(32)?
     s.keep_values_for(user)
     s.data.user = user
+    s.data.confirmed_at = -1
     s.data.sid = ""
     s.data.pending = 0
     s.data.version = version
     s.data.remember = remember
+}
+
+/// Notes that the password was given again at `now`.
+fn Session.confirm(mut s: Session, now: i64) { s.data.confirmed_at = now }
+
+/// Whether the password was given again less than `within` seconds before `now`.
+pub fn Session.password_confirmed(s: Session, now: i64, within: i64 = 10800) -> bool {
+    s.data.confirmed_at >= 0 && now - s.data.confirmed_at < within
 }
 
 /// Remembers a right password while the second factor is asked for. The
@@ -6903,6 +6987,7 @@ pub fn Session.remembered(s: Session) -> bool { s.data.remember }
 pub fn Session.logout(mut s: Session) needs { std.sys.Random } fails { std.os.Errno } {
     s.data.token = random_hex(32)?
     s.data.user = 0
+    s.data.confirmed_at = -1
     s.data.sid = ""
     s.data.pending = 0
     s.data.version = 0

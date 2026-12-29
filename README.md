@@ -243,8 +243,13 @@ HTML forms send only GET and POST. Add `marrow.method_field("DELETE")` (or `"PUT
 
 - `marrow.redirect_back(req, "/posts")` returns to the page the browser came from, when its `Referer` is on this site, and to the fallback otherwise.
 - A guest refused by `auth`, `admin` or `verified` on a GET is returned to that page after signing in or registering. In your own handlers use `session.intend(marrow.current_path(req))` and `marrow.redirect(session.take_intended("/"))`.
+- A guest who opens a mailed verification link signs in, comes back to it, and verifying then returns to the page `verified` had refused.
 - Both follow only paths on this site: one leading `/`, no backslash, space or control character. `marrow.local_path` is that check, for any address you take from a request.
 - Sign-in's own paths (`/login`, `/register`, `/logout`) are fixed and not in the table.
+
+### Password confirmation
+
+`r.protect("settings", "password.confirm")` asks a signed-in user for their password again before the page, unless they gave it in the last three hours; `password.confirm:900` asks after 15 minutes. A guest is sent to sign in. The form is `/confirm-password` (5 tries a minute), which then returns to the page asked for. A refused form submission is not replayed: it returns to the page it was sent from, when the `Referer` names one on this site, and to `/` otherwise. A client that wants JSON gets 423. Signing in or out forgets the confirmation. It works with `marrow.route_middleware`, and `session.password_confirmed(now, seconds)` asks in your own code.
 
 **Apps made earlier** need these for the routes above, as in `starter/`: `if table().redirected(req) is .Some(answer) { return answer }` after the middleware loop in `dispatch` (and the same in `api.blood`), the two `fall_back` calls in `app.blood`, and the `route:list` branch in `main.blood`. Without them a redirect or fallback answers 404.
 
