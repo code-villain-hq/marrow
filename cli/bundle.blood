@@ -916,9 +916,37 @@ fn account_page(user: User, token: str, note: html.Html, errors: html.Html) -> h
     let body = html"""
         $note<h1>Your account</h1>$errors<form method="post" action="/account/profile">$csrf$name$email$confirm<button>Save</button></form>
         <h2>Change password</h2><form method="post" action="/account/password">$csrf$current$password$repeated<button>Change password</button></form>
-        <p><a href="/">Home</a></p>
+        <p><a href="/account/delete">Delete account</a></p><p><a href="/">Home</a></p>
         """
     page(200, "Your account", body)
+}
+
+fn delete_account_page(token: str) -> http.Response {
+    let csrf = csrf_field(token)
+    let body = html"""
+        <h1>Delete your account</h1><p>This signs you out everywhere, removes your API tokens and cannot be undone.</p><form method="post" action="/account/delete">$csrf<button>Delete my account</button></form>
+        <p><a href="/account">Keep it</a></p>
+        """
+    page(200, "Delete your account", body)
+}
+
+/// Removes an account with its sign-ins, API tokens, reset link and recovery
+/// codes. The app's own rows go where their foreign key cascades.
+pub fn delete_account(id: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } { remove_account(id)? }
+    })?
+}
+
+fn remove_account(id: i64) needs { sql.Db } fails { sql.Error } {
+    let email = sql"SELECT email FROM users WHERE id = $id".scalar<str>()?
+    let plain = normalize_email(email)
+    let _ = sql"DELETE FROM api_tokens WHERE user_id = $id".exec()?
+    let _ = sql"DELETE FROM user_sessions WHERE user_id = $id".exec()?
+    let _ = sql"DELETE FROM recovery_codes WHERE user_id = $id".exec()?
+    let _ = sql"DELETE FROM password_resets WHERE email = $email".exec()?
+    let _ = sql"DELETE FROM login_attempts WHERE email = $plain".exec()?
+    let _ = sql"DELETE FROM users WHERE id = $id".exec()?
 }
 
 fn password_matches(user: i64, password: str) -> bool needs { sql.Db } fails { sql.Error, std.crypto.Argon2Error } {
@@ -1076,6 +1104,17 @@ pub fn create_reset(email: str) -> Option<str> needs { sql.Db, std.sys.Clock, st
     .Some(token)
 }
 
+/// Whether `token` is the live reset token of the account with this email.
+pub fn reset_link_stands(email: str, token: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let stored = match stored_email(email)? {
+        .Some(found) => found
+        .None => return false
+    }
+    let hash = token_digest(token)
+    sql"SELECT COUNT(*) FROM password_resets WHERE email = $stored AND hash = $hash AND expires > $now".scalar<i64>()? > 0
+}
+
 /// Sets a new password if `token` is this account's live reset token. The token
 /// is used up, every session of the account ends and its API tokens are removed.
 /// An account that never verified its address also loses two-factor sign-in:
@@ -1087,8 +1126,7 @@ pub fn reset_password(email: str, token: str, password: str) -> bool needs { sql
         .None => return false
     }
     let hash = token_digest(token)
-    let found = sql"SELECT COUNT(*) FROM password_resets WHERE email = $stored AND hash = $hash AND expires > $now".scalar<i64>()?
-    if found == 0 { return false }
+    if !reset_link_stands(email, token)? { return false }
     let hashed = hash_password(password)?
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } { use_reset(stored, hash, now, hashed)? }
@@ -1247,6 +1285,8 @@ pub fn auth_table() -> Routes {
     r.post("api.tokens", "/api/tokens", AUTH + 26)
     r.get("password.confirm", "/confirm-password", AUTH + 27)
     r.post("password.confirm.store", "/confirm-password", AUTH + 28)
+    r.get("account.delete", "/account/delete", AUTH + 29)
+    r.post("account.destroy", "/account/delete", AUTH + 30)
     r
 }
 
@@ -1323,6 +1363,18 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         if route == AUTH + 27 { return .Some(confirm_form(mut session)) }
         return .Some(confirm_password(req, mut session, user)?)
     }
+    if route == AUTH + 29 || route == AUTH + 30 {
+        let user = match current_user(session)? {
+            .Some(found) => found
+            .None => return .Some(to_login(req, mut session))
+        }
+        if confirm_middleware(req, CONFIRM, mut session) is .Some(asked) { return .Some(asked) }
+        if route == AUTH + 29 { return .Some(delete_account_page(session.token())) }
+        delete_account(user.id)?
+        session.logout()?
+        session.flash("Your account has been deleted.")
+        return .Some(redirect("/"))
+    }
     if route == AUTH + 9 { return .Some(verify(req, mut session, config)?) }
     if route == AUTH + 10 {
         if current_user(session)? is .Some(user) { send_verification(user, config)? }
@@ -1334,7 +1386,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         if client_limited(req, config, "forgot", CLIENT_FORGOTS)? { return .Some(too_many_attempts()) }
         return .Some(forgot(req, mut session, config)?)
     }
-    if route == AUTH + 7 { return .Some(reset_form(req, mut session)) }
+    if route == AUTH + 7 { return .Some(reset_form(req, mut session)?) }
     if route == AUTH + 8 { return .Some(reset(req, mut session)?) }
     if route == AUTH + 4 {
         end_sign_in(session)?
@@ -1457,7 +1509,7 @@ enum Attempt {
 
 /// Checks a password, for the sign-in page and for API token sign-in alike, so
 /// both count against the same limit.
-fn check_password(typed: str, password: str) -> Attempt needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+fn check_password(typed: str, password: str) -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let email = normalize_email(typed)
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let since = now - WINDOW_SECONDS
@@ -1475,10 +1527,18 @@ fn check_password(typed: str, password: str) -> Attempt needs { sql.Db, std.sys.
     match account {
         .Some(found) => {
             sql"DELETE FROM login_attempts WHERE email = $email".exec()?
+            if needs_rehash(stored) { rehash_password(found.id, password, stored)? }
             .Right(found)
         }
         .None => .Wrong
     }
+}
+
+/// Stores the password that was just checked at today's cost, unless it has
+/// been changed meanwhile. Sessions and tokens stay: the password is the same.
+fn rehash_password(id: i64, password: str, old: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let hashed = hash_password(password)?
+    let _ = sql"UPDATE users SET password = $hashed WHERE id = $id AND password = $old".exec()?
 }
 
 /// Records one try at this address unless the limit is reached, in one
@@ -1629,9 +1689,14 @@ fn forgot(req: http.Request, mut session: Session, config: SessionConfig) -> htt
     redirect("/login")
 }
 
-fn reset_form(req: http.Request, mut session: Session) -> http.Response {
+fn reset_form(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let token = query_value(req, "token")
     let email = query_value(req, "email")
+    // A dead link is refused before a new password is typed into it.
+    if !reset_link_stands(email, token)? {
+        session.flash("That reset link is invalid or has expired.")
+        return redirect("/forgot")
+    }
     let old = session.old(reset_path(token, email))
     let errors = error_list(old.errors)
     let csrf = csrf_field(session.token())
@@ -3011,28 +3076,83 @@ pub fn set_feature(name: str, on: bool) needs { sql.Db } fails { sql.Error } {
 const MEM_KIB: u32 = 19456
 const ROUNDS: u32 = 2
 const TAG_BYTES: u64 = 32
+/// The cost of a hash that does not name one, "argon2id:salt:hash". It stays
+/// as it is when the cost above is raised.
+const BARE_MEM_KIB: u32 = 19456
+const BARE_ROUNDS: u32 = 2
+/// A stored hash that asks for more than this is refused.
+const MAX_MEM_KIB: i64 = 1048576
+const MAX_ROUNDS: i64 = 16
 
-fn digest(password: str, salt: str) -> str fails { std.crypto.Argon2Error } {
+fn digest(password: str, salt: str, mem: u32, rounds: u32) -> str fails { std.crypto.Argon2Error } {
     let secret: [u8] = password
     let seasoning: [u8] = salt
-    let tag = std.crypto.argon2id(secret, seasoning, MEM_KIB, ROUNDS, 1, TAG_BYTES)?
+    let tag = std.crypto.argon2id(secret, seasoning, mem, rounds, 1, TAG_BYTES)?
     std.enc.hex_str(tag.view_of())
 }
 
 /// A salted hash to store in place of the password.
 pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.Argon2Error } {
+    hash_at(password, MEM_KIB, ROUNDS)?
+}
+
+fn hash_at(password: str, mem: u32, rounds: u32) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.Argon2Error } {
     let salt = random_hex(16)?
-    let hashed = digest(password, salt)?
-    "argon2id:$salt:$hashed"
+    let hashed = digest(password, salt, mem, rounds)?
+    if mem == BARE_MEM_KIB && rounds == BARE_ROUNDS { return "argon2id:$salt:$hashed" }
+    "argon2id:$mem:$rounds:$salt:$hashed"
+}
+
+/// What a stored hash was made with.
+struct StoredHash {
+    mem: u32
+    rounds: u32
+    salt: str
+    tag: str
+}
+
+fn read_hash(stored: str) -> Option<StoredHash> {
+    if stored.len() > 140 || !stored.starts_with("argon2id:") { return .None }
+    let parts: Vec<str> = []
+    for part in stored.split(":") { parts.push(part.clone()) }
+    let named = parts.len() == 5
+    if !named && parts.len() != 3 { return .None }
+    let mem = if named { std.num.parse_i64(parts[1]) ?? 0 } else { BARE_MEM_KIB.to_i64() }
+    let rounds = if named { std.num.parse_i64(parts[2]) ?? 0 } else { BARE_ROUNDS.to_i64() }
+    if mem < 8 || mem > MAX_MEM_KIB || rounds < 1 || rounds > MAX_ROUNDS { return .None }
+    let salt = parts[parts.len() - 2].clone()
+    let tag = parts[parts.len() - 1].clone()
+    if salt.len() != 32 || tag.len() != 64 { return .None }
+    .Some(StoredHash { mem: mem.to_u32(), rounds: rounds.to_u32(), salt, tag })
 }
 
 /// Whether `password` is the one `stored` was made from.
 pub fn verify_password(password: str, stored: str) -> bool fails { std.crypto.Argon2Error } {
-    // "argon2id:" then 32 hex digits of salt, ":" and 64 hex digits of hash.
-    if stored.len() != 106 || !stored.starts_with("argon2id:") { return false }
-    let salt: view str = stored[9..41]
-    let expected: view str = stored[42..]
-    std.crypto.ct_eq(digest(password, salt.to_owned())?, expected.to_owned())
+    match read_hash(stored) {
+        .Some(found) => std.crypto.ct_eq(digest(password, found.salt, found.mem, found.rounds)?, found.tag)
+        .None => false
+    }
+}
+
+/// Whether `stored` was made at a lower cost than new hashes are. A costlier
+/// one is left alone: rehashing never weakens a hash.
+pub fn needs_rehash(stored: str) -> bool {
+    match read_hash(stored) {
+        .Some(found) => found.mem < MEM_KIB || found.rounds < ROUNDS
+        .None => false
+    }
+}
+
+test "a weaker hash still verifies and is due for a new one" {
+    provide { std.sys.Random.Fixed } {
+        let weak = hash_at("secret", 8192, 1)?
+        assert verify_password("secret", weak)? && !verify_password("other", weak)?
+        assert needs_rehash(weak)
+        let now = hash_password("secret")?
+        assert verify_password("secret", now)? && !needs_rehash(now)
+        assert !needs_rehash(hash_at("secret", 20000, 3)?)
+        assert !verify_password("secret", "argon2id:9999999999:2:00:00")?
+    }
 }
 "## },
         File { path: "vendor/marrow/core/language.blood", text: r##"namespace marrow

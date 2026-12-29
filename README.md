@@ -502,7 +502,9 @@ Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting 
 ## Accounts and API
 
 - "Remember me" keeps a visitor signed in for 30 days. Signing out ends that device's sign-in; `/sessions` lists them and signs out the others. A sign-in lasts at most 90 days. Apps made earlier need `marrow.sign_in_migrations(n)`.
-- `/forgot` makes a one-hour reset link. Set `APP_URL` to the address visitors use. A reset for an address that was never verified also turns two-factor sign-in off, so whoever registered with someone else's address cannot keep them out. A verified account keeps it. Changing the email makes the account unverified until the new address is verified.
+- `/account/delete`, linked from `/account`, asks for the password again and then removes the account, its sign-ins, API tokens, reset link and recovery codes. Your own tables lose its rows where their foreign key cascades. `marrow.delete_account(id)` does the same from code.
+- Signing in stores the password again when its hash was made at a lower Argon2id cost than now. A costlier hash is left alone.
+- `/forgot` makes a one-hour reset link. A link that is used up or expired shows no form. Set `APP_URL` to the address visitors use. A reset for an address that was never verified also turns two-factor sign-in off, so whoever registered with someone else's address cannot keep them out. A verified account keeps it. Changing the email makes the account unverified until the new address is verified.
 - Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
 - **Mail is printed to the terminal** until `MAIL_PORT` names a mail server on the same machine (for example a local relay). Then it is queued, and `blood run -- queue:work` delivers it. `MAIL_FROM` sets the sender. There is no TLS or sign-in, so remote providers go through your relay.
