@@ -1,0 +1,113 @@
+namespace marrow
+
+/// The middleware that limits requests: "throttle:60" allows 60 a minute,
+/// "throttle:100,5" 100 in five minutes, and a third part, as
+/// "throttle:5,1,uploads", counts apart from equal limits.
+const THROTTLE: str = "throttle"
+/// The longest a limit may count over: a day.
+const MAX_THROTTLE_MINUTES: i64 = 1440
+
+/// What one limit counted for this request.
+struct RouteCount {
+    name: str
+    limit: i64
+    remaining: i64
+}
+
+/// Where a key stands after one more use.
+@derive(Copy)
+struct RateQuota {
+    limit: i64
+    remaining: i64
+    refused: bool
+    /// Seconds until the next use is allowed, when this one was refused.
+    retry_after: i64
+}
+
+/// `too_many` that also says how many uses are left, or how long to wait.
+fn take_use(key: str, max: i64, seconds: i64) -> RateQuota needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let refused = too_many(key, max, seconds)?
+    if !refused {
+        let used = sql"SELECT COUNT(*) FROM rate_hits WHERE key = $key".scalar<i64>()?
+        return RateQuota { limit: max, remaining: if used < max { max - used } else { 0 }, refused, retry_after: 0 }
+    }
+    // Room returns when the oldest of the last `max` uses is `seconds` old.
+    let skip = max - 1
+    let oldest = sql"SELECT at FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1 OFFSET $skip".scalar_opt<i64>()?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let wait = (oldest ?? now) + seconds - now
+    RateQuota { limit: max, remaining: 0, refused, retry_after: if wait > 0 { wait } else { 1 } }
+}
+
+/// The 429 for a refused use: JSON for an API client, else a page.
+fn throttled(req: http.Request, quota: RateQuota) -> http.Response needs { std.sys.Clock } {
+    let wait = quota.retry_after
+    let limit = quota.limit
+    let reset = std.sys.Clock.wall().ns / 1_000_000_000 + wait
+    let answer = if wants_json(req) { api_error(429, "too many requests") } else { too_many_attempts() }
+    answer
+        .with_header("Retry-After", "$wait")
+        .with_header("X-RateLimit-Limit", "$limit")
+        .with_header("X-RateLimit-Remaining", "0")
+        .with_header("X-RateLimit-Reset", "$reset")
+}
+
+/// Counts this request against `key`, remembering the count for `route_after`.
+fn limit_request(req: http.Request, name: str, key: str, max: i64, seconds: i64, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let quota = take_use(key, max, seconds)?
+    if quota.refused { return .Some(throttled(req, quota)) }
+    session.counted.push(RouteCount { name: name.clone(), limit: quota.limit, remaining: quota.remaining })
+    .None
+}
+
+/// Who a request counts as: the signed-in user, else the client address a
+/// trusted proxy names. Without one, guests cannot be told apart and share a
+/// count.
+fn throttle_client(req: http.Request, session: Session) -> str needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    if current_user(session)? is .Some(user) {
+        let id = user.id
+        return "user:$id"
+    }
+    let trusted = match session.links {
+        .Some(links) => links.trust_proxy
+        .None => false
+    }
+    if trusted {
+        if forwarded_for(req) is .Some(address) { return "ip:$address" }
+        std.sys.Stdio.eprintln("no X-Forwarded-For header: check the proxy")
+    }
+    "guest"
+}
+
+fn throttle_middleware(req: http.Request, name: str, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let given = parameters(name, THROTTLE) ?? []
+    let max = std.num.parse_i64(given.get_cloned(0) ?? "") ?? 0
+    let minutes = std.num.parse_i64(given.get_cloned(1) ?? "1") ?? 0
+    if max <= 0 || minutes <= 0 || minutes > MAX_THROTTLE_MINUTES || given.len() > 3 {
+        std.sys.Stdio.eprintln("unknown middleware: $name")
+        return .Some(server_error())
+    }
+    let bucket = given.get_cloned(2) ?? ""
+    let who = throttle_client(req, session)?
+    // Addresses come and go, so their old rows are removed here for all of them.
+    if who.starts_with("ip:") {
+        let since = std.sys.Clock.wall().ns / 1_000_000_000 - MAX_THROTTLE_MINUTES * 60
+        let _ = sql"DELETE FROM rate_hits WHERE key LIKE 'throttle:%|ip:%' AND at <= $since".exec()?
+    }
+    limit_request(req, name, "throttle:$max,$minutes,$bucket|$who", max, minutes * 60, mut session)?
+}
+
+/// What the built-in middleware adds on the way out: a throttled route's
+/// `X-RateLimit-Limit` and `X-RateLimit-Remaining`, of the limit with the
+/// least left. Call it from the application's `middleware.after`.
+pub fn route_after(name: str, mut session: Session, move response: http.Response) -> http.Response {
+    for counted in session.counted {
+        if counted.name != name { continue }
+        let reported = std.num.parse_i64(response.header("X-RateLimit-Remaining") ?? "") ?? -1
+        if reported >= 0 && reported <= counted.remaining { return response }
+        let limit = counted.limit
+        let remaining = counted.remaining
+        return response.with_header("X-RateLimit-Limit", "$limit").with_header("X-RateLimit-Remaining", "$remaining")
+    }
+    response
+}

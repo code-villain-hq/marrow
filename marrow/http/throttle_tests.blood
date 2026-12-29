@@ -1,0 +1,68 @@
+namespace marrow
+
+/// One page behind two limits.
+layer ThrottledPages: http.App needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/x", 1)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = testing_config()
+        config.trust_proxy = true
+        let session = Session.load(req, config, 0) ?? Session.guest()
+        session.trust_links(config)
+        try {
+            let refused: Option<http.Response> = .None
+            let names: Vec<str> = ["throttle:5", "throttle:2,1,x"]
+            if req.header("x-name") is .Some(given) { names = [given.clone()] }
+            for name in names {
+                refused = route_middleware(req, name, mut session)?
+                if refused is .Some(_) { break }
+            }
+            let response = match refused {
+                .Some(found) => found
+                .None => route_after("throttle:5", mut session, route_after("throttle:2,1,x", mut session, http.Response.text(200, "ok")))
+            }
+            response
+        } catch { e => {
+            std.sys.Stdio.eprintln("$e")
+            server_error()
+        } }
+    }
+}
+
+fn throttle_setup() needs { sql.Db } fails { sql.Error } {
+    let all = auth_migrations(1)
+    all.append_move(role_migrations(3))
+    all.append_move(account_migrations(4))
+    all.append_move(sign_in_migrations(10))
+    all.append_move(limit_migrations(11))
+    let _ = sql.migrate(all)?
+}
+
+test "a throttled route counts down, then answers 429 with when to retry" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, ThrottledPages } {
+        throttle_setup()?
+        let one = "x-forwarded-for: 10.0.0.1\r\n"
+        let first = http.call(.Get, "/x", one)
+        assert first.header("X-RateLimit-Limit") is .Some(limit) && limit == "2"
+        assert first.header("X-RateLimit-Remaining") is .Some(left) && left == "1"
+        assert http.call(.Get, "/x", one).header("X-RateLimit-Remaining") is .Some(left) && left == "0"
+        let over = http.call(.Get, "/x", one)
+        assert over.status == 429
+        assert over.header("Retry-After") is .Some(wait) && wait == "60"
+        assert over.header("X-RateLimit-Remaining") is .Some(left) && left == "0"
+        assert over.header("X-RateLimit-Reset") is .Some(_)
+        let api = http.call(.Get, "/x", "${one}accept: application/json\r\n")
+        assert api.status == 429 && api.content_type.starts_with("application/json")
+        // Another address has its own count.
+        assert http.call(.Get, "/x", "x-forwarded-for: 10.0.0.2\r\n").status == 200
+    }
+}
+
+test "a limit that does not parse refuses the request" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, ThrottledPages } {
+        throttle_setup()?
+        for name in ["throttle:0", "throttle:x", "throttle:5,0", "throttle:5,1441", "throttle:5,1,a,b"] {
+            assert http.call(.Get, "/x", "x-name: $name\r\n").status == 500
+        }
+    }
+}

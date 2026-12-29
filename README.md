@@ -127,7 +127,7 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 
 ### Middleware parameters and after-middleware
 
-A middleware name may carry parameters. Built in are `scope:<name>` and `signed:<names>`; read your own in `http/middleware/app.blood`:
+A middleware name may carry parameters. Built in are `scope:<name>`, `signed:<names>`, `throttle:<max>` and `password.confirm:<seconds>`; read your own in `http/middleware/app.blood`:
 
 ```blood
 r.protect("posts.destroy", "role:admin")
@@ -512,6 +512,8 @@ Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting 
 ## Limits and schedules
 
 - `marrow.too_many(key, max, seconds)` limits anything; the `token` middleware allows each account 60 requests a minute. Each use is counted in one statement, so requests arriving together cannot pass the limit (on PostgreSQL they take turns under a lock). A password try is counted before the password is checked.
+- `r.protect("comments.store", "throttle:10")` allows 10 requests a minute on a route; `throttle:100,5` is 100 in five minutes (at most `,1440`, a day). Routes with the same numbers share a count; a third part, as `throttle:5,1,uploads`, keeps one apart. A signed-in user is counted by account. A guest is counted by address behind a trusted proxy (`APP_TRUST_PROXY=true`); **without one all guests share one count**, so one visitor can use it up for the others.
+- A request over a limit gets 429 (JSON for an API client) with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0` and `X-RateLimit-Reset`. Other responses of a throttled route, and of one behind `token`, carry `X-RateLimit-Limit` and `X-RateLimit-Remaining`, when `middleware.after` returns `marrow.route_after(name, mut session, response)`, as a new app's does. Apps made earlier are limited without it, but need that line for the headers.
 - Behind your own proxy, set `APP_TRUST_PROXY=true` to also limit each client address: 20 sign-ins, 5 registrations and 5 reset requests a minute. The address is the last one in `X-Forwarded-For`, so the proxy must append or set that header. The server cannot see the connection's own address, so without the setting there is no per-client limit. Never set it if visitors can reach the server directly: they would choose their own address. Apps made earlier add `trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true"` to the `SessionConfig` in `main.blood`.
 - `token:create <email> <name> <days>` makes a token that expires.
 - In `console/schedule.blood`: `marrow.due(n)`, `hourly_at`, `daily_at`, `weekly_on`, all UTC.

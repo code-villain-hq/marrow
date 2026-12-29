@@ -58,7 +58,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Cache | Partial | database driver: put, get, forget, increment, flush; an in-memory page cache for public routes, used by the home page and generated resources and warmed at startup; no remember, locks or stale-while-revalidate |
 | Queues | Partial | database queue, three tries, `queue:failed` and `queue:retry`, one handler file; a job dispatches the next itself, no batches |
 | Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC |
-| Rate limiting | Partial | atomic on SQLite and, under an advisory lock, on PostgreSQL; sign-in by email, API by account, `marrow.too_many` for your own; sign-in, register and forgot by client address behind a trusted proxy only |
+| Rate limiting | Partial | `throttle:<max>[,<minutes>[,<bucket>]]` route middleware with `Retry-After` and `X-RateLimit-*` headers, sliding window; guests share one count without a trusted proxy; atomic on SQLite and, under an advisory lock, on PostgreSQL; sign-in by email, API by account, `marrow.too_many` for your own; sign-in, register and forgot by client address behind a trusted proxy only |
 | Static files | Done | `public/`, content-fingerprinted links, `ETag` and `304` |
 | File storage | Partial | local disk uploads up to 5 MB, several per field with `marrow.uploads` (6 MB a request), fixed types; call `marrow.remove_upload` when a record drops its file |
 | HTTP client | Blood | `pkg/http` |

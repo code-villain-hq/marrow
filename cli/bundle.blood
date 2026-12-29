@@ -263,7 +263,8 @@ pub fn up() -> http.Response needs { sql.Db } fails { sql.Error } {
         File { path: "http/middleware/app.blood", text: r##"namespace middleware
 
 /// The application's middleware, by the name routes use. Add your own names
-/// above the last line; it handles "auth", "admin", "verified", "guest" and, under /api/, "token",
+/// above the last line; it handles "auth", "admin", "verified", "guest",
+/// "password.confirm", "throttle:<max>[,<minutes>]" and, under /api/, "token",
 /// and refuses the rest.
 ///
 /// A name may carry parameters, as "role:editor,admin":
@@ -277,7 +278,7 @@ pub fn run(name: str, req: http.Request, mut session: marrow.Session) -> Option<
 /// that only does something here still needs a branch in `run` that returns
 /// `.None`, or `run` refuses it.
 pub fn after(name: str, req: http.Request, mut session: marrow.Session, move response: http.Response) -> http.Response fails { sql.Error } {
-    response
+    marrow.route_after(name, mut session, response)
 }
 "## },
         File { path: "jobs/handle.blood", text: r##"namespace jobs
@@ -1351,7 +1352,7 @@ fn to_login(req: http.Request, mut session: Session) -> http.Response {
 }
 
 fn too_many_attempts() -> http.Response {
-    page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>")
+    page(429, "Too many attempts", html"<h1>Too many attempts</h1><p>Try again in a minute.</p>").with_header("Retry-After", "60")
 }
 
 /// The signed-in user, or `.None`.
@@ -4280,6 +4281,7 @@ fn invalid_response(status: u16, errors: Vec<FieldError>) -> http.Response {
 pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if name == TOKEN { return token_middleware(req, mut session)? }
     if name == SIGNED || name.starts_with(SIGNED_IGNORING) { return signed_middleware(req, name, session) }
+    if name.starts_with("$THROTTLE:") { return throttle_middleware(req, name, mut session)? }
     let gate = name.clone()
     if name == CONFIRM || name.starts_with("$CONFIRM:") {
         // A guest is refused as by "auth".
@@ -4339,7 +4341,8 @@ fn token_middleware(req: http.Request, mut session: Session) -> Option<http.Resp
         .Some(known) => known
         .None => return .Some(unauthenticated())
     }
-    if too_many("api:${found.user.id}", API_PER_MINUTE, 60)? { return .Some(api_error(429, "too many requests")) }
+    let key = "api:${found.user.id}"
+    if limit_request(req, TOKEN, key, API_PER_MINUTE, 60, mut session)? is .Some(refused) { return .Some(refused) }
     if found.stale {
         // Only a note for the owner: a failed write must not refuse the request.
         try { note_use(found.token)? } catch {
@@ -6811,6 +6814,8 @@ pub struct Session {
     priv scopes: Option<str> = .None
     /// What the "signed" middleware checks a URL with. Never saved.
     priv links: Option<Links> = .None
+    /// What each "throttle" middleware of this request counted. Never saved.
+    priv counted: Vec<RouteCount> = []
 }
 
 /// What a form remembers from its last rejected submission.
@@ -6857,7 +6862,7 @@ pub fn token_session(user: User, scopes: str = "") -> Session needs { sql.Db } f
 
 /// Lets the "signed" middleware check this request's URL.
 fn Session.trust_links(mut s: Session, config: SessionConfig) {
-    s.links = .Some(Links { key: config.key.clone(), url: config.url.clone() })
+    s.links = .Some(Links { key: config.key.clone(), url: config.url.clone(), trust_proxy: config.trust_proxy })
 }
 
 /// Signs this request in as `token`, a `token_session`, holds.
@@ -7155,6 +7160,120 @@ pub fn notice(message: str) -> html.Html {
         """
 }
 "## },
+        File { path: "vendor/marrow/http/throttle.blood", text: r##"namespace marrow
+
+/// The middleware that limits requests: "throttle:60" allows 60 a minute,
+/// "throttle:100,5" 100 in five minutes, and a third part, as
+/// "throttle:5,1,uploads", counts apart from equal limits.
+const THROTTLE: str = "throttle"
+/// The longest a limit may count over: a day.
+const MAX_THROTTLE_MINUTES: i64 = 1440
+
+/// What one limit counted for this request.
+struct RouteCount {
+    name: str
+    limit: i64
+    remaining: i64
+}
+
+/// Where a key stands after one more use.
+@derive(Copy)
+struct RateQuota {
+    limit: i64
+    remaining: i64
+    refused: bool
+    /// Seconds until the next use is allowed, when this one was refused.
+    retry_after: i64
+}
+
+/// `too_many` that also says how many uses are left, or how long to wait.
+fn take_use(key: str, max: i64, seconds: i64) -> RateQuota needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let refused = too_many(key, max, seconds)?
+    if !refused {
+        let used = sql"SELECT COUNT(*) FROM rate_hits WHERE key = $key".scalar<i64>()?
+        return RateQuota { limit: max, remaining: if used < max { max - used } else { 0 }, refused, retry_after: 0 }
+    }
+    // Room returns when the oldest of the last `max` uses is `seconds` old.
+    let skip = max - 1
+    let oldest = sql"SELECT at FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1 OFFSET $skip".scalar_opt<i64>()?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let wait = (oldest ?? now) + seconds - now
+    RateQuota { limit: max, remaining: 0, refused, retry_after: if wait > 0 { wait } else { 1 } }
+}
+
+/// The 429 for a refused use: JSON for an API client, else a page.
+fn throttled(req: http.Request, quota: RateQuota) -> http.Response needs { std.sys.Clock } {
+    let wait = quota.retry_after
+    let limit = quota.limit
+    let reset = std.sys.Clock.wall().ns / 1_000_000_000 + wait
+    let answer = if wants_json(req) { api_error(429, "too many requests") } else { too_many_attempts() }
+    answer
+        .with_header("Retry-After", "$wait")
+        .with_header("X-RateLimit-Limit", "$limit")
+        .with_header("X-RateLimit-Remaining", "0")
+        .with_header("X-RateLimit-Reset", "$reset")
+}
+
+/// Counts this request against `key`, remembering the count for `route_after`.
+fn limit_request(req: http.Request, name: str, key: str, max: i64, seconds: i64, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let quota = take_use(key, max, seconds)?
+    if quota.refused { return .Some(throttled(req, quota)) }
+    session.counted.push(RouteCount { name: name.clone(), limit: quota.limit, remaining: quota.remaining })
+    .None
+}
+
+/// Who a request counts as: the signed-in user, else the client address a
+/// trusted proxy names. Without one, guests cannot be told apart and share a
+/// count.
+fn throttle_client(req: http.Request, session: Session) -> str needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    if current_user(session)? is .Some(user) {
+        let id = user.id
+        return "user:$id"
+    }
+    let trusted = match session.links {
+        .Some(links) => links.trust_proxy
+        .None => false
+    }
+    if trusted {
+        if forwarded_for(req) is .Some(address) { return "ip:$address" }
+        std.sys.Stdio.eprintln("no X-Forwarded-For header: check the proxy")
+    }
+    "guest"
+}
+
+fn throttle_middleware(req: http.Request, name: str, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let given = parameters(name, THROTTLE) ?? []
+    let max = std.num.parse_i64(given.get_cloned(0) ?? "") ?? 0
+    let minutes = std.num.parse_i64(given.get_cloned(1) ?? "1") ?? 0
+    if max <= 0 || minutes <= 0 || minutes > MAX_THROTTLE_MINUTES || given.len() > 3 {
+        std.sys.Stdio.eprintln("unknown middleware: $name")
+        return .Some(server_error())
+    }
+    let bucket = given.get_cloned(2) ?? ""
+    let who = throttle_client(req, session)?
+    // Addresses come and go, so their old rows are removed here for all of them.
+    if who.starts_with("ip:") {
+        let since = std.sys.Clock.wall().ns / 1_000_000_000 - MAX_THROTTLE_MINUTES * 60
+        let _ = sql"DELETE FROM rate_hits WHERE key LIKE 'throttle:%|ip:%' AND at <= $since".exec()?
+    }
+    limit_request(req, name, "throttle:$max,$minutes,$bucket|$who", max, minutes * 60, mut session)?
+}
+
+/// What the built-in middleware adds on the way out: a throttled route's
+/// `X-RateLimit-Limit` and `X-RateLimit-Remaining`, of the limit with the
+/// least left. Call it from the application's `middleware.after`.
+pub fn route_after(name: str, mut session: Session, move response: http.Response) -> http.Response {
+    for counted in session.counted {
+        if counted.name != name { continue }
+        let reported = std.num.parse_i64(response.header("X-RateLimit-Remaining") ?? "") ?? -1
+        if reported >= 0 && reported <= counted.remaining { return response }
+        let limit = counted.limit
+        let remaining = counted.remaining
+        return response.with_header("X-RateLimit-Limit", "$limit").with_header("X-RateLimit-Remaining", "$remaining")
+    }
+    response
+}
+"## },
         File { path: "vendor/marrow/http/typed_input.blood", text: r##"namespace marrow
 
 /// `@derive(marrow.Input)` on a struct writes `from_params`, which
@@ -7389,6 +7508,8 @@ pub struct UnsignableUrl {}
 struct Links {
     key: str
     url: str
+    /// Also read by the "throttle" middleware, to tell guests apart.
+    trust_proxy: bool
 }
 
 /// `path` with `query` added to its query string, percent-encoded.
