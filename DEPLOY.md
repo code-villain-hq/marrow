@@ -32,6 +32,7 @@ Set these in the environment or in `.env` (never commit it):
 | `DB_CONNECTION`, `DB_URL` | `pgsql` and `postgres://user:password@host:5432/database` to use [PostgreSQL](README.md#postgresql) instead. The URL holds the password: keep it out of the repository |
 | `MAIL_PORT`, `MAIL_FROM` | a mail relay on the same machine, and the sender |
 | `LOG_REQUESTS` | `false` if the proxy already logs requests |
+| `LOG_LEVEL`, `LOG_CHANNEL` | `info` and `stderr` suit a process manager that collects output; `daily` also writes files to `LOG_PATH` (`storage/logs`), kept `LOG_DAILY_DAYS` days |
 | `WEB_THREADS`, `DB_READERS`, `PASSWORD_HASHES`, `WEB_MAX_CONNECTIONS` and the time limits | see [Serving](README.md#serving) |
 
 ## Run
