@@ -644,6 +644,12 @@ marrow.alter_table("notes").string("state").default_text("open").rename_column("
 
 - `marrow.step_result` and `marrow.finish_step` let a retried job skip finished steps. Needs `marrow.workflow_migrations(n)`.
 
+### Column types and changes
+
+Besides `string`, `text`, `integer`, `boolean`, `date` and `timestamp` there are `decimal(name, total, places)`, `json`, `jsonb`, `uuid` and `enumeration(name, ["draft", "live"])`. Read a decimal into `marrow.Decimal` (its `text` holds the digits; Blood has no decimal number to compute with) and the others into `str`. SQLite holds a decimal as a number that is exact to about 15 digits.
+
+`change()` replaces a column: `marrow.alter_table("notes").integer("rank").nullable().change()`. It needs `nullable` or a default. The values are copied, so the column moves to the end; drop its indexes first and add them again. SQLite keeps a value the new type cannot hold, PostgreSQL refuses. It cannot be rolled back by `migrate:rollback`.
+
 ## Account page and styles
 
 - `/account` changes name, email and password.
