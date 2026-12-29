@@ -468,8 +468,15 @@ errors.after("ends_on", ends_on, ("starts_on", starts)) // `before`, `after_or_e
 errors.required_unless("reason", reason, approved)      // `required_without`
 errors.prohibited_if("coupon", coupon, trial)           // `prohibited`
 errors.ip("address", address)                           // `json`
+errors.password("password", password, marrow.PasswordRule { min: 12, mixed_case: true, numbers: true })
+errors.current_password("current_password", given, session.user_id())?
+errors.unique("email", email, "users.email", record.id)?  // `unique_where` adds a condition
+errors.date_format("day", day, ["%d.%m.%Y"])            // %Y %y %m %d %H %M %S only
+errors.multiple_of("price", price, "0.05")
 errors.regex("sku", sku, r"^[A-Z]{3}-\d{4}$")           // `not_regex`
 ```
+
+`PasswordRule` asks for 8 to 200 characters unless told otherwise, and can ask for `letters`, `mixed_case`, `numbers` and `symbols`; there is no breached-password lookup. Set `SessionConfig { .., passwords: .. }` for what the register, reset and account pages ask. `current_password` shares the limit of five wrong tries a minute with the account pages. `unique` is for your own handlers: keep the unique index, and ask inside the transaction that writes.
 
 Lists and nested input name their fields by dot paths, as `items.0.name`. A form sends them as `tags[]` (read with `p.all("tags")`), `items[0][name]` (`p.list("items")`, one `Params` per entry) or `address[city]` (`p.nested("address")`):
 
