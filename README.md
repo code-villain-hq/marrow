@@ -763,7 +763,9 @@ let page = marrow.query("posts").cursor_page(marrow.query_value(req, "cursor"), 
 page.items; page.next; page.previous; page.links("/posts")
 ```
 
-`cursor_page` orders by `id`, newest first (pass `true` last for oldest first), and replaces the query's own `order_by`, `take` and `skip`. A cursor is `n` or `p` and an id. It comes from the visitor, so anything not written exactly that way reads as the first page, and the id is only ever bound as a number. It is not signed: a visitor can start at any id, which shows nothing they could not page to, as the query's filters still apply.
+`cursor_page` orders by `id`, newest first (pass `true` last for oldest first), and replaces the query's own `order_by`, `take` and `skip`. A cursor is `n` or `p` and an id. It comes from the visitor, so anything not written exactly that way reads as the first page, and the id is only ever bound as a number. It is not signed (nor is Laravel's): a visitor can start at any id, which shows nothing they could not page to, as the query's filters still apply.
+
+**APIs.** A generated API list takes `?per_page=` (20, at most 100) and answers in the shape of Laravel's paginator: `data`, `current_page`, `last_page`, `per_page`, `total`, `from`, `to`, `path`, the first, last, previous and next page URLs and `links`; a cursor list has `data`, `path`, `per_page`, `next_cursor`, `next_page_url`, `prev_cursor` and `prev_page_url`. In your own handlers use `marrow.per_page(req, 20, 100)`, `paging.json(data, path)` and `page.json(data, path, size)`.
 
 **Public pages.** The page number or cursor is part of the stored page's key: `public_live("posts.index", ["q", "page"])`, and `r.also_vary("posts.show", "replies_page")` for a child list, both written by `make:resource`. A value you read but do not list there is always empty on a public page. A page asked for with a number it does not have, or a cursor naming no record of the list, is shown and not stored (`PublicPage.keep`; set it from `paging.exact(asked)` or `page.exact`).
 
