@@ -320,7 +320,7 @@ Check first that the visitor may have the file. `download_file`'s path may come 
 
 `size`, `last_modified` and a copy or move of a file that is not there fail with `std.sys.IoError`. `append` and `prepend` rewrite the whole file, so writers at the same moment can lose a line.
 
-`marrow.filesystems()` holds the named disks `local` (`storage/app/private`) and `public` (`storage/app/public`); `FILESYSTEM_DISK` names the default. Add your own with `add_disk(name, folder)` and pick one with `disk(name)` or `disk()`:
+`marrow.filesystems()` holds the named disks `local` (`storage/app/private`, private) and `public` (`storage/app/public`, public under `/storage`); `FILESYSTEM_DISK` names the default. Add your own with `add_disk(name, folder)` and pick one with `disk(name)` or `disk()`:
 
 ```blood
 pub fn filesystems() -> marrow.Filesystems needs { std.sys.Env, std.sys.Fs } {
@@ -332,7 +332,22 @@ pub fn filesystems() -> marrow.Filesystems needs { std.sys.Env, std.sys.Fs } {
 
 In a test, `provide { std.sys.MemFs }` fakes every disk: each starts empty and nothing reaches the real files. Check it with `disk.assert_exists(path)`, `assert_missing(path)` and `assert_contents(path, bytes)`.
 
-`marrow.UploadRules { max_bytes, types }` sets your own upload limits: check with `errors.file_within(field, file, rules)`, then `disk.store(dir, file, rules)`. The request body limit still applies.
+### Uploads
+
+Neither the browser's content type nor the file name is trusted: types are read from the file's first bytes (`file.mime_type()`, `file.extension()`, `file.dimensions()`).
+
+`errors.file(field, file)` allows png, jpg, gif, webp, pdf and txt up to 5 MB; `marrow.UploadRules { max_bytes, types }` with `errors.file_within(field, file, rules)` sets your own. Both refuse content that does not fit its type, such as a page renamed to `.png`. Further rules: `errors.image`, `errors.mimes(field, file, ["pdf", "image/*"])`, `errors.extensions` (the sender's file name) and `errors.dimensions(field, file, marrow.Dimensions { min_width: 200, ratio_width: 1, ratio_height: 1 })`. The request body limit still applies.
+
+`disk.store(dir, file, rules)` saves under a random name with the extension of the content; `disk.store_as(dir, "${user.id}.png", file, rules)` under a name you choose (one segment, never the sender's).
+
+A public disk has `disk.url(path)`; a private one fails with `NoPublicUrl`. Nothing is served until a route does it:
+
+```blood
+// r.get("storage", "/storage/*path", STORAGE), and in the handler:
+return marrow.public_disk().response(req, req.param(0) ?? "")
+```
+
+The handler and the functions above it need `std.sys.Fs`. `response` shows images, PDF, plain text, audio and video; everything else, HTML and SVG among it, is downloaded. Each response has `nosniff` and a `sandbox` content policy, which `marrow.secure` keeps (some browsers will not show a sandboxed PDF inside the page). Visibility belongs to a disk, not to single files: move a file between disks to change it. Answer for a private disk only after checking the visitor.
 
 `marrow.temporary_download_url(config, "/files", path, expires)` signs a link to a route such as `/files/*path` with the `signed` middleware, whose handler answers `disk.download(req, path)`.
 

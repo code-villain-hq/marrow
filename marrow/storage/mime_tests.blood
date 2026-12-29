@@ -1,0 +1,136 @@
+namespace marrow
+
+/// A PNG header for an image 20 pixels wide and 10 high.
+fn png_bytes() -> Vec<u8> {
+    let all: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8, 0u8, 0u8, 0u8, 20u8, 0u8, 0u8, 0u8, 10u8]
+    all
+}
+
+fn text_bytes(text: str) -> Vec<u8> {
+    let bytes: [u8] = text
+    let all: Vec<u8> = []
+    for i in 0..bytes.len() { all.push(bytes[i]) }
+    all
+}
+
+test "types come from content, and text is never HTML or SVG" {
+    assert sniff_mime(png_bytes().view_of()) == "image/png"
+    assert sniff_mime("<html><script>x()</script>") == "text/plain"
+    assert sniff_mime("<svg xmlns='http://www.w3.org/2000/svg'/>") == "text/plain"
+    assert sniff_mime("BMI,weight\n1,2") == "text/plain"
+    assert sniff_mime("%PDF-1.7") == "application/pdf"
+    assert sniff_mime([0u8, 1u8]) == "application/octet-stream"
+    assert content_matches(".jpeg", [0xFFu8, 0xD8u8, 0xFFu8])
+    assert !content_matches(".png", "<html>") && !content_matches(".pdf", "") && !content_matches(".txt", [0u8])
+    assert content_matches(".docx", [0x50u8, 0x4Bu8, 3u8, 4u8]) && !content_matches(".docx", "text")
+    assert image_size(png_bytes().view_of()) is .Some(size) && size.0 == 20 && size.1 == 10
+    assert image_size([0xFFu8, 0xD8u8, 0xFFu8, 0xC0u8, 0u8, 11u8, 8u8, 0u8, 7u8, 0u8, 9u8]) is .Some(jpg) && jpg.0 == 9 && jpg.1 == 7
+    assert image_size("GIF89a") is .None
+}
+
+test "upload rules read the content, not the name" {
+    let page = Upload { filename: "cat.png", bytes: text_bytes("<script>x()</script>") }
+    let errors = Errors.new()
+    errors.file("f", page)
+    errors.file_within("f", page, UploadRules { max_bytes: 100, types: [".png"] })
+    errors.image("f", page)
+    errors.mimes("f", page, ["png", "image/*"])
+    errors.dimensions("f", page, Dimensions {})
+    assert errors.list.len() == 5
+    let image = Upload { filename: "cat.html", bytes: png_bytes() }
+    let fine = Errors.new()
+    fine.image("f", image)
+    fine.mimes("f", image, ["png"])
+    fine.mimes("f", image, ["image/*"])
+    fine.mimes("f", image, ["image/png"])
+    fine.extensions("f", image, ["html"])
+    fine.dimensions("f", image, Dimensions { min_width: 20, max_height: 10, ratio_width: 2, ratio_height: 1 })
+    fine.file("f", image)
+    assert fine.is_empty()
+    fine.dimensions("f", image, Dimensions { max_width: 19 })
+    fine.dimensions("f", image, Dimensions { ratio_width: 1, ratio_height: 1 })
+    fine.extensions("f", image, ["png"])
+    assert fine.list.len() == 3
+}
+
+test "stored files take their extension from the content, and store_as is checked" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let rules = UploadRules { max_bytes: 100, types: [".png", ".jpg", ".txt"] }
+        let d = disk("storage/app")
+        let renamed = Upload { filename: "photo.jpg", bytes: png_bytes() }
+        assert d.store("a", renamed, rules)?.ends_with(".png")
+        assert d.store_as("a", "avatar.png", renamed, rules)? == "a/avatar.png"
+        assert d.store_as("", "bare", renamed, rules)? == "bare"
+        assert d.mime_type("bare")? == "image/png"
+        for bad in ["../x.png", "a/b.png", ".htaccess", "x.html", "x.svg", "x.txt", "", "a\\b.png"] {
+            let refused = try { let _ = d.store_as("a", bad, renamed, rules)?; false } catch {
+                BadPath {} => true
+                std.sys.IoError { .. } => false
+            }
+            assert refused
+        }
+        assert store_upload(Upload { filename: "x.png", bytes: text_bytes("<html>") })?.ends_with(".bin")
+        assert store_upload(Upload { filename: "x.html", bytes: png_bytes() })?.ends_with(".png")
+    }
+}
+
+test "only a public disk has addresses" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("FILESYSTEM_DISK", "local")])?), std.sys.MemFs } {
+        let files = filesystems()
+        let public = files.disk("public")?
+        assert public.visibility() == "public" && files.disk()?.visibility() == "private"
+        assert public.url("avatars/a b.png")? == "/storage/avatars/a%20b.png"
+        let private = files.disk()?
+        let public_one = public.url("a.png")?
+        assert public_one == "/storage/a.png"
+        let refused = try { let _ = private.url("a.png")?; false } catch {
+            NoPublicUrl {} => true
+            BadPath {} => false
+        }
+        assert refused
+        let escaped = try { let _ = public.url("../secret")?; false } catch {
+            NoPublicUrl {} => false
+            BadPath {} => true
+        }
+        assert escaped
+    }
+}
+
+layer ServedFiles: http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/storage/*path", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        secure(public_disk().response(req, req.param(0) ?? ""))
+    }
+}
+
+test "a stored file is sandboxed, typed by its extension and saved unless safe to show" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+        let d = public_disk()
+        d.put("a.png", "<script>x()</script>")?
+        d.put("a.html", "<script>x()</script>")?
+        d.put("a.svg", "<svg/>")?
+        d.put(".hidden.txt", "x")?
+        provide { ServedFiles } {
+            let image = http.call(.Get, "/storage/a.png")
+            assert image.status == 200 && image.content_type == "image/png"
+            assert (image.header("Content-Security-Policy") ?? "") == "default-src 'none'; sandbox; frame-ancestors 'none'"
+            assert (image.header("X-Content-Type-Options") ?? "") == "nosniff"
+            assert image.header("Content-Disposition") is .None
+            assert (image.header("Cache-Control") ?? "") == "public, max-age=0, must-revalidate"
+            for path in ["/storage/a.html", "/storage/a.svg"] {
+                let saved = http.call(.Get, path)
+                assert saved.content_type == "application/octet-stream"
+                assert (saved.header("Content-Disposition") ?? "").starts_with("attachment")
+            }
+            for path in ["/storage/.hidden.txt", "/storage/missing.png"] {
+                assert http.call(.Get, path).status == 404
+            }
+        }
+    }
+    }
+}

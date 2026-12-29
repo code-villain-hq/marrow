@@ -12394,11 +12394,15 @@ pub fn secure(move response: http.Response) -> http.Response {
         .with_header("Referrer-Policy", "strict-origin-when-cross-origin")
 }
 
+/// The policy of a stored file: nothing in it runs or loads.
+const FILE_POLICY: str = "default-src 'none'; sandbox; frame-ancestors 'none'"
+
 /// The page policy. Only a page with islands may compile WebAssembly.
 ///
 /// A `304` sends none, so the browser keeps the one it stored with the page.
+/// A stored file keeps its own, which is stricter.
 fn content_policy(move response: http.Response) -> http.Response {
-    if response.status == 304 { return response }
+    if response.status == 304 || (response.header("Content-Security-Policy") ?? "") == FILE_POLICY { return response }
     let scripts = if has_islands(response) { "script-src 'self' 'wasm-unsafe-eval'; " } else { "" }
     response.with_header("Content-Security-Policy", "default-src 'self'; ${scripts}style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'self'")
 }
@@ -14821,16 +14825,116 @@ fn allowed_extension(filename: str, types: [str]) -> str {
 
 fn extension(filename: str) -> str { allowed_extension(filename, SAFE_TYPES) }
 
-/// What is wrong with an upload, if anything. The rules are `file_type` and
+/// The extension an upload is stored with, or empty when `types` do not allow
+/// it: that of the format its content shows, when allowed, otherwise the
+/// allowed one its name ends in, when the content fits it.
+fn stored_kind(file: Upload, types: [str]) -> str {
+    let bytes: [u8] = file.bytes.view_of()
+    let found = signature_extension(bytes)
+    if !found.is_empty() {
+        for kind in types {
+            if same_kind(kind, found) { return kind.clone() }
+        }
+    }
+    let named = allowed_extension(file.filename, types)
+    if !named.is_empty() && content_matches(named, bytes) { named } else { "" }
+}
+
+/// The content type, read from the bytes (see `sniff_mime`). The one the
+/// browser sent is not kept.
+pub fn Upload.mime_type(u: Upload) -> str { sniff_mime(u.bytes.view_of()) }
+
+/// The extension, with its dot, of the format the content shows, or empty.
+pub fn Upload.extension(u: Upload) -> str { signature_extension(u.bytes.view_of()) }
+
+/// The width and height of an image, or `.None`.
+pub fn Upload.dimensions(u: Upload) -> Option<(u32, u32)> { image_size(u.bytes.view_of()) }
+
+/// What `Errors.dimensions` asks of an image, in pixels. Zero asks nothing.
+/// `ratio_width` to `ratio_height` is a shape, such as 16 to 9.
+@derive(Copy)
+pub struct Dimensions {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub min_width: u32 = 0
+    pub min_height: u32 = 0
+    pub max_width: u32 = 0
+    pub max_height: u32 = 0
+    pub ratio_width: u32 = 0
+    pub ratio_height: u32 = 0
+}
+
+/// The content must be a JPEG, PNG, GIF, BMP or WebP image, whatever its name.
+/// SVG is not one: it can carry scripts. The rule is `image`.
+pub fn Errors.image(mut e: Errors, field: str, file: Upload) {
+    let found = file.extension()
+    if found != ".jpg" && found != ".png" && found != ".gif" && found != ".bmp" && found != ".webp" { e.reject_with(field, "image", "must be an image", []) }
+}
+
+/// The content must be one of `types`, each an extension (`"pdf"`), a content
+/// type (`"application/pdf"`) or a family (`"image/*"`). Text formats such as
+/// CSV have no signature: use `extensions` for them. The rule is `mimes`.
+pub fn Errors.mimes(mut e: Errors, field: str, file: Upload, types: [str]) {
+    let mime = file.mime_type()
+    let found = file.extension()
+    for kind in types {
+        let wanted = std.text.lower(kind)
+        if wanted.ends_with("/*") {
+            if mime.starts_with(wanted.replace("*", "")) { return }
+        } else if wanted.contains("/") {
+            if wanted == mime { return }
+        } else if !found.is_empty() && same_kind(found, ".$wanted") {
+            return
+        }
+    }
+    e.reject_with(field, "mimes", "must be a file of type: ${comma_list(types)}", [("values", comma_list(types))])
+}
+
+/// The sender's file name must end in one of `types`, written without the dot.
+/// The sender chooses the name, so pair it with `mimes` where the format has a
+/// signature. The rule is `extensions`.
+pub fn Errors.extensions(mut e: Errors, field: str, file: Upload, types: [str]) {
+    let lower = std.text.lower(file.filename)
+    for kind in types {
+        if lower.ends_with(".${std.text.lower(kind)}") { return }
+    }
+    e.reject_with(field, "extensions", "must have one of these extensions: ${comma_list(types)}", [("values", comma_list(types))])
+}
+
+/// The image must have these sizes. A file whose size cannot be read fails. The
+/// rule is `dimensions`.
+pub fn Errors.dimensions(mut e: Errors, field: str, file: Upload, wanted: Dimensions) {
+    if file.dimensions() is .Some(size) {
+        let (w, h) = (size.0, size.1)
+        let exact = (wanted.width == 0 || w == wanted.width) && (wanted.height == 0 || h == wanted.height)
+        let above = w >= wanted.min_width && h >= wanted.min_height
+        let below = (wanted.max_width == 0 || w <= wanted.max_width) && (wanted.max_height == 0 || h <= wanted.max_height)
+        let shaped = wanted.ratio_width == 0 || wanted.ratio_height == 0 || w.to_u64() * wanted.ratio_height.to_u64() == h.to_u64() * wanted.ratio_width.to_u64()
+        if exact && above && below && shaped { return }
+    }
+    e.reject_with(field, "dimensions", "has the wrong image dimensions", [])
+}
+
+fn comma_list(values: [str]) -> str {
+    let all = ""
+    for i in 0..values.len() {
+        if i > 0 { all.push(", ") }
+        all.push(values[i])
+    }
+    all
+}
+
+/// What is wrong with an upload, if anything. The content must fit the type: a
+/// page renamed to `.png` is refused. The rules are `file_type` and
 /// `file_size`, so a translation or `Errors.message` can tell them apart.
 pub fn Errors.file(mut e: Errors, field: str, file: Upload) {
-    if extension(file.filename).is_empty() { e.reject_with(field, "file_type", "must be a png, jpg, gif, webp, pdf or txt file", [("values", "png, jpg, gif, webp, pdf, txt")]) }
+    if stored_kind(file, SAFE_TYPES).is_empty() { e.reject_with(field, "file_type", "must be a png, jpg, gif, webp, pdf or txt file", [("values", "png, jpg, gif, webp, pdf, txt")]) }
     if file.bytes.len() > MAX_UPLOAD_BYTES { e.reject_with(field, "file_size", "is larger than 5 MB", [("max", "$MAX_UPLOAD_BYTES")]) }
 }
 
 /// `file` with your own size limit and types.
 pub fn Errors.file_within(mut e: Errors, field: str, file: Upload, rules: UploadRules) {
-    if allowed_extension(file.filename, rules.types).is_empty() {
+    if stored_kind(file, rules.types).is_empty() {
         let names = ""
         let listed = ""
         for i in 0..rules.types.len() {
@@ -14848,9 +14952,12 @@ pub fn Errors.file_within(mut e: Errors, field: str, file: Upload, rules: Upload
 }
 
 /// Saves an upload that passed `Errors.file` in `storage/uploads` under a random
-/// name, which is returned. The sender's file name is never used as a path.
+/// name, which is returned. The sender's file name is never used as a path, and
+/// the extension comes from the content where it can. One that would not pass is
+/// kept as `.bin`, which is only ever downloaded.
 pub fn store_upload(file: Upload) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    let name = "${random_hex(16)?}${extension(file.filename)}"
+    let kind = stored_kind(file, SAFE_TYPES)
+    let name = "${random_hex(16)?}${if kind.is_empty() { ".bin" } else { kind }}"
     std.sys.Fs.make_dir_all("storage/uploads")?
     std.sys.Fs.write_atomic("storage/uploads/$name", file.bytes.view_of())?
     name
@@ -14858,7 +14965,7 @@ pub fn store_upload(file: Upload) -> str needs { std.sys.Fs, std.sys.Random } fa
 
 /// Whether `name` has the shape `store_upload` gives.
 pub fn stored_name(name: str) -> bool {
-    let kind = extension(name)
+    let kind = if name.ends_with(".bin") { ".bin" } else { extension(name) }
     if kind.is_empty() || name.len() != 32 + kind.len() { return false }
     for i in 0u64..32 {
         let c = name.byte(i)
@@ -14876,10 +14983,11 @@ pub fn remove_upload(name: str) needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-/// Serves a stored upload. Anything that is not a stored name is not found.
+/// Serves a stored upload, as `Disk.response` does. Anything that is not a
+/// stored name is not found. Check first that this visitor may have it.
 pub fn serve_upload(req: http.Request, name: str) -> http.Response needs { std.sys.Fs } {
     if !stored_name(name) { return not_found() }
-    http.serve_file(std.path.OsPath.from_str("storage/uploads"), "/$name", req)
+    disk("storage/uploads").response(req, name)
 }
 
 /// A file input. Its form needs `enctype="multipart/form-data"`.
@@ -18095,6 +18203,8 @@ pub struct BadPath {}
 
 pub struct Disk {
     priv root: str
+    /// Where its files are served from, empty for a private disk.
+    priv base_url: str = ""
 }
 
 /// The disk kept in the folder `root`, which is made when first written to.
@@ -18323,14 +18433,29 @@ fn Disk.other_file(d: Disk, other: Disk, from: str, to: str) -> str needs { std.
     d.place(from)?
 }
 
-/// Saves an upload in `dir` under a random name with its allowed extension and
-/// gives its path on the disk. A type the rules do not allow, or a file over
-/// their size, is `BadPath`: check with `Errors.file_within` first.
+/// Saves an upload in `dir` under a random name and gives its path on the disk.
+/// The extension comes from the content where the format can be recognized. A
+/// type the rules do not allow, content that does not fit the name, or a file
+/// over their size, is `BadPath`: check with `Errors.file_within` first.
 pub fn Disk.store(d: Disk, dir: str, file: Upload, rules: UploadRules) -> str needs { std.sys.Fs, std.sys.Random } fails { BadPath, std.sys.IoError, std.os.Errno } {
-    let kind = allowed_extension(file.filename, rules.types)
+    let kind = stored_kind(file, rules.types)
     if kind.is_empty() || file.bytes.len() > rules.max_bytes { fail BadPath {} }
     let name = "${random_hex(16)?}$kind"
     let path = if dir.is_empty() { name } else { "$dir/$name" }
+    d.put(path, file.bytes.view_of())?
+    path
+}
+
+/// `store` under a name you choose, replacing a file already there. The name is
+/// one segment that does not start with a dot, with no extension or one the
+/// rules allow and the content fits. Do not take it from the sender.
+pub fn Disk.store_as(d: Disk, dir: str, name: str, file: Upload, rules: UploadRules) -> str needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    if name.starts_with(".") || name.contains("/") || file.bytes.len() > rules.max_bytes || stored_kind(file, rules.types).is_empty() { fail BadPath {} }
+    if name.contains(".") {
+        let kind = allowed_extension(name, rules.types)
+        if kind.is_empty() || !content_matches(kind, file.bytes.view_of()) { fail BadPath {} }
+    }
+    let path = if dir.is_empty() { name.clone() } else { "$dir/$name" }
     d.put(path, file.bytes.view_of())?
     path
 }
@@ -18374,6 +18499,8 @@ pub struct UnknownDisk {
 pub struct DiskConfig {
     pub name: str
     pub root: str
+    /// The path its files are served under, empty for a private disk.
+    pub url: str = ""
 }
 
 pub struct Filesystems {
@@ -18382,34 +18509,246 @@ pub struct Filesystems {
     pub disks: Vec<DiskConfig>
 }
 
+/// The `public` disk every app has, whose files have addresses under
+/// `/storage`. A request handler can ask for it: it reads no environment.
+pub fn public_disk() -> Disk { Disk { root: "storage/app/public", base_url: "/storage" } }
+
 /// The disks every app has: `local` (`storage/app/private`), the default unless
-/// `FILESYSTEM_DISK` names another, and `public` (`storage/app/public`). Neither
-/// is served over HTTP until a route does.
+/// `FILESYSTEM_DISK` names another, and `public` (`storage/app/public`), whose
+/// files have addresses under `/storage`. Neither is served over HTTP until a
+/// route does (see `Disk.response`).
 pub fn filesystems() -> Filesystems needs { std.sys.Env, std.sys.Fs } {
     let files = Filesystems { default: setting("FILESYSTEM_DISK", "local"), disks: Vec.new() }
     files.add_disk("local", "storage/app/private")
-    files.add_disk("public", "storage/app/public")
+    files.add_disk("public", "storage/app/public", "/storage")
     files
 }
 
-/// Adds a disk, or gives the one of that name another folder.
-pub fn Filesystems.add_disk(mut f: Filesystems, name: str, root: str) {
+/// Adds a disk, or gives the one of that name another folder. A `url` makes it
+/// public.
+pub fn Filesystems.add_disk(mut f: Filesystems, name: str, root: str, url: str = "") {
     for i in 0..f.disks.len() {
         if f.disks[i].name == name {
-            f.disks[i] = DiskConfig { name: name.clone(), root: root.clone() }
+            f.disks[i] = DiskConfig { name: name.clone(), root: root.clone(), url: url.clone() }
             return
         }
     }
-    f.disks.push(DiskConfig { name: name.clone(), root: root.clone() })
+    f.disks.push(DiskConfig { name: name.clone(), root: root.clone(), url: url.clone() })
 }
 
 /// The disk called `name`, or the default one when it is empty.
 pub fn Filesystems.disk(f: Filesystems, name: str = "") -> Disk fails { UnknownDisk } {
     let wanted = if name.is_empty() { f.default.clone() } else { name.clone() }
     for config in f.disks {
-        if config.name == wanted { return disk(config.root) }
+        if config.name == wanted {
+            let found = disk(config.root)
+            return Disk { root: found.root.clone(), base_url: trim_slashes(config.url) }
+        }
     }
     fail UnknownDisk { name: wanted }
+}
+"## },
+        File { path: "vendor/marrow/storage/mime.blood", text: r##"namespace marrow
+
+// What a file is, read from its bytes. Neither the name it came with nor the
+// content type a browser sent is looked at.
+
+/// The formats known by their first bytes: extension, content type.
+const FORMATS: [(str, str); 14] = [(".png", "image/png"), (".jpg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp"), (".bmp", "image/bmp"), (".pdf", "application/pdf"), (".zip", "application/zip"), (".gz", "application/gzip"), (".mp4", "video/mp4"), (".webm", "video/webm"), (".mp3", "audio/mpeg"), (".ogg", "audio/ogg"), (".wav", "audio/wav"), (".tiff", "image/tiff")]
+
+/// Whether `bytes` holds `mark` from `at`.
+fn has_at(bytes: [u8], at: u64, mark: [u8]) -> bool {
+    if bytes.len() < at + mark.len() { return false }
+    for i in 0..mark.len() {
+        if bytes[at + i] != mark[i] { return false }
+    }
+    true
+}
+
+/// The extension, with its dot, of a format recognized by its signature, or
+/// empty. Text of any kind, SVG and HTML among it, has none.
+pub fn signature_extension(bytes: [u8]) -> str {
+    if has_at(bytes, 0, [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]) { return ".png" }
+    if has_at(bytes, 0, [0xFFu8, 0xD8u8, 0xFFu8]) { return ".jpg" }
+    if has_at(bytes, 0, "GIF87a") || has_at(bytes, 0, "GIF89a") { return ".gif" }
+    if has_at(bytes, 0, "RIFF") && has_at(bytes, 8, "WEBP") { return ".webp" }
+    if has_at(bytes, 0, "RIFF") && has_at(bytes, 8, "WAVE") { return ".wav" }
+    // "BM" alone starts plenty of text, so the reserved bytes must be zero too.
+    if has_at(bytes, 0, "BM") && has_at(bytes, 6, [0u8, 0u8, 0u8, 0u8]) { return ".bmp" }
+    if has_at(bytes, 0, "%PDF-") { return ".pdf" }
+    if has_at(bytes, 0, [0x50u8, 0x4Bu8, 3u8, 4u8]) || has_at(bytes, 0, [0x50u8, 0x4Bu8, 5u8, 6u8]) { return ".zip" }
+    if has_at(bytes, 0, [0x1Fu8, 0x8Bu8, 8u8]) { return ".gz" }
+    if has_at(bytes, 4, "ftyp") { return ".mp4" }
+    if has_at(bytes, 0, [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8]) { return ".webm" }
+    if has_at(bytes, 0, "ID3") { return ".mp3" }
+    if has_at(bytes, 0, "OggS") { return ".ogg" }
+    if has_at(bytes, 0, [0x49u8, 0x49u8, 42u8, 0u8]) || has_at(bytes, 0, [0x4Du8, 0x4Du8, 0u8, 42u8]) { return ".tiff" }
+    ""
+}
+
+/// Whether the bytes could be text: no control characters but tabs and line
+/// ends. UTF-16 is not.
+pub fn is_text(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c < 32 && c != 9 && c != 10 && c != 12 && c != 13 { return false }
+    }
+    true
+}
+
+/// The content type of `bytes`: that of a recognized format, `text/plain` for
+/// text, otherwise `application/octet-stream`. Text is never reported as HTML
+/// or SVG.
+pub fn sniff_mime(bytes: [u8]) -> str {
+    let kind = signature_extension(bytes)
+    for format in FORMATS {
+        if format.0 == kind { return format.1.clone() }
+    }
+    if is_text(bytes) { "text/plain" } else { "application/octet-stream" }
+}
+
+/// `jpeg` and `jpg` name one format.
+fn same_kind(a: str, b: str) -> bool {
+    a == b || (a == ".jpg" && b == ".jpeg") || (a == ".jpeg" && b == ".jpg")
+}
+
+/// Whether content may carry the extension `kind`: a format with a signature
+/// must show it, office documents are zip files, and text formats must be text.
+/// Nothing is known about other extensions, so any content passes.
+pub fn content_matches(kind: str, bytes: [u8]) -> bool {
+    let found = signature_extension(bytes)
+    for format in FORMATS {
+        if same_kind(format.0, kind) { return same_kind(found, kind) }
+    }
+    for office in [".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp"] {
+        if office == kind { return found == ".zip" }
+    }
+    for textual in [".txt", ".csv", ".md", ".json"] {
+        if textual == kind { return is_text(bytes) }
+    }
+    true
+}
+
+fn big(bytes: [u8], at: u64, len: u64) -> u32 {
+    let n = 0u32
+    for i in 0..len { n = n * 256 + bytes[at + i].to_u32() }
+    n
+}
+
+fn little(bytes: [u8], at: u64, len: u64) -> u32 {
+    let n = 0u32
+    for i in 0..len { n = n * 256 + bytes[at + len - 1 - i].to_u32() }
+    n
+}
+
+/// The width and height of a PNG, JPEG, GIF, BMP or WebP image, read from its
+/// header, or `.None`. The image is not decoded.
+pub fn image_size(bytes: [u8]) -> Option<(u32, u32)> {
+    let kind = signature_extension(bytes)
+    let n = bytes.len()
+    if kind == ".png" {
+        if n < 24 { return .None }
+        return .Some((big(bytes, 16, 4), big(bytes, 20, 4)))
+    }
+    if kind == ".gif" {
+        if n < 10 { return .None }
+        return .Some((little(bytes, 6, 2), little(bytes, 8, 2)))
+    }
+    if kind == ".bmp" {
+        if n < 26 { return .None }
+        // A negative height means the rows run downwards.
+        let height = little(bytes, 22, 4)
+        let height = if height >= 2_147_483_648u32 { 4_294_967_295u32 - height + 1 } else { height }
+        return .Some((little(bytes, 18, 4), height))
+    }
+    if kind == ".webp" {
+        if n < 30 { return .None }
+        if has_at(bytes, 12, "VP8 ") { return .Some((little(bytes, 26, 2) % 16384, little(bytes, 28, 2) % 16384)) }
+        if has_at(bytes, 12, "VP8L") {
+            let packed = little(bytes, 21, 4)
+            return .Some((packed % 16384 + 1, packed / 16384 % 16384 + 1))
+        }
+        if has_at(bytes, 12, "VP8X") { return .Some((little(bytes, 24, 3) + 1, little(bytes, 27, 3) + 1)) }
+        return .None
+    }
+    if kind != ".jpg" { return .None }
+    // Walk the segments to the frame header.
+    let at: u64 = 2
+    while at + 9 <= n {
+        if bytes[at] != 0xFF { return .None }
+        let marker = bytes[at + 1]
+        if marker == 0xFF {
+            at += 1
+        } else if marker == 1 || (marker >= 0xD0 && marker <= 0xD9) {
+            at += 2
+        } else if marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+            return .Some((big(bytes, at + 7, 2), big(bytes, at + 5, 2)))
+        } else {
+            at += 2 + big(bytes, at + 2, 2).to_u64()
+        }
+    }
+    .None
+}
+"## },
+        File { path: "vendor/marrow/storage/serve.blood", text: r##"namespace marrow
+
+// Showing stored files, and the addresses of public ones. A stored file is
+// never active content from the app's origin: only images, PDF, plain text and
+// media are shown in the browser, everything else is saved, and each response
+// is sandboxed and not sniffed.
+
+/// The disk has no public address: it is private.
+@derive(Copy, Show)
+pub struct NoPublicUrl {}
+
+/// The types a browser may show. SVG, HTML and XML are not among them.
+const INLINE_TYPES: [(str, str); 12] = [(".png", "image/png"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp"), (".bmp", "image/bmp"), (".pdf", "application/pdf"), (".txt", "text/plain; charset=utf-8"), (".mp4", "video/mp4"), (".webm", "video/webm"), (".mp3", "audio/mpeg"), (".ogg", "audio/ogg")]
+
+/// `"public"` for a disk with a public address, otherwise `"private"`.
+pub fn Disk.visibility(d: Disk) -> str { if d.base_url.is_empty() { "private" } else { "public" } }
+
+/// The address of a file on a public disk, such as `/storage/avatars/1.png`,
+/// whether or not the file exists yet. A route must answer it: see `response`.
+pub fn Disk.url(d: Disk, path: str) -> str needs { std.sys.Fs } fails { BadPath, NoPublicUrl } {
+    if d.base_url.is_empty() { fail NoPublicUrl {} }
+    let _ = d.place(path)?
+    "${d.base_url}/${escape_rest(path)}"
+}
+
+/// The content type of a stored file, read from its bytes (see `sniff_mime`).
+pub fn Disk.mime_type(d: Disk, path: str) -> str needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    let _ = d.file_stat(path)?
+    sniff_mime(std.sys.Fs.read(d.place(path)?)?.view_of())
+}
+
+/// A stored file for the browser to show, or a 404. Its type follows the stored
+/// extension; one that is not safe to show is sent as a download. A public disk's
+/// files may be kept and revalidated by caches, a private disk's never: check
+/// first that this visitor may have the file.
+///
+///     // r.get("storage", "/storage/*path", STORAGE)
+///     return public_disk.response(req, req.param(0) ?? "")
+pub fn Disk.response(d: Disk, req: http.Request, path: str) -> http.Response needs { std.sys.Fs } {
+    let present = try { d.exists(path)? } catch { BadPath {} => false }
+    // Dot files, such as `.gitignore`, are not for visitors.
+    if !present || path.starts_with(".") || path.contains("/.") { return not_found() }
+    let options = http.FileOptions { index: .None, redirect_trailing_slash: false, sniff_content_type: false }
+    let file = http.serve_file(std.path.OsPath.from_str(d.root), "/${escape_rest(path)}", req, options)
+    if file.status != 200 && file.status != 206 && file.status != 304 {
+        return if file.status == 416 { file } else { not_found() }
+    }
+    let lower = std.text.lower(path)
+    let kind = ""
+    for inline in INLINE_TYPES {
+        if lower.ends_with(inline.0) { kind = inline.1.clone() }
+    }
+    let shown = !kind.is_empty()
+    let typed = if file.status == 304 { file } else { file.with_content_type(if shown { kind } else { "application/octet-stream" }) }
+    let named = if shown { typed } else { typed.with_header("Content-Disposition", content_disposition(last_part(path, '/'))) }
+    let caching = if d.base_url.is_empty() { "private, no-store" } else { "public, max-age=0, must-revalidate" }
+    named.with_header("Content-Security-Policy", FILE_POLICY)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", caching)
 }
 "## },
         File { path: "vendor/marrow/testing/assertions.blood", text: r##"namespace marrow
