@@ -716,7 +716,7 @@ marrow.query("posts").select(["user_id"]).select_count("total").select_sum("view
 - `blood run -- migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**. It can reverse creating a table or index, adding a column and renaming; a migration that drops or changes anything else is left for you.
 - `blood run -- migrate:fresh --force` **drops every table and view, with all their data**, and runs every migration again. Without `--force` it refuses and exits with a failure. Apps made earlier copy that branch, and `Unconfirmed`, from `starter/main.blood`.
 - `marrow make:migration <name> [column...]` adds a numbered file to `database/migrations/` and lists it. `create_tags name:string:unique` makes a table; `add_slug_to_posts slug:string:nullable:unique` adds columns, each of which must be nullable or have a default. Without columns, any other name gives a blank file whose line in `database/migrations.blood` is commented out until you have written it. It does not change your models: add the fields yourself.
-- `queue:failed` lists jobs that used up their tries; `queue:retry` queues them again.
+- `queue:failed` lists jobs that used up their tries; `queue:retry` queues them again. A job on its last try that a worker still has is left out of both.
 
 ### The worker
 
