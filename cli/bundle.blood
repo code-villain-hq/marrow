@@ -74,7 +74,9 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
         // Every line `std.Log` writes while handling names the request.
         let context = marrow.log_context(req)
         let id = context.id.clone()
-        let response = provide { marrow.Logger(config.log, context), errors.Reporter } {
+        // What a handler adds to `marrow.Context` is on its later lines, and
+        // is gone when the request ends.
+        let response = provide { marrow.Logger(config.log, context), marrow.Context.Logged, marrow.Context.Live(""), errors.Reporter } {
             through_global(mut req, config, pages)
         }
         response.with_header(marrow.REQUEST_ID, id)
@@ -82,7 +84,7 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
 }
 
 /// `answer` inside the global middleware of http/middleware.
-fn through_global(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache) -> http.Response needs { sql.Db, std.Log, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+fn through_global(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache) -> http.Response needs { sql.Db, std.Log, marrow.Context, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let names = middleware.global()
     let passed: u64 = 0
     let refused: Option<http.Response> = .None
@@ -103,7 +105,7 @@ fn through_global(mut req: http.Request, config: marrow.SessionConfig, pages: ma
     marrow.after_global(public, response)
 }
 
-fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache) -> http.Response needs { sql.Db, std.Log, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache) -> http.Response needs { sql.Db, std.Log, marrow.Context, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     // The API has no session or cookie: it signs in by token alone.
     let requested = std.text.from_utf8_slice(req.path()) ?? "/"
     if requested.starts_with("/api/") {
@@ -170,7 +172,7 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
     let response = match marrow.auth(req, mut session, config) {
         .Some(answer) => answer
         .None => try { routes.dispatch(req, mut session)? } catch {
-            marrow.Abort { status, message, errors } => marrow.abort_page(req, session, status, message, errors)
+            marrow.Abort { status, message, errors, failure } => session.failed_page(req, status, message, errors, failure)
             e => {
                 marrow.report_error(config, "$e")
                 marrow.failed(req, config, "$e")
@@ -263,6 +265,7 @@ pub fn migrations() -> Vec<sql.Migration> {
     all.append_move(marrow.job_timeout_migrations(28))
     all.append_move(marrow.failed_time_migrations(29))
     all.append_move(marrow.job_control_migrations(30))
+    all.append_move(marrow.job_context_migrations(32))
     // marrow:migrations
     all
 }
@@ -373,6 +376,9 @@ pub layer Reporter: marrow.ErrorReporter needs { std.Log } {
     fn report(error: str) {
         std.Log.error("unhandled error", [.Str("error", error)])
     }
+
+    // The kinds of your own `marrow.Failure` types that are not reported.
+    fn dont_report(kind: str) -> bool { false }
 }
 "## },
         File { path: "http/handlers/about.blood", text: r##"namespace about
@@ -749,7 +755,9 @@ fn work(mut worker: marrow.Worker) needs { sql.Db, std.sys.Env, std.sys.Fs, std.
 fn run_job(job: marrow.Job) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
     // What the job logs, and what stops it, names it.
     let log = marrow.log_options()?
-    provide { marrow.Logger(log, marrow.LogContext { id: "job-${job.id}" }), errors.Reporter } {
+    // The context the job was queued with: see `marrow.dispatch_in_context`.
+    let carried = marrow.job_context(job.id)
+    provide { marrow.Logger(log, marrow.LogContext { id: "job-${job.id}" }), marrow.Context.Logged, marrow.Context.Live(carried), errors.Reporter } {
         let outcome = if job.name == marrow.MAIL_JOB {
             marrow.deliver_job(job, marrow.mail_config()?)
         } else if job.name == marrow.NOTIFICATION_JOB {
@@ -821,10 +829,10 @@ pub fn index() -> html.Html {
 /// token. A route asks for a signed-in user with the "token" middleware, which
 /// reads `Authorization: Bearer <token>`; see routes/web.blood. Add
 /// "scope:<name>" after it for a route that only some tokens may use.
-pub fn handle(req: http.Request, config: marrow.SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, marrow.ErrorReporter } {
+pub fn handle(req: http.Request, config: marrow.SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } {
     if http.unmatched_response(req) is .Some(answer) { return marrow.api_error(answer.status, "not found") }
     try { dispatch(req, config)? } catch {
-        marrow.Abort { status, message, errors } => marrow.abort_response(req, status, message, errors)
+        marrow.Abort { status, message, errors, failure } => marrow.failed_response(req, config, status, message, errors, failure)
         e => {
             marrow.report_error(config, "database error: $e")
             marrow.api_error(500, "server error")
@@ -832,7 +840,7 @@ pub fn handle(req: http.Request, config: marrow.SessionConfig) -> http.Response 
     }
 }
 
-fn dispatch(req: http.Request, config: marrow.SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
+fn dispatch(req: http.Request, config: marrow.SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort } {
     // Nobody is signed in until a middleware of the route says so.
     let session = marrow.api_session(config)
     let names = routes.table().middleware(req.route_id())
@@ -846,7 +854,7 @@ fn dispatch(req: http.Request, config: marrow.SessionConfig) -> http.Response ne
     let response = match refused {
         .Some(refusal) => refusal
         .None => try { answer(req, session)? } catch {
-            marrow.Abort { status, message, errors } => marrow.abort_response(req, status, message, errors)
+            marrow.Abort { status, message, errors, failure } => marrow.failed_response(req, config, status, message, errors, failure)
             e => { fail e }
         }
     }
@@ -859,7 +867,7 @@ fn dispatch(req: http.Request, config: marrow.SessionConfig) -> http.Response ne
     marrow.no_wider_cache(public, response)
 }
 
-fn answer(req: http.Request, session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
+fn answer(req: http.Request, session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort } {
     if routes.table().redirected(req) is .Some(moved) { return moved }
     if req.route_id() == routes.API_ME {
         let user = marrow.signed_in(session)?
@@ -925,7 +933,7 @@ pub fn web(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 /// the way out: `middleware.after`, last first, for each that let the request
 /// through. They also see an error status from a refusal or an `abort`, but not
 /// a failed database query.
-pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
+pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort } {
     let names = table().middleware(req.route_id())
     let passed: u64 = 0
     let refused: Option<http.Response> = .None
@@ -937,7 +945,7 @@ pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response
     let response = match refused {
         .Some(refusal) => refusal
         .None => try { answer(req, mut session)? } catch {
-            marrow.Abort { status, message, errors } => marrow.abort_page(req, session, status, message, errors)
+            marrow.Abort { status, message, errors, failure } => session.failed_page(req, status, message, errors, failure)
             e => { fail e }
         }
     }
@@ -950,7 +958,7 @@ pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response
 }
 
 /// The handler of the request's route.
-fn answer(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
+fn answer(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort } {
     if table().redirected(req) is .Some(moved) { return moved }
     if req.route_id() == HEALTH { return home.up()? }
     // marrow:dispatch
@@ -4651,6 +4659,104 @@ pub fn setting(name: str, fallback: str) -> str needs { std.sys.Env, std.sys.Fs 
     dotenv_value(text, name) ?? fallback.clone()
 }
 "## },
+        File { path: "vendor/marrow/core/context.blood", text: r##"namespace marrow
+
+// Values that belong to one request or job, after Laravel's `Context`. Each
+// request and each job `provide`s a `Context.Live` of its own, so nothing is
+// seen by another, and nothing here is ever written into a response.
+
+/// What the current request or job is about, such as the tenant. A handler
+/// that uses it says `needs { marrow.Context }`.
+pub shareable service Context {
+    /// A value that every later log line carries. Adding a key again replaces
+    /// its value. A key named like a secret is logged as `[redacted]`.
+    fn add(key: str, value: str)
+    /// A value that no log line carries. It goes into queued jobs, where it is
+    /// stored as plain text.
+    fn add_hidden(key: str, value: str)
+    fn get(key: str) -> Option<str>
+    fn get_hidden(key: str) -> Option<str>
+    fn forget(key: str)
+    fn forget_hidden(key: str)
+    /// The logged values, without the hidden ones, in the order they were added.
+    fn all() -> Vec<(str, str)>
+    /// Every value, as a queued job stores it; empty when there is none. See
+    /// `dispatch_in_context`.
+    fn carried() -> str
+}
+
+@derive(std.Json)
+struct Carried {
+    logged: Map<str, str>
+    hidden: Map<str, str>
+}
+
+/// The values a job stored; none when it stored nothing that reads.
+fn restored(carried: str) -> Carried {
+    if carried.is_empty() { return Carried { logged: Map.new(), hidden: Map.new() } }
+    try { std.json.decode<Carried>(carried.clone())? } catch {
+        std.json.Bad { .. } => Carried { logged: Map.new(), hidden: Map.new() }
+    }
+}
+
+fn locked(carried: str) -> std.sync.Mutex<Carried> { std.sync.Mutex.new(restored(carried)) }
+
+/// The context of one request or job, starting from what `carried` holds: ""
+/// for a request, and `job_context(job.id)` for a job.
+pub layer Context.Live(carried: str): Context {
+    let held: std.sync.Mutex<Carried> = locked(carried)
+
+    fn add(key: str, value: str) { held.with { mut c => c.logged.insert(key.clone(), value.clone()) } }
+
+    fn add_hidden(key: str, value: str) { held.with { mut c => c.hidden.insert(key.clone(), value.clone()) } }
+
+    fn get(key: str) -> Option<str> { held.with { mut c => c.logged.lookup(key.clone()) } }
+
+    fn get_hidden(key: str) -> Option<str> { held.with { mut c => c.hidden.lookup(key.clone()) } }
+
+    fn forget(key: str) { held.with { mut c => { let _ = c.logged.shift_remove(key.clone()) } } }
+
+    fn forget_hidden(key: str) { held.with { mut c => { let _ = c.hidden.shift_remove(key.clone()) } } }
+
+    fn all() -> Vec<(str, str)> {
+        held.with { mut c =>
+            let out: Vec<(str, str)> = []
+            c.logged.for_each(|key: str, value: str| { out.push((key.clone(), value.clone())) })
+            out
+        }
+    }
+
+    fn carried() -> str {
+        held.with { mut c => if c.logged.len() == 0 && c.hidden.len() == 0 { "" } else { std.json.encode(c.clone()) } }
+    }
+}
+
+/// The `std.Log` in scope, adding the context's logged values to each line. A
+/// field the call gives itself wins over one of the same name. Provide it with
+/// `Logger` and `Context.Live`.
+pub layer Context.Logged: std.Log needs { std.Log, Context } {
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let held = Context.all()
+        let all: Vec<std.log.Field> = []
+        let given: Vec<str> = []
+        for field in fields {
+            all.push(field.clone())
+            match field {
+                .Str(key, _) => given.push(key.to_owned())
+                .Int(key, _) => given.push(key.to_owned())
+                .Uint(key, _) => given.push(key.to_owned())
+                .Float(key, _) => given.push(key.to_owned())
+                .Bool(key, _) => given.push(key.to_owned())
+            }
+        }
+        for pair in held {
+            if !given.contains(pair.0) { all.push(.Str(pair.0, pair.1)) }
+        }
+        std.Log.emit(level, target, ctx, msg, all.view_of())
+    }
+    ..
+}
+"## },
         File { path: "vendor/marrow/core/crypt.blood", text: r##"namespace marrow
 
 // Encryption with the application's keys: AES-256-GCM from `std.crypto` under a
@@ -5598,6 +5704,9 @@ pub layer Logger(options: LogOptions, context: LogContext): std.Log needs { std.
 /// layer may do whatever its `needs` allow: see `http/errors.blood`.
 pub service ErrorReporter {
     fn report(error: str)
+    /// Whether thrown failures of this kind are left unreported, as Laravel's
+    /// `dontReport`. They answer as usual.
+    fn dont_report(kind: str) -> bool { false }
 }
 
 /// Passes an error nothing handled to the app's `ErrorReporter`, on one line
@@ -9400,6 +9509,8 @@ pub struct Abort {
     pub message: str = ""
     /// What was wrong with each field, on a 422 from `Errors.check`.
     pub errors: Vec<FieldError> = []
+    /// Set by `throw`: see `http/failures.blood`.
+    pub failure: Option<Failed> = .None
 }
 
 pub fn abort(status: u16, message: str = "") fails { Abort } {
@@ -10296,6 +10407,89 @@ fn type_of(name: str) -> str {
         if lower.ends_with(kind.0) { return kind.1.clone() }
     }
     "application/octet-stream"
+}
+"## },
+        File { path: "vendor/marrow/http/failures.blood", text: r##"namespace marrow
+
+// Error types of the app's own, after Laravel's exceptions that render and
+// report themselves. A type implements `Failure`, and `throw` ends the request
+// with it, through the `marrow.Abort` every handler may already fail with.
+
+pub trait Failure {
+    /// The status of the response. Only a 5xx is reported, as in Laravel.
+    fn status(x: Self) -> u16
+    /// The type's name, which starts its report and which `dont_report` goes by.
+    fn kind(x: Self) -> str
+    /// What the visitor is told. Empty says only the status's name.
+    fn message(x: Self) -> str { "" }
+    /// What the report says, and the visitor never sees.
+    fn detail(x: Self) -> str { x.message() }
+    /// A page of its own, inside the app's layout, instead of the error page.
+    fn html(x: Self) -> Option<html.Html> { .None }
+    /// A JSON body of its own, for clients that asked for JSON.
+    fn json(x: Self) -> Option<str> { .None }
+}
+
+/// What an `Abort` that `throw` made carries besides its status and message.
+pub struct Failed {
+    pub kind: str
+    pub detail: str
+    pub html: Option<html.Html> = .None
+    pub json: Option<str> = .None
+}
+
+/// Ends the request with `error`: `marrow.throw(CardDeclined { last4 })?`.
+pub fn throw<E: Failure>(error: E) fails { Abort } {
+    fail Abort {
+        status: error.status(),
+        message: error.message(),
+        failure: .Some(Failed { kind: error.kind(), detail: error.detail(), html: error.html(), json: error.json() }),
+    }
+}
+
+/// Passes a failure to the `ErrorReporter`, redacted, when it is a 5xx of a
+/// kind the app has not said not to report.
+fn report_failure(failure: Failed, status: u16, key: str, previous_keys: Vec<str>) needs { ErrorReporter } {
+    if status < 500 || ErrorReporter.dont_report(failure.kind) { return }
+    let text = if failure.detail.is_empty() { failure.kind.clone() } else { "${failure.kind}: ${failure.detail}" }
+    ErrorReporter.report(safe_error(single_line(text), key, previous_keys))
+}
+
+fn failure_json(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+/// `abort_response` for a caught `Abort` of a route without a session, such as
+/// one under `/api/`: a thrown `Failure` is reported and answers as it says.
+pub fn failed_response(req: http.Request, config: SessionConfig, status: u16, message: str, errors: Vec<FieldError>, failure: Option<Failed>) -> http.Response needs { ErrorReporter } {
+    let .Some(found) = failure else { return abort_response(req, status, message, errors) }
+    report_failure(found, status, config.key, config.previous_keys)
+    if wants_json(req) {
+        if found.json is .Some(body) { return failure_json(status, body) }
+    } else if found.html is .Some(body) {
+        return page(status, status_name(status), body).with_header(EXPLAINED, "1")
+    }
+    abort_response(req, status, message, errors)
+}
+
+/// `abort_page` that also reports a thrown `Failure` and answers as it says.
+pub fn Session.failed_page(session: Session, req: http.Request, status: u16, message: str, errors: Vec<FieldError>, failure: Option<Failed>) -> http.Response needs { ErrorReporter } {
+    let .Some(found) = failure else { return abort_page(req, session, status, message, errors) }
+    let key = ""
+    let previous: Vec<str> = []
+    if session.links is .Some(links) {
+        key = links.key.clone()
+        previous = links.previous.clone()
+    }
+    report_failure(found, status, key, previous)
+    if wants_json(req) {
+        if found.json is .Some(body) { return failure_json(status, body) }
+    } else if found.html is .Some(body) {
+        let name = status_name(status)
+        let answer = session.screen(status, name, ScreenData.Error { message: session.t(message) }, body.clone())
+        return answer.with_header(EXPLAINED, "1")
+    }
+    abort_page(req, session, status, message, errors)
 }
 "## },
         File { path: "vendor/marrow/http/hints.blood", text: r##"namespace marrow
@@ -15929,8 +16123,9 @@ pub fn settle_job(job: Job, error: Option<str>) -> JobEvent needs { sql.Db, std.
         release_reserved(job, std.num.parse_i64(delay.to_owned()) ?? 0)?
         .Released
     } else {
+        let context = followed_context(job)
         sql.tx_write(|mut tx: sql.Tx| -> () {
-            provide { sql.InTx(tx.id()) } { complete_job(job)? }
+            provide { sql.InTx(tx.id()) } { complete_job(job, context)? }
         })?
         if asked == "delete" { .Deleted } else { .Succeeded }
     }
@@ -15973,6 +16168,7 @@ fn record_error(job: Job, reason: str) -> JobOutcome needs { sql.Db, std.sys.Clo
     let expired = limits.retry_until > 0 && now + retry_delay(job) >= limits.retry_until
     // An empty reason would look like a run that never ended.
     let why = if reason.is_empty() { "failed" } else { reason }
+    let context = followed_context(job)
     let last = sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } {
             let spent = false
@@ -15982,10 +16178,10 @@ fn record_error(job: Job, reason: str) -> JobOutcome needs { sql.Db, std.sys.Clo
                 spent = sql"SELECT COUNT(*) FROM jobs WHERE id = $id AND exceptions >= max_exceptions".scalar<i64>()? > 0
             }
             if (spent || expired) && attempts < most {
-                force_failure(job, why)?
+                force_failure(job, why, context)?
                 true
             } else {
-                record_failure(job, why)?
+                record_failure(job, why, context)?
                 // Or it was already failed for good during this run, as a
                 // message the mail server refuses is.
                 attempts >= most || sql"SELECT COUNT(*) FROM jobs WHERE id = $id AND attempts >= max_tries AND available = 0".scalar<i64>()? > 0
@@ -15998,19 +16194,20 @@ fn record_error(job: Job, reason: str) -> JobOutcome needs { sql.Db, std.sys.Clo
 
 fn fail_for_good(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let id = job.id
+    let context = followed_context(job)
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        provide { sql.InTx(tx.id()) } { force_failure(job, reason)? }
+        provide { sql.InTx(tx.id()) } { force_failure(job, reason, context)? }
     })?
     stamp_failure(id)?
 }
 
 /// Uses up the job's tries, so that it counts as failed like any other.
-fn force_failure(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn force_failure(job: Job, reason: str, context: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let id = job.id
     let attempts = job.attempts
     let most = job.max_tries
     if sql"UPDATE jobs SET attempts = max_tries WHERE id = $id AND attempts = $attempts AND available <> 0".exec()? == 0 { return }
-    record_failure(Job { id, name: job.name.clone(), payload: job.payload.clone(), attempts: most, max_tries: most, backoff: job.backoff.clone(), unique_key: job.unique_key.clone(), chain: job.chain.clone(), batch: job.batch, queue: job.queue.clone(), timeout: job.timeout }, reason)?
+    record_failure(Job { id, name: job.name.clone(), payload: job.payload.clone(), attempts: most, max_tries: most, backoff: job.backoff.clone(), unique_key: job.unique_key.clone(), chain: job.chain.clone(), batch: job.batch, queue: job.queue.clone(), timeout: job.timeout }, reason, context)?
 }
 
 /// When the job failed, apart from the rest, so that an app without
@@ -16198,6 +16395,9 @@ pub struct JobOptions {
     /// Fails the job for good once this many of its runs have failed, however
     /// many tries are left. Releases are not failures. 0 is no limit.
     pub max_exceptions: i64 = 0
+    /// Context to carry to the job, from `marrow.Context.carried()`. Needs
+    /// `job_context_migrations`.
+    pub context: str = ""
 }
 
 /// What a batch queues as it goes, by job name, and whether it survives failures.
@@ -16211,6 +16411,8 @@ pub struct BatchOptions {
     pub allow_failures: bool = false
     /// The named queue of the batch's jobs.
     pub queue: str = "default"
+    /// Context to carry to the batch's jobs and callbacks, as in `JobOptions`.
+    pub context: str = ""
 }
 
 /// One job of a chain or a batch.
@@ -16276,6 +16478,31 @@ pub fn job_timeout_migrations(first: i64) -> Vec<sql.Migration> {
     }]
 }
 
+/// The column context carried to jobs is kept in. Uses version `first`, after
+/// `job_timeout_migrations`.
+pub fn job_context_migrations(first: i64) -> Vec<sql.Migration> {
+    [sql.Migration {
+        version: first,
+        name: "add_job_context",
+        up: alter_table("jobs").string("context").default_text("").build(),
+    }]
+}
+
+@derive(sql.Row)
+struct KeptContext {
+    context: str
+}
+
+/// The context a job was queued with; "" when it has none, or the table has no
+/// column for it. It goes where the job goes: its chain and batch callbacks.
+pub fn job_context(id: i64) -> str needs { sql.Db } {
+    let found = try sql"SELECT context FROM jobs WHERE id = $id".query_opt<KeptContext>()
+    match found {
+        .Ok(.Some(row)) => row.context.clone()
+        _ => ""
+    }
+}
+
 /// The column `queue:flush --hours` and `queue:prune-failed` go by. Uses
 /// version `first`.
 pub fn failed_time_migrations(first: i64) -> Vec<sql.Migration> {
@@ -16300,6 +16527,7 @@ fn push_job(name: str, payload: str, options: JobOptions, unique_key: str, chain
     for wait in options.backoff { waits.push("$wait") }
     let backoff = std.text.join(waits, ",")
     let queue = options.queue.clone()
+    let context = options.context.clone()
     // A default is left to the column's own, so that it needs no column.
     let timeout = options.timeout
     let retry_for = options.retry_for
@@ -16308,7 +16536,13 @@ fn push_job(name: str, payload: str, options: JobOptions, unique_key: str, chain
     let add = if retry_for > 0 || most > 0 {
         // With a window the tries are not counted.
         let tries = if retry_for > 0 { UNLIMITED_TRIES } else { tries }
-        sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout, retry_for, retry_until, max_exceptions) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout, $retry_for, $until, $most)"
+        if context.is_empty() {
+            sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout, retry_for, retry_until, max_exceptions) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout, $retry_for, $until, $most)"
+        } else {
+            sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout, retry_for, retry_until, max_exceptions, context) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout, $retry_for, $until, $most, $context)"
+        }
+    } else if !context.is_empty() {
+        sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout, context) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout, $context)"
     } else if timeout > 0 {
         sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout)"
     } else if queue == "default" {
@@ -16322,6 +16556,12 @@ fn push_job(name: str, payload: str, options: JobOptions, unique_key: str, chain
 /// `dispatch` with its own delay, number of tries and backoff.
 pub fn dispatch_with(name: str, payload: str, options: JobOptions) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     push_job(name, payload, options, "", "", 0)?
+}
+
+/// `dispatch_with` that carries the current context to the job. Needs
+/// `job_context_migrations`.
+pub fn dispatch_in_context(name: str, payload: str, delay: i64 = 0, queue: str = "default") needs { sql.Db, std.sys.Clock, Context } fails { sql.Error } {
+    push_job(name, payload, JobOptions { delay, queue: queue.clone(), context: Context.carried() }, "", "", 0)?
 }
 
 /// Queues the job unless one with the same name and `id` is still waiting or
@@ -16341,18 +16581,18 @@ pub fn dispatch_unique(name: str, payload: str, id: str, unique_for: i64 = 0, de
 
 /// Queues the first job; each of the others is queued when the one before it
 /// succeeds. A job that uses up its tries stops the chain there.
-pub fn dispatch_chain(jobs: Vec<QueuedJob>, queue: str = "default") needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn dispatch_chain(jobs: Vec<QueuedJob>, queue: str = "default", context: str = "") needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if jobs.is_empty() { return }
-    push_link(jobs, 0, queue)?
+    push_link(jobs, 0, queue, context)?
 }
 
-fn push_link(jobs: Vec<QueuedJob>, batch: i64, queue: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn push_link(jobs: Vec<QueuedJob>, batch: i64, queue: str, context: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let rest: Vec<QueuedJob> = []
     for i in 1..jobs.len() {
         rest.push(QueuedJob { name: jobs[i].name.clone(), payload: jobs[i].payload.clone() })
     }
     let chain = if rest.is_empty() { "" } else { std.json.encode(rest) }
-    push_job(jobs[0].name, jobs[0].payload, JobOptions { queue: queue.clone() }, "", chain, batch)?
+    push_job(jobs[0].name, jobs[0].payload, JobOptions { queue: queue.clone(), context: context.clone() }, "", chain, batch)?
 }
 
 /// Queues jobs that are counted together and returns the batch's id, which is
@@ -16368,7 +16608,7 @@ pub fn dispatch_batch(jobs: Vec<QueuedJob>, options: BatchOptions) -> i64 needs 
             let finally_job = options.finally_job.clone()
             let id = sql"INSERT INTO job_batches(total, pending, failed, cancelled, then_job, catch_job, finally_job, allow_failures) VALUES($total, $total, 0, 0, $then_job, $catch_job, $finally_job, $allow) RETURNING id AS number".returning_one<CachedNumber>()?.number
             for job in jobs {
-                push_job(job.name, job.payload, JobOptions { queue: options.queue.clone() }, "", "", id)?
+                push_job(job.name, job.payload, JobOptions { queue: options.queue.clone(), context: options.context.clone() }, "", "", id)?
             }
             if has_column("job_batches", "created_at")? {
                 let now = std.sys.Clock.wall().ns / 1_000_000_000
@@ -16461,7 +16701,14 @@ pub fn finish_job(job: Job) needs { sql.Db, std.sys.Clock } fails { sql.Error } 
     let _ = settle_job(job, .None)?
 }
 
-fn complete_job(job: Job) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// The context to hand on, read outside the transaction, only for a job that
+/// something may follow.
+fn followed_context(job: Job) -> str needs { sql.Db } {
+    if job.chain.is_empty() && job.batch == 0 { return "" }
+    job_context(job.id)
+}
+
+fn complete_job(job: Job, context: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let id = job.id
     let batch_id = job.batch
     // A worker slower than its reservation may finish a job already counted as
@@ -16475,20 +16722,20 @@ fn complete_job(job: Job) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         let rest = try { std.json.decode<Vec<QueuedJob>>(job.chain.clone())? } catch {
             std.json.Bad { .. } => Vec.new()
         }
-        if !rest.is_empty() { push_link(rest, job.batch, job.queue)? }
+        if !rest.is_empty() { push_link(rest, job.batch, job.queue, context)? }
     }
     if job.batch == 0 { return }
     let _ = sql"UPDATE job_batches SET pending = pending - 1 WHERE id = $batch_id".exec()?
     if find_batch(batch_id)? is .Some(batch) {
-        if batch.pending == 0 && !batch.then_job.is_empty() { push_callback(batch.then_job, batch_id, job.queue)? }
+        if batch.pending == 0 && !batch.then_job.is_empty() { push_callback(batch.then_job, batch_id, job.queue, context)? }
         // A batch with failures ended when its last other job did.
-        if batch.pending == batch.failed && !batch.finally_job.is_empty() { push_callback(batch.finally_job, batch_id, job.queue)? }
+        if batch.pending == batch.failed && !batch.finally_job.is_empty() { push_callback(batch.finally_job, batch_id, job.queue, context)? }
     }
 }
 
 /// Queues a batch's callback on the queue of the job that set it off.
-fn push_callback(name: str, batch: i64, queue: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    push_job(name, "$batch", JobOptions { tries: 3, queue: queue.clone() }, "", "", 0)?
+fn push_callback(name: str, batch: i64, queue: str, context: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    push_job(name, "$batch", JobOptions { tries: 3, queue: queue.clone(), context: context.clone() }, "", "", 0)?
 }
 
 /// The wait before the next try.
@@ -16509,7 +16756,7 @@ pub fn fail_job(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { s
     let _ = settle_job(job, .Some(reason.clone()))?
 }
 
-fn record_failure(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn record_failure(job: Job, reason: str, context: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let id = job.id
     // A job with no tries left is marked with 0: a running one holds the time
     // its reservation ends.
@@ -16526,8 +16773,8 @@ fn record_failure(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails {
     let _ = sql"UPDATE job_batches SET failed = failed + 1 WHERE id = $batch_id".exec()?
     if find_batch(batch_id)? is .Some(batch) {
         if batch.allow_failures == 0 { cancel_batch(batch_id)? }
-        if batch.failed == 1 && !batch.catch_job.is_empty() { push_callback(batch.catch_job, batch_id, job.queue)? }
-        if batch.pending == batch.failed && !batch.finally_job.is_empty() { push_callback(batch.finally_job, batch_id, job.queue)? }
+        if batch.failed == 1 && !batch.catch_job.is_empty() { push_callback(batch.catch_job, batch_id, job.queue, context)? }
+        if batch.pending == batch.failed && !batch.finally_job.is_empty() { push_callback(batch.finally_job, batch_id, job.queue, context)? }
     }
 }
 
