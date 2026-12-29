@@ -46,7 +46,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 |---|---|---|
 | Views, Templates | Partial | `html"..."` functions, escaped; `public/app.css` restyles every page; the built-in auth, account, token, two-factor and notification pages take your own markup (`session.use_screens`), with CSRF fields added for you |
 | Head metadata | Partial | title, description, canonical, Open Graph, Twitter cards, robots and JSON-LD on `Meta` and `PublicPage`; prefetch and preload hints are added by themselves; no site-wide defaults, title template, icons, feeds or resolving of relative image paths |
-| Cache headers middleware | Done | `cache_headers` per route with ETag; stricter than Laravel: never for a request with a session cookie or token |
+| Cache headers middleware | Done | `cache_headers` per route with ETag; stricter than Laravel: never for a request with a session cookie or token; kept responses `Vary` on `Accept-Language` |
 | Islands (not in Laravel Rust) | Partial | `marrow make:island`, Blood compiled to WebAssembly |
 | Inertia | No | skipped: needs your decision on a JavaScript framework and build tool |
 

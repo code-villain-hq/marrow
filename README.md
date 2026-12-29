@@ -513,7 +513,7 @@ r.cache_headers("pricing", marrow.CacheHeaders { public: true, max_age: .Some(30
 
 The fields are Laravel's directives: `public`, `no_cache`, `no_store`, `must_revalidate`, `immutable`, `max_age`, `s_maxage` and `etag` (a `304` to a browser that has the page). Only a `200` to a `GET` or `HEAD` changes, and a `Cache-Control` the handler sets wins. Unlike Laravel, a request with a session cookie or an `Authorization` header, and a response with a cookie or a CSRF token, stays `private, no-store`; a handler's own `public` is taken back for them too. If your app tells visitors apart some other way (another cookie, their address), do not make those routes `public`.
 
-The app applies them with `table.cached(req, response)` in `app.blood`, after the session is saved. **Apps made before this** need that call to use `cache_headers`; `starter/app.blood` shows where.
+A `public` response gets `Vary: Cookie, Authorization, Accept-Language`, and a private one with `max_age` gets `Vary: Accept-Language, Cookie`. The app applies them with `table.cached(req, response)` in `app.blood`, after the session is saved. **Apps made before this** need that call to use `cache_headers`; `starter/app.blood` shows where.
 
 ## CORS
 
@@ -1704,11 +1704,11 @@ if !errors.is_empty() { .. }
 
 **Progress.** `let bar = marrow.progress_bar(total)`, then `bar.advance()` for each step and `bar.finish()`. It draws on stderr; outside a terminal only `finish` writes.
 
-**Calling a command.** `marrow.call_command("queue:retry", ["all"])` runs any command in a process of its own and answers `.None` when it worked, `.Some(why)` when not; `call_command_silently` discards its output. It needs `std.sys.Process`, on your function and on `run` in `console/commands.blood`; a test that calls `commands.run` then provides `std.sys.Process.Test`. Call it outside a transaction.
+**Calling a command.** `marrow.call_command("queue:retry", ["all"])` runs any command in a process of its own and answers `.None` when it worked, `.Some(why)` when not; `call_command_silently` discards its output. An argument `-h` or `--help` before any `--` is refused, never run as a request for help. It needs `std.sys.Process`, on your function and on `run` in `console/commands.blood`; a test that calls `commands.run` then provides `std.sys.Process.Test`. Call it outside a transaction.
 
 ## Generators
 
-Run in the app's folder. None overwrites a file, and a name is lowercase letters, digits and `_`.
+Run in the app's folder. None overwrites a file, and a name is lowercase letters, digits and `_`. A Blood keyword, or a name the calling file already uses, is refused.
 
 | Command | Makes |
 |---|---|
