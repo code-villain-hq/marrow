@@ -3376,6 +3376,37 @@ pub fn together<T: std.Portable>(count: u64, limit: u64, work: |u64| -> T from {
     std.tasks.for_n_bounded(count, std.num.max(limit, 1), work)
 }
 "## },
+        File { path: "vendor/marrow/database/decimal.blood", text: r##"namespace marrow
+
+/// The value of a decimal column, as its digits: PostgreSQL gives every place
+/// (`12.50`), SQLite drops trailing zeros (`12.5`).
+@derive(Show, Eq)
+pub struct Decimal {
+    pub text: str
+}
+
+pub fn decimal(text: str) -> Decimal { Decimal { text: text.clone() } }
+
+impl sql.FromVal for Decimal {
+    fn from_val(v: sql.Val) -> Decimal fails { sql.Error } {
+        match v {
+            .Text(s) => Decimal { text: s.clone() }
+            .Int(i) => Decimal { text: "$i" }
+            .Real(f) => Decimal { text: "$f" }
+            _ => fail sql.Error.Decode
+        }
+    }
+}
+
+impl sql.ToVal for Decimal {
+    fn to_val(x: Decimal) -> sql.Val fails { sql.Error } { sql.text(x.text) }
+}
+
+/// So that `$price` can be written in `sql"..."`.
+impl sql.Param for Decimal {
+    fn write_sql(x: Decimal, mut b: sql.QueryBuilder) { b.push_val(sql.text(x.text)) }
+}
+"## },
         File { path: "vendor/marrow/database/ids.blood", text: r##"namespace marrow
 
 // SQLite gives a new row the highest id plus one, so the id of a deleted record
@@ -3701,6 +3732,12 @@ fn following(s: str, i: u64) -> (str, u64) {
     (std.text.ascii_upper_str(word.to_owned()), end)
 }
 
+/// The type named by a cast marker, without its leading `::`.
+fn cast_type(marker: str) -> str {
+    let rest: view str = marker[2..marker.len()]
+    rest.to_owned()
+}
+
 /// One statement or script of SQLite-flavoured SQL as PostgreSQL takes it.
 /// Outside quotes and comments:
 ///
@@ -3710,6 +3747,8 @@ fn following(s: str, i: u64) -> (str, u64) {
 /// - `CAST(x AS INTEGER)` and `AS REAL` take the same types;
 /// - `CURRENT_TIMESTAMP`, `CURRENT_DATE` and `CURRENT_TIME` give the same text
 ///   as on SQLite;
+/// - `JSON_TEXT`, `JSONB_TEXT` and `UUID_TEXT`, which SQLite takes as text,
+///   become `JSON`, `JSONB` and `UUID`, and `/*::TYPE*/` becomes a cast;
 /// - `LIKE` becomes `ILIKE`, as SQLite's ignores case; `instr` becomes `strpos`.
 pub fn pg_sql(s: str) -> str {
     let n = s.len()
@@ -3723,6 +3762,14 @@ pub fn pg_sql(s: str) -> str {
     while i < n {
         let c = s.byte(i)
         let past = skipped(s, i)
+        // `/*::TYPE*/` becomes a cast, which SQLite does without.
+        if past >= i + 6 && c == '/' && s.byte(i + 2) == ':' && s.byte(i + 3) == ':' {
+            let kept: view str = s[copied..i]
+            out.push(kept.to_owned())
+            let cast: view str = s[i + 2..past - 2]
+            out.push(pg_sql("CAST(x AS ${cast_type(cast.to_owned())}").replace("CAST(x AS ", "::"))
+            copied = past
+        }
         if past > i {
             if c == '\'' || c == '"' { before = "NAME" }
             i = past
@@ -3758,6 +3805,12 @@ pub fn pg_sql(s: str) -> str {
             to = "DOUBLE PRECISION"
         } else if typed && word == "BLOB" {
             to = "BYTEA"
+        } else if typed && word == "JSON_TEXT" {
+            to = "JSON"
+        } else if typed && word == "JSONB_TEXT" {
+            to = "JSONB"
+        } else if typed && word == "UUID_TEXT" {
+            to = "UUID"
         } else if word == "CURRENT_TIMESTAMP" {
             to = if before == "DEFAULT" { "($NOW)" } else { NOW.clone() }
         } else if word == "CURRENT_DATE" {
@@ -3785,9 +3838,9 @@ pub fn pg_sql(s: str) -> str {
 "## },
         File { path: "vendor/marrow/database/query.blood", text: r##"namespace marrow
 
-// A small builder for the common reads of one table. Column and table names are
-// checked and quoted, and values are sent as bound parameters. For joins, groups
-// and anything else, write `sql"..."`.
+// A small builder for the common reads. Column and table names, `column` or
+// `table.column`, are checked and quoted, and values are sent as bound
+// parameters. For anything else, write `sql"..."`.
 //
 //     marrow.query("posts").where_eq("user_id", id).latest().take(5).all<models.Post>()?
 //
@@ -3796,9 +3849,13 @@ pub fn pg_sql(s: str) -> str {
 //     pub fn Post.published(move q: marrow.Select) -> marrow.Select { q.where_eq("published", 1) }
 //     marrow.query("posts").scope(models.Post.published).count()?
 
-/// A query on one table, not run yet.
+/// A query, not run yet.
 pub struct Select {
     priv table: str
+    priv joins: Vec<sql.Query>
+    priv selects: Vec<sql.Query>
+    priv groups: Vec<sql.Query>
+    priv havings: Vec<sql.Query>
     priv filters: Vec<sql.Query>
     priv orders: Vec<sql.Query>
     priv limit: Option<i64>
@@ -3806,7 +3863,124 @@ pub struct Select {
 }
 
 pub fn query(table: str) -> Select {
-    Select { table: table.clone(), filters: [], orders: [], limit: .None, offset: 0 }
+    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], orders: [], limit: .None, offset: 0 }
+}
+
+/// `name` or `table.name`, quoted; `table.*` for all of a table. Anything else
+/// makes the query fail with `sql.Error.Usage`.
+fn column_ref(name: str) -> sql.Query {
+    let parts = name.split(".")
+    if parts.len() != 2 { return sql.ident(name) }
+    let table = sql.ident(parts[0])
+    let column = if parts[1] == "*" { sql.frag("*") } else { sql.ident(parts[1]) }
+    sql"$table.$column"
+}
+
+fn Select.joining(move q: Select, kind: str, table: str, condition: sql.Query) -> Select {
+    let next = q
+    let how = sql.frag(kind)
+    let other = sql.ident(table)
+    let on = condition.clone()
+    next.joins.push(sql"$how $other ON $on")
+    next
+}
+
+/// Keeps the rows that have a match in `table`, where `first` equals `second`:
+///
+///     marrow.query("posts").join("users", "users.id", "posts.user_id")
+///
+/// Both sides are column names; a value goes in `where_eq`. Name the table of
+/// any column that both have. Without a `select`, only the columns of the
+/// query's own table come back.
+pub fn Select.join(move q: Select, table: str, first: str, second: str) -> Select {
+    let left = column_ref(first)
+    let right = column_ref(second)
+    q.joining("INNER JOIN", table, sql"$left = $right")
+}
+
+/// As `join`, keeping rows without a match too, with the other columns empty.
+pub fn Select.left_join(move q: Select, table: str, first: str, second: str) -> Select {
+    let left = column_ref(first)
+    let right = column_ref(second)
+    q.joining("LEFT JOIN", table, sql"$left = $right")
+}
+
+/// A join on any condition, such as `sql"..."` with bound values.
+pub fn Select.join_on(move q: Select, table: str, condition: sql.Query) -> Select {
+    q.joining("INNER JOIN", table, condition)
+}
+
+pub fn Select.left_join_on(move q: Select, table: str, condition: sql.Query) -> Select {
+    q.joining("LEFT JOIN", table, condition)
+}
+
+fn Select.selecting(move q: Select, item: sql.Query) -> Select {
+    let next = q
+    next.selects.push(item.clone())
+    next
+}
+
+/// Reads these columns instead of all of them, after any already chosen.
+pub fn Select.select(move q: Select, columns: [str]) -> Select {
+    let next = q
+    for name in columns { next.selects.push(column_ref(name)) }
+    next
+}
+
+/// A column under another name.
+pub fn Select.select_as(move q: Select, column: str, alias: str) -> Select {
+    let name = column_ref(column)
+    let other = sql.ident(alias)
+    q.selecting(sql"$name AS $other")
+}
+
+/// The number of rows, of each group when grouped.
+pub fn Select.select_count(move q: Select, alias: str) -> Select {
+    let other = sql.ident(alias)
+    q.selecting(sql"COUNT(*) AS $other")
+}
+
+/// The total of a column. Read it into a `marrow.Decimal`: PostgreSQL adds
+/// whole numbers up into a decimal too. A group with no value gives null.
+pub fn Select.select_sum(move q: Select, column: str, alias: str) -> Select {
+    let name = column_ref(column)
+    let other = sql.ident(alias)
+    q.selecting(sql"SUM($name) AS $other")
+}
+
+pub fn Select.select_min(move q: Select, column: str, alias: str) -> Select {
+    let name = column_ref(column)
+    let other = sql.ident(alias)
+    q.selecting(sql"MIN($name) AS $other")
+}
+
+pub fn Select.select_max(move q: Select, column: str, alias: str) -> Select {
+    let name = column_ref(column)
+    let other = sql.ident(alias)
+    q.selecting(sql"MAX($name) AS $other")
+}
+
+/// The average, read as an `f64`.
+pub fn Select.select_avg(move q: Select, column: str, alias: str) -> Select {
+    let name = column_ref(column)
+    let other = sql.ident(alias)
+    q.selecting(sql"CAST(AVG($name) AS DOUBLE PRECISION) AS $other")
+}
+
+/// One row for each combination of values in these columns. Select only them
+/// and totals: PostgreSQL refuses other columns.
+pub fn Select.group_by(move q: Select, columns: [str]) -> Select {
+    let next = q
+    for name in columns { next.groups.push(column_ref(name)) }
+    next
+}
+
+/// Keeps the groups that match, such as `sql"COUNT(*) > $least"`. Repeat the
+/// total rather than its alias, which PostgreSQL does not know here.
+pub fn Select.having(move q: Select, condition: sql.Query) -> Select {
+    let next = q
+    next.havings.push(condition.clone())
+    next
 }
 
 /// Adds a condition made with `sql.gt`, `sql.like`, `sql.or_all`, `sql"..."`
@@ -3818,17 +3992,20 @@ pub fn Select.filter(move q: Select, condition: sql.Query) -> Select {
 }
 
 pub fn Select.where_eq<T: sql.ToVal>(move q: Select, column: str, value: T) -> Select {
-    q.filter(sql.eq(sql.ident(column), value))
+    q.filter(sql.eq(column_ref(column), value))
 }
 
 /// Rows whose column holds one of `values`; none when the list is empty.
 pub fn Select.where_in<T: sql.ToVal>(move q: Select, column: str, values: [T]) -> Select {
     if values.is_empty() { return q.filter(sql.frag("1 = 0")) }
-    q.filter(sql.in_list(sql.ident(column), values))
+    q.filter(sql.in_list(column_ref(column), values))
 }
 
 /// Leaves out soft-deleted rows: those with a `deleted_at`.
-pub fn Select.without_trashed(move q: Select) -> Select { q.filter(sql.frag("deleted_at IS NULL")) }
+pub fn Select.without_trashed(move q: Select) -> Select {
+    let deleted = column_ref("${q.table}.deleted_at")
+    q.filter(sql"$deleted IS NULL")
+}
 
 /// Applies a scope, or any other change to the query.
 pub fn Select.scope(move q: Select, apply: (move Select) -> Select from { apply }) -> Select {
@@ -3838,18 +4015,21 @@ pub fn Select.scope(move q: Select, apply: (move Select) -> Select from { apply 
 /// Sorts by a column, after any sort already given.
 pub fn Select.order_by(move q: Select, column: str) -> Select {
     let next = q
-    next.orders.push(sql.asc(sql.ident(column)))
+    next.orders.push(sql.asc(column_ref(column)))
     next
 }
 
 pub fn Select.order_by_desc(move q: Select, column: str) -> Select {
     let next = q
-    next.orders.push(sql.desc(sql.ident(column)))
+    next.orders.push(sql.desc(column_ref(column)))
     next
 }
 
 /// Newest first, by `id`.
-pub fn Select.latest(move q: Select) -> Select { q.order_by_desc("id") }
+pub fn Select.latest(move q: Select) -> Select {
+    let id = "${q.table}.id"
+    q.order_by_desc(id)
+}
 
 /// At most `count` rows. Aggregates ignore it.
 pub fn Select.take(move q: Select, count: i64) -> Select {
@@ -3867,18 +4047,39 @@ pub fn Select.skip(move q: Select, count: i64) -> Select {
 
 fn Select.source(q: Select) -> sql.Query {
     let table = sql.ident(q.table)
+    let joins = sql.join_queries(q.joins, " ")
     let filter = sql.where_all(q.filters)
-    sql"FROM $table $filter"
+    sql"FROM $table $joins $filter"
+}
+
+/// `GROUP BY` and `HAVING`, or nothing.
+fn Select.grouping(q: Select) -> sql.Query {
+    let groups = if q.groups.is_empty() { sql.frag("") } else {
+        let listed = sql.join_queries(q.groups, ", ")
+        sql"GROUP BY $listed"
+    }
+    if q.havings.is_empty() { return groups }
+    let matching = sql.and_all(q.havings)
+    sql"$groups HAVING $matching"
+}
+
+fn Select.selection(q: Select) -> sql.Query {
+    if !q.selects.is_empty() { return sql.join_queries(q.selects, ", ") }
+    if !q.groups.is_empty() { return sql.join_queries(q.groups, ", ") }
+    if q.joins.is_empty() { return sql.frag("*") }
+    column_ref("${q.table}.*")
 }
 
 fn Select.rows(q: Select, limit: Option<i64>) -> sql.Query {
+    let columns = q.selection()
     let source = q.source()
+    let grouping = q.grouping()
     let order = sql.order_by(q.orders)
     let offset = q.offset
     // Both databases want a limit before an offset.
     let count = limit ?? (if offset > 0 { std.i64.MAX } else { -1 })
-    if count < 0 { return sql"SELECT * $source $order" }
-    sql"SELECT * $source $order LIMIT $count OFFSET $offset"
+    if count < 0 { return sql"SELECT $columns $source $grouping $order" }
+    sql"SELECT $columns $source $grouping $order LIMIT $count OFFSET $offset"
 }
 
 pub fn Select.all<T: sql.Row>(move q: Select) -> Vec<T> needs { sql.Db } fails { sql.Error } {
@@ -3891,7 +4092,11 @@ pub fn Select.first<T: sql.Row>(move q: Select) -> Option<T> needs { sql.Db } fa
 
 pub fn Select.count(move q: Select) -> i64 needs { sql.Db } fails { sql.Error } {
     let source = q.source()
-    sql"SELECT COUNT(*) $source".scalar<i64>()?
+    if q.groups.is_empty() && q.havings.is_empty() { return sql"SELECT COUNT(*) $source".scalar<i64>()? }
+    // The number of groups.
+    let columns = q.selection()
+    let grouping = q.grouping()
+    sql"SELECT COUNT(*) FROM (SELECT $columns $source $grouping) AS grouped".scalar<i64>()?
 }
 
 pub fn Select.exists(move q: Select) -> bool needs { sql.Db } fails { sql.Error } {
@@ -3899,41 +4104,46 @@ pub fn Select.exists(move q: Select) -> bool needs { sql.Db } fails { sql.Error 
 }
 
 /// `.None` when no row has a value in the column; the same for `min`, `max`
-/// and `avg`.
+/// and `avg`. All four are over every matching row, whatever `group_by` says.
 pub fn Select.sum<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
-    let name = sql.ident(column)
+    let name = column_ref(column)
     let source = q.source()
     // PostgreSQL adds whole numbers up into a type of its own, read as text.
     if on_postgres() {
-        let again = sql.ident(column)
+        let again = column_ref(column)
         let rows = q.source()
         let kind = sql"SELECT CAST(pg_typeof(SUM($again)) AS TEXT) $rows".scalar<str>()?
-        if kind == "numeric" { return sql"SELECT CAST(SUM($name) AS BIGINT) $source".scalar_opt<T>()? }
+        // A decimal column's sum stays a decimal.
+        let summed = column_ref(column)
+        let from = q.source()
+        let held = sql"SELECT CAST(pg_typeof(MIN($summed)) AS TEXT) $from".scalar<str>()?
+        if kind == "numeric" && held != "numeric" { return sql"SELECT CAST(SUM($name) AS BIGINT) $source".scalar_opt<T>()? }
     }
     sql"SELECT SUM($name) $source".scalar_opt<T>()?
 }
 
 pub fn Select.min<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
-    let name = sql.ident(column)
+    let name = column_ref(column)
     let source = q.source()
     sql"SELECT MIN($name) $source".scalar_opt<T>()?
 }
 
 pub fn Select.max<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
-    let name = sql.ident(column)
+    let name = column_ref(column)
     let source = q.source()
     sql"SELECT MAX($name) $source".scalar_opt<T>()?
 }
 
 pub fn Select.avg(move q: Select, column: str) -> Option<f64> needs { sql.Db } fails { sql.Error } {
-    let name = sql.ident(column)
+    let name = column_ref(column)
     let source = q.source()
     sql"SELECT CAST(AVG($name) AS DOUBLE PRECISION) $source".scalar_opt<f64>()?
 }
 
 /// A page of `per_page` rows by `id`, newest first unless `oldest_first`,
 /// starting at the cursor `asked` (see `Cursor.parse`; anything else gives the
-/// first page). It replaces any sort, `take` and `skip` of the query. `id_of`
+/// first page). It replaces any sort, `take` and `skip` of the query, and works
+/// on one table: no joins or groups. `id_of`
 /// gives a row's id:
 ///
 ///     let page = marrow.query("posts").cursor_page(marrow.query_value(req, "cursor"), 20, { p => p.id })?
@@ -4253,6 +4463,8 @@ struct SchemaPart {
     statement: str = ""
     /// Whether `statement` belongs inside a new table's brackets.
     inside: bool = false
+    /// Whether this replaces the column of the same name.
+    change: bool = false
 }
 
 pub struct TableSpec {
@@ -4300,6 +4512,45 @@ pub fn TableSpec.boolean(move t: TableSpec, name: str) -> TableSpec {
 
 /// A day, held as `YYYY-MM-DD` text.
 pub fn TableSpec.date(move t: TableSpec, name: str) -> TableSpec { t.column(name, "TEXT") }
+
+/// An exact number with `total` digits, `places` of them after the point. Read
+/// it into a `marrow.Decimal`. PostgreSQL holds it exactly; SQLite holds a
+/// number that is exact to about 15 digits and keeps no trailing zeros.
+pub fn TableSpec.decimal(move t: TableSpec, name: str, total: u8, places: u8) -> TableSpec {
+    t.column(name, "NUMERIC($total, $places)")
+}
+
+/// JSON text, read and written as a `str`. PostgreSQL refuses what is not JSON
+/// and cannot compare the column with `=`; SQLite takes any text.
+pub fn TableSpec.json(move t: TableSpec, name: str) -> TableSpec { t.column(name, "JSON_TEXT") }
+
+/// JSON as PostgreSQL's `jsonb`, which can be compared and indexed.
+pub fn TableSpec.jsonb(move t: TableSpec, name: str) -> TableSpec { t.column(name, "JSONB_TEXT") }
+
+/// A UUID, read and written as a `str`. Only PostgreSQL checks its form.
+pub fn TableSpec.uuid(move t: TableSpec, name: str) -> TableSpec { t.column(name, "UUID_TEXT") }
+
+/// Text that has to be one of `values`.
+pub fn TableSpec.enumeration(move t: TableSpec, name: str, values: [str]) -> TableSpec {
+    let listed: Vec<str> = []
+    for value in values { listed.push("'${value.replace("'", "''")}'") }
+    let allowed = std.text.join(listed, ", ")
+    t.add(SchemaPart { name: name.clone(), kind: "TEXT", tail: "CHECK ($name IN ($allowed))" })
+}
+
+/// Makes the column just given replace the one of that name in the table:
+///
+///     marrow.alter_table("notes").integer("rank").nullable().change().build()
+///
+/// The definition is the whole new one, so say `nullable` or a default again;
+/// one of the two is needed. It adds a column, copies the values over, drops
+/// the old one and renames, so the column moves to the end. Drop any index on
+/// it first and add it again after: SQLite refuses otherwise, and PostgreSQL
+/// drops the index without a word. SQLite keeps a value the new type cannot
+/// hold as it is; PostgreSQL refuses the migration.
+pub fn TableSpec.change(move t: TableSpec) -> TableSpec {
+    t.last() { mut part => part.change = true }
+}
 
 /// A moment in UTC, held as `YYYY-MM-DD HH:MM:SS` text.
 pub fn TableSpec.timestamp(move t: TableSpec, name: str) -> TableSpec { t.column(name, "TEXT") }
@@ -4407,13 +4658,37 @@ fn definition(part: SchemaPart) -> str {
     out
 }
 
+/// The statements that swap a column for one of another definition.
+fn replacement(part: SchemaPart) -> Vec<str> {
+    let table = part.table.clone()
+    let name = part.name.clone()
+    let next = "${name}__new"
+    let added = SchemaPart {
+        name: next.clone(),
+        kind: part.kind.clone(),
+        table: table.clone(),
+        nullable: part.nullable,
+        fallback: part.fallback.clone(),
+        tail: part.tail.replace("CHECK ($name IN", "CHECK ($next IN"),
+    }
+    [
+        "ALTER TABLE $table ADD COLUMN ${definition(added)}",
+        // PostgreSQL needs the cast spelled out (see `pg_sql`).
+        "UPDATE $table SET $next = $name /*::${part.kind}*/",
+        "ALTER TABLE $table DROP COLUMN $name",
+        "ALTER TABLE $table RENAME COLUMN $next TO $name",
+    ]
+}
+
 /// The statements, separated by `; `.
 pub fn TableSpec.build(move t: TableSpec) -> str {
     let body: Vec<str> = []
     let after: Vec<str> = []
     for part in t.parts {
         if part.statement.is_empty() {
-            if t.altering {
+            if t.altering && part.change {
+                after.append_move(replacement(part))
+            } else if t.altering {
                 after.push("ALTER TABLE ${part.table} ADD COLUMN ${definition(part)}")
             } else {
                 body.push(definition(part))
