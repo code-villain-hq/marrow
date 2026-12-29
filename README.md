@@ -506,6 +506,7 @@ Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting 
 - Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
 - **Mail is printed to the terminal** until `MAIL_PORT` names a mail server on the same machine (for example a local relay). Then it is queued, and `blood run -- queue:work` delivers it. `MAIL_FROM` sets the sender. There is no TLS or sign-in, so remote providers go through your relay.
+- For HTML mail set `html` on the `Mail`, usually `marrow.mail_layout(title, html"<p>$text</p>", footer)`; `body` stays the plain-text version. Attach files with `attachments: [marrow.attach("invoice.pdf", bytes, "application/pdf")]`, at most 25 MiB together. File names must be plain ASCII.
 - [API](#api) requests sign in with a bearer token.
 - Apps made earlier need `marrow.account_migrations(n)` and `marrow.verify_migrations(m)` in their migration list.
 

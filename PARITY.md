@@ -106,7 +106,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Mail | Partial | queued and sent by `queue:work` to a mail server on the same machine; plain text only. Skipped: signing in to a remote provider (needs an account) |
+| Mail | Partial | queued and sent by `queue:work` to a mail server on the same machine; plain text, HTML in one built-in layout, and attachments from bytes (no inline images, cc, bcc or own templates). Skipped: signing in to a remote provider (needs an account) |
 | Notifications | Partial | stored per user with a `/notifications` page; mail them yourself with `send_mail` |
 | Slack, SMS, AI SDK | No | skipped: need outside accounts |
 | Dates and time, Strings | Blood | `std.time`, `std.text` |
