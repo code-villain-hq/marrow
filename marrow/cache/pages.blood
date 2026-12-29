@@ -158,6 +158,7 @@ struct TableName {
 /// rate limits, sessions, jobs, API tokens and their last use) are left out, so visitors cannot empty the cache
 /// by knocking.
 fn PageCache.data_version(cache: PageCache) -> str needs { sql.Db } fails { sql.Error } {
+    if on_postgres() { return postgres_data_version()? }
     let schema = sql"PRAGMA schema_version".scalar<i64>()?
     // Only a change of schema can leave a table without its triggers.
     if std.sync.Mutex.with(cache.shelf, |mut s: Shelf| s.watched) != schema {
@@ -181,6 +182,8 @@ fn unwatched() -> i64 needs { sql.Db } fails { sql.Error } {
 /// their next lookup. Blood 0.0.26 refuses `ALTER TABLE ... RENAME` and `DROP
 /// COLUMN` while a database holds triggers, so migrations run without them.
 pub fn unwatch() needs { sql.Db } fails { sql.Error } {
+    // PostgreSQL alters and renames tables with their triggers in place.
+    if on_postgres() { return }
     drop_triggers(sql"SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'marrow^_v^_%' ESCAPE '^'".query_as<TableName>()?)?
 }
 
@@ -206,4 +209,58 @@ fn watch_tables() needs { sql.Db } fails { sql.Error } {
     }
     // Whatever was written before the triggers were there.
     let _ = sql"UPDATE marrow_versions SET version = version + 1".exec()?
+}
+
+// PostgreSQL has no schema version and many writers at once, so it counts
+// differently. Each connection raises a row of its own, which no other writer
+// waits for, and the version is the sum of the rows. A row is seen when its
+// write commits, never before, unlike a sequence.
+
+@derive(Copy, sql.Row)
+struct Watched {
+    /// Tables with no trigger yet.
+    missing: i64
+    /// Changes when a table is made or dropped.
+    tables: i64
+}
+
+fn watched_tables() -> Watched needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = c.oid AND g.tgname = 'marrow_v')) AS missing, CAST(COALESCE(SUM(CAST(c.oid AS BIGINT)), 0) AS BIGINT) AS tables FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND NOT c.relispartition AND c.relname NOT IN ('marrow_versions', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs', 'api_tokens')".query_one<Watched>()?
+}
+
+/// Unlike on SQLite, `schema_migrations` is watched, so that a migration that
+/// only alters a table changes the version too.
+fn postgres_data_version() -> str needs { sql.Db } fails { sql.Error } {
+    let seen = watched_tables()?
+    if seen.missing > 0 {
+        watch_postgres_tables()?
+        seen = watched_tables()?
+    }
+    let count = sql"SELECT CAST(COALESCE(SUM(version), 0) AS BIGINT) FROM marrow_versions".scalar<i64>()?
+    "${seen.tables}:$count"
+}
+
+@derive(sql.Row)
+struct Qualified {
+    name: str
+}
+
+/// Puts the triggers on, in one transaction. Servers doing it at once take
+/// turns.
+fn watch_postgres_tables() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { add_postgres_triggers()? }
+    })?
+}
+
+fn add_postgres_triggers() needs { sql.Db } fails { sql.Error } {
+    lock_for_transaction("page-cache")?
+    let _ = sql"CREATE TABLE IF NOT EXISTS marrow_versions(slot INTEGER PRIMARY KEY, version INTEGER NOT NULL)".exec()?
+    let _ = sql"CREATE OR REPLACE FUNCTION marrow_bump() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO marrow_versions AS v (slot, version) VALUES (pg_backend_pid() % 4096, 1) ON CONFLICT (slot) DO UPDATE SET version = v.version + 1; RETURN NULL; END'".exec()?
+    let tables = sql"SELECT quote_ident(c.relname) AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND NOT c.relispartition AND c.relname NOT IN ('marrow_versions', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs', 'api_tokens') AND NOT EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = c.oid AND g.tgname = 'marrow_v')".query_as<Qualified>()?
+    for table in tables {
+        let _ = sql.frag("CREATE TRIGGER marrow_v AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON ${table.name} FOR EACH STATEMENT EXECUTE FUNCTION marrow_bump()").exec()?
+    }
+    // Whatever was written before the triggers were there.
+    let _ = sql"INSERT INTO marrow_versions AS v (slot, version) VALUES (-1, 1) ON CONFLICT (slot) DO UPDATE SET version = v.version + 1".exec()?
 }

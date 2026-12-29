@@ -73,9 +73,18 @@ pub fn down_of(up: str) -> Option<str> {
 /// Runs the migrations not yet applied and returns how many ran. Use it in
 /// place of `sql.migrate`: it takes the page cache's triggers away first, and
 /// afterwards stops tables from reusing the ids of deleted rows (`keep_ids`).
+///
+/// On PostgreSQL a lock makes servers that start together take turns.
 pub fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
-    let tables = sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'".scalar<i64>()?
-    if tables != 0 {
+    if on_postgres() {
+        // The lock is held by one connection while the migrations, each in its
+        // own transaction, use others.
+        return sql.tx_write(|mut tx: sql.Tx| -> u64 {
+            provide { sql.InTx(tx.id()) } { lock_for_transaction("migrate")? }
+            sql.migrate(migrations)?
+        })?
+    }
+    if migrations_table()? {
         let pending = false
         for m in migrations {
             let version = m.version
@@ -88,11 +97,20 @@ pub fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { s
     count
 }
 
+/// Whether any migration has ever run.
+fn migrations_table() -> bool needs { sql.Db } fails { sql.Error } {
+    let found = if on_postgres() {
+        sql"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'schema_migrations'".scalar<i64>()?
+    } else {
+        sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'".scalar<i64>()?
+    }
+    found != 0
+}
+
 /// Undoes the highest-numbered migration that has run, **deleting what it
 /// holds**. Returns a line saying what happened.
 pub fn rollback(migrations: Vec<sql.Migration>) -> str needs { sql.Db } fails { sql.Error } {
-    let tables = sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'".scalar<i64>()?
-    let last: i64 = if tables == 0 { 0 } else {
+    let last: i64 = if !migrations_table()? { 0 } else {
         sql"SELECT COALESCE(MAX(version), 0) FROM schema_migrations".scalar<i64>()?
     }
     if last == 0 { return "nothing to roll back" }
@@ -118,8 +136,13 @@ struct Named {
 fn quoted_name(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
 
 /// Drops every table and view, with **all the data in them**, then runs every
-/// migration again. Returns how many ran. Only for SQLite.
+/// migration again. Returns how many ran. On PostgreSQL that is every table and
+/// view in the current schema, whoever made them.
 pub fn fresh(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
+    if on_postgres() {
+        drop_postgres_tables()?
+        return migrate(migrations)?
+    }
     let views = sql"SELECT name FROM sqlite_master WHERE type = 'view'".query_as<Named>()?
     let tables = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite^_%' ESCAPE '^'".query_as<Named>()?
     // Tables that point at each other can only be dropped with checks off.
@@ -129,4 +152,15 @@ pub fn fresh(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql
     script.push("COMMIT; PRAGMA foreign_keys = ON;")
     sql.Db.exec_script(script)?
     migrate(migrations)?
+}
+
+fn drop_postgres_tables() needs { sql.Db } fails { sql.Error } {
+    let views = sql"SELECT viewname AS name FROM pg_views WHERE schemaname = current_schema()".query_as<Named>()?
+    let tables = sql"SELECT tablename AS name FROM pg_tables WHERE schemaname = current_schema()".query_as<Named>()?
+    // One transaction, so a table that cannot be dropped leaves all the others.
+    let script = "BEGIN; "
+    for view_row in views { script.push("DROP VIEW IF EXISTS ${quoted_name(view_row.name)} CASCADE; ") }
+    for table in tables { script.push("DROP TABLE IF EXISTS ${quoted_name(table.name)} CASCADE; ") }
+    script.push("COMMIT;")
+    sql.Db.exec_script(script)?
 }

@@ -46,7 +46,7 @@ Commands: `blood run -- migrate`, `migrate:status`, `db:seed [name]`, `queue:wor
 
 Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource, add `cursor` to page its list by cursor and `soft_deletes` to keep deleted rows. Models have `factory(count, user_id)` for tests and seeders.
 
-Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `DB_PATH`. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`blood run -- user:admin <email>`). Each generated model has a policy (`can_view`, `can_create`, `can_change`, `can_delete`); before `can_view` refuses anyone, make the model's `open()` return false so its pages are no longer shared.
+Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `DB_PATH`. SQLite is used unless `DB_CONNECTION=pgsql` and `DB_URL=postgres://user:password@host:5432/database` are set. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`blood run -- user:admin <email>`). Each generated model has a policy (`can_view`, `can_create`, `can_change`, `can_delete`); before `can_view` refuses anyone, make the model's `open()` return false so its pages are no longer shared.
 "## },
         File { path: "app.blood", text: r##"namespace app
 
@@ -302,7 +302,7 @@ fn mail_port() -> u16 needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, s
     port.to_u16()
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, marrow.BuildRefused } {
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, marrow.BuildRefused, marrow.BadDatabase } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let command = std.os.args().get_cloned(0) ?? "serve"
         let port_text = marrow.setting("APP_PORT", "3000")
@@ -318,137 +318,162 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         }
         if command == "serve" {
             let config = marrow.SessionConfig { key: app_key()?, secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: mail_port()? != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", log_requests: marrow.setting("LOG_REQUESTS", "true") == "true" }
+            let options = marrow.server_options(port.to_u16())?
+            // `DB_CONNECTION=pgsql` and `DB_URL` pick PostgreSQL. Its pool holds
+            // up to ten connections.
+            if marrow.postgres_url()? is .Some(url) {
+                let pool = sql.pg.Pool.open_url(url)?
+                defer sql.pg.Pool.close(move pool)
+                provide { sql.pg.Pooled(pool), marrow.Postgres } {
+                    let _ = marrow.migrate(database.migrations())?
+                    serve_app(config, options)?
+                }
+                return
+            }
             // Migrated first, on a pool of its own: readers can only be opened
             // once the database file is there.
             provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } {
                 let _ = marrow.migrate(database.migrations())?
             }
-            let options = marrow.server_options(port.to_u16())?
             // One pool for all the threads: a single writer, so writes queue
             // rather than fail as busy, and readers beside it.
             provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{ readers: options.readers }) } {
-                provide { App.Web(config) } {
-                    // Build the public pages now, so nobody waits for it.
-                    let warmed = marrow.warm(routes.table())
-                    std.sys.Stdio.eprintln("warmed $warmed page(s)")
-                    marrow.serve(options)?
-                }
+                serve_app(config, options)?
             }
             return
         }
-        provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } {
-            if command == "migrate" {
-                let count = marrow.migrate(database.migrations())?
-                std.sys.Stdio.eprintln("applied $count migration(s)")
-            } else if command == "migrate:status" {
-                for line in marrow.migration_status(database.migrations())? { std.sys.Stdio.eprintln(line) }
-            } else if command == "migrate:fresh" {
-                // Deleting everything takes an explicit flag.
-                let flag = std.os.args().get_cloned(1) ?? ""
-                if flag != "--force" {
-                    std.sys.Stdio.eprintln("migrate:fresh deletes every table and all the data in it. Run `migrate:fresh --force` if you mean it.")
-                    fail Unconfirmed {}
-                }
-                let count = marrow.fresh(database.migrations())?
-                std.sys.Stdio.eprintln("dropped every table and applied $count migration(s)")
-            } else if command == "user:admin" {
-                let _ = marrow.migrate(database.migrations())?
-                let email = std.os.args().get_cloned(1) ?? ""
-                if marrow.set_role(email, "admin")? {
-                    std.sys.Stdio.eprintln("$email is now an admin")
+        if marrow.postgres_url()? is .Some(url) {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer sql.pg.Pool.close(move pool)
+            provide { sql.pg.Pooled(pool), marrow.Postgres } { console(command)? }
+            return
+        }
+        provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } { console(command)? }
+    }
+}
+
+/// Serves the web application on the database already provided.
+fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    provide { App.Web(config) } {
+        // Build the public pages now, so nobody waits for it.
+        let warmed = marrow.warm(routes.table())
+        std.sys.Stdio.eprintln("warmed $warmed page(s)")
+        marrow.serve(options)?
+    }
+}
+
+/// Every command but `serve` and `build`.
+fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder } {
+    if command == "migrate" {
+        let count = marrow.migrate(database.migrations())?
+        std.sys.Stdio.eprintln("applied $count migration(s)")
+    } else if command == "migrate:status" {
+        for line in marrow.migration_status(database.migrations())? { std.sys.Stdio.eprintln(line) }
+    } else if command == "migrate:fresh" {
+        // Deleting everything takes an explicit flag.
+        let flag = std.os.args().get_cloned(1) ?? ""
+        if flag != "--force" {
+            std.sys.Stdio.eprintln("migrate:fresh deletes every table and all the data in it. Run `migrate:fresh --force` if you mean it.")
+            fail Unconfirmed {}
+        }
+        let count = marrow.fresh(database.migrations())?
+        std.sys.Stdio.eprintln("dropped every table and applied $count migration(s)")
+    } else if command == "user:admin" {
+        let _ = marrow.migrate(database.migrations())?
+        let email = std.os.args().get_cloned(1) ?? ""
+        if marrow.set_role(email, "admin")? {
+            std.sys.Stdio.eprintln("$email is now an admin")
+        } else {
+            std.sys.Stdio.eprintln("no account has the email `$email`")
+        }
+    } else if command == "token:create" || command == "token:revoke" {
+        let _ = marrow.migrate(database.migrations())?
+        let email = std.os.args().get_cloned(1) ?? ""
+        match marrow.user_by_email(email)? {
+            .None => std.sys.Stdio.eprintln("no account has the email `$email`")
+            .Some(user) => {
+                if command == "token:revoke" {
+                    marrow.revoke_tokens(user.id)?
+                    std.sys.Stdio.eprintln("removed the API tokens of $email")
                 } else {
-                    std.sys.Stdio.eprintln("no account has the email `$email`")
+                    let label = std.os.args().get_cloned(2) ?? "token"
+                    let days = std.num.parse_i64(std.os.args().get_cloned(3) ?? "0") ?? 0
+                    // Several scopes go in one argument: "posts.read posts.write".
+                    let scopes = std.os.args().get_cloned(4) ?? "*"
+                    std.sys.Stdio.eprintln("token, shown only now:")
+                    std.sys.Stdio.write_out("${marrow.create_token(user.id, label, days, scopes)?}\n")?
                 }
-            } else if command == "token:create" || command == "token:revoke" {
-                let _ = marrow.migrate(database.migrations())?
-                let email = std.os.args().get_cloned(1) ?? ""
-                match marrow.user_by_email(email)? {
-                    .None => std.sys.Stdio.eprintln("no account has the email `$email`")
-                    .Some(user) => {
-                        if command == "token:revoke" {
-                            marrow.revoke_tokens(user.id)?
-                            std.sys.Stdio.eprintln("removed the API tokens of $email")
-                        } else {
-                            let label = std.os.args().get_cloned(2) ?? "token"
-                            let days = std.num.parse_i64(std.os.args().get_cloned(3) ?? "0") ?? 0
-                            // Several scopes go in one argument: "posts.read posts.write".
-                            let scopes = std.os.args().get_cloned(4) ?? "*"
-                            std.sys.Stdio.eprintln("token, shown only now:")
-                            std.sys.Stdio.write_out("${marrow.create_token(user.id, label, days, scopes)?}\n")?
-                        }
-                    }
-                }
-            } else if command == "token:prune" {
-                let _ = marrow.migrate(database.migrations())?
-                let count = marrow.prune_tokens()?
-                std.sys.Stdio.eprintln("removed $count expired API token(s)")
-            } else if command == "db:seed" {
-                let _ = marrow.migrate(database.migrations())?
-                let only = std.os.args().get_cloned(1) ?? ""
-                let chosen: Vec<str> = []
-                for name in database.seeders() {
-                    if only.is_empty() || name == only { chosen.push(name.clone()) }
-                }
-                if !only.is_empty() && chosen.is_empty() {
-                    std.sys.Stdio.eprintln("no seeder is named `$only`")
-                    fail UnknownSeeder {}
-                }
-                // All of the sample data, or none of it.
-                sql.tx_write(|mut tx: sql.Tx| -> () {
-                    provide { sql.InTx(tx.id()) } {
-                        for name in chosen { database.seed(name)? }
-                    }
-                })?
-                for name in chosen { std.sys.Stdio.eprintln("seeded $name") }
-            } else if command == "queue:work" || command == "queue:drain" {
-                let _ = marrow.migrate(database.migrations())?
-                loop {
-                    if marrow.reserve_job()? is .Some(job) {
-                        let outcome = if job.name == marrow.MAIL_JOB {
-                            marrow.deliver_job(job, mail_port()?, marrow.setting("MAIL_FROM", "app@localhost"))
-                        } else {
-                            jobs.handle(job)
-                        }
-                        match outcome {
-                            .None => marrow.finish_job(job)?
-                            .Some(reason) => {
-                                std.sys.Stdio.eprintln("job ${job.id} failed: $reason")
-                                marrow.fail_job(job, reason)?
-                            }
-                        }
-                        continue()
-                    }
-                    if command == "queue:drain" { break }
-                    std.sys.Clock.sleep(std.time.seconds(1))
-                    continue()
-                }
-            } else if command == "schedule:run" {
-                let _ = marrow.migrate(database.migrations())?
-                scheduled.run()?
-            } else if command == "migrate:rollback" {
-                std.sys.Stdio.eprintln(marrow.rollback(database.migrations())?)
-            } else if command == "queue:failed" || command == "queue:retry" {
-                let _ = marrow.migrate(database.migrations())?
-                if command == "queue:retry" {
-                    let count = marrow.retry_failed()?
-                    std.sys.Stdio.eprintln("$count job(s) queued again")
-                } else {
-                    for line in marrow.failed_jobs()? { std.sys.Stdio.eprintln(line) }
-                }
-            } else if command == "feature:on" || command == "feature:off" {
-                let _ = marrow.migrate(database.migrations())?
-                let flag = std.os.args().get_cloned(1) ?? ""
-                if flag.is_empty() {
-                    std.sys.Stdio.eprintln(USAGE)
-                } else {
-                    marrow.set_feature(flag, command == "feature:on")?
-                    std.sys.Stdio.eprintln("$command $flag")
-                }
-            } else {
-                let _ = marrow.migrate(database.migrations())?
-                if !commands.run(command)? { std.sys.Stdio.eprintln(USAGE) }
             }
         }
+    } else if command == "token:prune" {
+        let _ = marrow.migrate(database.migrations())?
+        let count = marrow.prune_tokens()?
+        std.sys.Stdio.eprintln("removed $count expired API token(s)")
+    } else if command == "db:seed" {
+        let _ = marrow.migrate(database.migrations())?
+        let only = std.os.args().get_cloned(1) ?? ""
+        let chosen: Vec<str> = []
+        for name in database.seeders() {
+            if only.is_empty() || name == only { chosen.push(name.clone()) }
+        }
+        if !only.is_empty() && chosen.is_empty() {
+            std.sys.Stdio.eprintln("no seeder is named `$only`")
+            fail UnknownSeeder {}
+        }
+        // All of the sample data, or none of it.
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                for name in chosen { database.seed(name)? }
+            }
+        })?
+        for name in chosen { std.sys.Stdio.eprintln("seeded $name") }
+    } else if command == "queue:work" || command == "queue:drain" {
+        let _ = marrow.migrate(database.migrations())?
+        loop {
+            if marrow.reserve_job()? is .Some(job) {
+                let outcome = if job.name == marrow.MAIL_JOB {
+                    marrow.deliver_job(job, mail_port()?, marrow.setting("MAIL_FROM", "app@localhost"))
+                } else {
+                    jobs.handle(job)
+                }
+                match outcome {
+                    .None => marrow.finish_job(job)?
+                    .Some(reason) => {
+                        std.sys.Stdio.eprintln("job ${job.id} failed: $reason")
+                        marrow.fail_job(job, reason)?
+                    }
+                }
+                continue()
+            }
+            if command == "queue:drain" { break }
+            std.sys.Clock.sleep(std.time.seconds(1))
+            continue()
+        }
+    } else if command == "schedule:run" {
+        let _ = marrow.migrate(database.migrations())?
+        scheduled.run()?
+    } else if command == "migrate:rollback" {
+        std.sys.Stdio.eprintln(marrow.rollback(database.migrations())?)
+    } else if command == "queue:failed" || command == "queue:retry" {
+        let _ = marrow.migrate(database.migrations())?
+        if command == "queue:retry" {
+            let count = marrow.retry_failed()?
+            std.sys.Stdio.eprintln("$count job(s) queued again")
+        } else {
+            for line in marrow.failed_jobs()? { std.sys.Stdio.eprintln(line) }
+        }
+    } else if command == "feature:on" || command == "feature:off" {
+        let _ = marrow.migrate(database.migrations())?
+        let flag = std.os.args().get_cloned(1) ?? ""
+        if flag.is_empty() {
+            std.sys.Stdio.eprintln(USAGE)
+        } else {
+            marrow.set_feature(flag, command == "feature:on")?
+            std.sys.Stdio.eprintln("$command $flag")
+        }
+    } else {
+        let _ = marrow.migrate(database.migrations())?
+        if !commands.run(command)? { std.sys.Stdio.eprintln(USAGE) }
     }
 }
 "## },
@@ -461,6 +486,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "html", source: .Blood }
     ]
 }
@@ -753,6 +779,7 @@ test "the home page is served from memory, with each visitor's own menu and mess
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
     ]
 }
 "## },
@@ -858,9 +885,16 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
 /// False, saving nothing, when another account has the address: it is looked up
 /// under the write lock, so no other request can take it before it is written.
 fn change_profile(user: User, name: str, email: str, config: SessionConfig) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> bool {
-        provide { sql.InTx(tx.id()) } { save_profile(user, name, email, config)? }
-    })?
+    // PostgreSQL lets two transactions look at once; the unique index then
+    // refuses the second, which saves nothing.
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            provide { sql.InTx(tx.id()) } { save_profile(user, name, email, config)? }
+        })?
+    } catch {
+        sql.Error.UniqueViolation => false
+        e => fail e
+    }
 }
 
 /// The writes of a profile change.
@@ -964,7 +998,8 @@ pub fn create_reset(email: str) -> Option<str> needs { sql.Db, std.sys.Clock, st
     let token = random_hex(32)?
     let hash = token_digest(token)
     let expires = now + RESET_SECONDS
-    let _ = sql"INSERT INTO password_resets(email, hash, expires) VALUES($stored, $hash, $expires) ON CONFLICT(email) DO UPDATE SET hash = excluded.hash, expires = excluded.expires".exec()?
+    // The age is checked again, so that of two asking at once one gets a link.
+    if sql"INSERT INTO password_resets(email, hash, expires) VALUES($stored, $hash, $expires) ON CONFLICT(email) DO UPDATE SET hash = excluded.hash, expires = excluded.expires WHERE password_resets.expires <= $recent".exec()? == 0 { return .None }
     .Some(token)
 }
 
@@ -1355,8 +1390,19 @@ fn check_password(typed: str, password: str) -> Attempt needs { sql.Db, std.sys.
 }
 
 /// Records one try at this address unless the limit is reached, in one
-/// statement. A right password removes the address's tries.
+/// statement, and on PostgreSQL under a lock on the address. A right password
+/// removes the address's tries.
 fn take_login_attempt(email: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if !on_postgres() { return add_login_attempt(email, now)? }
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            lock_for_transaction("login:$email")?
+            add_login_attempt(email, now)?
+        }
+    })?
+}
+
+fn add_login_attempt(email: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
     sql"INSERT INTO login_attempts(email, at) SELECT $email, $now WHERE (SELECT COUNT(*) FROM login_attempts WHERE email = $email) < $MAX_ATTEMPTS".exec()? == 1
 }
 
@@ -1567,7 +1613,7 @@ pub fn sign_in(req: http.Request, mut session: Session, user: i64, version: i64,
     let _ = sql"DELETE FROM user_sessions WHERE user_id = $user AND created < $oldest".exec()?
     let sid = random_hex(16)?
     let agent = req.header("user-agent") ?? "unknown device"
-    let _ = sql"INSERT OR REPLACE INTO user_sessions(sid, user_id, agent, created) VALUES($sid, $user, $agent, $now)".exec()?
+    let _ = sql"INSERT INTO user_sessions(sid, user_id, agent, created) VALUES($sid, $user, $agent, $now) ON CONFLICT(sid) DO UPDATE SET user_id = excluded.user_id, agent = excluded.agent, created = excluded.created".exec()?
     session.login(user, version, remember)?
     session.record(sid)
 }
@@ -1900,7 +1946,14 @@ fn issue_token(user: i64, version: i64, name: str, scopes: str) -> Option<str> n
     let hash = token_digest(token)
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let kept = tidy_scopes(scopes)
-    let made = sql"INSERT INTO api_tokens(user_id, name, hash, scopes, created_at) SELECT id, $name, $hash, $kept, $now FROM users WHERE id = $user AND session_version = $version".exec()?
+    // On PostgreSQL the account is locked, so a password change waits for this
+    // token and then removes it, or goes first and leaves none to make.
+    let insert = if on_postgres() {
+        sql"INSERT INTO api_tokens(user_id, name, hash, scopes, created_at) SELECT id, $name, $hash, $kept, $now FROM users WHERE id = $user AND session_version = $version FOR SHARE"
+    } else {
+        sql"INSERT INTO api_tokens(user_id, name, hash, scopes, created_at) SELECT id, $name, $hash, $kept, $now FROM users WHERE id = $user AND session_version = $version"
+    }
+    let made = insert.exec()?
     if made == 1 { .Some(token) } else { .None }
 }
 
@@ -2138,6 +2191,7 @@ pub fn enable_two_factor(user: i64) -> Vec<str> needs { sql.Db, std.sys.Random }
 
 /// The writes of turning two-factor sign-in on, run in one transaction.
 fn store_two_factor(user: i64) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    lock_for_transaction("recovery:$user")?
     let _ = sql"DELETE FROM recovery_codes WHERE user_id = $user".exec()?
     let codes: Vec<str> = []
     for _ in 0i64..8 {
@@ -2207,7 +2261,9 @@ fn store_verification(user: User, config: SessionConfig) needs { sql.Db, std.sys
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let id = user.id
     let since = now - RESEND_PAUSE_SECONDS
-    if sql"UPDATE users SET verify_sent = MAX($now, 1) WHERE id = $id AND verified_at = 0 AND (verify_sent = 0 OR verify_sent <= $since)".exec()? == 0 { return }
+    // Never 0, which means no mail was sent.
+    let sent = std.num.max(now, 1)
+    if sql"UPDATE users SET verify_sent = $sent WHERE id = $id AND verified_at = 0 AND (verify_sent = 0 OR verify_sent <= $since)".exec()? == 0 { return }
     let expires = now + VERIFY_SECONDS
     let signature = verify_signature(config.key, id, user.email, expires)
     let link = "${config.url}/verify?id=$id&expires=$expires&signature=$signature"
@@ -2223,7 +2279,8 @@ pub fn verify_email(key: str, id: i64, expires: i64, signature: str) -> bool nee
         .None => return false
     }
     if !std.crypto.ct_eq(verify_signature(key, id, email, expires), signature) { return false }
-    let _ = sql"UPDATE users SET verified_at = MAX($now, 1) WHERE id = $id AND verified_at = 0".exec()?
+    let at = std.num.max(now, 1)
+    let _ = sql"UPDATE users SET verified_at = $at WHERE id = $id AND verified_at = 0".exec()?
     true
 }
 
@@ -2248,9 +2305,19 @@ const MAX_ADDRESS_BYTES: u64 = 64
 
 /// Counts one more use of `key` and says whether that is over `max` in the last
 /// `seconds`. A refused use is not counted, so waiting always helps. The count
-/// and the new row are one statement, so uses at the same moment cannot pass
-/// `max` on SQLite, which runs one write at a time.
+/// and the new row are one statement, which is enough on SQLite, as it runs one
+/// write at a time. On PostgreSQL uses of one key also take turns on a lock.
 pub fn too_many(key: str, max: i64, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !on_postgres() { return count_use(key, max, seconds)? }
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            lock_for_transaction("rate:$key")?
+            count_use(key, max, seconds)?
+        }
+    })?
+}
+
+fn count_use(key: str, max: i64, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let since = now - seconds
     let _ = sql"DELETE FROM rate_hits WHERE key = $key AND at <= $since".exec()?
@@ -2468,6 +2535,7 @@ struct TableName {
 /// rate limits, sessions, jobs, API tokens and their last use) are left out, so visitors cannot empty the cache
 /// by knocking.
 fn PageCache.data_version(cache: PageCache) -> str needs { sql.Db } fails { sql.Error } {
+    if on_postgres() { return postgres_data_version()? }
     let schema = sql"PRAGMA schema_version".scalar<i64>()?
     // Only a change of schema can leave a table without its triggers.
     if std.sync.Mutex.with(cache.shelf, |mut s: Shelf| s.watched) != schema {
@@ -2491,6 +2559,8 @@ fn unwatched() -> i64 needs { sql.Db } fails { sql.Error } {
 /// their next lookup. Blood 0.0.26 refuses `ALTER TABLE ... RENAME` and `DROP
 /// COLUMN` while a database holds triggers, so migrations run without them.
 pub fn unwatch() needs { sql.Db } fails { sql.Error } {
+    // PostgreSQL alters and renames tables with their triggers in place.
+    if on_postgres() { return }
     drop_triggers(sql"SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'marrow^_v^_%' ESCAPE '^'".query_as<TableName>()?)?
 }
 
@@ -2516,6 +2586,60 @@ fn watch_tables() needs { sql.Db } fails { sql.Error } {
     }
     // Whatever was written before the triggers were there.
     let _ = sql"UPDATE marrow_versions SET version = version + 1".exec()?
+}
+
+// PostgreSQL has no schema version and many writers at once, so it counts
+// differently. Each connection raises a row of its own, which no other writer
+// waits for, and the version is the sum of the rows. A row is seen when its
+// write commits, never before, unlike a sequence.
+
+@derive(Copy, sql.Row)
+struct Watched {
+    /// Tables with no trigger yet.
+    missing: i64
+    /// Changes when a table is made or dropped.
+    tables: i64
+}
+
+fn watched_tables() -> Watched needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = c.oid AND g.tgname = 'marrow_v')) AS missing, CAST(COALESCE(SUM(CAST(c.oid AS BIGINT)), 0) AS BIGINT) AS tables FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND NOT c.relispartition AND c.relname NOT IN ('marrow_versions', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs', 'api_tokens')".query_one<Watched>()?
+}
+
+/// Unlike on SQLite, `schema_migrations` is watched, so that a migration that
+/// only alters a table changes the version too.
+fn postgres_data_version() -> str needs { sql.Db } fails { sql.Error } {
+    let seen = watched_tables()?
+    if seen.missing > 0 {
+        watch_postgres_tables()?
+        seen = watched_tables()?
+    }
+    let count = sql"SELECT CAST(COALESCE(SUM(version), 0) AS BIGINT) FROM marrow_versions".scalar<i64>()?
+    "${seen.tables}:$count"
+}
+
+@derive(sql.Row)
+struct Qualified {
+    name: str
+}
+
+/// Puts the triggers on, in one transaction. Servers doing it at once take
+/// turns.
+fn watch_postgres_tables() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { add_postgres_triggers()? }
+    })?
+}
+
+fn add_postgres_triggers() needs { sql.Db } fails { sql.Error } {
+    lock_for_transaction("page-cache")?
+    let _ = sql"CREATE TABLE IF NOT EXISTS marrow_versions(slot INTEGER PRIMARY KEY, version INTEGER NOT NULL)".exec()?
+    let _ = sql"CREATE OR REPLACE FUNCTION marrow_bump() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO marrow_versions AS v (slot, version) VALUES (pg_backend_pid() % 4096, 1) ON CONFLICT (slot) DO UPDATE SET version = v.version + 1; RETURN NULL; END'".exec()?
+    let tables = sql"SELECT quote_ident(c.relname) AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND NOT c.relispartition AND c.relname NOT IN ('marrow_versions', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs', 'api_tokens') AND NOT EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = c.oid AND g.tgname = 'marrow_v')".query_as<Qualified>()?
+    for table in tables {
+        let _ = sql.frag("CREATE TRIGGER marrow_v AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON ${table.name} FOR EACH STATEMENT EXECUTE FUNCTION marrow_bump()").exec()?
+    }
+    // Whatever was written before the triggers were there.
+    let _ = sql"INSERT INTO marrow_versions AS v (slot, version) VALUES (-1, 1) ON CONFLICT (slot) DO UPDATE SET version = v.version + 1".exec()?
 }
 "## },
         File { path: "vendor/marrow/cache/services.blood", text: r##"namespace marrow
@@ -2668,8 +2792,7 @@ pub struct Applied {
 
 /// One line per migration saying whether it has run.
 pub fn migration_status(migrations: Vec<sql.Migration>) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let tables = sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'".scalar<i64>()?
-    let applied: Vec<Applied> = if tables == 0 { [] } else {
+    let applied: Vec<Applied> = if !migrations_table()? { [] } else {
         sql"SELECT version, name FROM schema_migrations ORDER BY version".query_as<Applied>()?
     }
     let lines: Vec<str> = []
@@ -2890,8 +3013,10 @@ fn reusing_tables() -> Vec<Stored> needs { sql.Db } fails { sql.Error } {
 /// Makes every table with an `INTEGER PRIMARY KEY` stop reusing the ids of
 /// deleted rows, keeping its rows, indexes, triggers and the views over it.
 /// All tables change in one transaction. Returns how many were rebuilt; only
-/// for SQLite. `marrow.migrate` calls it.
+/// for SQLite: PostgreSQL's identity columns never give an id out twice, so
+/// there it does nothing. `marrow.migrate` calls it.
 pub fn keep_ids() -> u64 needs { sql.Db } fails { sql.Error } {
+    if on_postgres() { return 0 }
     if reusing_tables()?.is_empty() { return 0 }
     // Foreign keys off, so that dropping the old table deletes nothing that
     // points at it. The connection gets its setting back afterwards.
@@ -2977,6 +3102,8 @@ pub fn toggle_links(table: str, own: str, id: i64, other: str, ids: [i64]) -> Ch
 }
 
 fn apply_links(table: str, own: str, id: i64, other: str, ids: [i64], toggle: bool) -> Changes needs { sql.Db } fails { sql.Error } {
+    // Two changes at once would both read the same links.
+    lock_for_transaction("links:$table")?
     let from = sql.ident(table)
     let mine = sql.ident(own)
     let theirs = sql.ident(other)
@@ -3014,6 +3141,229 @@ fn apply_links(table: str, own: str, id: i64, other: str, ids: [i64], toggle: bo
         let _ = sql"INSERT INTO $into($mine, $theirs) VALUES($id, $added)".exec()?
     }
     Changes { attached, detached }
+}
+"## },
+        File { path: "vendor/marrow/database/postgres.blood", text: r##"namespace marrow
+
+// SQLite is the database Marrow is written for. To run the same application on
+// PostgreSQL, put `marrow.Postgres` around the `sql.pg` layer:
+//
+//     provide { sql.pg.Pooled(pool), marrow.Postgres } { .. }
+//
+// It rewrites, outside quotes and comments, the few things the two write
+// differently (see `pg_sql`), and sends booleans as 0 and 1, which is how the
+// columns hold them. Migrations are recorded with the checksum of the text you
+// wrote, not of the rewritten one.
+
+/// The database picked by the settings was not one Marrow knows, or lacks its
+/// address.
+@derive(Show)
+pub struct BadDatabase {
+    pub reason: str
+}
+
+/// The PostgreSQL URL to use, from `DB_CONNECTION` and `DB_URL`; `.None` for
+/// SQLite, which is the default.
+pub fn postgres_url() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BadDatabase } {
+    let connection = setting("DB_CONNECTION", "sqlite")
+    if connection == "sqlite" { return .None }
+    if connection != "pgsql" && connection != "postgres" {
+        refuse_database("DB_CONNECTION is `$connection`: use sqlite or pgsql")?
+    }
+    let url = setting("DB_URL", "")
+    if url.is_empty() { refuse_database("DB_CONNECTION=$connection needs DB_URL=postgres://user:password@host:5432/database")? }
+    .Some(url)
+}
+
+/// Says why on standard error, which the failure alone would not.
+fn refuse_database(reason: str) needs { std.sys.Stdio } fails { BadDatabase } {
+    std.sys.Stdio.eprintln(reason)
+    fail BadDatabase { reason: reason.clone() }
+}
+
+/// Whether the database in use is PostgreSQL.
+pub fn on_postgres() -> bool needs { sql.Db } { sql.Db.dialect() is .Postgres }
+
+/// On PostgreSQL, waits until no other transaction holds `name`, then holds it
+/// until the surrounding transaction ends. Use it where a transaction reads and
+/// then writes on the strength of what it read:
+///
+///     sql.tx_write(|mut tx: sql.Tx| -> () {
+///         provide { sql.InTx(tx.id()) } { marrow.lock_for_transaction("seats")?; book()? }
+///     })?
+///
+/// Outside a transaction it holds nothing. SQLite runs one write transaction at
+/// a time, so there it does nothing.
+pub fn lock_for_transaction(name: str) needs { sql.Db } fails { sql.Error } {
+    if !on_postgres() { return }
+    let _ = sql"SELECT COUNT(*) FROM (SELECT pg_advisory_xact_lock(1836151410, hashtext($name))) AS held".scalar<i64>()?
+}
+
+/// The wrapper that runs SQLite-flavoured SQL on PostgreSQL.
+pub layer Postgres: sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let values = pg_values(params)
+        sql.Db.run(tx, kind, pg_sql(s), values.view_of(), stmt_id)?
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        let changed: Vec<sql.BatchOp> = []
+        for i in 0..ops.len() {
+            changed.push(sql.BatchOp { kind: ops[i].kind, sql: pg_sql(ops[i].sql), params: pg_values(ops[i].params.view_of()), stmt_id: ops[i].stmt_id })
+        }
+        sql.Db.run_batch(tx, changed.view_of())?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(pg_sql(s))? }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(tx_id, op, seq)? }
+}
+
+/// The columns that hold booleans are integers, as SQLite has them.
+fn pg_values(params: [sql.Val]) -> Vec<sql.Val> {
+    let out: Vec<sql.Val> = []
+    for i in 0..params.len() {
+        out.push(match params[i] {
+            .Bool(b) => sql.Val.Int(if b { 1 } else { 0 })
+            _ => params[i].clone()
+        })
+    }
+    out
+}
+
+/// The text of `CURRENT_TIMESTAMP` as SQLite writes it, in UTC.
+const NOW: str = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+const TODAY: str = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
+const TIME_NOW: str = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'HH24:MI:SS')"
+
+fn word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128
+}
+
+/// Where the quoted text or comment that starts at `i` ends; `i` when none
+/// starts there.
+fn skipped(s: str, i: u64) -> u64 {
+    let n = s.len()
+    let c = s.byte(i)
+    let next: u8 = if i + 1 < n { s.byte(i + 1) } else { 0 }
+    if c == '\'' || c == '"' {
+        let at = i + 1
+        while at < n && s.byte(at) != c { at += 1 }
+        return std.num.min(at + 1, n)
+    }
+    if c == '-' && next == '-' {
+        let at = i
+        while at < n && s.byte(at) != '\n' { at += 1 }
+        return at
+    }
+    if c == '/' && next == '*' {
+        let at = i + 2
+        while at + 1 < n && !(s.byte(at) == '*' && s.byte(at + 1) == '/') { at += 1 }
+        return std.num.min(at + 2, n)
+    }
+    i
+}
+
+/// The next word at or after `i`, in capitals, and where it ends. Empty when
+/// something else than space comes first.
+fn following(s: str, i: u64) -> (str, u64) {
+    let n = s.len()
+    let start = i
+    while start < n && (s.byte(start) == ' ' || s.byte(start) == '\n' || s.byte(start) == '\t' || s.byte(start) == '\r') { start += 1 }
+    let end = start
+    while end < n && word_byte(s.byte(end)) { end += 1 }
+    let word: view str = s[start..end]
+    (std.text.ascii_upper_str(word.to_owned()), end)
+}
+
+/// One statement or script of SQLite-flavoured SQL as PostgreSQL takes it.
+/// Outside quotes and comments:
+///
+/// - in `CREATE` and `ALTER`, after a column's name, `INTEGER PRIMARY KEY`
+///   (with or without `AUTOINCREMENT`) becomes an identity `BIGINT` key,
+///   `INTEGER` `BIGINT`, `REAL` `DOUBLE PRECISION` and `BLOB` `BYTEA`;
+/// - `CAST(x AS INTEGER)` and `AS REAL` take the same types;
+/// - `CURRENT_TIMESTAMP`, `CURRENT_DATE` and `CURRENT_TIME` give the same text
+///   as on SQLite;
+/// - `LIKE` becomes `ILIKE`, as SQLite's ignores case; `instr` becomes `strpos`.
+pub fn pg_sql(s: str) -> str {
+    let n = s.len()
+    let out = ""
+    // What of `s` is already in `out`.
+    let copied: u64 = 0
+    // The word or mark before this one, and whether this statement is a schema one.
+    let before = ""
+    let schema = false
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        let past = skipped(s, i)
+        if past > i {
+            if c == '\'' || c == '"' { before = "NAME" }
+            i = past
+            continue
+        }
+        if !word_byte(c) {
+            if c == ';' { before = "" }
+            if c == '(' { before = "(" }
+            if c == ',' { before = "," }
+            if c == ')' { before = ")" }
+            i += 1
+            continue
+        }
+        let end = i
+        while end < n && word_byte(s.byte(end)) { end += 1 }
+        let raw: view str = s[i..end]
+        let word = std.text.ascii_upper_str(raw.to_owned())
+        if before.is_empty() { schema = word == "CREATE" || word == "ALTER" }
+        // A column's type follows its name; a column may be called `blob`.
+        let typed = before == "AS" || (schema && !before.is_empty() && before != "(" && before != "," && before != "COLUMN")
+        let to = ""
+        let until = end
+        if typed && word == "INTEGER" {
+            to = "BIGINT"
+            let (first, one) = following(s, end)
+            let (second, two) = following(s, one)
+            if first == "PRIMARY" && second == "KEY" {
+                to = "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"
+                let (third, three) = following(s, two)
+                until = if third == "AUTOINCREMENT" { three } else { two }
+            }
+        } else if typed && word == "REAL" {
+            to = "DOUBLE PRECISION"
+        } else if typed && word == "BLOB" {
+            to = "BYTEA"
+        } else if word == "CURRENT_TIMESTAMP" {
+            to = if before == "DEFAULT" { "($NOW)" } else { NOW.clone() }
+        } else if word == "CURRENT_DATE" {
+            to = if before == "DEFAULT" { "($TODAY)" } else { TODAY.clone() }
+        } else if word == "CURRENT_TIME" {
+            to = if before == "DEFAULT" { "($TIME_NOW)" } else { TIME_NOW.clone() }
+        } else if word == "LIKE" {
+            to = "ILIKE"
+        } else if word == "INSTR" && end < n && s.byte(end) == '(' {
+            to = "strpos"
+        }
+        if !to.is_empty() {
+            let kept: view str = s[copied..i]
+            out.push(kept.to_owned())
+            out.push(to)
+            copied = until
+        }
+        before = word
+        i = until
+    }
+    let rest: view str = s[copied..n]
+    out.push(rest.to_owned())
+    out
 }
 "## },
         File { path: "vendor/marrow/database/query.blood", text: r##"namespace marrow
@@ -3136,6 +3486,13 @@ pub fn Select.exists(move q: Select) -> bool needs { sql.Db } fails { sql.Error 
 pub fn Select.sum<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
     let name = sql.ident(column)
     let source = q.source()
+    // PostgreSQL adds whole numbers up into a type of its own, read as text.
+    if on_postgres() {
+        let again = sql.ident(column)
+        let rows = q.source()
+        let kind = sql"SELECT CAST(pg_typeof(SUM($again)) AS TEXT) $rows".scalar<str>()?
+        if kind == "numeric" { return sql"SELECT CAST(SUM($name) AS BIGINT) $source".scalar_opt<T>()? }
+    }
     sql"SELECT SUM($name) $source".scalar_opt<T>()?
 }
 
@@ -3154,7 +3511,7 @@ pub fn Select.max<T: sql.FromVal>(move q: Select, column: str) -> Option<T> need
 pub fn Select.avg(move q: Select, column: str) -> Option<f64> needs { sql.Db } fails { sql.Error } {
     let name = sql.ident(column)
     let source = q.source()
-    sql"SELECT AVG($name) $source".scalar_opt<f64>()?
+    sql"SELECT CAST(AVG($name) AS DOUBLE PRECISION) $source".scalar_opt<f64>()?
 }
 
 /// A page of `per_page` rows by `id`, newest first unless `oldest_first`,
@@ -3361,9 +3718,18 @@ pub fn down_of(up: str) -> Option<str> {
 /// Runs the migrations not yet applied and returns how many ran. Use it in
 /// place of `sql.migrate`: it takes the page cache's triggers away first, and
 /// afterwards stops tables from reusing the ids of deleted rows (`keep_ids`).
+///
+/// On PostgreSQL a lock makes servers that start together take turns.
 pub fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
-    let tables = sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'".scalar<i64>()?
-    if tables != 0 {
+    if on_postgres() {
+        // The lock is held by one connection while the migrations, each in its
+        // own transaction, use others.
+        return sql.tx_write(|mut tx: sql.Tx| -> u64 {
+            provide { sql.InTx(tx.id()) } { lock_for_transaction("migrate")? }
+            sql.migrate(migrations)?
+        })?
+    }
+    if migrations_table()? {
         let pending = false
         for m in migrations {
             let version = m.version
@@ -3376,11 +3742,20 @@ pub fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { s
     count
 }
 
+/// Whether any migration has ever run.
+fn migrations_table() -> bool needs { sql.Db } fails { sql.Error } {
+    let found = if on_postgres() {
+        sql"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'schema_migrations'".scalar<i64>()?
+    } else {
+        sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'".scalar<i64>()?
+    }
+    found != 0
+}
+
 /// Undoes the highest-numbered migration that has run, **deleting what it
 /// holds**. Returns a line saying what happened.
 pub fn rollback(migrations: Vec<sql.Migration>) -> str needs { sql.Db } fails { sql.Error } {
-    let tables = sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'schema_migrations'".scalar<i64>()?
-    let last: i64 = if tables == 0 { 0 } else {
+    let last: i64 = if !migrations_table()? { 0 } else {
         sql"SELECT COALESCE(MAX(version), 0) FROM schema_migrations".scalar<i64>()?
     }
     if last == 0 { return "nothing to roll back" }
@@ -3406,8 +3781,13 @@ struct Named {
 fn quoted_name(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
 
 /// Drops every table and view, with **all the data in them**, then runs every
-/// migration again. Returns how many ran. Only for SQLite.
+/// migration again. Returns how many ran. On PostgreSQL that is every table and
+/// view in the current schema, whoever made them.
 pub fn fresh(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
+    if on_postgres() {
+        drop_postgres_tables()?
+        return migrate(migrations)?
+    }
     let views = sql"SELECT name FROM sqlite_master WHERE type = 'view'".query_as<Named>()?
     let tables = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite^_%' ESCAPE '^'".query_as<Named>()?
     // Tables that point at each other can only be dropped with checks off.
@@ -3417,6 +3797,17 @@ pub fn fresh(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql
     script.push("COMMIT; PRAGMA foreign_keys = ON;")
     sql.Db.exec_script(script)?
     migrate(migrations)?
+}
+
+fn drop_postgres_tables() needs { sql.Db } fails { sql.Error } {
+    let views = sql"SELECT viewname AS name FROM pg_views WHERE schemaname = current_schema()".query_as<Named>()?
+    let tables = sql"SELECT tablename AS name FROM pg_tables WHERE schemaname = current_schema()".query_as<Named>()?
+    // One transaction, so a table that cannot be dropped leaves all the others.
+    let script = "BEGIN; "
+    for view_row in views { script.push("DROP VIEW IF EXISTS ${quoted_name(view_row.name)} CASCADE; ") }
+    for table in tables { script.push("DROP TABLE IF EXISTS ${quoted_name(table.name)} CASCADE; ") }
+    script.push("COMMIT;")
+    sql.Db.exec_script(script)?
 }
 "## },
         File { path: "vendor/marrow/database/schema.blood", text: r##"namespace marrow
@@ -6111,7 +6502,10 @@ fn notification_list(found: Vec<Notification>, token: str) -> http.Response {
         Dep { name: "html", source: .Blood }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
-    test_deps: [Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+    test_deps: [
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
 }
 "## },
         File { path: "vendor/marrow/queue/queue.blood", text: r##"namespace marrow
@@ -6140,7 +6534,14 @@ pub fn dispatch(name: str, payload: str, delay: i64) needs { sql.Db, std.sys.Clo
 pub fn reserve_job() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let until = now + RESERVE_SECONDS
-    sql"UPDATE jobs SET attempts = attempts + 1, available = $until WHERE id = (SELECT id FROM jobs WHERE available <= $now AND attempts < $MAX_TRIES ORDER BY id LIMIT 1) RETURNING id, name, payload, attempts".returning_opt<Job>()?
+    // PostgreSQL has to be told that workers skip each other's job, or two
+    // would take the same one.
+    let take = if on_postgres() {
+        sql"UPDATE jobs SET attempts = attempts + 1, available = $until WHERE id = (SELECT id FROM jobs WHERE available <= $now AND attempts < $MAX_TRIES ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, name, payload, attempts"
+    } else {
+        sql"UPDATE jobs SET attempts = attempts + 1, available = $until WHERE id = (SELECT id FROM jobs WHERE available <= $now AND attempts < $MAX_TRIES ORDER BY id LIMIT 1) RETURNING id, name, payload, attempts"
+    }
+    take.returning_opt<Job>()?
 }
 
 /// Removes a job that succeeded.
@@ -6270,7 +6671,7 @@ pub fn database_count(table: str, row: [(str, sql.Val)] = []) -> i64 needs { sql
         // Qualified, so SQLite cannot read a misspelt name as a string.
         let name = sql.ident(column)
         let wanted = sql.bind(value.clone())
-        conditions.push(sql"t.$name IS $wanted")
+        conditions.push(if on_postgres() { sql"t.$name IS NOT DISTINCT FROM $wanted" } else { sql"t.$name IS $wanted" })
     }
     let filter = sql.where_all(conditions)
     sql"SELECT COUNT(*) FROM $from AS t $filter".scalar<i64>()?
@@ -6627,7 +7028,7 @@ pub fn step_result(run: str, step: str) -> Option<str> needs { sql.Db } fails { 
 
 /// Records a finished step. The first record of a step is the one kept.
 pub fn finish_step(run: str, step: str, result: str = "") needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT OR IGNORE INTO workflow_steps(run, step, result) VALUES($run, $step, $result)".exec()?
+    let _ = sql"INSERT INTO workflow_steps(run, step, result) VALUES($run, $step, $result) ON CONFLICT(run, step) DO NOTHING".exec()?
 }
 
 /// Drops a run's records, once it is complete.

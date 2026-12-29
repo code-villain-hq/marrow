@@ -25,7 +25,7 @@ fn mail_port() -> u16 needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, s
     port.to_u16()
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, marrow.BuildRefused } {
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, marrow.BuildRefused, marrow.BadDatabase } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let command = std.os.args().get_cloned(0) ?? "serve"
         let port_text = marrow.setting("APP_PORT", "3000")
@@ -41,136 +41,161 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         }
         if command == "serve" {
             let config = marrow.SessionConfig { key: app_key()?, secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: mail_port()? != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", log_requests: marrow.setting("LOG_REQUESTS", "true") == "true" }
+            let options = marrow.server_options(port.to_u16())?
+            // `DB_CONNECTION=pgsql` and `DB_URL` pick PostgreSQL. Its pool holds
+            // up to ten connections.
+            if marrow.postgres_url()? is .Some(url) {
+                let pool = sql.pg.Pool.open_url(url)?
+                defer sql.pg.Pool.close(move pool)
+                provide { sql.pg.Pooled(pool), marrow.Postgres } {
+                    let _ = marrow.migrate(database.migrations())?
+                    serve_app(config, options)?
+                }
+                return
+            }
             // Migrated first, on a pool of its own: readers can only be opened
             // once the database file is there.
             provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } {
                 let _ = marrow.migrate(database.migrations())?
             }
-            let options = marrow.server_options(port.to_u16())?
             // One pool for all the threads: a single writer, so writes queue
             // rather than fail as busy, and readers beside it.
             provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{ readers: options.readers }) } {
-                provide { App.Web(config) } {
-                    // Build the public pages now, so nobody waits for it.
-                    let warmed = marrow.warm(routes.table())
-                    std.sys.Stdio.eprintln("warmed $warmed page(s)")
-                    marrow.serve(options)?
-                }
+                serve_app(config, options)?
             }
             return
         }
-        provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } {
-            if command == "migrate" {
-                let count = marrow.migrate(database.migrations())?
-                std.sys.Stdio.eprintln("applied $count migration(s)")
-            } else if command == "migrate:status" {
-                for line in marrow.migration_status(database.migrations())? { std.sys.Stdio.eprintln(line) }
-            } else if command == "migrate:fresh" {
-                // Deleting everything takes an explicit flag.
-                let flag = std.os.args().get_cloned(1) ?? ""
-                if flag != "--force" {
-                    std.sys.Stdio.eprintln("migrate:fresh deletes every table and all the data in it. Run `migrate:fresh --force` if you mean it.")
-                    fail Unconfirmed {}
-                }
-                let count = marrow.fresh(database.migrations())?
-                std.sys.Stdio.eprintln("dropped every table and applied $count migration(s)")
-            } else if command == "user:admin" {
-                let _ = marrow.migrate(database.migrations())?
-                let email = std.os.args().get_cloned(1) ?? ""
-                if marrow.set_role(email, "admin")? {
-                    std.sys.Stdio.eprintln("$email is now an admin")
+        if marrow.postgres_url()? is .Some(url) {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer sql.pg.Pool.close(move pool)
+            provide { sql.pg.Pooled(pool), marrow.Postgres } { console(command)? }
+            return
+        }
+        provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } { console(command)? }
+    }
+}
+
+/// Serves the web application on the database already provided.
+fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    provide { App.Web(config) } {
+        // Build the public pages now, so nobody waits for it.
+        let warmed = marrow.warm(routes.table())
+        std.sys.Stdio.eprintln("warmed $warmed page(s)")
+        marrow.serve(options)?
+    }
+}
+
+/// Every command but `serve` and `build`.
+fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder } {
+    if command == "migrate" {
+        let count = marrow.migrate(database.migrations())?
+        std.sys.Stdio.eprintln("applied $count migration(s)")
+    } else if command == "migrate:status" {
+        for line in marrow.migration_status(database.migrations())? { std.sys.Stdio.eprintln(line) }
+    } else if command == "migrate:fresh" {
+        // Deleting everything takes an explicit flag.
+        let flag = std.os.args().get_cloned(1) ?? ""
+        if flag != "--force" {
+            std.sys.Stdio.eprintln("migrate:fresh deletes every table and all the data in it. Run `migrate:fresh --force` if you mean it.")
+            fail Unconfirmed {}
+        }
+        let count = marrow.fresh(database.migrations())?
+        std.sys.Stdio.eprintln("dropped every table and applied $count migration(s)")
+    } else if command == "user:admin" {
+        let _ = marrow.migrate(database.migrations())?
+        let email = std.os.args().get_cloned(1) ?? ""
+        if marrow.set_role(email, "admin")? {
+            std.sys.Stdio.eprintln("$email is now an admin")
+        } else {
+            std.sys.Stdio.eprintln("no account has the email `$email`")
+        }
+    } else if command == "token:create" || command == "token:revoke" {
+        let _ = marrow.migrate(database.migrations())?
+        let email = std.os.args().get_cloned(1) ?? ""
+        match marrow.user_by_email(email)? {
+            .None => std.sys.Stdio.eprintln("no account has the email `$email`")
+            .Some(user) => {
+                if command == "token:revoke" {
+                    marrow.revoke_tokens(user.id)?
+                    std.sys.Stdio.eprintln("removed the API tokens of $email")
                 } else {
-                    std.sys.Stdio.eprintln("no account has the email `$email`")
+                    let label = std.os.args().get_cloned(2) ?? "token"
+                    let days = std.num.parse_i64(std.os.args().get_cloned(3) ?? "0") ?? 0
+                    // Several scopes go in one argument: "posts.read posts.write".
+                    let scopes = std.os.args().get_cloned(4) ?? "*"
+                    std.sys.Stdio.eprintln("token, shown only now:")
+                    std.sys.Stdio.write_out("${marrow.create_token(user.id, label, days, scopes)?}\n")?
                 }
-            } else if command == "token:create" || command == "token:revoke" {
-                let _ = marrow.migrate(database.migrations())?
-                let email = std.os.args().get_cloned(1) ?? ""
-                match marrow.user_by_email(email)? {
-                    .None => std.sys.Stdio.eprintln("no account has the email `$email`")
-                    .Some(user) => {
-                        if command == "token:revoke" {
-                            marrow.revoke_tokens(user.id)?
-                            std.sys.Stdio.eprintln("removed the API tokens of $email")
-                        } else {
-                            let label = std.os.args().get_cloned(2) ?? "token"
-                            let days = std.num.parse_i64(std.os.args().get_cloned(3) ?? "0") ?? 0
-                            // Several scopes go in one argument: "posts.read posts.write".
-                            let scopes = std.os.args().get_cloned(4) ?? "*"
-                            std.sys.Stdio.eprintln("token, shown only now:")
-                            std.sys.Stdio.write_out("${marrow.create_token(user.id, label, days, scopes)?}\n")?
-                        }
-                    }
-                }
-            } else if command == "token:prune" {
-                let _ = marrow.migrate(database.migrations())?
-                let count = marrow.prune_tokens()?
-                std.sys.Stdio.eprintln("removed $count expired API token(s)")
-            } else if command == "db:seed" {
-                let _ = marrow.migrate(database.migrations())?
-                let only = std.os.args().get_cloned(1) ?? ""
-                let chosen: Vec<str> = []
-                for name in database.seeders() {
-                    if only.is_empty() || name == only { chosen.push(name.clone()) }
-                }
-                if !only.is_empty() && chosen.is_empty() {
-                    std.sys.Stdio.eprintln("no seeder is named `$only`")
-                    fail UnknownSeeder {}
-                }
-                // All of the sample data, or none of it.
-                sql.tx_write(|mut tx: sql.Tx| -> () {
-                    provide { sql.InTx(tx.id()) } {
-                        for name in chosen { database.seed(name)? }
-                    }
-                })?
-                for name in chosen { std.sys.Stdio.eprintln("seeded $name") }
-            } else if command == "queue:work" || command == "queue:drain" {
-                let _ = marrow.migrate(database.migrations())?
-                loop {
-                    if marrow.reserve_job()? is .Some(job) {
-                        let outcome = if job.name == marrow.MAIL_JOB {
-                            marrow.deliver_job(job, mail_port()?, marrow.setting("MAIL_FROM", "app@localhost"))
-                        } else {
-                            jobs.handle(job)
-                        }
-                        match outcome {
-                            .None => marrow.finish_job(job)?
-                            .Some(reason) => {
-                                std.sys.Stdio.eprintln("job ${job.id} failed: $reason")
-                                marrow.fail_job(job, reason)?
-                            }
-                        }
-                        continue()
-                    }
-                    if command == "queue:drain" { break }
-                    std.sys.Clock.sleep(std.time.seconds(1))
-                    continue()
-                }
-            } else if command == "schedule:run" {
-                let _ = marrow.migrate(database.migrations())?
-                scheduled.run()?
-            } else if command == "migrate:rollback" {
-                std.sys.Stdio.eprintln(marrow.rollback(database.migrations())?)
-            } else if command == "queue:failed" || command == "queue:retry" {
-                let _ = marrow.migrate(database.migrations())?
-                if command == "queue:retry" {
-                    let count = marrow.retry_failed()?
-                    std.sys.Stdio.eprintln("$count job(s) queued again")
-                } else {
-                    for line in marrow.failed_jobs()? { std.sys.Stdio.eprintln(line) }
-                }
-            } else if command == "feature:on" || command == "feature:off" {
-                let _ = marrow.migrate(database.migrations())?
-                let flag = std.os.args().get_cloned(1) ?? ""
-                if flag.is_empty() {
-                    std.sys.Stdio.eprintln(USAGE)
-                } else {
-                    marrow.set_feature(flag, command == "feature:on")?
-                    std.sys.Stdio.eprintln("$command $flag")
-                }
-            } else {
-                let _ = marrow.migrate(database.migrations())?
-                if !commands.run(command)? { std.sys.Stdio.eprintln(USAGE) }
             }
         }
+    } else if command == "token:prune" {
+        let _ = marrow.migrate(database.migrations())?
+        let count = marrow.prune_tokens()?
+        std.sys.Stdio.eprintln("removed $count expired API token(s)")
+    } else if command == "db:seed" {
+        let _ = marrow.migrate(database.migrations())?
+        let only = std.os.args().get_cloned(1) ?? ""
+        let chosen: Vec<str> = []
+        for name in database.seeders() {
+            if only.is_empty() || name == only { chosen.push(name.clone()) }
+        }
+        if !only.is_empty() && chosen.is_empty() {
+            std.sys.Stdio.eprintln("no seeder is named `$only`")
+            fail UnknownSeeder {}
+        }
+        // All of the sample data, or none of it.
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                for name in chosen { database.seed(name)? }
+            }
+        })?
+        for name in chosen { std.sys.Stdio.eprintln("seeded $name") }
+    } else if command == "queue:work" || command == "queue:drain" {
+        let _ = marrow.migrate(database.migrations())?
+        loop {
+            if marrow.reserve_job()? is .Some(job) {
+                let outcome = if job.name == marrow.MAIL_JOB {
+                    marrow.deliver_job(job, mail_port()?, marrow.setting("MAIL_FROM", "app@localhost"))
+                } else {
+                    jobs.handle(job)
+                }
+                match outcome {
+                    .None => marrow.finish_job(job)?
+                    .Some(reason) => {
+                        std.sys.Stdio.eprintln("job ${job.id} failed: $reason")
+                        marrow.fail_job(job, reason)?
+                    }
+                }
+                continue()
+            }
+            if command == "queue:drain" { break }
+            std.sys.Clock.sleep(std.time.seconds(1))
+            continue()
+        }
+    } else if command == "schedule:run" {
+        let _ = marrow.migrate(database.migrations())?
+        scheduled.run()?
+    } else if command == "migrate:rollback" {
+        std.sys.Stdio.eprintln(marrow.rollback(database.migrations())?)
+    } else if command == "queue:failed" || command == "queue:retry" {
+        let _ = marrow.migrate(database.migrations())?
+        if command == "queue:retry" {
+            let count = marrow.retry_failed()?
+            std.sys.Stdio.eprintln("$count job(s) queued again")
+        } else {
+            for line in marrow.failed_jobs()? { std.sys.Stdio.eprintln(line) }
+        }
+    } else if command == "feature:on" || command == "feature:off" {
+        let _ = marrow.migrate(database.migrations())?
+        let flag = std.os.args().get_cloned(1) ?? ""
+        if flag.is_empty() {
+            std.sys.Stdio.eprintln(USAGE)
+        } else {
+            marrow.set_feature(flag, command == "feature:on")?
+            std.sys.Stdio.eprintln("$command $flag")
+        }
+    } else {
+        let _ = marrow.migrate(database.migrations())?
+        if !commands.run(command)? { std.sys.Stdio.eprintln(USAGE) }
     }
 }

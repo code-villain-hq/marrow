@@ -1,0 +1,222 @@
+namespace marrow
+
+// SQLite is the database Marrow is written for. To run the same application on
+// PostgreSQL, put `marrow.Postgres` around the `sql.pg` layer:
+//
+//     provide { sql.pg.Pooled(pool), marrow.Postgres } { .. }
+//
+// It rewrites, outside quotes and comments, the few things the two write
+// differently (see `pg_sql`), and sends booleans as 0 and 1, which is how the
+// columns hold them. Migrations are recorded with the checksum of the text you
+// wrote, not of the rewritten one.
+
+/// The database picked by the settings was not one Marrow knows, or lacks its
+/// address.
+@derive(Show)
+pub struct BadDatabase {
+    pub reason: str
+}
+
+/// The PostgreSQL URL to use, from `DB_CONNECTION` and `DB_URL`; `.None` for
+/// SQLite, which is the default.
+pub fn postgres_url() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BadDatabase } {
+    let connection = setting("DB_CONNECTION", "sqlite")
+    if connection == "sqlite" { return .None }
+    if connection != "pgsql" && connection != "postgres" {
+        refuse_database("DB_CONNECTION is `$connection`: use sqlite or pgsql")?
+    }
+    let url = setting("DB_URL", "")
+    if url.is_empty() { refuse_database("DB_CONNECTION=$connection needs DB_URL=postgres://user:password@host:5432/database")? }
+    .Some(url)
+}
+
+/// Says why on standard error, which the failure alone would not.
+fn refuse_database(reason: str) needs { std.sys.Stdio } fails { BadDatabase } {
+    std.sys.Stdio.eprintln(reason)
+    fail BadDatabase { reason: reason.clone() }
+}
+
+/// Whether the database in use is PostgreSQL.
+pub fn on_postgres() -> bool needs { sql.Db } { sql.Db.dialect() is .Postgres }
+
+/// On PostgreSQL, waits until no other transaction holds `name`, then holds it
+/// until the surrounding transaction ends. Use it where a transaction reads and
+/// then writes on the strength of what it read:
+///
+///     sql.tx_write(|mut tx: sql.Tx| -> () {
+///         provide { sql.InTx(tx.id()) } { marrow.lock_for_transaction("seats")?; book()? }
+///     })?
+///
+/// Outside a transaction it holds nothing. SQLite runs one write transaction at
+/// a time, so there it does nothing.
+pub fn lock_for_transaction(name: str) needs { sql.Db } fails { sql.Error } {
+    if !on_postgres() { return }
+    let _ = sql"SELECT COUNT(*) FROM (SELECT pg_advisory_xact_lock(1836151410, hashtext($name))) AS held".scalar<i64>()?
+}
+
+/// The wrapper that runs SQLite-flavoured SQL on PostgreSQL.
+pub layer Postgres: sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let values = pg_values(params)
+        sql.Db.run(tx, kind, pg_sql(s), values.view_of(), stmt_id)?
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        let changed: Vec<sql.BatchOp> = []
+        for i in 0..ops.len() {
+            changed.push(sql.BatchOp { kind: ops[i].kind, sql: pg_sql(ops[i].sql), params: pg_values(ops[i].params.view_of()), stmt_id: ops[i].stmt_id })
+        }
+        sql.Db.run_batch(tx, changed.view_of())?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(pg_sql(s))? }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(tx_id, op, seq)? }
+}
+
+/// The columns that hold booleans are integers, as SQLite has them.
+fn pg_values(params: [sql.Val]) -> Vec<sql.Val> {
+    let out: Vec<sql.Val> = []
+    for i in 0..params.len() {
+        out.push(match params[i] {
+            .Bool(b) => sql.Val.Int(if b { 1 } else { 0 })
+            _ => params[i].clone()
+        })
+    }
+    out
+}
+
+/// The text of `CURRENT_TIMESTAMP` as SQLite writes it, in UTC.
+const NOW: str = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+const TODAY: str = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
+const TIME_NOW: str = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'HH24:MI:SS')"
+
+fn word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128
+}
+
+/// Where the quoted text or comment that starts at `i` ends; `i` when none
+/// starts there.
+fn skipped(s: str, i: u64) -> u64 {
+    let n = s.len()
+    let c = s.byte(i)
+    let next: u8 = if i + 1 < n { s.byte(i + 1) } else { 0 }
+    if c == '\'' || c == '"' {
+        let at = i + 1
+        while at < n && s.byte(at) != c { at += 1 }
+        return std.num.min(at + 1, n)
+    }
+    if c == '-' && next == '-' {
+        let at = i
+        while at < n && s.byte(at) != '\n' { at += 1 }
+        return at
+    }
+    if c == '/' && next == '*' {
+        let at = i + 2
+        while at + 1 < n && !(s.byte(at) == '*' && s.byte(at + 1) == '/') { at += 1 }
+        return std.num.min(at + 2, n)
+    }
+    i
+}
+
+/// The next word at or after `i`, in capitals, and where it ends. Empty when
+/// something else than space comes first.
+fn following(s: str, i: u64) -> (str, u64) {
+    let n = s.len()
+    let start = i
+    while start < n && (s.byte(start) == ' ' || s.byte(start) == '\n' || s.byte(start) == '\t' || s.byte(start) == '\r') { start += 1 }
+    let end = start
+    while end < n && word_byte(s.byte(end)) { end += 1 }
+    let word: view str = s[start..end]
+    (std.text.ascii_upper_str(word.to_owned()), end)
+}
+
+/// One statement or script of SQLite-flavoured SQL as PostgreSQL takes it.
+/// Outside quotes and comments:
+///
+/// - in `CREATE` and `ALTER`, after a column's name, `INTEGER PRIMARY KEY`
+///   (with or without `AUTOINCREMENT`) becomes an identity `BIGINT` key,
+///   `INTEGER` `BIGINT`, `REAL` `DOUBLE PRECISION` and `BLOB` `BYTEA`;
+/// - `CAST(x AS INTEGER)` and `AS REAL` take the same types;
+/// - `CURRENT_TIMESTAMP`, `CURRENT_DATE` and `CURRENT_TIME` give the same text
+///   as on SQLite;
+/// - `LIKE` becomes `ILIKE`, as SQLite's ignores case; `instr` becomes `strpos`.
+pub fn pg_sql(s: str) -> str {
+    let n = s.len()
+    let out = ""
+    // What of `s` is already in `out`.
+    let copied: u64 = 0
+    // The word or mark before this one, and whether this statement is a schema one.
+    let before = ""
+    let schema = false
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        let past = skipped(s, i)
+        if past > i {
+            if c == '\'' || c == '"' { before = "NAME" }
+            i = past
+            continue
+        }
+        if !word_byte(c) {
+            if c == ';' { before = "" }
+            if c == '(' { before = "(" }
+            if c == ',' { before = "," }
+            if c == ')' { before = ")" }
+            i += 1
+            continue
+        }
+        let end = i
+        while end < n && word_byte(s.byte(end)) { end += 1 }
+        let raw: view str = s[i..end]
+        let word = std.text.ascii_upper_str(raw.to_owned())
+        if before.is_empty() { schema = word == "CREATE" || word == "ALTER" }
+        // A column's type follows its name; a column may be called `blob`.
+        let typed = before == "AS" || (schema && !before.is_empty() && before != "(" && before != "," && before != "COLUMN")
+        let to = ""
+        let until = end
+        if typed && word == "INTEGER" {
+            to = "BIGINT"
+            let (first, one) = following(s, end)
+            let (second, two) = following(s, one)
+            if first == "PRIMARY" && second == "KEY" {
+                to = "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"
+                let (third, three) = following(s, two)
+                until = if third == "AUTOINCREMENT" { three } else { two }
+            }
+        } else if typed && word == "REAL" {
+            to = "DOUBLE PRECISION"
+        } else if typed && word == "BLOB" {
+            to = "BYTEA"
+        } else if word == "CURRENT_TIMESTAMP" {
+            to = if before == "DEFAULT" { "($NOW)" } else { NOW.clone() }
+        } else if word == "CURRENT_DATE" {
+            to = if before == "DEFAULT" { "($TODAY)" } else { TODAY.clone() }
+        } else if word == "CURRENT_TIME" {
+            to = if before == "DEFAULT" { "($TIME_NOW)" } else { TIME_NOW.clone() }
+        } else if word == "LIKE" {
+            to = "ILIKE"
+        } else if word == "INSTR" && end < n && s.byte(end) == '(' {
+            to = "strpos"
+        }
+        if !to.is_empty() {
+            let kept: view str = s[copied..i]
+            out.push(kept.to_owned())
+            out.push(to)
+            copied = until
+        }
+        before = word
+        i = until
+    }
+    let rest: view str = s[copied..n]
+    out.push(rest.to_owned())
+    out
+}

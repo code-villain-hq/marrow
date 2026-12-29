@@ -29,6 +29,7 @@ Set these in the environment or in `.env` (never commit it):
 | `APP_URL` | the address visitors use, for mailed links |
 | `APP_PORT` | the local port, 3000 unless set |
 | `DB_PATH` | where the SQLite file lives |
+| `DB_CONNECTION`, `DB_URL` | `pgsql` and `postgres://user:password@host:5432/database` to use [PostgreSQL](README.md#postgresql) instead. The URL holds the password: keep it out of the repository |
 | `MAIL_PORT`, `MAIL_FROM` | a mail relay on the same machine, and the sender |
 | `LOG_REQUESTS` | `false` if the proxy already logs requests |
 | `WEB_THREADS`, `DB_READERS`, `PASSWORD_HASHES`, `WEB_MAX_CONNECTIONS` and the time limits | see [Serving](README.md#serving) |
@@ -69,7 +70,7 @@ A prebuilt page with an island also needs `script-src 'self' 'wasm-unsafe-eval'`
 
 ## Keep safe
 
-Back up the database file and `storage/` together. The database holds password hashes and encrypted two-factor secrets, so protect the backups.
+Back up the database (the SQLite file, or `pg_dump` for PostgreSQL) and `storage/` together. The database holds password hashes and encrypted two-factor secrets, so protect the backups.
 
 Keep `APP_KEY` too, apart from the database. If it is lost or changed, users with two-factor on can only sign in with a recovery code, and must set it up again.
 

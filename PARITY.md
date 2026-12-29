@@ -58,7 +58,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Cache | Partial | database driver: put, get, forget, increment, flush; an in-memory page cache for public routes, used by the home page and generated resources and warmed at startup; no remember, locks or stale-while-revalidate |
 | Queues | Partial | database queue, three tries, `queue:failed` and `queue:retry`, one handler file; a job dispatches the next itself, no batches |
 | Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC |
-| Rate limiting | Partial | atomic on SQLite; sign-in by email, API by account, `marrow.too_many` for your own; sign-in, register and forgot by client address behind a trusted proxy only |
+| Rate limiting | Partial | atomic on SQLite and, under an advisory lock, on PostgreSQL; sign-in by email, API by account, `marrow.too_many` for your own; sign-in, register and forgot by client address behind a trusted proxy only |
 | Static files | Done | `public/`, content-fingerprinted links, `ETag` and `304` |
 | File storage | Partial | local disk uploads up to 5 MB, several per field with `marrow.uploads` (6 MB a request), fixed types; call `marrow.remove_upload` when a record drops its file |
 | HTTP client | Blood | `pkg/http` |
@@ -75,13 +75,13 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Database | Partial | SQLite only |
+| Database | Partial | SQLite (default) and PostgreSQL, picked by `DB_CONNECTION` and `DB_URL`; SQL written for SQLite is rewritten for PostgreSQL, within [limits](README.md#postgresql); no MySQL, one connection per app, no read/write split, fixed pool of 10 |
 | Query builder | Partial | `marrow.query` filters, sorts, limits and aggregates one table, `marrow.upsert`; joins and groups are `sql"..."`; column names are checked at run time |
 | Transactions | Partial | `sql.tx_write` with `sql.InTx`; used by password reset, account changes, two-factor, verification mail and seeding; no one-line helper (Blood) |
 | Pagination | Partial | numbered (generated lists and child lists, 20 a page) and cursor (`make:resource .. cursor`, `Select.cursor_page`); cursors are by `id` only, not signed; no page-size choice from the request, no JSON paginator shape |
 | Migrations | Partial | SQL strings or builders, `make:migration`, `migrate`, `migrate:status`, `migrate:rollback` for creates, added columns and renames (no hand-written `down`), `migrate:fresh --force` |
 | Seeding | Partial | named seeders, `db:seed [name]`, in one transaction; no calling one seeder from another once per run |
-| Schema builder | Partial | create and alter tables; string, text, integer, boolean, date, timestamp, nullable, default, indexes, rename and drop; SQLite only, no column type changes, few types (no decimal, JSON, UUID or enum) |
+| Schema builder | Partial | create and alter tables; string, text, integer, boolean, date, timestamp, nullable, default, indexes, rename and drop; no column type changes, few types (no decimal, JSON, UUID or enum) |
 | Redis | Blood | `pkg/redis`; needs a Redis server, not tried |
 | Models | Partial | structs with generated `find`, `find_or_fail` (404), `create`, `update`, `delete`; `creating`, `created`, `updating`, `updated`, `deleting`, `deleted` hooks (`creating` cannot refuse); soft deletes with `restore`, `force_delete` and `trashed`, but not applied to your own SQL; scopes are functions given to `Select.scope`, none applied by themselves; no observers, events, restore hooks or soft-delete routes |
 | Relationships | Partial | `post:references` gives a cascading foreign key, a parent accessor, has-many (has-one when `:unique`), a list on the parent page and a drop-down of parents in forms (every record, named by its first column that is not a reference); index pages load parents and child counts in one query each; `marrow make:pivot` gives many-to-many with attach, detach, sync and toggle, and extra pivot columns (nullable or defaulted) with update and read. No nested or constrained eager loading, has-through, custom pivot models, values passed to `sync`, or pivot forms |

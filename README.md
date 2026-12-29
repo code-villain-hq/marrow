@@ -56,7 +56,7 @@ blood run -- schedule:run        # from cron, once a minute
 marrow make:resource comment author:string body:text rating:integer
 ```
 
-Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH`, `LOG_REQUESTS`, and the [server settings](#serving).
+Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH` (or [PostgreSQL](#postgresql)'s `DB_CONNECTION` and `DB_URL`), `LOG_REQUESTS`, and the [server settings](#serving).
 
 Form fields are trimmed of leading and trailing whitespace, except `password`, `password_confirmation` and `current_password`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
 
@@ -71,6 +71,41 @@ Apps made before roles existed need `marrow.role_migrations(n)` in their migrati
 For uploads, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. Pass `true` as the last argument of `marrow.resources` to accept larger requests.
 
 [PARITY.md](PARITY.md) lists what Laravel Rust has and Marrow does not.
+
+## PostgreSQL
+
+SQLite is the default. To use PostgreSQL, create an empty database and set, in the environment or `.env`:
+
+```bash
+DB_CONNECTION=pgsql          # sqlite when unset
+DB_URL=postgres://user:password@127.0.0.1:5432/shop
+```
+
+`serve` and every console command then use it, and `DB_PATH` and `DB_READERS` are ignored. The same migrations, models and generated resources run on both. It has been tried against PostgreSQL 18 on the same machine, over plain TCP (Unix sockets are not supported). A connection uses TLS when the server offers it and then checks the certificate; `?sslmode=disable` turns that off for a local server. Blood's `sql.pg` driver and its TLS are pre-alpha and unaudited.
+
+Marrow rewrites the SQL on its way out: in `CREATE` and `ALTER`, `INTEGER` becomes `BIGINT` (the key an identity column), `REAL` `DOUBLE PRECISION` and `BLOB` `BYTEA`; `CURRENT_TIMESTAMP`, `CURRENT_DATE` and `CURRENT_TIME` give the same UTC text as on SQLite; `LIKE` becomes `ILIKE`; `instr` becomes `strpos`. Text in quotes and comments is left alone. Nothing else is translated, so in your own SQL:
+
+- **A write transaction does not lock the database.** `sql.tx_write` is `READ COMMITTED`, so a check followed by a write can be overtaken. Call `marrow.lock_for_transaction("name")?` first inside it: transactions that take the same name run one at a time (on SQLite it does nothing). Generated `store` and `update` do this.
+- **Ids you write yourself do not move the counter.** After inserting an explicit `id`, a later plain insert can collide with it.
+- Names without quotes are folded to lower case. `SUM` of an integer column is `numeric`: write `CAST(SUM(x) AS BIGINT)` to read it as a number (`Select.sum` does). Booleans are stored as 0 and 1, as on SQLite.
+- `OR IGNORE`, `OR REPLACE`, scalar `MAX(a, b)`, `sqlite_master` and `PRAGMA` are SQLite's only. `ON CONFLICT .. DO NOTHING` and `DO UPDATE` work on both.
+- A table can only `REFERENCES` a table that already exists, and a backslash escapes in `LIKE` patterns.
+
+Other differences:
+
+- `migrate:fresh --force` drops every table and view in the connection's current schema.
+- The pool holds up to 10 connections for all the threads; there is no setting for it.
+- The page cache is emptied through triggers on your tables, as on SQLite, so the database user must own them.
+
+**Tests.** `blood test` uses SQLite in memory. The framework's PostgreSQL tests are skipped unless `MARROW_TEST_PG` holds the URL of a database for tests; each makes and drops its own schema there.
+
+**Apps made earlier.** Copying in the new `vendor/marrow/` needs one more line in the `grants` of `workspace.blood`, even on SQLite, because the framework's tests use `sql.pg`; then run `blood pkg lock`:
+
+```blood
+Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+```
+
+To switch such an app to PostgreSQL, also add `Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }` to its `package.blood` and copy the `marrow.postgres_url()` branches from `starter/main.blood`. Handlers generated earlier lack the lock, so two identical requests can answer 500 to one of them on PostgreSQL: copy `lock_for_transaction` from a newly generated `insert_checked` and `change_checked`.
 
 ## Routing
 
@@ -141,7 +176,7 @@ The server keeps only that shared part and adds each visitor's own parts per req
 
 **Warming.** `serve` calls `marrow.warm(routes.table())` after migrating: it asks for every public page without `{...}` in its path as a signed-out visitor, so the home page and resource lists are built before the first visitor arrives. A deploy restarts the server, so it warms too.
 
-**When a stored page is dropped.** Triggers count every write in the database (table `marrow_versions`), so a write by any thread, server process, `queue:work`, `db:seed` or the SQLite shell is seen on the next request. Creating, altering or dropping a table counts too. Writes to `login_attempts`, `rate_hits`, `user_sessions`, `jobs` and `schema_migrations` do not: a public page that reads those, or whose query depends on the time, can be up to 60 seconds old. The cache is in memory, per worker: 200 pages, 200 KB a page, 8 MB in all, least recently used dropped first. A public page that writes to the database is shown but not kept. An old page is never shown after a write: the next request builds the new one while it waits, which takes well under a millisecond for the generated pages with 2,000 records.
+**When a stored page is dropped.** Triggers count every write in the database (table `marrow_versions`), so a write by any thread, server process, `queue:work`, `db:seed` or a database shell is seen on the next request. Creating, altering or dropping a table counts too. Writes to `login_attempts`, `rate_hits`, `user_sessions`, `jobs` and `schema_migrations` do not: a public page that reads those, or whose query depends on the time, can be up to 60 seconds old. The cache is in memory, per worker: 200 pages, 200 KB a page, 8 MB in all, least recently used dropped first. A public page that writes to the database is shown but not kept. An old page is never shown after a write: the next request builds the new one while it waits, which takes well under a millisecond for the generated pages with 2,000 records.
 
 Run migrations with `marrow.migrate`, not `sql.migrate`. Blood 0.0.26 refuses `ALTER TABLE ... RENAME` and `DROP COLUMN` while the database holds triggers; `marrow.migrate` and `migrate:rollback` remove them first (`marrow.unwatch`) and the next cached page puts them back.
 
@@ -306,7 +341,7 @@ Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting 
 
 ## Limits and schedules
 
-- `marrow.too_many(key, max, seconds)` limits anything; the `token` middleware allows each account 60 requests a minute. Each use is counted in one statement, so requests arriving together cannot pass the limit on SQLite. A password try is counted before the password is checked.
+- `marrow.too_many(key, max, seconds)` limits anything; the `token` middleware allows each account 60 requests a minute. Each use is counted in one statement, so requests arriving together cannot pass the limit (on PostgreSQL they take turns under a lock). A password try is counted before the password is checked.
 - Behind your own proxy, set `APP_TRUST_PROXY=true` to also limit each client address: 20 sign-ins, 5 registrations and 5 reset requests a minute. The address is the last one in `X-Forwarded-For`, so the proxy must append or set that header. The server cannot see the connection's own address, so without the setting there is no per-client limit. Never set it if visitors can reach the server directly: they would choose their own address. Apps made earlier add `trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true"` to the `SessionConfig` in `main.blood`.
 - `token:create <email> <name> <days>` makes a token that expires.
 - In `console/schedule.blood`: `marrow.due(n)`, `hourly_at`, `daily_at`, `weekly_on`, all UTC.
@@ -348,7 +383,7 @@ Marrow uses transactions for password reset, account changes, turning two-factor
 
 ## Writes that arrive at once
 
-Requests run side by side, so a check followed by a write belongs in one [transaction](#transactions): `sql.tx_write` takes SQLite's write lock before the check.
+Requests run side by side, so a check followed by a write belongs in one [transaction](#transactions): on SQLite `sql.tx_write` takes the write lock before the check. PostgreSQL has no such lock: call [`marrow.lock_for_transaction`](#postgresql) first.
 
 - **Ids are not reused.** A plain `INTEGER PRIMARY KEY` hands out the id of a deleted record again, so a request that had already looked that record up could change or delete somebody else's new one. Generated migrations say `AUTOINCREMENT`, and `marrow.migrate` rebuilds every other table that has a plain integer key, keeping its rows, indexes, triggers and views, in one transaction. Migrations that have run are not edited.
 - **Taken values answer with the validation message.** Generated `store` and `update` check unique columns and referenced records inside the transaction that writes (`insert_checked` and `change_checked`). The account page does the same for a new email address.
@@ -401,7 +436,7 @@ marrow.alter_table("notes").string("state").default_text("open").rename_column("
 - Columns: `id`, `string`, `text`, `integer`, `boolean` (`false` unless told otherwise), `date`, `timestamp`, `references`, `timestamps` for `created_at` and `updated_at`, and `soft_deletes` for a nullable `deleted_at`.
 - Change the column just added with `nullable`, `default_text`, `default_int`, `default_bool` or `default_now`. A nullable reference is emptied, not deleted, when its parent goes.
 - Table: `unique`, `index`, `drop_index`, `rename_column`, `drop_column`, `rename`. Indexes are named `<table>_<columns>_index` or `_unique`. Drop a column's index before the column.
-- On an existing table an added column must be `nullable` or have a default (`default_now` is refused by SQLite there), and `timestamps` adds two nullable columns. SQLite cannot change a column's type.
+- On an existing table an added column must be `nullable` or have a default (SQLite refuses `default_now` there), and `timestamps` adds two nullable columns. SQLite cannot change a column's type.
 - Do not edit a migration once it has run. `marrow.nullable(name, kind)` is gone: use `.string(name).nullable()`.
 
 - `marrow.step_result` and `marrow.finish_step` let a retried job skip finished steps. Needs `marrow.workflow_migrations(n)`.
