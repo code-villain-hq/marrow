@@ -515,6 +515,9 @@ Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting 
 - Behind your own proxy, set `APP_TRUST_PROXY=true` to also limit each client address: 20 sign-ins, 5 registrations and 5 reset requests a minute. The address is the last one in `X-Forwarded-For`, so the proxy must append or set that header. The server cannot see the connection's own address, so without the setting there is no per-client limit. Never set it if visitors can reach the server directly: they would choose their own address. Apps made earlier add `trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true"` to the `SessionConfig` in `main.blood`.
 - `token:create <email> <name> <days>` makes a token that expires.
 - In `console/schedule.blood`: `marrow.due(n)`, `hourly_at`, `daily_at`, `weekly_on`, all UTC.
+- To stop a task overlapping its last run, hold a lock in it: `if marrow.lock("report", 86400)? is .Some(owner) { defer try { let _ = marrow.release_lock("report", owner)? } catch { _ => () }  ... }`. `marrow.block_lock(name, seconds, wait)` waits for it.
+- With cron on several servers, `if marrow.on_one_server("report")? { ... }` runs a task on one of them each minute.
+- A new app's `scheduled.run` needs `std.sys.Random` added to its `needs` to take locks.
 - Apps made earlier need `marrow.limit_migrations(n)`.
 
 ## Flags, commands, pages and languages

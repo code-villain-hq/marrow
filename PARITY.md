@@ -55,9 +55,9 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
 | Console | Partial | your own commands in `console/commands.blood`, arguments read by hand; `marrow make:resource` |
-| Cache | Partial | database driver: put, get, forget, increment, flush; an in-memory page cache for public routes, used by the home page and generated resources and warmed at startup; no remember, locks or stale-while-revalidate |
+| Cache | Partial | database driver: put, get, forget, increment, flush, owner locks; an in-memory page cache for public routes, used by the home page and generated resources and warmed at startup; no remember or stale-while-revalidate |
 | Queues | Partial | database queue, tries and backoff per job, unique jobs, chains, batches, sent only after commit, `queue:failed` and `queue:retry`; one handler file, one queue, no job middleware or timeouts |
-| Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC |
+| Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC; overlap protection by holding a cache lock, `on_one_server`; no cron expressions, sub-minute tasks or output handling |
 | Rate limiting | Partial | atomic on SQLite and, under an advisory lock, on PostgreSQL; sign-in by email, API by account, `marrow.too_many` for your own; sign-in, register and forgot by client address behind a trusted proxy only |
 | Static files | Done | `public/`, content-fingerprinted links, `ETag` and `304` |
 | File storage | Partial | local disk uploads up to 5 MB, several per field with `marrow.uploads` (6 MB a request), fixed types; call `marrow.remove_upload` when a record drops its file |
