@@ -284,6 +284,10 @@ Check first that the visitor may have the file. `download_file`'s path may come 
 
 `marrow.temporary_download_url(config, "/files", path, expires)` signs a link to a route such as `/files/*path` with the `signed` middleware, whose handler answers `disk.download(req, path)`.
 
+## Mail extras
+
+`marrow.Mail` also takes `cc`, `bcc`, `reply_to` and `inline`: `inline: [marrow.attach("logo.png", bytes, "image/png")]` shows as `<img src="cid:logo.png">`. An address holding spaces, line breaks, commas or angle brackets stops the message.
+
 ## Cache headers
 
 Responses are `private, no-store` unless you say otherwise. Let a route be cached in `routes.table`:

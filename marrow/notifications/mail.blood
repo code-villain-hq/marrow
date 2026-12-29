@@ -12,6 +12,13 @@ pub struct Mail {
     /// An HTML version; `body` stays the plain-text one. See `mail_layout`.
     pub html: str = ""
     pub attachments: Vec<Attachment> = []
+    pub cc: Vec<str> = []
+    /// Sent to, but named in no header.
+    pub bcc: Vec<str> = []
+    /// Where answers should go, when not the sender.
+    pub reply_to: str = ""
+    /// Images the HTML shows as `<img src="cid:name">`, made with `attach`.
+    pub inline: Vec<Attachment> = []
 }
 
 /// A file sent with a message. Make one with `attach`.
@@ -46,6 +53,12 @@ pub fn send_mail(mail: Mail, queued: bool) needs { sql.Db, std.sys.Clock, std.sy
         dispatch(MAIL_JOB, std.json.encode(mail), 0)?
     } else {
         std.sys.Stdio.eprintln("mail to ${mail.to}: ${mail.subject}\n${mail.body}")
+        for other in mail.cc { std.sys.Stdio.eprintln("cc: $other") }
+        for other in mail.bcc { std.sys.Stdio.eprintln("bcc: $other") }
+        if !mail.reply_to.is_empty() { std.sys.Stdio.eprintln("reply to: ${mail.reply_to}") }
+        for file in mail.inline {
+            std.sys.Stdio.eprintln("inline: ${file.name}")
+        }
         for file in mail.attachments {
             std.sys.Stdio.eprintln("attached: ${file.name}")
         }
@@ -63,8 +76,28 @@ pub fn deliver_job(job: Job, port: u16, from: str) -> Option<str> needs { std.sy
 /// Whether `text` may go into a command or header line.
 fn one_line(text: str) -> bool { !text.contains("\r") && !text.contains("\n") }
 
+/// One address and nothing else: no spaces or control characters, and nothing
+/// that would end it or start a second one in a header.
 fn address(text: str) -> bool {
-    !text.is_empty() && one_line(text) && !text.contains("<") && !text.contains(">") && !text.contains(" ")
+    for c in text.chars() {
+        if c <= 32 || c == 127 || c == '<' || c == '>' || c == ',' || c == ';' { return false }
+    }
+    !text.is_empty()
+}
+
+/// An address list header, one address to a line so none grows too long.
+/// Empty without addresses.
+fn listed(header: str, addresses: [str]) -> str {
+    if addresses.len() == 0 { return "" }
+    let out = "$header: "
+    for i in 0..addresses.len() {
+        if i > 0 { out.push(",\r\n ") }
+        out.push("<")
+        out.push(addresses[i].clone())
+        out.push(">")
+    }
+    out.push("\r\n")
+    out
 }
 
 /// Base64 in lines of 76 characters. No such line can start with a dot or
@@ -116,36 +149,78 @@ fn media_type(text: str) -> bool {
     true
 }
 
+/// One file as a part. `.None` when its name or type could smuggle in a header.
+fn file_part(file: Attachment, shown: bool) -> Option<str> {
+    if !file_name(file.name) || !media_type(file.content_type) || !one_line(file.data) { return .None }
+    let how = if shown {
+        // The name is also the Content-ID, which holds no spaces or brackets.
+        if !address(file.name) { return .None }
+        "inline; filename=\"${file.name}\"\r\nContent-ID: <${file.name}>"
+    } else {
+        "attachment; filename=\"${file.name}\""
+    }
+    let data = wrapped(file.data)
+    .Some("Content-Type: ${file.content_type}\r\nContent-Disposition: $how\r\nContent-Transfer-Encoding: base64\r\n\r\n$data")
+}
+
 /// The headers and parts of a message with HTML or files.
 fn mime_body(mail: Mail) -> Option<str> {
+    // Images to show need HTML to show them in.
+    if mail.html.is_empty() && !mail.inline.is_empty() { return .None }
+    let size: u64 = 0
+    for file in mail.inline { size += file.data.len() / 4 * 3 }
+    for file in mail.attachments { size += file.data.len() / 4 * 3 }
+    if size > ATTACHMENT_LIMIT + 2 * (mail.attachments.len() + mail.inline.len()) { return .None }
     // Every part is base64, so `=_` and `-` never meet in a body.
+    let page = ""
+    if !mail.html.is_empty() {
+        page = text_part("text/html", mail.html)
+        if !mail.inline.is_empty() {
+            let related: Vec<str> = [page]
+            for file in mail.inline {
+                let .Some(part) = file_part(file, true) else { return .None }
+                related.push(part)
+            }
+            page = multipart("related", "=_marrow_related", related)
+        }
+    }
     let content = if mail.html.is_empty() {
         text_part("text/plain", mail.body)
     } else if mail.body.is_empty() {
-        text_part("text/html", mail.html)
+        page
     } else {
-        multipart("alternative", "=_marrow_alt", [text_part("text/plain", mail.body), text_part("text/html", mail.html)])
+        multipart("alternative", "=_marrow_alt", [text_part("text/plain", mail.body), page])
     }
     if mail.attachments.is_empty() { return .Some(content) }
     let parts: Vec<str> = [content]
-    let size: u64 = 0
     for file in mail.attachments {
-        if !file_name(file.name) || !media_type(file.content_type) || !one_line(file.data) { return .None }
-        size += file.data.len() / 4 * 3
-        if size > ATTACHMENT_LIMIT + 2 * mail.attachments.len() { return .None }
-        let data = wrapped(file.data)
-        parts.push("Content-Type: ${file.content_type}\r\nContent-Disposition: attachment; filename=\"${file.name}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n$data")
+        let .Some(part) = file_part(file, false) else { return .None }
+        parts.push(part)
     }
     .Some(multipart("mixed", "=_marrow_mixed", parts))
 }
 
+/// Everyone the message is handed over for: `to`, `cc` and `bcc`.
+fn recipients(mail: Mail) -> Vec<str> {
+    let all: Vec<str> = [mail.to.clone()]
+    for other in mail.cc { all.push(other.clone()) }
+    for other in mail.bcc { all.push(other.clone()) }
+    all
+}
+
 /// The message as SMTP carries it, or `.None` when an address, the subject or
-/// an attachment's name or type could smuggle in a command, or the files are
-/// too large.
+/// a file's name or type could smuggle in a command, the files are too large,
+/// or there are inline images without HTML.
 pub fn smtp_message(mail: Mail, from: str) -> Option<str> {
-    if !address(from) || !address(mail.to) || !one_line(mail.subject) { return .None }
-    let head = "From: <$from>\r\nTo: <${mail.to}>\r\nSubject: ${mail.subject}\r\nMIME-Version: 1.0\r\n"
-    if !mail.html.is_empty() || !mail.attachments.is_empty() {
+    if !address(from) || !one_line(mail.subject) { return .None }
+    for one in recipients(mail) {
+        if !address(one) { return .None }
+    }
+    if !mail.reply_to.is_empty() && !address(mail.reply_to) { return .None }
+    let cc = listed("Cc", mail.cc.view_of())
+    let reply = if mail.reply_to.is_empty() { "" } else { "Reply-To: <${mail.reply_to}>\r\n" }
+    let head = "From: <$from>\r\nTo: <${mail.to}>\r\n$cc${reply}Subject: ${mail.subject}\r\nMIME-Version: 1.0\r\n"
+    if !mail.html.is_empty() || !mail.attachments.is_empty() || !mail.inline.is_empty() {
         let .Some(parts) = mime_body(mail) else { return .None }
         return .Some("$head$parts.\r\n")
     }
@@ -188,14 +263,16 @@ fn expect(fd: std.os.Fd, status: u64) -> bool needs { std.sys.Net } fails { std.
     false
 }
 
-fn converse(fd: std.os.Fd, to: str, from: str, message: str) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
+fn converse(fd: std.os.Fd, to: [str], from: str, message: str) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
     if !expect(fd, 220)? { return .Some("the mail server did not greet") }
     std.sys.Net.send(fd, "EHLO localhost\r\n")?
     if !expect(fd, 250)? { return .Some("EHLO was refused") }
     std.sys.Net.send(fd, "MAIL FROM:<$from>\r\n")?
     if !expect(fd, 250)? { return .Some("the sender was refused") }
-    std.sys.Net.send(fd, "RCPT TO:<$to>\r\n")?
-    if !expect(fd, 250)? { return .Some("the recipient was refused") }
+    for one in to {
+        std.sys.Net.send(fd, "RCPT TO:<$one>\r\n")?
+        if !expect(fd, 250)? { return .Some("a recipient was refused") }
+    }
     std.sys.Net.send(fd, "DATA\r\n")?
     if !expect(fd, 354)? { return .Some("DATA was refused") }
     std.sys.Net.send(fd, message)?
@@ -210,12 +287,12 @@ fn converse(fd: std.os.Fd, to: str, from: str, message: str) -> Option<str> need
 pub fn smtp_send(mail: Mail, port: u16, from: str) -> Option<str> needs { std.sys.Net } {
     let message = match smtp_message(mail, from) {
         .Some(text) => text
-        .None => return .Some("the address, subject or an attachment is not allowed")
+        .None => return .Some("an address, the subject or a file is not allowed")
     }
     let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch {
         std.sys.IoError { kind, .. } => return .Some("no mail server on port $port: $kind")
     }
-    let result = try { converse(fd, mail.to, from, message)? } catch {
+    let result = try { converse(fd, recipients(mail).view_of(), from, message)? } catch {
         std.sys.IoError { kind, .. } => .Some("the mail server connection failed: $kind")
     }
     std.sys.Net.close_quiet(fd)
