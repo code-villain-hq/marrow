@@ -12280,10 +12280,18 @@ pub fn download_bytes(name: str, move bytes: Vec<u8>) -> http.Response {
 }
 
 /// The file at `path` inside the folder `root`, saved as `name` (its own name
-/// when empty). `path` may come from a visitor: anything that is not a plain
+/// when empty). `path` is percent-encoded, as a route's `*path` parameter is, and
+/// is decoded once: write a `%` of a file's name as `%25`. It may come from a
+/// visitor: anything that is not a plain
 /// relative path to a visible file under `root` is a 404, as are symbolic links.
 /// Check first that this visitor may have the file.
 pub fn download_file(req: http.Request, root: str, path: str, name: str = "") -> http.Response needs { std.sys.Fs } {
+    let .Some(found) = decode_path(path) else { return not_found() }
+    saved_file(req, root, found, name)
+}
+
+/// `download_file` for a path that is already decoded.
+fn saved_file(req: http.Request, root: str, path: str, name: str) -> http.Response needs { std.sys.Fs } {
     if !inside(path) { return not_found() }
     let options = http.FileOptions { index: .None, redirect_trailing_slash: false }
     let file = http.serve_file(std.path.OsPath.from_str(root), "/${escape_rest(path)}", req, options)
@@ -12292,6 +12300,27 @@ pub fn download_file(req: http.Request, root: str, path: str, name: str = "") ->
     }
     let saved = if name.is_empty() { last_part(path, '/') } else { name.clone() }
     attached(file, saved)
+}
+
+/// A request's path, each part between `/` percent-decoded once. `.None` for a
+/// bad escape, bytes that are not UTF-8, or a part that decodes to hold `/`, `\`
+/// or a control character. `.` and `..` are left for the caller to refuse.
+fn decode_path(path: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        let bytes = try { std.enc.percent_decode_bytes(part)? } catch {
+            std.Malformed { .. } => return .None
+        }
+        for i in 0..bytes.len() {
+            let c = bytes[i]
+            if c < 32 || c == 127 || c == '/' || c == '\\' { return .None }
+        }
+        let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch {
+            std.Malformed { .. } => return .None
+        }
+        parts.push(text.clone())
+    }
+    .Some(std.text.join(parts, "/"))
 }
 
 /// Whether `path` stays below the folder it starts in: no leading `/`, no
@@ -16660,18 +16689,20 @@ fn allowed_extension(filename: str, types: [str]) -> str {
 fn extension(filename: str) -> str { allowed_extension(filename, SAFE_TYPES) }
 
 /// The extension an upload is stored with, or empty when `types` do not allow
-/// it: that of the format its content shows, when allowed, otherwise the
-/// allowed one its name ends in, when the content fits it.
+/// it: the allowed one its name ends in, when the content fits it (so a `.docx`
+/// stays one, though it is a zip file), otherwise that of the format its content
+/// shows, when allowed.
 fn stored_kind(file: Upload, types: [str]) -> str {
     let bytes: [u8] = file.bytes.view_of()
+    let named = allowed_extension(file.filename, types)
+    if !named.is_empty() && content_matches(named, bytes) { return named }
     let found = signature_extension(bytes)
     if !found.is_empty() {
         for kind in types {
             if same_kind(kind, found) { return kind.clone() }
         }
     }
-    let named = allowed_extension(file.filename, types)
-    if !named.is_empty() && content_matches(named, bytes) { named } else { "" }
+    ""
 }
 
 /// The content type, read from the bytes (see `sniff_mime`). The one the
@@ -16787,7 +16818,7 @@ pub fn Errors.file_within(mut e: Errors, field: str, file: Upload, rules: Upload
 
 /// Saves an upload that passed `Errors.file` in `storage/uploads` under a random
 /// name, which is returned. The sender's file name is never used as a path, and
-/// the extension comes from the content where it can. One that would not pass is
+/// its extension is kept only when allowed and the content fits it. One that would not pass is
 /// kept as `.bin`, which is only ever downloaded.
 pub fn store_upload(file: Upload) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
     let kind = stored_kind(file, SAFE_TYPES)
@@ -17311,6 +17342,15 @@ fn tag_text(text: str) -> bool {
     true
 }
 
+/// Whether the files hold more than `ATTACHMENT_LIMIT` together, judged from
+/// their base64, which may count two bytes too many for each.
+fn files_too_large(mail: Mail) -> bool {
+    let size: u64 = 0
+    for file in mail.inline { size += file.data.len() / 4 * 3 }
+    for file in mail.attachments { size += file.data.len() / 4 * 3 }
+    size > ATTACHMENT_LIMIT + 2 * (mail.attachments.len() + mail.inline.len())
+}
+
 /// Why a header, tag or file of the message is not allowed, or `.None`.
 fn extras_fault(mail: Mail) -> Option<str> {
     for one in mail.headers {
@@ -17327,8 +17367,9 @@ fn extras_fault(mail: Mail) -> Option<str> {
         if !file_name(file.name) || !media_type(file.content_type) { return .Some("an attached file's name or type is not allowed") }
     }
     for file in mail.inline {
-        if !file_name(file.name) || !address(file.name) || !media_type(file.content_type) { return .Some("an inline file's name or type is not allowed") }
+        if !file_name(file.name) || !address(file.name) || !ascii(file.name) || !media_type(file.content_type) { return .Some("an inline file's name or type is not allowed") }
     }
+    if files_too_large(mail) { return .Some("the attached files are over 25 MiB together") }
     .None
 }
 
@@ -17786,7 +17827,8 @@ fn subject_text(subject: str) -> bool {
 
 /// Why this mail could never be delivered, or `.None`: an address without `@`,
 /// too long or outside ASCII, a name that is not allowed, a control character
-/// in the subject, or a header, tag or file that is not allowed. `send_mail` and `queue_notification` check it; ask first to
+/// in the subject, a header, tag or file that is not allowed, or files over
+/// 25 MiB together. `send_mail` and `queue_notification` check it; ask first to
 /// tell the person who typed the address.
 pub fn mail_fault(mail: Mail) -> Option<str> {
     for one in recipients(mail) {
@@ -17919,11 +17961,11 @@ fn multipart(subtype: str, boundary: str, parts: Vec<str>) -> str {
 }
 
 /// A file name that stays inside its header: no control characters, quotes,
-/// backslashes or path separators, and ASCII only.
+/// backslashes or path separators.
 fn file_name(name: str) -> bool {
     if name.is_empty() || name.len() > 200 { return false }
     for c in name.chars() {
-        if c < 32 || c > 126 || c == '"' || c == '\\' || c == '/' { return false }
+        if c < 32 || (c >= 127 && c < 160) || c == '"' || c == '\\' || c == '/' { return false }
     }
     true
 }
@@ -17946,16 +17988,24 @@ fn base64_text(text: str) -> bool {
     true
 }
 
+/// The `filename` of a part's `Content-Disposition`. A name outside ASCII is
+/// also given exactly, percent-encoded (RFC 2231), on a line of its own.
+fn part_disposition(name: str) -> str {
+    if ascii(name) { return "attachment; filename=\"$name\"" }
+    // The plain name holds no quote, so this matches only between the two.
+    content_disposition(name).replace("\"; filename*=", "\";\r\n filename*=")
+}
+
 /// One file as a part. `.None` when its name or type could smuggle in a header,
 /// or its data is not base64.
 fn file_part(file: Attachment, shown: bool) -> Option<str> {
     if !file_name(file.name) || !media_type(file.content_type) || !base64_text(file.data) { return .None }
     let how = if shown {
         // The name is also the Content-ID, which holds no spaces or brackets.
-        if !address(file.name) { return .None }
+        if !address(file.name) || !ascii(file.name) { return .None }
         "inline; filename=\"${file.name}\"\r\nContent-ID: <${file.name}>"
     } else {
-        "attachment; filename=\"${file.name}\""
+        part_disposition(file.name)
     }
     let data = wrapped(file.data)
     .Some("Content-Type: ${file.content_type}\r\nContent-Disposition: $how\r\nContent-Transfer-Encoding: base64\r\n\r\n$data")
@@ -17965,10 +18015,6 @@ fn file_part(file: Attachment, shown: bool) -> Option<str> {
 fn mime_body(mail: Mail) -> Option<str> {
     // Images to show need HTML to show them in.
     if mail.html.is_empty() && !mail.inline.is_empty() { return .None }
-    let size: u64 = 0
-    for file in mail.inline { size += file.data.len() / 4 * 3 }
-    for file in mail.attachments { size += file.data.len() / 4 * 3 }
-    if size > ATTACHMENT_LIMIT + 2 * (mail.attachments.len() + mail.inline.len()) { return .None }
     // Every part is base64, so `=_` and `-` never meet in a body.
     let page = ""
     if !mail.html.is_empty() {
@@ -20602,7 +20648,8 @@ fn Disk.other_file(d: Disk, other: Disk, from: str, to: str) -> str needs { std.
 }
 
 /// Saves an upload in `dir` under a random name and gives its path on the disk.
-/// The extension comes from the content where the format can be recognized. A
+/// The extension is the sender's when the rules allow it and the content fits,
+/// otherwise that of the format the content shows. A
 /// type the rules do not allow, content that does not fit the name, or a file
 /// over their size, is `BadPath`: check with `Errors.file_within` first.
 pub fn Disk.store(d: Disk, dir: str, file: Upload, rules: UploadRules) -> str needs { std.sys.Fs, std.sys.Random } fails { BadPath, std.sys.IoError, std.os.Errno } {
@@ -20629,11 +20676,13 @@ pub fn Disk.store_as(d: Disk, dir: str, name: str, file: Upload, rules: UploadRu
 }
 
 /// A file as a download named `name` (its own name when empty), or a 404. Check
-/// first that this visitor may have it.
+/// first that this visitor may have it. `path` is percent-encoded, as a route's
+/// `*path` parameter is, and is decoded once, as `response` does.
 pub fn Disk.download(d: Disk, req: http.Request, path: str, name: str = "") -> http.Response needs { std.sys.Fs } {
-    let allowed = try { d.exists(path)? } catch { BadPath {} => false }
+    let .Some(found) = decode_path(path) else { return not_found() }
+    let allowed = try { d.exists(found)? } catch { BadPath {} => false }
     if !allowed { return not_found() }
-    download_file(req, d.root, path, name)
+    saved_file(req, d.root, found, name)
 }
 
 /// A link to `route` followed by `path` that works until `expires`, in Unix
@@ -20892,11 +20941,19 @@ pub fn Disk.mime_type(d: Disk, path: str) -> str needs { std.sys.Fs } fails { Ba
 /// A stored file for the browser to show, or a 404. Its type follows the stored
 /// extension; one that is not safe to show is sent as a download. A public disk's
 /// files may be kept and revalidated by caches, a private disk's never: check
-/// first that this visitor may have the file.
+/// first that this visitor may have the file. `path` is percent-encoded, as the
+/// route gives it and `url` writes it, and is decoded once: write a `%` of a
+/// file's name as `%25`.
 ///
 ///     // r.get("storage", "/storage/*path", STORAGE)
 ///     return public_disk.response(req, req.param(0) ?? "")
 pub fn Disk.response(d: Disk, req: http.Request, path: str) -> http.Response needs { std.sys.Fs } {
+    let .Some(found) = decode_path(path) else { return not_found() }
+    d.shown_file(req, found)
+}
+
+/// `response` for a path that is already decoded.
+fn Disk.shown_file(d: Disk, req: http.Request, path: str) -> http.Response needs { std.sys.Fs } {
     let present = try { d.exists(path)? } catch { BadPath {} => false }
     // Dot files, such as `.gitignore`, are not for visitors.
     if !present || path.starts_with(".") || path.contains("/.") { return not_found() }
