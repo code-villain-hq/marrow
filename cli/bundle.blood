@@ -13743,9 +13743,18 @@ fn on_asset_host(base: str, move response: http.Response) -> http.Response {
     if policy.is_empty() { return response }
     // Under a path, only that directory of the host is allowed.
     let source = if root.len() > origin.len() { "$root/" } else { origin }
-    let allowed = policy.replace("style-src 'self'", "style-src 'self' $source")
-    let others = "script-src 'self' $source; img-src 'self' $source; font-src 'self' $source; media-src 'self' $source; manifest-src 'self' $source"
-    response.with_header("Content-Security-Policy", "$allowed; $others")
+    // A browser reads only the first of two directives of one name, so one
+    // `with_csp` already wrote is added to.
+    let allowed = policy.clone()
+    for directive in ["style-src", "script-src", "img-src", "font-src", "media-src", "manifest-src"] {
+        let own = "$directive 'self'"
+        if allowed.contains(own) {
+            allowed = allowed.replace(own, "$own $source")
+        } else {
+            allowed.push("; $own $source")
+        }
+    }
+    response.with_header("Content-Security-Policy", allowed)
 }
 "## },
         File { path: "vendor/marrow/http/cache_headers.blood", text: r##"namespace marrow
@@ -13836,6 +13845,112 @@ fn add_vary(move response: http.Response, names: str) -> http.Response {
     let have = response.header("Vary") ?? ""
     let value = if have.is_empty() { names.clone() } else { "$have, $names" }
     response.with_header("Vary", value)
+}
+"## },
+        File { path: "vendor/marrow/http/cookies.blood", text: r##"namespace marrow
+
+// Cookies queued on the session and written when it is saved, encrypted with the
+// application's keys unless asked otherwise, as Laravel's `Cookie::queue` and
+// `EncryptCookies`.
+
+/// The key label of queued cookies, so that none opens as the session cookie.
+const COOKIE_LABEL: str = "marrow/cookie/v1"
+/// Browsers stop at about 4096 bytes for a name and value.
+const MAX_COOKIE_BYTES: u64 = 4000
+
+/// A cookie waiting for the response.
+struct Queued {
+    name: str
+    value: str
+    path: str
+    max_age: Option<u64>
+    same_site: http.SameSite
+    http_only: bool
+    sealed: bool
+}
+
+/// What a session holds for one request only. None of it is saved in the
+/// session cookie.
+struct RequestState {
+    /// The application's keys, to read encrypted cookies. Empty for a session
+    /// made without the configuration.
+    key: str = ""
+    previous: Vec<str> = []
+    nonce: str = ""
+    cookies: Vec<Queued> = []
+    shared: Vec<Field> = []
+}
+
+fn request_state(config: SessionConfig) -> RequestState needs { std.sys.Random } fails { std.os.Errno } {
+    RequestState { key: config.key.clone(), previous: config.previous_keys.clone(), nonce: random_hex(16)? }
+}
+
+/// Queues an encrypted cookie for this request's response. It is `Secure` as the
+/// session cookie is, `HttpOnly` and `SameSite=Lax` unless said otherwise, and
+/// lasts until the browser closes without a `max_age` in seconds. A later one
+/// of the same name and path replaces it. False, queuing nothing, when the
+/// name or path is not allowed, the value is too long, or the session is not a
+/// browser's (under `/api/`, or a route without CSRF).
+pub fn Session.queue_cookie(mut s: Session, name: str, value: str, max_age: Option<u64> = .None, path: str = "/", same_site: http.SameSite = .Lax, http_only: bool = true) -> bool {
+    s.queue(Queued { name: name.clone(), value: value.clone(), path: path.clone(), max_age, same_site, http_only, sealed: true })
+}
+
+/// `queue_cookie` without encryption, for a value a script or another service
+/// must read. The visitor can read and change it: never trust it. The value may
+/// not hold a space, `"`, `,`, `;` or `\`.
+pub fn Session.queue_plain_cookie(mut s: Session, name: str, value: str, max_age: Option<u64> = .None, path: str = "/", same_site: http.SameSite = .Lax, http_only: bool = true) -> bool {
+    s.queue(Queued { name: name.clone(), value: value.clone(), path: path.clone(), max_age, same_site, http_only, sealed: false })
+}
+
+/// Tells the browser to drop a cookie. Give the path it was set with.
+pub fn Session.forget_cookie(mut s: Session, name: str, path: str = "/") -> bool {
+    s.queue(Queued { name: name.clone(), value: "", path: path.clone(), max_age: .Some(0), same_site: .Lax, http_only: true, sealed: false })
+}
+
+/// The value of an encrypted cookie the request sent, or `.None` when it is
+/// missing, altered, sealed under another name or with a key no longer listed.
+/// A cookie that is not encrypted is `.None` too: read those with
+/// `http.Cookie.get`.
+pub fn Session.read_cookie(s: Session, req: http.Request, name: str) -> Option<str> {
+    if s.request.key.is_empty() { return .None }
+    let sent = http.Cookie.get(req.header("cookie") ?? "", name) ?? return .None
+    open_with_keys(COOKIE_LABEL, s.request.key, s.request.previous, name, sent)
+}
+
+fn Session.queue(mut s: Session, move cookie: Queued) -> bool {
+    if s.request.key.is_empty() || cookie.name == COOKIE { return false }
+    // A sealed value is "v1:", a nonce, and the value and its tag as hex.
+    let size = cookie.name.len() + if cookie.sealed { 59 + 2 * cookie.value.len() } else { cookie.value.len() }
+    let checked = if cookie.sealed { "x" } else { cookie.value.clone() }
+    let options = http.CookieOptions { path: cookie.path.clone(), same_site: cookie.same_site }
+    if size > MAX_COOKIE_BYTES || http.Cookie.format(cookie.name, checked, options) is .None { return false }
+    let kept: Vec<Queued> = []
+    for old in std.mem.take(mut s.request.cookies) {
+        if old.name != cookie.name || old.path != cookie.path { kept.push(old.clone()) }
+    }
+    kept.push(cookie)
+    s.request.cookies = kept
+    true
+}
+
+/// Adds the queued cookies to a response. One that cannot be encrypted is left
+/// out rather than sent as it is.
+fn Session.with_queued(s: Session, move response: http.Response, config: SessionConfig) -> http.Response needs { std.sys.Random } {
+    for cookie in s.request.cookies {
+        let value = if cookie.sealed {
+            try { seal_value(COOKIE_LABEL, config.key, cookie.name, cookie.value)? } catch {
+                std.os.Errno { .. } => continue
+                std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => continue
+            }
+        } else {
+            cookie.value.clone()
+        }
+        let options = http.CookieOptions { http_only: cookie.http_only, secure: config.secure, same_site: cookie.same_site, path: cookie.path.clone(), max_age: cookie.max_age }
+        if http.Cookie.format(cookie.name, value, options) is .Some(line) {
+            response = response.with_added_header("Set-Cookie", line)
+        }
+    }
+    response
 }
 "## },
         File { path: "vendor/marrow/http/cors.blood", text: r##"namespace marrow
@@ -13950,6 +14065,119 @@ pub fn cross_origin(req: http.Request, move response: http.Response, cors: Cors)
     let answer = allow(req, response, cors)
     if cors.exposed.is_empty() || answer.header("Access-Control-Allow-Origin") is .None { return answer }
     answer.with_header("Access-Control-Expose-Headers", cors.exposed)
+}
+"## },
+        File { path: "vendor/marrow/http/csp.blood", text: r##"namespace marrow
+
+// More than the built-in Content-Security-Policy allows, for one response.
+
+/// Carries a response's additions to `secure`. It holds nothing the policy
+/// header does not.
+const CSP_HEADER: str = "X-Marrow-CSP"
+
+/// Sources a response allows beside this site's own, each as written in a
+/// policy: `https://cdn.example.com`, `data:` or `'sha256-...'`. One with a
+/// space, `;`, `,` or a control character is left out.
+pub struct Csp {
+    /// From `session.csp_nonce()`: scripts carrying it may run.
+    pub nonce: str = ""
+    pub script: Vec<str> = []
+    pub style: Vec<str> = []
+    pub img: Vec<str> = []
+    pub connect: Vec<str> = []
+    pub font: Vec<str> = []
+    pub media: Vec<str> = []
+    pub frame: Vec<str> = []
+    pub worker: Vec<str> = []
+    pub form_action: Vec<str> = []
+}
+
+/// This request's nonce, for `<script nonce="...">` and `Csp { nonce }`. It is
+/// new for every request, and empty for a session that is not a browser's.
+pub fn Session.csp_nonce(s: Session) -> str { s.request.nonce.clone() }
+
+/// Widens the policy `secure` gives this response. Called twice, both sets of
+/// sources are allowed. With a nonce the response is `private, no-store`, so
+/// that no cache hands one visitor's nonce to another.
+pub fn with_csp(move response: http.Response, csp: Csp) -> http.Response {
+    let parts: Vec<str> = []
+    let before = response.header(CSP_HEADER) ?? ""
+    if !before.is_empty() { parts.push(before) }
+    let script: Vec<str> = []
+    for source in csp.script { script.push(source.clone()) }
+    let nonce = nonce_like(csp.nonce)
+    if nonce { script.push("'nonce-${csp.nonce}'") }
+    add_sources(mut parts, "script-src", script)
+    add_sources(mut parts, "style-src", csp.style)
+    add_sources(mut parts, "img-src", csp.img)
+    add_sources(mut parts, "connect-src", csp.connect)
+    add_sources(mut parts, "font-src", csp.font)
+    add_sources(mut parts, "media-src", csp.media)
+    add_sources(mut parts, "frame-src", csp.frame)
+    add_sources(mut parts, "worker-src", csp.worker)
+    add_sources(mut parts, "form-action", csp.form_action)
+    let out = if nonce { response.with_header("Cache-Control", "private, no-store") } else { response }
+    if parts.is_empty() { return out }
+    out.with_header(CSP_HEADER, std.text.join(parts, "; "))
+}
+
+fn add_sources(mut parts: Vec<str>, directive: str, sources: Vec<str>) {
+    let out = directive.clone()
+    for source in sources {
+        if !one_source(source) { continue }
+        out.push(" ")
+        out.push(source)
+    }
+    if out != directive { parts.push(out) }
+}
+
+/// Whether `text` is one source and cannot end its directive.
+fn one_source(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c <= 32 || c >= 127 || c == ';' || c == ',' { return false }
+    }
+    !text.is_empty()
+}
+
+fn nonce_like(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=' || c == '-' || c == '_') { return false }
+    }
+    !text.is_empty()
+}
+
+/// `base` and every source `extra` adds to `directive`.
+fn sources(extra: str, directive: str, base: str) -> str {
+    let out = base.clone()
+    for part in extra.split(";") {
+        let words = part.trim().split(" ")
+        if (words.get_cloned(0) ?? "") != directive { continue }
+        for i in 1..words.len() {
+            if !one_source(words[i]) { continue }
+            if !out.is_empty() { out.push(" ") }
+            out.push(words[i])
+        }
+    }
+    out
+}
+
+/// The page policy, with what `extra` adds. Only a page with islands may
+/// compile WebAssembly.
+fn page_policy(extra: str, islands: bool) -> str {
+    let script = sources(extra, "script-src", if islands { "'wasm-unsafe-eval'" } else { "" })
+    let out = "default-src 'self'; "
+    if !script.is_empty() { out.push("script-src 'self' $script; ") }
+    let style = sources(extra, "style-src", "'self' 'unsafe-inline'")
+    out.push("style-src $style; ")
+    for directive in ["img-src", "connect-src", "font-src", "media-src", "frame-src", "worker-src"] {
+        let added = sources(extra, directive, "")
+        if !added.is_empty() { out.push("$directive 'self' $added; ") }
+    }
+    let forms = sources(extra, "form-action", "'self'")
+    out.push("frame-ancestors 'none'; form-action $forms; base-uri 'self'")
+    out
 }
 "## },
         File { path: "vendor/marrow/http/debug.blood", text: r##"namespace marrow
@@ -14809,9 +15037,12 @@ pub fn Params.all(p: Params, key: str) -> Vec<str> {
 }
 
 /// The JSON body as a `T`. A body that is not JSON is a 400; JSON that does not
-/// fit `T` is a 422 naming the field. Nothing is trimmed.
+/// fit `T` is a 422 naming the field. Nothing is trimmed. As Laravel does, an
+/// empty string is read as `null`, so an `Option` field is `.None`; a field that
+/// is not optional keeps the empty text.
 pub fn json_body<T: std.Json>(req: http.Request) -> T fails { Abort } {
     let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    if nulled<T>(text) is .Some(found) { return found }
     try { std.json.decode<T>(text)? } catch {
         std.json.Bad { field, expected, .. } => {
             let valid = try { let _ = std.json.decode<std.json.Value>(text)?
@@ -14856,6 +15087,175 @@ pub fn json_params(req: http.Request) -> Params fails { Abort } {
         _ => fail Abort { status: 422, message: "Send a JSON object." }
     }
     Params { pairs }
+}
+
+/// `text` decoded with its empty strings as `null`, or `.None` when it has none
+/// or does not fit `T` that way. A top-level field that will not take `null`
+/// gets its empty text back.
+fn nulled<T: std.Json>(text: str) -> Option<T> {
+    if !text.contains("\"\"") { return .None }
+    let value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    let kept: Vec<str> = []
+    // Each turn restores one more field, and few structs have this many.
+    for _ in 0..32 {
+        let changed = value.clone()
+        match changed {
+            .Object { keys, values } => {
+                for i in 0..values.len() {
+                    if !kept.contains(keys[i]) { values[i] = without_empty(values[i], 0) }
+                }
+                let sent = std.json.Value.encode(std.json.Value.Object { keys, values })
+                try { return .Some(std.json.decode<T>(sent)?) } catch {
+                    std.json.Bad { field, .. } => {
+                        let name = field ?? return .None
+                        if kept.contains(name) || !holds_key(value, name) { return .None }
+                        kept.push(name)
+                    }
+                }
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+fn holds_key(value: std.json.Value, name: str) -> bool {
+    match value {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if keys[i] == name { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+fn without_empty(value: std.json.Value, depth: u64) -> std.json.Value {
+    if depth > 64 { return value.clone() }
+    match value.clone() {
+        .Str { value: text } => if text.is_empty() { .Null } else { .Str { value: text.clone() } }
+        .List { items } => {
+            for i in 0..items.len() { items[i] = without_empty(items[i], depth + 1) }
+            .List { items }
+        }
+        .Object { keys, values } => {
+            for i in 0..values.len() { values[i] = without_empty(values[i], depth + 1) }
+            .Object { keys, values }
+        }
+        other => other
+    }
+}
+
+/// The types of the `Accept` header in lower case, the most preferred first.
+/// Those it rules out with `q=0` are left out.
+pub fn acceptable_types(req: http.Request) -> Vec<str> {
+    let found: Vec<(str, u64)> = []
+    for item in (req.header("accept") ?? "").split(",") {
+        let parts = item.split(";")
+        let kind = std.text.lower((parts.get_cloned(0) ?? "").trim())
+        let weight: u64 = 1000
+        for i in 1..parts.len() {
+            let parameter = std.text.lower(parts[i].trim())
+            if !parameter.starts_with("q=") { continue }
+            weight = thousandths(parameter)
+            break
+        }
+        if !kind.is_empty() && weight > 0 { found.push((kind, weight)) }
+    }
+    let types: Vec<str> = []
+    // Highest first, keeping the header's order among equals.
+    let above: u64 = 1001
+    while true {
+        let next: u64 = 0
+        for pair in found {
+            if pair.1 < above && pair.1 > next { next = pair.1 }
+        }
+        if next == 0 { break }
+        for pair in found {
+            if pair.1 == next { types.push(pair.0.clone()) }
+        }
+        above = next
+    }
+    types
+}
+
+/// The weight of `q=0.8` in thousandths. One that is not a number counts as 1.
+fn thousandths(parameter: str) -> u64 {
+    let weight: u64 = 0
+    let unit: u64 = 1000
+    let point = false
+    for i in 2..parameter.len() {
+        let c = parameter.byte(i)
+        if c == '.' && !point {
+            point = true
+        } else if c >= '0' && c <= '9' {
+            let digit = (c - '0').to_u64()
+            if point {
+                unit /= 10
+                weight += digit * unit
+            } else {
+                weight = std.num.min(weight * 10 + digit * 1000, 1000)
+            }
+        } else {
+            return 1000
+        }
+    }
+    if parameter.len() == 2 { return 1000 }
+    std.num.min(weight, 1000)
+}
+
+/// The full type of a short name such as `json` or `csv`.
+fn full_type(kind: str) -> str {
+    if kind.contains("/") { return std.text.lower(kind) }
+    let name = std.text.lower(kind)
+    if name == "json" { return "application/json" }
+    if name == "html" { return "text/html" }
+    if name == "txt" || name == "text" { return "text/plain" }
+    if name == "csv" { return "text/csv" }
+    if name == "xml" { return "text/xml" }
+    if name == "md" || name == "markdown" { return "text/markdown" }
+    if name == "pdf" { return "application/pdf" }
+    name
+}
+
+/// Whether `accept`, which may end in `/*`, covers `kind`. `application/json`
+/// covers `application/vnd.api+json` too.
+fn matches_type(accept: str, kind: str) -> bool {
+    if accept == kind { return true }
+    let asked = accept.split("/")
+    let given = kind.split("/")
+    if asked.len() != 2 || given.len() != 2 || asked[0] != given[0] { return false }
+    asked[1] == "*" || given[1].ends_with("+${asked[1]}")
+}
+
+/// Whether the client accepts any of `types`, each a full type or a short name
+/// such as `json`. A request with no `Accept` header accepts anything.
+pub fn accepts(req: http.Request, types: [str]) -> bool {
+    if req.header("accept") is .None { return true }
+    for accept in acceptable_types(req) {
+        if accept == "*/*" || accept == "*" { return true }
+        for kind in types {
+            if matches_type(accept, full_type(kind)) { return true }
+        }
+    }
+    false
+}
+
+/// Which of `types` the `Accept` header prefers, or `.None` when it accepts none
+/// or was not sent. A client that asks first for `*/*` gets the first listed.
+pub fn prefers(req: http.Request, types: [str]) -> Option<str> {
+    for accept in acceptable_types(req) {
+        if accept == "*/*" || accept == "*" {
+            if types.len() == 0 { return .None }
+            return .Some(types[0].clone())
+        }
+        for kind in types {
+            let full = full_type(kind)
+            if matches_type(accept, full) || matches_type(full, accept) { return .Some(kind.clone()) }
+        }
+    }
+    .None
 }
 "## },
         File { path: "vendor/marrow/http/islands.blood", text: r##"namespace marrow
@@ -15949,6 +16349,84 @@ fn escape_byte(c: u8) -> str {
     let second: view str = digits[low..low + 1]
     "%${first.to_owned()}${second.to_owned()}"
 }
+
+/// A redirect being built, as Laravel's `redirect()->route(..)->with(..)`:
+///
+///     return routes.table().redirect_to("posts.show", [id])
+///         .with_flash(mut session, "Saved.")
+///         .with_fragment("comments")
+///         .response()
+///
+/// It only leads to this site. For another one, call `redirect` with an address
+/// you chose yourself.
+pub struct Redirect {
+    priv path: str
+    priv fragment: str = ""
+}
+
+/// A redirect to `path` on this site, or to `/` when it could leave the site
+/// (see `local_path`).
+pub fn redirect_to(path: str) -> Redirect {
+    Redirect { path: if local_path(path) { path.clone() } else { "/" } }
+}
+
+/// `redirect_to` the named route, its parameters filled from `args`.
+pub fn Routes.redirect_to(r: Routes, name: str, args: [str]) -> Redirect { redirect_to(r.url(name, args)) }
+
+/// Adds to the query string, percent-encoded.
+pub fn Redirect.with_query(move to: Redirect, query: [(str, str)]) -> Redirect {
+    to.path = with_query(to.path, query)
+    to
+}
+
+/// The part of the page to scroll to, percent-encoded.
+pub fn Redirect.with_fragment(move to: Redirect, fragment: str) -> Redirect {
+    to.fragment = escape_segment(fragment)
+    to
+}
+
+/// `Session.flash`: a message for the page redirected to.
+pub fn Redirect.with_flash(move to: Redirect, mut session: Session, message: str) -> Redirect {
+    session.flash(message)
+    to
+}
+
+/// `Session.flash_value`: a value that page reads once with `take_flash`.
+pub fn Redirect.with_value(move to: Redirect, mut session: Session, key: str, value: str) -> Redirect {
+    let _ = session.flash_value(key, value)
+    to
+}
+
+/// Errors for the form `form`, read there with `session.old(form)`.
+pub fn Redirect.with_errors(move to: Redirect, mut session: Session, form: str, errors: Errors) -> Redirect {
+    session.keep_errors(form, errors)
+    to
+}
+
+/// What was submitted, without passwords and fields starting with `_`, and the
+/// errors, for the form `form`. Input too large for the cookie is left out and
+/// the errors are kept.
+pub fn Redirect.with_input(move to: Redirect, req: http.Request, mut session: Session, form: str, errors: Errors) -> Redirect {
+    if !session.remember(form, req, kept_fields(params(req)), errors) { session.keep_errors(form, errors) }
+    to
+}
+
+pub fn Redirect.response(move to: Redirect) -> http.Response {
+    let location = if to.fragment.is_empty() { to.path.clone() } else { "${to.path}#${to.fragment}" }
+    redirect(location)
+}
+
+/// Keeps errors for `form`, beside any input already kept for it.
+fn Session.keep_errors(mut s: Session, form: str, errors: Errors) {
+    if s.data.form != form { s.data.input = [] }
+    s.data.form = form.clone()
+    s.data.errors = []
+    for e in errors.list { s.data.errors.push(FieldError { field: e.field.clone(), message: e.message.clone() }) }
+    if s.fits() { return }
+    s.data.form = ""
+    s.data.input = []
+    s.data.errors = []
+}
 "## },
         File { path: "vendor/marrow/http/request_log.blood", text: r##"namespace marrow
 
@@ -16105,6 +16583,34 @@ pub struct Head {
     /// Structured data, a JSON document each, usually from `std.json.encode` of
     /// a struct with `@derive(std.Json)`. Never build one by joining text.
     pub json_ld: Vec<str> = []
+    /// What the `<title>` is built from, such as `{title} - My Shop`. Link
+    /// previews keep the plain title.
+    pub title_template: str = ""
+    /// The tab and home-screen icons.
+    pub icons: Vec<Icon> = []
+    /// Feeds a reader can subscribe to.
+    pub feeds: Vec<Feed> = []
+    /// The colour a mobile browser takes around the page, such as `#1b6b32`.
+    pub theme_color: str = ""
+}
+
+/// A `<link>` to an icon.
+pub struct Icon {
+    pub href: str
+    /// `icon` or `apple-touch-icon`.
+    pub rel: str = "icon"
+    /// Such as `32x32`, or `any` for an SVG.
+    pub sizes: str = ""
+    /// Such as `image/svg+xml`.
+    pub kind: str = ""
+}
+
+/// A `<link rel="alternate">` to a feed.
+pub struct Feed {
+    pub href: str
+    pub title: str
+    /// Or `application/rss+xml`, `application/feed+json`.
+    pub kind: str = "application/atom+xml"
 }
 
 /// A page with more in its head than a title.
@@ -16157,7 +16663,7 @@ const FILE_POLICY: str = "default-src 'none'; sandbox; frame-ancestors 'none'"
 /// The policy of a mail preview: no script, and nothing loads from elsewhere.
 const PREVIEW_POLICY: str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"
 
-/// The page policy. Only a page with islands may compile WebAssembly.
+/// The page policy (see `page_policy`), widened only by `with_csp`.
 ///
 /// A `304` sends none, so the browser keeps the one it stored with the page.
 /// A stored file and a mail preview keep their own, which are stricter. Only
@@ -16166,8 +16672,9 @@ fn content_policy(move response: http.Response) -> http.Response {
     if response.status == 304 { return response }
     let own = response.header("Content-Security-Policy") ?? ""
     if own == FILE_POLICY || own == PREVIEW_POLICY { return response }
-    let scripts = if has_islands(response) { "script-src 'self' 'wasm-unsafe-eval'; " } else { "" }
-    response.with_header("Content-Security-Policy", "default-src 'self'; ${scripts}style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'self'")
+    let extra = response.header(CSP_HEADER) ?? ""
+    let policy = page_policy(extra, has_islands(response))
+    response.with_header("Content-Security-Policy", policy)
 }
 
 /// Nothing is cached unless it was marked public on purpose, and a response that
@@ -18001,6 +18508,8 @@ pub struct Session {
     priv taken_errors: Vec<FieldError> = []
     /// Whether this request may see development pages. Never saved.
     priv local_debug: bool = false
+    /// Queued cookies, shared view data and the CSP nonce. Never saved.
+    priv request: RequestState = RequestState {}
 }
 
 /// The authentication events of this request, oldest first. Each is given once.
@@ -18109,6 +18618,7 @@ pub fn Session.open(req: http.Request, config: SessionConfig) -> Session needs {
     session.known = config.languages.names()
     session.phrases = config.languages.pick(req, session.data.locale)
     session.local_debug = may_debug(req, config)
+    session.request = request_state(config)?
     session
 }
 
@@ -18137,12 +18647,13 @@ fn Session.signed_cookie(s: Session, config: SessionConfig) -> Option<str> {
 }
 
 /// Adds the session cookie to a response, when there is something to keep: a
-/// visitor who only reads gets no cookie.
+/// visitor who only reads gets no cookie. Queued cookies are added either way.
 pub fn Session.save(s: Session, move response: http.Response, config: SessionConfig) -> http.Response needs { std.sys.Random } {
-    if !s.worth_keeping(response) { return response }
+    let queued = s.with_queued(response, config)
+    if !s.worth_keeping(queued) { return queued }
     match s.cookie(config) {
-        .Some(cookie) => response.with_added_header("Set-Cookie", cookie)
-        .None => response
+        .Some(cookie) => queued.with_added_header("Set-Cookie", cookie)
+        .None => queued
     }
 }
 
@@ -19383,6 +19894,41 @@ fn signed_middleware(req: http.Request, name: str, session: Session) -> Option<h
     }
 }
 "## },
+        File { path: "vendor/marrow/http/view_data.blood", text: r##"namespace marrow
+
+// Values every view of a request can read, and pages of which one part can be
+// sent on its own, as Laravel's `View::share` and fragments.
+
+/// Keeps `value` under `key` until the response is sent, so that middleware can
+/// hand the handler and its views what they all show. It is not saved.
+pub fn Session.share(mut s: Session, key: str, value: str) { s.request.shared = with_field(s.request.shared, key, value) }
+
+/// The value shared under `key`, or empty text.
+pub fn Session.shared(s: Session, key: str) -> str { field_value(s.request.shared, key) ?? "" }
+
+/// Whether a script asks for part of a page: an `X-Requested-With:
+/// XMLHttpRequest` or `HX-Request: true` header. Another site cannot send
+/// either without the CORS rules allowing it.
+pub fn wants_fragment(req: http.Request) -> bool {
+    (req.header("x-requested-with") ?? "") == "XMLHttpRequest" || (req.header("hx-request") ?? "") == "true"
+}
+
+/// `fragment` on its own for a script that asked for part of the page, and
+/// otherwise the whole page with it between `before` and `after`. `Vary` says
+/// which headers chose.
+pub fn page_or_fragment(req: http.Request, status: u16, meta: Meta, before: html.Html, fragment: html.Html, after: html.Html = html.Html.empty()) -> http.Response {
+    let response = if wants_fragment(req) {
+        http.Response.html(status, fragment.clone())
+    } else {
+        let body: Vec<html.Html> = []
+        body.push(before.clone())
+        body.push(fragment.clone())
+        body.push(after.clone())
+        page_with(status, meta, html.Html.concat(body.view_of()))
+    }
+    response.with_header("Vary", "X-Requested-With, HX-Request")
+}
+"## },
         File { path: "vendor/marrow/http/views.blood", text: r##"namespace marrow
 
 /// The layout's own styles. A constant, so it is put in as it is: written in
@@ -19414,6 +19960,8 @@ pub fn layout_with(meta: Meta, body: html.Html) -> html.Html {
             """
     }
     let extra = head_tags(meta)
+    let template = meta.head.title_template.clone()
+    let title = if template.is_empty() { meta.title.clone() } else { template.replace("{title}", meta.title) }
     let style = html.Html.raw_trusted(STYLE.clone())
     html"""
     <!DOCTYPE html>
@@ -19421,7 +19969,7 @@ pub fn layout_with(meta: Meta, body: html.Html) -> html.Html {
     <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>${meta.title}</title>
+    <title>$title</title>
     $description$canonical$extra
     $style
     <link rel="stylesheet" href="/app.css">
@@ -19460,6 +20008,18 @@ fn head_tags(meta: Meta) -> html.Html {
         let own = !head.twitter_image.is_empty()
         named_tag(mut tags, "twitter:image", first_of(head.twitter_image, head.image))
         named_tag(mut tags, "twitter:image:alt", if own { head.twitter_image_alt } else { first_of(head.twitter_image_alt, head.image_alt) })
+    }
+    named_tag(mut tags, "theme-color", head.theme_color)
+    for icon in head.icons {
+        // Every attribute is written, as `sizes` and `type` may be empty.
+        tags.push(html"""
+            <link rel="${icon.rel}" href="${icon.href}" sizes="${icon.sizes}" type="${icon.kind}">
+            """)
+    }
+    for feed in head.feeds {
+        tags.push(html"""
+            <link rel="alternate" type="${feed.kind}" title="${feed.title}" href="${feed.href}">
+            """)
     }
     for json in head.json_ld { tags.push(json_ld(json)) }
     html.Html.concat(tags.view_of())
@@ -19577,6 +20137,59 @@ pub fn select_field(name: str, label: str, value: str, choices: Vec<Choice>) -> 
     let field = html"$name".into_str()
     let list = html.Html.concat(options.view_of()).into_str()
     html.Html.raw_trusted("<label>$shown<select name=\"$field\"><option value=\"\">Choose one</option>$list</select></label>")
+}
+
+// Fields that fill themselves in from the last rejected submission, with their
+// error beside them: `let old = session.old("/posts/create")`, then
+// `old.text_field("title", "Title")`.
+
+/// The first error of `name`, or nothing.
+pub fn field_error(errors: Errors, name: str) -> html.Html {
+    for e in errors.list {
+        if e.field == name {
+            return html"""
+                <p class="errors">${e.sentence()}</p>
+                """
+        }
+    }
+    html.Html.empty()
+}
+
+fn beside_field(first: html.Html, second: html.Html) -> html.Html {
+    let parts: Vec<html.Html> = []
+    parts.push(first.clone())
+    parts.push(second.clone())
+    html.Html.concat(parts.view_of())
+}
+
+/// A text box, or with `kind` an `email`, `number`, `date`, `url` or `tel` one.
+/// `fallback` shows until something was submitted. A `password` box is never
+/// filled in.
+pub fn Old.text_field(o: Old, name: str, label: str, fallback: str = "", kind: str = "text") -> html.Html {
+    let value = if kind == "password" { "" } else { o.text(name, fallback) }
+    let field = html"""
+        <label>$label<input type="$kind" name="$name" value="$value"></label>
+        """
+    beside_field(field, field_error(o.errors, name))
+}
+
+pub fn Old.text_area(o: Old, name: str, label: str, fallback: str = "") -> html.Html {
+    beside_field(text_area(name, label, o.text(name, fallback)), field_error(o.errors, name))
+}
+
+/// Whether the box was ticked in what is remembered, or `fallback` when nothing
+/// is. A box left empty is not submitted, so it is unticked.
+pub fn Old.checked(o: Old, name: str, fallback: bool = false) -> bool {
+    if o.input.is_empty() { return fallback }
+    !o.text(name, "").is_empty()
+}
+
+pub fn Old.check_field(o: Old, name: str, label: str, fallback: bool = false) -> html.Html {
+    beside_field(check_field(name, label, o.checked(name, fallback)), field_error(o.errors, name))
+}
+
+pub fn Old.select_field(o: Old, name: str, label: str, choices: Vec<Choice>, fallback: str = "") -> html.Html {
+    beside_field(select_field(name, label, o.text(name, fallback), choices), field_error(o.errors, name))
 }
 "## },
         File { path: "vendor/marrow/http/vite.blood", text: r##"namespace marrow

@@ -1,0 +1,199 @@
+namespace marrow
+
+@derive(std.Json)
+struct Loose {
+    title: str
+    note: Option<str>
+    tags: Vec<str>
+}
+
+layer Paged: http.App needs { std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/json", 1)?
+        b.add(.Get, "/accept", 2)?
+        b.add(.Get, "/set", 3)?
+        b.add(.Get, "/read", 4)?
+        b.add(.Get, "/part", 5)?
+        b.add(.Post, "/flash", 6)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = testing_config()
+        let id = req.route_id()
+        if id == 1 {
+            let made: Loose = try { json_body(req)? } catch { Abort { status, .. } => return http.Response.empty(status) }
+            let note = if made.note is .Some(found) { "some:$found" } else { "none" }
+            return http.Response.text(200, "${made.title}|$note|${made.tags.len()}")
+        }
+        if id == 2 {
+            let best = prefers(req, ["html", "json"]) ?? "-"
+            return http.Response.text(200, "$best ${accepts(req, ["json"])}")
+        }
+        if id == 5 { return secure(page_or_fragment(req, 200, Meta { title: "T" }, html"<nav></nav>", html"<ul></ul>")) }
+        let session = Session.new("t", 4_000_000_000)
+        session.request = try { request_state(config)? } catch { std.os.Errno { .. } => return server_error() }
+        if id == 3 {
+            assert session.queue_cookie("theme", "dark; Domain=evil\r\n", .Some(60))
+            assert session.queue_plain_cookie("seen", "1")
+            assert session.queue_plain_cookie("seen", "2")
+            assert !session.queue_plain_cookie("bad", "a; Domain=evil")
+            assert !session.queue_cookie("bad name", "x") && !session.queue_cookie("marrow_session", "x")
+            assert !session.queue_cookie("x", "v", .None, "/\r\nSet-Cookie: a=b")
+            assert session.forget_cookie("old")
+            return session.save(http.Response.empty(204), config)
+        }
+        if id == 4 {
+            let theme = session.read_cookie(req, "theme") ?? "-"
+            let moved = session.read_cookie(req, "other") ?? "-"
+            return http.Response.text(200, "$theme $moved")
+        }
+        let errors = Errors.new()
+        errors.add("title", "Taken.")
+        let answer = redirect_to("//evil.test/x").with_query([("a", "b c")]).with_fragment("top\r\nX: y").with_flash(mut session, "Saved.").with_input(req, mut session, "/new", errors).response()
+        let old = session.old("/new")
+        assert old.text("title", "") == "Hi" && old.text("password", "none") == "none" && old.errors.list.len() == 1
+        assert session.take_notice() == "Saved."
+        answer
+    }
+}
+
+fn cookie_lines(response: http.Response) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in response.headers.split("\r\n") {
+        if line.starts_with("Set-Cookie: ") { found.push(line.replace("Set-Cookie: ", "")) }
+    }
+    found
+}
+
+test "a JSON body's empty strings are null where the field allows it" {
+    provide { std.sys.Random.Fixed, Paged } {
+        let sent = "{\"title\":\"a\",\"note\":\"\",\"tags\":[]}"
+        assert body_text(http.call(.Post, "/json", "", sent)) == "a|none|0"
+        let mixed = "{\"title\":\"\",\"note\":\"\",\"tags\":[\"\"]}"
+        assert body_text(http.call(.Post, "/json", "", mixed)) == "|none|1"
+        let kept = "{\"title\":\"\",\"note\":\"\",\"tags\":[]}"
+        assert body_text(http.call(.Post, "/json", "", kept)) == "|none|0"
+        assert http.call(.Post, "/json", "", "{\"title\":1,\"note\":\"\"}").status == 422
+        assert http.call(.Post, "/json", "", "{\"\"").status == 400
+    }
+}
+
+test "the Accept header says which type is preferred" {
+    provide { std.sys.Random.Fixed, Paged } {
+        assert body_text(http.call(.Get, "/accept")) == "- true"
+        assert body_text(http.call(.Get, "/accept", "accept: text/html;q=0.5, application/json\r\n")) == "json true"
+        assert body_text(http.call(.Get, "/accept", "accept: */*\r\n")) == "html true"
+        assert body_text(http.call(.Get, "/accept", "accept: application/vnd.api+json\r\n")) == "json false"
+        assert body_text(http.call(.Get, "/accept", "accept: text/*, application/json;q=0\r\n")) == "html false"
+        assert body_text(http.call(.Get, "/accept", "accept: image/png\r\n")) == "- false"
+    }
+}
+
+test "queued cookies are encrypted, cannot inject and open only under their own name" {
+    provide { std.sys.Random.Fixed, Paged } {
+        let set = http.call(.Get, "/set")
+        let lines = cookie_lines(set)
+        assert lines.len() == 3
+        assert lines[0].starts_with("theme=v1:") && !lines[0].contains("dark")
+        assert lines[0].ends_with("; Path=/; Max-Age=60; SameSite=Lax; HttpOnly")
+        assert lines[1].starts_with("seen=2;")
+        assert lines[2].starts_with("old=;") && lines[2].contains("Max-Age=0")
+        let value = lines[0].split(";")[0].replace("theme=", "")
+        let sent = "cookie: theme=$value; other=$value\r\n"
+        assert body_text(http.call(.Get, "/read", sent)) == "dark; Domain=evil\r\n -"
+        assert body_text(http.call(.Get, "/read", "cookie: theme=dark\r\n")) == "- -"
+    }
+}
+
+test "queued cookies are secure unless the configuration says otherwise" {
+    provide { std.sys.Random.Fixed } {
+        let config = SessionConfig { key: "0123456789abcdef0123456789abcdef" }
+        let session = Session.new("t", 100)
+        assert !session.queue_cookie("a", "b")
+        session.request = request_state(config)?
+        assert session.queue_cookie("a", "b")
+        let lines = cookie_lines(session.save(http.Response.empty(204), config))
+        assert lines[0].contains("; Secure; HttpOnly")
+        assert personal(session.save(http.Response.empty(204), config))
+    }
+}
+
+test "a redirect stays on this site and keeps flash, errors and input" {
+    provide { std.sys.Random.Fixed, Paged } {
+        let form = "content-type: application/x-www-form-urlencoded\r\n"
+        let answer = http.call(.Post, "/flash", form, "title=Hi&password=secret&_token=t")
+        assert answer.status == 303
+        assert answer.header("Location") is .Some(to) && to == "/?a=b%20c#top%0D%0AX%3A%20y"
+    }
+}
+
+test "the policy is unchanged unless a response asks for more" {
+    let base = "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'self'"
+    let plain = secure(http.Response.text(200, "x"))
+    assert plain.header("Content-Security-Policy") is .Some(same) && same == base
+    let wide = secure(with_csp(http.Response.text(200, "x"), Csp { nonce: "abc123", img: ["data:", "https://i.test", "x; script-src *", "a b", "y\r\nz"] }))
+    let policy = wide.header("Content-Security-Policy") ?? ""
+    assert policy == "default-src 'self'; script-src 'self' 'nonce-abc123'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://i.test; frame-ancestors 'none'; form-action 'self'; base-uri 'self'"
+    assert wide.header("Cache-Control") is .Some(kept) && kept == "private, no-store"
+    // Securing twice, or widening twice, loses nothing.
+    let again = secure(with_csp(wide, Csp { script: ["https://s.test"] }))
+    let both = again.header("Content-Security-Policy") ?? ""
+    assert both.contains("script-src 'self' 'nonce-abc123' https://s.test;") && both.contains("img-src 'self' data: https://i.test;")
+    let bad = secure(with_csp(http.Response.text(200, "x"), Csp { nonce: "a' 'unsafe-inline" }))
+    assert bad.header("Content-Security-Policy") is .Some(still) && still == base
+    let moved = on_asset_host("https://cdn.test", secure(with_csp(http.Response.html(200, html"""
+        <script src="/a.js?v=0123456789abcdef"></script>
+        """), Csp { nonce: "n1" })))
+    let sent = moved.header("Content-Security-Policy") ?? ""
+    assert sent.contains("script-src 'self' https://cdn.test 'nonce-n1';")
+}
+
+test "each request has its own nonce and a script tag can carry it" {
+    provide { std.sys.Random.Fixed } {
+        let state = request_state(testing_config())?
+        assert state.nonce.len() == 32
+        assert Session.guest().csp_nonce() == ""
+        let tag = html"""
+            <script nonce="${state.nonce}" src="/x.js"></script>
+            """
+        assert tag.as_str().contains("nonce=\"${state.nonce}\"")
+    }
+}
+
+test "shared values last for the request and fragments skip the layout" {
+    let session = Session.new("t", 100)
+    assert session.shared("who") == ""
+    session.share("who", "Ada")
+    session.share("who", "Bob")
+    assert session.shared("who") == "Bob"
+    provide { std.sys.Random.Fixed, Paged } {
+        let whole = http.call(.Get, "/part")
+        assert body_text(whole).contains("<nav></nav><ul></ul>") && body_text(whole).contains("<!DOCTYPE html>")
+        let part = http.call(.Get, "/part", "x-requested-with: XMLHttpRequest\r\n")
+        assert body_text(part) == "<ul></ul>"
+        assert part.header("Vary") is .Some(by) && by == "X-Requested-With, HX-Request"
+    }
+}
+
+test "form fields show the old value and the error" {
+    let errors = Errors.new()
+    errors.add("title", "Taken.")
+    let old = Old { input: [Field { name: "title", value: "\"><b>" }, Field { name: "done", value: "" }], errors: errors.clone() }
+    let title = old.text_field("title", "Title", "was").as_str().to_owned()
+    assert title.contains("value=\"&quot;&gt;&lt;b&gt;\"") && title.contains("Taken.")
+    assert !old.text_field("password", "Password", "x", "password").as_str().contains("value=\"x\"")
+    assert old.text_area("body", "Body", "was").as_str().contains(">was</textarea>")
+    assert !old.checked("done", true)
+    let empty = Old { input: [], errors: Errors.new() }
+    assert empty.checked("done", true)
+    assert field_error(errors, "other").as_str().is_empty()
+}
+
+test "a title template, icons and feeds are written in the head" {
+    let head = Head { title_template: "{title} - Shop", theme_color: "#123456", icons: [Icon { href: "/i.svg", sizes: "any", kind: "image/svg+xml" }], feeds: [Feed { href: "/feed.xml", title: "News \"<>" }] }
+    let page = layout_with(Meta { title: "<T>", head }, html"").into_str()
+    assert page.contains("<title>&lt;T&gt; - Shop</title>")
+    assert page.contains("<link rel=\"icon\" href=\"/i.svg\" sizes=\"any\" type=\"image/svg+xml\">")
+    assert page.contains("type=\"application/atom+xml\" title=\"News &quot;&lt;&gt;\" href=\"/feed.xml\"")
+    assert page.contains("<meta name=\"theme-color\" content=\"#123456\">")
+}

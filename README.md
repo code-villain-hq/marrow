@@ -320,7 +320,45 @@ let filters = marrow.query_params(req)
 let page = filters.number("page") ?? 1
 ```
 
-`marrow.json_body<NewNote>(req)?` decodes a JSON body into a `@derive(std.Json)` struct. A body that is not JSON answers 400, and one that does not fit the struct 422, naming the field. It trims nothing, and an empty string stays one: it is not turned into `null`.
+`marrow.json_body<NewNote>(req)?` decodes a JSON body into a `@derive(std.Json)` struct. A body that is not JSON answers 400, and one that does not fit the struct 422, naming the field. It trims nothing. As Laravel does, an empty string is read as `null`, so an `Option` field is `.None`; a field that is not optional keeps the empty text.
+
+## Content negotiation
+
+`marrow.prefers(req, ["html", "json"])` gives the listed type the `Accept` header ranks first, `.None` when it takes none or was not sent. `marrow.accepts(req, ["csv"])` says whether any is taken (a request with no header takes anything), and `marrow.acceptable_types(req)` lists what was asked. Full types work too.
+
+## Redirects with data, old input and form helpers
+
+```
+return routes.table().redirect_to("posts.create", [])
+    .with_input(req, mut session, "/posts/create", errors)
+    .with_flash(mut session, "Not saved.")
+    .with_fragment("form")
+    .response()
+```
+
+`marrow.redirect_to(path)` and `redirect_to(name, args)` only lead to this site: anything else becomes `/`. They also take `with_query`, `with_value` and `with_errors`. `with_input` keeps what was submitted except passwords and fields starting with `_`. On the form, `let old = session.old("/posts/create")` then `old.text_field("title", "Title")`, `old.text_area`, `old.check_field` and `old.select_field` fill in the old value and show the field's error; `marrow.field_error(errors, "title")` is the error alone and `marrow.method_field("PUT")` the `_method` field.
+
+## Cookies
+
+`session.queue_cookie("theme", "dark", .Some(31536000))` sends a cookie with the response, encrypted with `APP_KEY` and tied to its name; `session.read_cookie(req, "theme")` reads it back. It is `HttpOnly`, `SameSite=Lax` and `Secure` as the session cookie is. `queue_plain_cookie` is not encrypted, `forget_cookie` removes one. All need a browser's session: under `/api/` and on routes without CSRF they return false. A cookie of your own does not make a request count as signed in, so do not make a page that reads one `public` in `cache_headers`.
+
+## Content-Security-Policy
+
+Every response gets the built-in policy. To allow more for one:
+
+```
+let nonce = session.csp_nonce()
+let body = html"""
+    <script nonce="$nonce">start()</script>
+    """
+return marrow.with_csp(marrow.page(200, "Map", body), marrow.Csp { nonce, img: ["https://tiles.example.com"] })
+```
+
+The nonce is new for every request and a response given one is `private, no-store`. It only allows scripts: inline styles are already allowed. Calling `with_csp` again adds more. For every page, do it in after-middleware and pass the result through `marrow.secure` again.
+
+## Shared view data and fragments
+
+`session.share("team", name)` in middleware keeps a value for this request only; a view reads `session.shared("team")`. `marrow.page_or_fragment(req, 200, meta, before, list, after)` sends `list` alone to a script (`X-Requested-With: XMLHttpRequest` or `HX-Request: true`) and the whole page otherwise, with `Vary` set.
 
 ## Downloads
 
@@ -605,7 +643,7 @@ let head = marrow.Head { og_type: "article", image: "https://example.com/cover.p
 .Some(marrow.PublicPage { title: post.title, description: post.summary, canonical: url, head, body })
 ```
 
-`Meta` (for `marrow.page_with`) and `PublicPage` take the same `head`. Fields are the `og_*` and `twitter_*` tags, `image` and `image_alt`, `robots` and `json_ld`; an empty one writes nothing. Once an Open Graph field or `image` is set, `og:title` and `og:description` default to the page's; once a Twitter field is set, its title, description and image default to the Open Graph ones. Everything is escaped. A JSON-LD document goes in a `<script type="application/ld+json">` with `<`, `>` and `&` written as `\u003c` and the like, so a value cannot end the element; make it with `std.json.encode`, not by joining text. Give addresses in full: paths are not resolved. A public page's head is shared and cached like its body, so put nothing personal there. There are no site-wide defaults, title template, or icon and feed tags.
+`Meta` (for `marrow.page_with`) and `PublicPage` take the same `head`. Fields are the `og_*` and `twitter_*` tags, `image` and `image_alt`, `robots` and `json_ld`; an empty one writes nothing. Once an Open Graph field or `image` is set, `og:title` and `og:description` default to the page's; once a Twitter field is set, its title, description and image default to the Open Graph ones. Everything is escaped. A JSON-LD document goes in a `<script type="application/ld+json">` with `<`, `>` and `&` written as `\u003c` and the like, so a value cannot end the element; make it with `std.json.encode`, not by joining text. Give addresses in full: paths are not resolved. A public page's head is shared and cached like its body, so put nothing personal there. `title_template` (`"{title} - My Shop"`) builds the `<title>`, `icons` and `feeds` write `<link>` tags and `theme_color` its meta tag. There are no site-wide defaults: put them in a function that returns a `Head`.
 
 ## Prebuild and prefetch
 
