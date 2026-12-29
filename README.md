@@ -659,6 +659,15 @@ let _ = marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabl
 - Run: `all`, `first`, `count`, `exists`, `sum`, `min`, `max`, `avg`. Aggregates ignore `take` and `skip`; all but `count` and `exists` are `.None` over no values.
 - `marrow.upsert` needs a unique index or primary key on the columns it matches, and every required column in the row.
 
+**Counters.** `increment` and `decrement` change a column of every matching row in one statement, so two requests at once both count. They return how many rows matched.
+
+```blood
+marrow.query("posts").where_eq("id", id).increment("views")?
+marrow.query("products").where_eq("id", id).filter(sql.ge(sql.ident("stock"), 1i64)).decrement("stock")?
+```
+
+They take conditions only: a query with a join, group, sort, `take` or `skip` fails. No hook runs, `updated_at` is left alone and a null stays null. The page cache sees them like any other write.
+
 A scope is a function that narrows a query:
 
 ```blood
@@ -668,7 +677,7 @@ pub fn Post.titled(move q: marrow.Select) -> marrow.Select { q.filter(sql.ne(mod
 marrow.query("posts").scope(models.Post.titled).scope({ move q => models.Post.by(q, id) }).count()?
 ```
 
-Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no subqueries or bulk updates here (write `sql"..."` or use `sql.Update`), no `where_<column>` methods made up from names, and no scopes applied to every query by themselves.
+Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no subqueries or other bulk updates here (write `sql"..."` or use `sql.Update`), no `where_<column>` methods made up from names, and no scopes applied to every query by themselves.
 
 Joins and groups:
 
