@@ -436,7 +436,7 @@ fn app_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Std
     marrow.random_hex(32)?
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, TaskFailed, marrow.BuildRefused, marrow.BadDatabase } {
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, TaskFailed, marrow.BuildRefused, marrow.BadDatabase, marrow.BadMailSettings } {
     provide { std.sys.Host, std.tasks.PoolTasks, marrow.Events.Live } {
         let command = std.os.args().get_cloned(0) ?? "serve"
         let port_text = marrow.setting("APP_PORT", "3000")
@@ -470,6 +470,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
             return
         }
         if command == "serve" {
+            marrow.require_mail_settings()?
             let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: marrow.mail_config()?.port != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", log_requests: marrow.setting("LOG_REQUESTS", "true") == "true", token_scopes: routes.token_scopes(), log: marrow.log_options()? }
             let options = marrow.server_options(port.to_u16())?
             // `DB_CONNECTION=pgsql` and `DB_URL` pick PostgreSQL. Its pool holds
@@ -522,7 +523,7 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
 }
 
 /// Every command but `serve` and `build`.
-fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.Log } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, TaskFailed } {
+fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.Log } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, TaskFailed, marrow.BadMailSettings } {
     if command == "migrate" {
         let count = marrow.migrate(database.migrations())?
         std.sys.Stdio.eprintln("applied $count migration(s)")
@@ -597,6 +598,8 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         })?
         for name in chosen { std.sys.Stdio.eprintln("seeded $name") }
     } else if command == "queue:work" || command == "queue:drain" {
+        // Before a job is reserved, which would use up one of its tries.
+        marrow.require_mail_settings()?
         let _ = marrow.migrate(database.migrations())?
         let worker = marrow.worker(std.os.args())?
         work(mut worker)?
@@ -1394,7 +1397,7 @@ fn save_profile(user: User, name: str, email: str, config: SessionConfig) -> boo
         // A reset link mailed to the old address must not outlive it.
         let _ = sql"DELETE FROM password_resets WHERE email = $old".exec()?
         let _ = sql"UPDATE users SET verified_at = 0, verify_sent = 0 WHERE id = $id".exec()?
-        send_mail(Mail { to: old.clone(), subject: "Your email address was changed", body: "If this was not you, contact the site's owner." }, config.queue_mail)?
+        send_mail_with(Mail { to: old.clone(), subject: "Your email address was changed", body: "If this was not you, contact the site's owner." }, config.queue_mail, config.key)?
         send_verification(User { id, name: name.clone(), email: email.clone(), role: user.role.clone() }, config)?
     }
     true
@@ -2183,7 +2186,7 @@ fn forgot(req: http.Request, mut session: Session, config: SessionConfig) -> htt
     let email = stored_email(params(req).text("email"))? ?? ""
     if create_reset(email)? is .Some(token) {
         let link = "${config.url}/reset?token=$token&email=${escape_segment(email)}"
-        send_mail(Mail { to: email.clone(), subject: "Reset your password", body: "Open this link within an hour: $link" }, config.queue_mail)?
+        send_mail_with(Mail { to: email.clone(), subject: "Reset your password", body: "Open this link within an hour: $link" }, config.queue_mail, config.key)?
         if user_by_email(email)? is .Some(user) { session.events.push(AuthEvent.PasswordResetLinkSent { user: user.id }) }
     }
     // The same answer either way, so it does not tell who has an account.
@@ -3506,7 +3509,7 @@ fn store_verification(user: User, config: SessionConfig) needs { sql.Db, std.sys
     let expires = now + VERIFY_SECONDS
     let signature = verify_signature(config.key, id, user.email, expires)
     let link = "${config.url}/verify?id=$id&expires=$expires&signature=$signature"
-    send_mail(Mail { to: user.email.clone(), subject: "Verify your email address", body: "Open this link within a day: $link" }, config.queue_mail)?
+    send_mail_with(Mail { to: user.email.clone(), subject: "Verify your email address", body: "Open this link within a day: $link" }, config.queue_mail, config.key)?
 }
 
 /// Marks the account verified if the link is genuine and still in time.
@@ -4590,11 +4593,17 @@ pub fn parse_keys(list: str) -> Vec<str> {
 /// `plain` sealed under the key `label` derives from `key`. `context` is
 /// authenticated but not stored: opening needs the same one.
 fn seal_value(label: str, key: str, context: str, plain: str) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.AeadError } {
-    let derived = std.crypto.hkdf_sha256_extract(label, key)
     let nonce = std.sys.Random.bytes(std.crypto.AEAD_NONCE_LEN)?
+    seal_with_nonce(label, key, nonce.view_of(), context, plain)?
+}
+
+/// `seal_value` under a nonce the caller made, which must never be used for two
+/// different values under one key.
+fn seal_with_nonce(label: str, key: str, nonce: [u8], context: str, plain: str) -> str fails { std.crypto.AeadError } {
+    let derived = std.crypto.hkdf_sha256_extract(label, key)
     let out = std.bytes.Bytes.new()
-    std.crypto.aes_gcm_seal(derived, nonce.view_of(), context, plain, mut out)?
-    "$SEALED${std.enc.hex_str(nonce.view_of())}${std.enc.hex_str(out.view_of())}"
+    std.crypto.aes_gcm_seal(derived, nonce, context, plain, mut out)?
+    "$SEALED${std.enc.hex_str(nonce)}${std.enc.hex_str(out.view_of())}"
 }
 
 /// What `seal_value` sealed, or `.None` when it was altered or sealed with
@@ -12739,11 +12748,59 @@ pub fn mail_layout(title: str, content: html.Html, footer: str = "") -> str {
         """.into_str()
 }
 
+/// The key label of a queued payload.
+const QUEUED_LABEL: str = "marrow/queue/payload/v1"
+
+/// A queued payload under `key`. The nonce is a keyed digest of what is sealed
+/// and the time, so sealing needs no random numbers: two payloads share a nonce
+/// only when they are the same bytes.
+fn seal_queued(key: str, name: str, plain: str, now: i64) -> Option<str> {
+    let secret = std.crypto.hkdf_sha256_extract("marrow/queue/nonce/v1", key)
+    let digest = std.crypto.hmac_sha256(secret, "$name\n$now\n$plain")
+    try { .Some(seal_with_nonce(QUEUED_LABEL, key, digest[0..12], name, plain)?) } catch {
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => .None
+    }
+}
+
+/// Queues a job whose payload is encrypted with the app key: mail and
+/// notifications carry reset and verification links, and a failed job stays in
+/// the table. Without a key of 32 bytes it is stored as it is, with a warning;
+/// `require_mail_settings` refuses to run with mail on and no key.
+fn dispatch_sealed(key: str, name: str, plain: str, delay: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if key.len() < 32 {
+        std.sys.Stdio.eprintln("APP_KEY is unset or shorter than 32 bytes: the queued $name job is not encrypted")
+        dispatch(name, plain, delay)?
+    } else if seal_queued(key, name, plain, std.sys.Clock.wall().ns) is .Some(payload) {
+        dispatch(name, payload, delay)?
+    } else {
+        std.sys.Stdio.eprintln("the $name job could not be encrypted, so it was not queued")
+    }
+}
+
+/// What `dispatch_sealed` queued. A job queued before payloads were encrypted is
+/// JSON, and is taken as it is.
+fn queued_plain(name: str, payload: str, key: str, previous: Vec<str>) -> Option<str> {
+    if !payload.starts_with(SEALED) { return .Some(payload.clone()) }
+    open_with_keys(QUEUED_LABEL, key, previous, name, payload)
+}
+
 /// Sends mail as the web application sees it: queued for `queue:work` when
-/// `queued`, otherwise printed to stderr so a developer can follow its links.
-pub fn send_mail(mail: Mail, queued: bool) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+/// `queued`, its payload encrypted with `APP_KEY`, otherwise printed to stderr
+/// so a developer can follow its links. Mail that `mail_fault` faults is
+/// neither, and the fault is printed.
+pub fn send_mail(mail: Mail, queued: bool) needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+    let key = if queued { setting("APP_KEY", "") } else { "" }
+    send_mail_with(mail, queued, key)?
+}
+
+/// `send_mail` for a caller that holds the app key.
+fn send_mail_with(mail: Mail, queued: bool, key: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if mail_fault(mail) is .Some(why) {
+        std.sys.Stdio.eprintln("mail not sent: $why")
+        return
+    }
     if queued {
-        dispatch(MAIL_JOB, std.json.encode(mail), 0)?
+        dispatch_sealed(key, MAIL_JOB, std.json.encode(mail), 0)?
     } else {
         std.sys.Stdio.eprintln("mail to ${mail.to}: ${mail.subject}\n${mail.body}")
         for other in mail.and_to { std.sys.Stdio.eprintln("also to: $other") }
@@ -12759,16 +12816,41 @@ pub fn send_mail(mail: Mail, queued: bool) needs { sql.Db, std.sys.Clock, std.sy
     }
 }
 
-/// Delivers a queued message. `.None` means it was accepted.
-pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
-    let mail = try { std.json.decode<Mail>(job.payload)? } catch {
+/// Delivers a queued message. `.None` means it was accepted. A permanent
+/// refusal, a 5xx reply, also fails the job for good, whatever tries it had left.
+pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(plain) = queued_plain(job.name, job.payload, config.key, config.previous_keys.clone()) else {
+        return .Some("the queued mail cannot be decrypted: check APP_KEY and APP_PREVIOUS_KEYS")
+    }
+    let mail = try { std.json.decode<Mail>(plain)? } catch {
         std.json.Bad { .. } => return .Some("the queued mail cannot be read")
     }
-    smtp_send(mail, config)
+    // The same for every try of this job.
+    let digest = std.crypto.hkdf_sha256_extract("marrow/message-id", "${job.id}\n${job.payload}")
+    let failed = smtp_send(mail, config, std.enc.hex_str(digest[0..16]))
+    if failed is .Some(why) && refused_for_good(why) {
+        // If this cannot be recorded the job is retried, as for any failure.
+        try { give_up(job, why)? } catch { _ => {} }
+    }
+    failed
 }
 
-/// Whether `text` may go into a command or header line.
-fn one_line(text: str) -> bool { !text.contains("\r") && !text.contains("\n") }
+/// Whether the reason ends in a 5xx status, as `exchange` words a refusal.
+fn refused_for_good(why: str) -> bool {
+    let n = why.len()
+    if n < 5 || why.byte(n - 5) != '(' || why.byte(n - 4) != '5' || why.byte(n - 1) != ')' { return false }
+    why.byte(n - 3) >= '0' && why.byte(n - 3) <= '9' && why.byte(n - 2) >= '0' && why.byte(n - 2) <= '9'
+}
+
+/// Uses up the job's tries and fails it. A `fail_job` with the job as it was
+/// reserved then changes nothing, and `queue:retry` gives every try back.
+fn give_up(job: Job, why: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = job.id
+    let attempts = job.attempts
+    let last = job.max_tries
+    if sql"UPDATE jobs SET attempts = $last WHERE id = $id AND attempts = $attempts".exec()? == 0 { return }
+    fail_job(Job { id, name: job.name.clone(), payload: job.payload.clone(), attempts: last, max_tries: last, backoff: job.backoff.clone(), unique_key: job.unique_key.clone(), chain: job.chain.clone(), batch: job.batch, queue: job.queue.clone(), timeout: job.timeout }, why)?
+}
 
 /// One address and nothing else: no spaces or control characters, and nothing
 /// that would end it or start a second one in a header.
@@ -12777,6 +12859,50 @@ fn address(text: str) -> bool {
         if c <= 32 || c == 127 || c == '<' || c == '>' || c == ',' || c == ';' { return false }
     }
     !text.is_empty()
+}
+
+/// An address mail can be sent to: ASCII, a local part of at most 64 bytes, a
+/// domain of letters, digits and hyphens, and 254 bytes in all.
+fn email_address(text: str) -> bool {
+    if !address(text) || text.len() > 254 { return false }
+    for c in text.chars() {
+        if c > 126 || c == '(' || c == ')' || c == '[' || c == ']' || c == ':' || c == '"' || c == '\\' { return false }
+    }
+    let parts = text.clone().split("@")
+    if parts.len() != 2 { return false }
+    let local = parts[0].clone()
+    let domain = parts[1].clone()
+    if local.is_empty() || local.len() > 64 || local.starts_with(".") || local.ends_with(".") || local.contains("..") { return false }
+    for label in domain.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for c in label.chars() {
+            let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            // `_` is not in a host name, but mail servers have taken it.
+            if !plain && c != '-' && c != '_' { return false }
+        }
+    }
+    true
+}
+
+/// No control characters, which includes what would end a header.
+fn subject_text(subject: str) -> bool {
+    for c in subject.chars() {
+        if c < 32 || (c >= 127 && c < 160) { return false }
+    }
+    true
+}
+
+/// Why this mail could never be delivered, or `.None`: an address without `@`,
+/// too long or outside ASCII, a name that is not allowed, or a control character
+/// in the subject. `send_mail` and `queue_notification` check it; ask first to
+/// tell the person who typed the address.
+pub fn mail_fault(mail: Mail) -> Option<str> {
+    for one in recipients(mail) {
+        if mailbox(one) is .None { return .Some("a recipient's address or name is not allowed") }
+    }
+    if !mail.reply_to.is_empty() && mailbox(mail.reply_to) is .None { return .Some("the reply-to address is not allowed") }
+    if !subject_text(mail.subject) { return .Some("the subject has a control character") }
+    .None
 }
 
 /// One person or system mail is from or for.
@@ -12794,7 +12920,7 @@ fn shown_name(name: str) -> bool {
 
 /// `address` or `Name <address>`. `.None` when either half is not allowed.
 fn mailbox(text: str) -> Option<Mailbox> {
-    if address(text) { return .Some(Mailbox { address: text.clone(), name: "" }) }
+    if email_address(text) { return .Some(Mailbox { address: text.clone(), name: "" }) }
     if !text.ends_with(">") { return .None }
     let at: u64 = 0
     let i: u64 = 0
@@ -12807,7 +12933,7 @@ fn mailbox(text: str) -> Option<Mailbox> {
     let inside: view str = text[at + 1..text.len() - 1]
     let name = before.to_owned().trim().clone()
     let found = inside.to_owned()
-    if !shown_name(name) || !address(found) { return .None }
+    if !shown_name(name) || !email_address(found) { return .None }
     .Some(Mailbox { address: found, name })
 }
 
@@ -12999,11 +13125,29 @@ fn envelope(mail: Mail) -> Vec<str> {
     all
 }
 
+fn date_part(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Seconds since 1970 as a `Date` header writes them, in UTC.
+fn mail_date(seconds: i64) -> str {
+    let date = std.time.civil_from_days(seconds / 86400)
+    let weekday = match std.time.weekday(date) {
+        .Mon => "Mon"
+        .Tue => "Tue"
+        .Wed => "Wed"
+        .Thu => "Thu"
+        .Fri => "Fri"
+        .Sat => "Sat"
+        .Sun => "Sun"
+    }
+    let left = seconds % 86400
+    "$weekday, ${date.day.to_u64()} ${std.time.month_short(date.month)} ${date.year} ${date_part(left / 3600)}:${date_part(left % 3600 / 60)}:${date_part(left % 60)} +0000"
+}
+
 /// The message as SMTP carries it, or `.None` when an address, a name, the
 /// subject or a file's name, type or data could smuggle in a command, the files
 /// are too large, or there are inline images without HTML.
-pub fn smtp_message(mail: Mail, from: str, from_name: str = "") -> Option<str> {
-    if !address(from) || !shown_name(from_name) || !one_line(mail.subject) { return .None }
+pub fn smtp_message(mail: Mail, from: str, from_name: str = "", date: str = "", message_id: str = "") -> Option<str> {
+    if !email_address(from) || !shown_name(from_name) || !subject_text(mail.subject) { return .None }
     for one in recipients(mail) {
         if mailbox(one) is .None { return .None }
     }
@@ -13015,7 +13159,9 @@ pub fn smtp_message(mail: Mail, from: str, from_name: str = "") -> Option<str> {
     let replies: Vec<str> = if mail.reply_to.is_empty() { [] } else { [mail.reply_to.clone()] }
     let .Some(reply) = listed("Reply-To", replies.view_of()) else { return .None }
     let subject = if ascii(mail.subject) { mail.subject.clone() } else { encoded_words(mail.subject) }
-    let head = "From: $sender\r\n$to$cc${reply}Subject: $subject\r\nMIME-Version: 1.0\r\n"
+    let stamp = if date.is_empty() { "" } else { "Date: $date\r\n" }
+    let name = if message_id.is_empty() { "" } else { "Message-ID: <$message_id>\r\n" }
+    let head = "${stamp}From: $sender\r\n$to$cc${reply}Subject: $subject\r\n${name}MIME-Version: 1.0\r\n"
     if !mail.html.is_empty() || !mail.attachments.is_empty() || !mail.inline.is_empty() {
         let .Some(parts) = mime_body(mail) else { return .None }
         return .Some("$head$parts.\r\n")
@@ -13129,19 +13275,28 @@ pub struct QueuedNotification {
 /// Queues the notice: one job for each channel, so a mail that fails is retried
 /// alone. Inside a transaction the jobs run only if it commits. `queue:work`
 /// must be running. `delay` is in seconds.
-pub fn queue_notification(user: i64, notice: Notice, delay: i64 = 0) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn queue_notification(user: i64, notice: Notice, delay: i64 = 0) needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+    let key = setting("APP_KEY", "")
     if notice.database {
-        dispatch(NOTIFICATION_JOB, std.json.encode(QueuedNotification { user, message: notice.message.clone(), url: notice.url.clone() }), delay)?
+        dispatch_sealed(key, NOTIFICATION_JOB, std.json.encode(QueuedNotification { user, message: notice.message.clone(), url: notice.url.clone() }), delay)?
     }
     if notice.mail is .Some(mail) {
-        dispatch(MAIL_JOB, std.json.encode(mail), delay)?
+        if mail_fault(mail) is .Some(why) {
+            std.sys.Stdio.eprintln("mail not sent: $why")
+        } else {
+            dispatch_sealed(key, MAIL_JOB, std.json.encode(mail), delay)?
+        }
     }
 }
 
 /// Stores a queued notification. `.None` means it is done; one for a user who
 /// has since been deleted is dropped.
-pub fn deliver_notification(job: Job) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    let queued = try { std.json.decode<QueuedNotification>(job.payload)? } catch {
+pub fn deliver_notification(job: Job) -> Option<str> needs { sql.Db, std.sys.Env, std.sys.Fs } fails { sql.Error } {
+    let previous = parse_keys(setting("APP_PREVIOUS_KEYS", ""))
+    let .Some(plain) = queued_plain(job.name, job.payload, setting("APP_KEY", ""), previous) else {
+        return .Some("the queued notification cannot be decrypted: check APP_KEY and APP_PREVIOUS_KEYS")
+    }
+    let queued = try { std.json.decode<QueuedNotification>(plain)? } catch {
         std.json.Bad { .. } => return .Some("the queued notification cannot be read")
     }
     let user = queued.user
@@ -13186,6 +13341,9 @@ pub struct MailConfig {
     pub ca_file: str = ""
     /// The longest one delivery may take.
     pub timeout_ms: u64 = 30000
+    /// `APP_KEY` and `APP_PREVIOUS_KEYS`, which open queued mail.
+    pub key: str = ""
+    pub previous_keys: Vec<str> = []
 }
 
 /// Whether `host` names this machine.
@@ -13227,10 +13385,58 @@ pub fn mail_config() -> MailConfig needs { std.sys.Env, std.sys.Fs } fails { std
         port: port.to_u16(),
         username: setting("MAIL_USERNAME", ""),
         password: setting("MAIL_PASSWORD", ""),
-        from: setting("MAIL_FROM", "app@localhost"),
-        from_name: setting("MAIL_FROM_NAME", ""),
+        from: setting("MAIL_FROM_ADDRESS", setting("MAIL_FROM", "app@localhost")),
+        from_name: setting("MAIL_FROM_NAME", setting("APP_NAME", "")),
         ca_file: setting("MAIL_CA_FILE", ""),
+        key: setting("APP_KEY", ""),
+        previous_keys: parse_keys(setting("APP_PREVIOUS_KEYS", "")),
     }
+}
+
+/// A `MAIL_` setting that no delivery could work with.
+@derive(Copy, Show)
+pub struct BadMailSettings {}
+
+/// Why the mail settings cannot work, or `.None`. Nothing is connected to. With
+/// `MAIL_PORT` 0 mail is printed, so the rest is not looked at.
+fn mail_settings_fault() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } {
+    let config = try { mail_config()? } catch {
+        std.Malformed { .. } => return .Some("MAIL_PORT must be a number up to 65535 and MAIL_ENCRYPTION one of starttls, tls and none")
+        std.Overflow { .. } => return .Some("MAIL_PORT must be a number up to 65535")
+    }
+    mail_config_fault(config)
+}
+
+fn mail_config_fault(config: MailConfig) -> Option<str> needs { std.sys.Fs, std.sys.TlsRoots } {
+    if config.port == 0 { return .None }
+    if config.key.len() < 32 { return .Some("APP_KEY must be at least 32 bytes to encrypt queued mail") }
+    if !email_address(config.from) { return .Some("MAIL_FROM_ADDRESS (or MAIL_FROM) is not an email address") }
+    if !shown_name(config.from_name) { return .Some("MAIL_FROM_NAME (or APP_NAME) cannot be a sender's name") }
+    if unsafe_sign_in(config) { return .Some(UNSAFE_SIGN_IN) }
+    if config.security is .Plain { return .None }
+    try {
+        let _ = client_config(config)?
+        .None
+    } catch {
+        Stopped { why } => .Some(why.clone())
+    }
+}
+
+/// For a worker's or a server's start: prints what is wrong with the mail
+/// settings and fails, so no job is reserved and loses a try to them.
+pub fn require_mail_settings() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots } fails { BadMailSettings } {
+    if mail_settings_fault() is .Some(why) {
+        std.sys.Stdio.eprintln("bad mail settings: $why")
+        fail BadMailSettings {}
+    }
+}
+
+const UNSAFE_SIGN_IN: str = "refusing to send a password unencrypted to another machine; set MAIL_ENCRYPTION"
+
+/// Whether signing in would send the password where others could read it.
+fn unsafe_sign_in(config: MailConfig) -> bool {
+    let signs_in = !config.username.is_empty() || !config.password.is_empty()
+    signs_in && config.security is .Plain && !this_machine(config.host)
 }
 
 /// The connection, before or after TLS.
@@ -13702,12 +13908,22 @@ fn hand_over(move link: Link, mut seen: std.bytes.Bytes, ehlo: str, to: [str], m
 
 /// Hands a message to the mail server. `.None` means accepted; `.Some` says
 /// why not. Signing in needs TLS unless the server is on this machine.
-pub fn smtp_send(mail: Mail, config: MailConfig) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
-    let signs_in = !config.username.is_empty() || !config.password.is_empty()
-    if signs_in && config.security is .Plain && !this_machine(config.host) {
-        return .Some("refusing to send a password unencrypted to another machine; set MAIL_ENCRYPTION")
+/// `message_id` is the part before the `@` of `Message-ID`; a retry should give
+/// the same one. Left empty it is random.
+pub fn smtp_send(mail: Mail, config: MailConfig, message_id: str = "") -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
+    if unsafe_sign_in(config) { return .Some(UNSAFE_SIGN_IN) }
+    let unique = if !message_id.is_empty() { message_id.clone() } else {
+        try {
+            let bytes = std.sys.Random.bytes(16)?
+            std.enc.hex_str(bytes.view_of())
+        } catch {
+            std.os.Errno { .. } => return .Some("no random bytes for Message-ID")
+        }
     }
-    let .Some(message) = smtp_message(mail, config.from, config.from_name) else {
+    let parts = config.from.clone().split("@")
+    let domain = parts.get_cloned(1) ?? "localhost"
+    let date = mail_date(std.sys.Clock.wall().ns / 1_000_000_000)
+    let .Some(message) = smtp_message(mail, config.from, config.from_name, date, "$unique@$domain") else {
         return .Some("an address, a name, the subject or a file is not allowed")
     }
     let deadline = std.sys.Clock.now() + config.timeout_ms * 1_000_000
@@ -14050,6 +14266,8 @@ fn push_callback(name: str, batch: i64, queue: str) needs { sql.Db, std.sys.Cloc
 
 /// The wait before the next try.
 fn retry_delay(job: Job) -> i64 {
+    // Mail waits 10 seconds, then a minute, for a server that is briefly away.
+    if job.backoff.is_empty() && job.name == MAIL_JOB { return if job.attempts <= 1 { 10 } else { 60 } }
     if job.backoff.is_empty() { return 10 * job.attempts }
     let waits = job.backoff.clone().split(",")
     let last = waits.len() - 1
@@ -15628,11 +15846,20 @@ fn jobs_without_timeout(wanted: str) -> Vec<Job> needs { sql.Db } fails { sql.Er
     }
 }
 
-/// The messages waiting to be delivered, oldest first.
-pub fn queued_mail() -> Vec<Mail> needs { sql.Db } fails { sql.Error } {
+/// What stands for a queued message that `key` does not open.
+const UNREADABLE_MAIL: str = "(encrypted mail: pass the app key)"
+
+/// The messages waiting to be delivered, oldest first. Queued mail is encrypted:
+/// `key` is the app key it was queued with, `config.key` in most tests. Without
+/// it each one is listed only as unreadable.
+pub fn queued_mail(key: str = "") -> Vec<Mail> needs { sql.Db } fails { sql.Error } {
     let found: Vec<Mail> = []
     for job in queued_jobs(MAIL_JOB)? {
-        try { found.push(std.json.decode<Mail>(job.payload)?) } catch {
+        let .Some(plain) = queued_plain(job.name, job.payload, key, []) else {
+            found.push(Mail { to: "", subject: UNREADABLE_MAIL, body: "" })
+            continue()
+        }
+        try { found.push(std.json.decode<Mail>(plain)?) } catch {
             std.json.Bad { .. } => continue
         }
     }
@@ -15806,20 +16033,20 @@ fn described_mail(to: str, subject: str) -> str {
     out
 }
 
-pub fn assert_mail_queued(to: str = "", subject: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
-    let mail = queued_mail()?
+pub fn assert_mail_queued(to: str = "", subject: str = "", key: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let mail = queued_mail(key)?
     report(if matching_mail(mail, to, subject) > 0 { .None } else { .Some("expected ${described_mail(to, subject)} to be queued; ${listed_mail(mail)}") })
 }
 
-pub fn assert_mail_queued_times(times: u64, to: str = "", subject: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
-    let mail = queued_mail()?
+pub fn assert_mail_queued_times(times: u64, to: str = "", subject: str = "", key: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let mail = queued_mail(key)?
     let found = matching_mail(mail, to, subject)
     report(if found == times { .None } else { .Some("expected $times of ${described_mail(to, subject)}, found $found; ${listed_mail(mail)}") })
 }
 
 /// A queued message that `check` accepts, for its body, copies or files.
-pub fn assert_mail_queued_where(check: (Mail) -> bool) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
-    let mail = queued_mail()?
+pub fn assert_mail_queued_where(check: (Mail) -> bool, key: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let mail = queued_mail(key)?
     let found = false
     for one in mail {
         if check(one) { found = true }
@@ -15827,9 +16054,11 @@ pub fn assert_mail_queued_where(check: (Mail) -> bool) needs { sql.Db, std.test.
     report(if found { .None } else { .Some("expected a queued mail matching the check; ${listed_mail(mail)}") })
 }
 
-pub fn assert_mail_not_queued(to: str = "", subject: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
-    let mail = queued_mail()?
-    report(if matching_mail(mail, to, subject) == 0 { .None } else { .Some("expected no ${described_mail(to, subject)}; ${listed_mail(mail)}") })
+pub fn assert_mail_not_queued(to: str = "", subject: str = "", key: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let mail = queued_mail(key)?
+    // An unreadable message could be the one that should not be there.
+    let unreadable = matching_mail(mail, "", UNREADABLE_MAIL) > 0
+    report(if !unreadable && matching_mail(mail, to, subject) == 0 { .None } else { .Some("expected no ${described_mail(to, subject)}; ${listed_mail(mail)}") })
 }
 "## },
         File { path: "vendor/marrow/testing/json.blood", text: r##"namespace marrow
