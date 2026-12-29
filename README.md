@@ -1118,6 +1118,8 @@ let _ = marrow.query("users").order_by("id").chunk<models.User>(500, { users => 
 let _ = marrow.query("posts").where_eq("draft", 1).chunk_by_id<models.Post>(100, { p => p.id }, { posts => publish(posts)? })?
 ```
 
+`each` and `each_by_id` are the same with one row at a time, read in parts underneath (Laravel's `lazy` and `lazy_by_id`): `marrow.query("posts").each_by_id<models.Post>(100, { p => p.id }, { post => publish(post)? })?`. There is no database cursor: Blood's `sql` package reads each query's result whole.
+
 Use `chunk_by_id` when the function changes or deletes what the query reads: `chunk` counts its way along the sort, so rows that leave make it skip others. `chunk` needs an `order_by`; `chunk_by_id` sorts by `id` (pass `true` last for newest first) and takes no joins or groups. The function's failures come out of the call.
 
 **Row locks.** `lock_for_update` and `shared_lock` hold the rows a query reads until the transaction ends, and `skip_locked` leaves out rows someone else holds. Use them inside `sql.tx_write` or `sql.tx`; outside a transaction they hold nothing. SQLite has no row locks and leaves them out, where `sql.tx_write` already runs one transaction at a time. A lock in a subquery or union fails rather than being dropped.
@@ -1253,6 +1255,30 @@ marrow.alter_table("posts").drop_foreign("user_id").drop_check("posts_rank_posit
 - These, and `change`, need `marrow.migrate` (also in your tests); `sql.migrate` refuses them. On SQLite the table is made again from its definition, keeping rows, ids, indexes, triggers and views, in one transaction; a row that breaks a new constraint fails the migration and changes nothing. Foreign keys are off during such a migration and checked at its end, so a `DELETE` in it does not cascade and fails it instead.
 - `drop_column` refuses while an index or unique constraint covers the column: drop that first.
 - To read the schema: `marrow.tables()`, `has_table`, `has_column`, `columns`, `indexes`, `has_index` and `foreign_keys`.
+
+### Column modifiers
+
+- `collation("nocase")` (SQLite) or `collation("C")` (PostgreSQL). The names differ, so such a migration runs on one of them.
+- `comment("..")` and `table_comment("..")` are kept by PostgreSQL; SQLite has no comments.
+- `stored_as("price * amount")` and `virtual_as(..)` make generated columns. SQLite can add only a virtual one to a table that exists, PostgreSQL has virtual ones from version 18, and `change()` refuses to turn a column into one.
+- `unsigned`, `after` and `first` change nothing, as on Laravel's SQLite and PostgreSQL.
+
+### Schema dumps
+
+`marrow.schema_command` handles `schema:dump [--path=FILE]` and `schema:load [--path=FILE] [--force]`. The dump is `database/schema/sqlite-schema.sql` or `pgsql-schema.sql`: the schema and which migrations made it, no rows. Put `marrow.migrate_from_schema(database.migrations())` in place of `marrow.migrate` and a database that no migration has run on is made from the dump first, then migrated on; `fresh_from_schema` does the same after `fresh`. PostgreSQL needs `pg_dump` and `psql` installed, and its dump loads only into a schema of the same name. A load is all or nothing, and is refused over a database that has tables but no migration record, so it never drops or overwrites anything.
+
+**Squashing.** Once every database has run them, dump, and remove the old lines from `database.migrations()`; commit and deploy the file. Keep any migration that fills a table with rows, and number new ones above the highest in the dump (`make:migration` counts from your list, so check).
+
+### Several databases
+
+`DB_REPORTS_PATH=reports.db`, or `DB_LEGACY_CONNECTION=pgsql` with `DB_LEGACY_URL`, names a second database; `marrow.named_connection("reports")?` reads those and never falls back to the default. Use it with a `provide` block, and call a function inside: a closure keeps the database of the place it was written in.
+
+```blood
+let reports = marrow.named_connection("reports")?
+provide { sql.sqlite.Open(reports.target, .{}) } { monthly_report()? }
+```
+
+Each block opens the database, so for a busy PostgreSQL one hold a pool in your app layer. Transactions do not span databases, `db:` commands work on the default one, and the page cache does not see writes to the others.
 
 ## Account page and styles
 
@@ -1468,6 +1494,10 @@ let replies = posts[0].has_replies(3)?
 ```
 
 `database/seeders.blood` lists seeders by name, one per resource, each saving ten records. `db:seed` runs all of them in order and `db:seed comments` just one, in one transaction. Add your own name to `seeders` and a branch to `seed`. Apps made earlier keep their `seed()` and its lines.
+
+**One seeder calling others.** `database.call(["users", "comments"])?` in a branch of `seed` runs them in order, in the same transaction; each name has to be listed in `seeders`. Plain `db:seed` runs every listed seeder, so run the calling one by name. Apps made earlier copy `call` from `starter/database/seeders.blood`.
+
+**Fake data.** `let fake = marrow.faker(7)` gives names, emails, words, sentences, dates, addresses and more: `fake.name()`, `fake.unique_email()`, `fake.paragraphs(2)`, `fake.number(1, 10)`, `fake.past_date(30)`, `fake.pick(["draft", "sent"])`. A seed gives the same values every time; `marrow.random_faker()?` differs on every run. Addresses and numbers are reserved ones that reach nobody. English only; generated factories do not use it.
 
 ## Testing requests, responses, jobs and mail
 

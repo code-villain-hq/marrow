@@ -1,0 +1,235 @@
+namespace marrow
+
+@derive(sql.Row)
+struct PricedLine {
+    id: i64
+    price: i64
+    total: i64
+}
+
+fn priced_lines() -> str {
+    create_table("lines").table_comment("Order lines").id().integer("price").comment("In pence, don't round; ever").integer("amount").unsigned().integer("total").stored_as("price * amount").text("code").nullable().collation("NOCASE").after("amount").integer("twice").virtual_as("price * 2").build()
+}
+
+/// Two migrations with a view, an index, a trigger and a row of their own.
+fn dumped_migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "lines", up: priced_lines() },
+        sql.Migration { version: 2, name: "extras", up: "CREATE TABLE tags(id INTEGER PRIMARY KEY AUTOINCREMENT, line_id INTEGER NOT NULL REFERENCES lines(id), label TEXT NOT NULL DEFAULT 'a;b'); CREATE INDEX tags_label ON tags(label); CREATE VIEW dear AS SELECT id FROM lines WHERE price > 10; CREATE TRIGGER tags_upper AFTER INSERT ON tags BEGIN UPDATE tags SET label = upper(label) WHERE id = new.id; END" },
+    ]
+}
+
+fn noted_migration() -> sql.Migration {
+    sql.Migration { version: 3, name: "note", up: alter_table("lines").string("note").nullable().comment("Shown to staff").build() }
+}
+
+fn add_line(price: i64, amount: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO lines(price, amount) VALUES($price, $amount)".exec()?
+}
+
+fn schema_objects() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM sqlite_master WHERE name IN ('lines', 'tags', 'tags_label', 'dear', 'tags_upper')".scalar<i64>()?
+}
+
+fn dump_refused() -> bool needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let _ = dump_schema()?
+        false
+    } catch { _ => true }
+}
+
+fn load_refused(path: str = "", url: str = "") -> bool needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let _ = load_schema(path, url)?
+        false
+    } catch { _ => true }
+}
+
+test "comments, collation and generated columns" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert priced_lines().contains("MARROW COMMENT ON TABLE lines IS 'Order lines'")
+        assert priced_lines().contains("code TEXT COLLATE \"NOCASE\"")
+        assert migrate(dumped_migrations())? == 2
+        add_line(3, 4)?
+        assert query("lines").sum<i64>("total")? is .Some(total) && total == 12
+        assert query("lines").sum<i64>("twice")? is .Some(twice) && twice == 6
+        assert has_column("lines", "total")?
+        assert has_column("lines", "twice")?
+        let _ = sql"UPDATE lines SET code = 'ABC'".exec()?
+        assert query("lines").where_eq("code", "abc").exists()?
+        // A comment is undone with its column, and SQLite ignores it.
+        let all = dumped_migrations()
+        all.push(noted_migration())
+        assert migrate(all)? == 1
+        assert rollback(all)?.starts_with("rolled back 3")
+        assert !has_column("lines", "note")?
+    }
+}
+
+test "a column cannot be changed into a generated one" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert migrate(dumped_migrations())? == 2
+        add_line(3, 4)?
+        let all = dumped_migrations()
+        all.push(sql.Migration { version: 3, name: "worked", up: alter_table("lines").integer("amount").stored_as("price").change().build() })
+        assert (try migrate(all)).is_err()
+        assert sql"SELECT amount FROM lines".scalar<i64>()? == 4
+    }
+}
+
+test "changing a column keeps the others' generated values and collation" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert migrate(dumped_migrations())? == 2
+        add_line(3, 4)?
+        let all = dumped_migrations()
+        all.push(sql.Migration { version: 3, name: "noted", up: alter_table("lines").text("code").nullable().comment("kept").change().build() })
+        assert migrate(all)? == 1
+        assert sql"SELECT total FROM lines".scalar<i64>()? == 12
+        let _ = sql"UPDATE lines SET code = 'ABC'".exec()?
+        assert query("lines").where_eq("code", "abc").exists()?
+    }
+}
+
+test "each reads one row at a time, and each_by_id may delete them" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert migrate(dumped_migrations())? == 2
+        for price in [1i64, 2, 3, 4, 5, 6, 7] { add_line(price, 1)? }
+        let seen: Vec<i64> = []
+        assert query("lines").order_by_desc("price").each<PricedLine>(3, { line =>
+            seen.push(line.price)
+            true
+        })?
+        assert seen.len() == 7 && seen[0] == 7 && seen[6] == 1
+        let count: u64 = 0
+        assert !query("lines").order_by("id").each<PricedLine>(3, { line =>
+            count += 1
+            line.id < 4
+        })?
+        assert count == 4
+        assert query("lines").each_by_id<PricedLine>(2, { line => line.id }, { line =>
+            let id = line.id
+            let _ = sql"DELETE FROM lines WHERE id = $id".exec()?
+            true
+        })?
+        assert query("lines").count()? == 0
+    }
+}
+
+test "a new database is loaded from the schema dump, then migrates on" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        provide { sql.sqlite.Memory } {
+            // Nothing to dump, so nothing is written over an earlier dump.
+            assert dump_refused()
+            assert migrate(dumped_migrations())? == 2
+            add_line(3, 4)?
+            assert dump_schema()? == "database/schema/sqlite-schema.sql"
+            // The database that was dumped keeps its rows.
+            assert !load_schema()?
+            assert query("lines").count()? == 1
+        }
+        provide { sql.sqlite.Memory } {
+            let all = dumped_migrations()
+            all.push(noted_migration())
+            // Only the migration after the dump runs, so the old ones may go.
+            assert migrate_from_schema([noted_migration()])? == 1
+            assert schema_objects()? == 5
+            assert has_column("lines", "note")?
+            assert migration_status(all)?.len() == 3
+            assert migrate(all)? == 0
+            add_line(20, 2)?
+            assert query("dear").count()? == 1
+            assert sql"INSERT INTO tags(line_id) VALUES(1) RETURNING id".returning_one<NewTagId>()?.id == 1
+            assert sql"SELECT label FROM tags".query_one<TagText>()?.label == "A;B"
+
+            assert fresh_from_schema(all)? == 1
+            assert query("lines").count()? == 0
+        }
+    }
+}
+
+test "a dump is never loaded over tables that have no migration record" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        provide { sql.sqlite.Memory } {
+            assert migrate(dumped_migrations())? == 2
+            let _ = dump_schema()?
+        }
+        provide { sql.sqlite.Memory } {
+            sql.exec_script("CREATE TABLE keep(a INTEGER); INSERT INTO keep VALUES(1)")?
+            assert load_refused()
+            assert sql"SELECT COUNT(*) FROM keep".scalar<i64>()? == 1
+            assert !has_table("lines")?
+        }
+        // A statement that fails leaves the database as it was.
+        provide { sql.sqlite.Memory } {
+            std.sys.Fs.write_atomic("broken.sql", "-- marrow schema dump: sqlite\nCREATE TABLE a(x INTEGER)\n--;\nCREATE NONSENSE\n--;\n")?
+            assert load_refused("broken.sql")
+            assert !has_table("a")?
+            assert !load_schema("missing.sql")?
+        }
+    }
+}
+
+@derive(sql.Row)
+struct NewTagId {
+    id: i64
+}
+
+@derive(sql.Row)
+struct TagText {
+    label: str
+}
+
+test "a password is kept out of the arguments of PostgreSQL's programs" {
+    let (address, password) = without_password("postgres://me:p%40ss@db:5432/shop?sslmode=disable")
+    assert address == "postgres://me@db:5432/shop?sslmode=disable"
+    assert password is .Some(secret) && secret == "p@ss"
+    let (plain, none) = without_password("postgres://me@db:5432/shop")
+    assert plain == "postgres://me@db:5432/shop"
+    assert none is .None
+}
+
+test "PostgreSQL: modifiers, the dump and its load" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pkgj")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let dir = std.r#test.TempDir.with_prefix("marrow-dump")?
+        defer dir.close() ?? ()
+        let file = "${dir.path()}/pgsql-schema.sql"
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let lines = sql.Migration { version: 1, name: "lines", up: create_table("lines").table_comment("Order lines").id().integer("price").comment("In pence, don't round; ever").integer("amount").integer("total").stored_as("price * amount").text("code").nullable().collation("C").build() }
+            assert migrate([lines.clone()])? == 1
+            add_line(3, 4)?
+            assert sql"SELECT total FROM lines".scalar<i64>()? == 12
+            assert sql"SELECT col_description(to_regclass('lines'), 2)".scalar<str>()? == "In pence, don't round; ever"
+            for c in columns("lines")? {
+                if c.name == "total" { assert c.default is .None }
+            }
+            let changed = sql.Migration { version: 2, name: "code", up: alter_table("lines").text("code").nullable().collation("POSIX").change().build() }
+            assert migrate([lines.clone(), changed.clone()])? == 1
+            assert sql"SELECT CAST(collation_name AS TEXT) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'lines' AND column_name = 'code'".scalar<str>()? == "POSIX"
+
+            assert dump_schema(file, url)? == file
+            assert !load_schema(file, url)?
+            assert sql"SELECT COUNT(*) FROM lines".scalar<i64>()? == 1
+
+            let schema = sql"SELECT CAST(current_schema() AS TEXT) AS name".query_one<Named>()?.name
+            sql.Db.exec_script("DROP SCHEMA $schema CASCADE; CREATE SCHEMA $schema")?
+            // Over a table of its own it is refused.
+            sql.Db.exec_script("CREATE TABLE $schema.keep(a INTEGER)")?
+            assert load_refused(file, url)
+            sql.Db.exec_script("DROP TABLE $schema.keep")?
+
+            let note = sql.Migration { version: 3, name: "note", up: alter_table("lines").string("note").nullable().build() }
+            assert migrate_from_schema([note.clone()], file, url)? == 1
+            assert has_column("lines", "note")?
+            assert migrate([lines, changed, note])? == 0
+            add_line(5, 2)?
+            assert sql"SELECT total FROM lines".scalar<i64>()? == 10
+            drop_schema("marrow_t_pkgj")?
+        }
+    } }
+}
