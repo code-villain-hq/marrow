@@ -1,0 +1,130 @@
+namespace marrow
+
+@derive(std.Json)
+pub enum SampleEvent {
+    Shipped { order: i64 }
+    Closed
+}
+
+@derive(Copy)
+struct SampleRefused {}
+
+fn sample_listeners(event: SampleEvent) -> Vec<Listener> {
+    match event {
+        .Shipped { .. } => [listener("note"), queued_listener("invoice", JobOptions { tries: 5 }), listener("note")]
+        .Closed => []
+    }
+}
+
+fn sample_listen(name: str, event: SampleEvent) needs { sql.Db } fails { sql.Error, SampleRefused } {
+    if name == "refuse" { fail SampleRefused {} }
+    if event is .Shipped { order } {
+        let _ = sql"INSERT INTO heard(name, number) VALUES($name, $order)".exec()?
+    }
+}
+
+fn sample_dispatch(event: SampleEvent) needs { Events, sql.Db, std.sys.Clock } fails { sql.Error, SampleRefused } {
+    emit(event, sample_listeners(event), { name, heard => sample_listen(name, heard)? })?
+}
+
+fn heard_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM heard".scalar<i64>()?
+}
+
+fn sample_tables() needs { sql.Db } fails { sql.Error } {
+    let all = service_migrations(1)
+    all.append_move(queue_migrations(3))
+    let _ = sql.migrate(all)?
+    let _ = sql"CREATE TABLE heard(name TEXT NOT NULL, number BIGINT NOT NULL)".exec()?
+}
+
+test "listeners run in order and queued ones become jobs" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Events.Live } {
+        sample_tables()?
+        sample_dispatch(SampleEvent.Shipped { order: 7 })?
+        sample_dispatch(SampleEvent.Closed)?
+        // A listener registered twice runs twice.
+        assert heard_count()? == 2
+        let jobs = queued_jobs(LISTENER_JOB)?
+        assert jobs.len() == 1 && jobs[0].max_tries == 5
+        run_listener(jobs[0], { name, heard => sample_listen(name, heard)? })?
+        assert sql"SELECT COUNT(*) FROM heard WHERE name = 'invoice' AND number = 7".scalar<i64>()? == 1
+    }
+}
+
+test "the first failing listener stops the others" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Events.Live } {
+        sample_tables()?
+        let refused = try {
+            emit(SampleEvent.Closed, [listener("refuse"), queued_listener("invoice")], { name, heard => sample_listen(name, heard)? })?
+            false
+        } catch {
+            SampleRefused {} => true
+            _ => ?
+        }
+        assert refused
+        assert queued_jobs()?.is_empty()
+    }
+}
+
+test "a queued listener is dropped with its transaction" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Events.Live } {
+        sample_tables()?
+        let undone = try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    sample_dispatch(SampleEvent.Shipped { order: 1 })?
+                    fail SampleRefused {}
+                }
+            })?
+            false
+        } catch {
+            SampleRefused {} => true
+            _ => ?
+        }
+        assert undone
+        assert queued_jobs()?.is_empty()
+        assert heard_count()? == 0
+    }
+}
+
+test "a fake keeps events from their listeners" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Events.Fake } {
+        sample_tables()?
+        sample_dispatch(SampleEvent.Shipped { order: 3 })?
+        sample_dispatch(SampleEvent.Closed)?
+        assert heard_count()? == 0 && queued_jobs()?.is_empty()
+        assert faked_events().len() == 2
+        assert faked_events("Closed").len() == 1
+        let shipped = faked_events("Shipped")
+        let back = std.json.decode<SampleEvent>(shipped[0].payload)?
+        assert back is .Shipped { order } && order == 3
+    }
+}
+
+test "a fake can be limited to some events" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sample_tables()?
+        let closed: Vec<str> = ["Closed"]
+        provide { Events.Only(closed.clone()) } {
+            sample_dispatch(SampleEvent.Shipped { order: 1 })?
+            sample_dispatch(SampleEvent.Closed)?
+            assert faked_events().len() == 1
+        }
+        assert heard_count()? == 2
+        provide { Events.Except(closed) } {
+            sample_dispatch(SampleEvent.Shipped { order: 1 })?
+            sample_dispatch(SampleEvent.Closed)?
+            assert faked_events("Shipped").len() == 1
+            assert faked_events("Closed").is_empty()
+        }
+        assert heard_count()? == 2
+    }
+}
+
+test "authentication events can be dispatched" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Events.Fake } {
+        emit(AuthEvent.LoggedOut { user: 4 }, [], { _, _ => })?
+        assert faked_events("LoggedOut").len() == 1
+    }
+}

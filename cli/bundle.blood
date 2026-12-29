@@ -40,6 +40,7 @@ Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep 
 - public pages: the home page and the lists and record pages of generated resources are built once and served to everyone, with each visitor's menu, message and owner buttons added per request. Opt in your own with `r.public_fixed(name)` or `r.public_live(name, vary)` in `routes/web.blood`; `./app build` prebuilds the fixed ones into `dist/`
 - `islands/`: WebAssembly islands, from `marrow make:island <name>`
 - `jobs/handle.blood`: queued jobs
+- `events/listeners.blood`: the app's events and who listens to them
 - `console/schedule.blood`, `console/commands.blood`: scheduled work and your own commands
 
 Commands: `blood run -- migrate`, `migrate:status`, `db:seed [name]`, `queue:work`, `queue:drain`, `schedule:run`, `token:create`, `token:revoke`, `token:prune`.
@@ -214,6 +215,46 @@ pub fn seed(name: str) needs { sql.Db } fails { sql.Error } {
     // marrow:seeds
 }
 "## },
+        File { path: "events/listeners.blood", text: r##"namespace events
+
+/// What has happened in the app. Dispatch one with `events.dispatch`.
+@derive(std.Json)
+pub enum Event {
+    Noted { message: str }
+}
+
+/// Each event's listeners, in the order they run. `marrow.queued_listener`
+/// leaves one to `queue:work`.
+fn listeners(event: Event) -> Vec<marrow.Listener> {
+    match event {
+        .Noted { .. } => [marrow.listener("log")]
+    }
+}
+
+/// Runs one listener. Add what listeners need to these rows and to `run_queued`.
+fn listen(name: str, event: Event) needs { std.sys.Stdio } fails { marrow.Abort } {
+    if name == "log" && event is .Noted { message } {
+        std.sys.Stdio.eprintln(message)
+        return
+    }
+    marrow.abort(500, "no listener is named $name")?
+}
+
+pub fn dispatch(event: Event) needs { marrow.Events, sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
+    marrow.emit(event, listeners(event), { name, heard => listen(name, heard)? })?
+}
+
+/// Runs a queued listener for `jobs.handle`.
+pub fn run_queued(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
+    try {
+        marrow.run_listener(job, { name, heard: Event => listen(name, heard)? })?
+        .None
+    } catch {
+        std.json.Bad { .. } => .Some("the queued event cannot be read")
+        marrow.Abort { message } => .Some(message.clone())
+    }
+}
+"## },
         File { path: "http/errors.blood", text: r##"namespace errors
 
 /// Every response passes through here on its way out: API clients get errors as
@@ -286,6 +327,7 @@ pub fn after(name: str, req: http.Request, mut session: marrow.Session, move res
 
 /// Runs one queued job. `.None` means it worked; `.Some` says why it did not.
 pub fn handle(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
+    if job.name == marrow.LISTENER_JOB { return events.run_queued(job) }
     if job.name == "log" {
         std.sys.Stdio.eprintln(job.payload)
         return .None
@@ -325,7 +367,7 @@ fn mail_port() -> u16 needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, s
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, marrow.BuildRefused, marrow.BadDatabase } {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.Events.Live } {
         let command = std.os.args().get_cloned(0) ?? "serve"
         let port_text = marrow.setting("APP_PORT", "3000")
         let port = std.num.parse_u64(port_text)?
@@ -779,6 +821,15 @@ test "assets are fingerprinted, kept for a year by that address, and revalidated
         // A page made for one visitor is not to be kept.
         assert http.call(.Get, "/login").header("Cache-Control") is .Some(p) && p == "private, no-store"
         assert http.call(.Get, "/nope").header("Cache-Control") is .Some(m) && m == "private, no-store"
+    }
+}
+"## },
+        File { path: "tests/events_tests.blood", text: r##"namespace app
+
+test "a dispatched event can be faked" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, marrow.Events.Fake } {
+        events.dispatch(events.Event.Noted { message: "hello" })?
+        assert marrow.faked_events("Noted").len() == 1
     }
 }
 "## },
@@ -1957,6 +2008,7 @@ fn confirm_password(req: http.Request, mut session: Session, user: User) -> http
 
 /// What happened at sign-in, for `Session.auth_events`. No event carries a
 /// password, code, token or secret; `user` is the account's id.
+@derive(std.Json)
 pub enum AuthEvent {
     Registered { user: i64 }
     /// Just before a password is checked. `login` is what was typed.
@@ -4053,6 +4105,173 @@ pub fn Encrypter.encrypt(e: Encrypter, context: str, plain: str) -> str needs { 
 /// another context or was encrypted with a key that is no longer listed.
 pub fn Encrypter.decrypt(e: Encrypter, context: str, stored: str) -> Option<str> {
     open_with_keys(COLUMN_LABEL, e.key, e.previous, context, stored)
+}
+"## },
+        File { path: "vendor/marrow/core/events.blood", text: r##"namespace marrow
+
+// Events and their listeners. The app names its events as the variants of an
+// enum, says which listeners each has, and runs a listener by name:
+//
+//     @derive(std.Json)
+//     pub enum Event {
+//         Shipped { order: i64 }
+//     }
+//
+//     /// The registration: each event's listeners, in the order they run.
+//     fn listeners(event: Event) -> Vec<marrow.Listener> {
+//         match event {
+//             .Shipped { .. } => [marrow.listener("thank"), marrow.queued_listener("invoice")]
+//         }
+//     }
+//
+//     fn listen(name: str, event: Event) needs { sql.Db } fails { sql.Error, marrow.Abort } { .. }
+//
+//     pub fn dispatch(event: Event) needs { marrow.Events, sql.Db, std.sys.Clock } fails { sql.Error, marrow.Abort } {
+//         marrow.emit(event, listeners(event), { name, heard => listen(name, heard)? })?
+//     }
+//
+// A listener is named rather than stored because Blood cannot keep a function
+// that reads the database or fails.
+
+/// The queued job that runs one listener.
+pub const LISTENER_JOB: str = "marrow.listener"
+
+/// One listener of an event.
+pub struct Listener {
+    pub name: str
+    /// `.Some` leaves the listener to the queue worker.
+    pub queued: Option<JobOptions> = .None
+}
+
+/// A listener that runs as the event is dispatched.
+pub fn listener(name: str) -> Listener {
+    Listener { name: name.clone() }
+}
+
+/// A listener that `queue:work` runs later, with its own delay, tries, backoff
+/// and queue. Needs `queue_migrations`.
+pub fn queued_listener(name: str, move options: JobOptions = JobOptions {}) -> Listener {
+    Listener { name: name.clone(), queued: .Some(move options) }
+}
+
+@derive(std.Json)
+pub struct ListenerJob {
+    pub listener: str
+    pub event: str
+}
+
+/// An event a fake kept.
+pub struct FakedEvent {
+    /// The variant's name.
+    pub name: str
+    /// The whole event as JSON: `std.json.decode<Event>` reads it back.
+    pub payload: str
+}
+
+/// Where dispatched events go first. `Events.Live`, the default, lets every
+/// event reach its listeners. A test provides `Events.Fake`, or `Events.Only`
+/// or `Events.Except` with variant names, to keep events instead. An app's
+/// `main` provides `Events.Live`, and a test one of them:
+///
+///     provide { marrow.Events.Fake } {
+///         ship(order)?
+///         assert marrow.faked_events("Shipped").len() == 1
+///     }
+pub service Events default Events.Live {
+    /// Whether the event is kept, so that no listener hears it.
+    fn take(name: str, payload: str) -> bool;
+    fn kept() -> Vec<FakedEvent>;
+}
+
+pub layer Events.Live: Events {
+    fn take(name: str, payload: str) -> bool { false }
+    fn kept() -> Vec<FakedEvent> { [] }
+}
+
+pub layer Events.Fake: Events {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(Vec.new())
+
+    fn take(name: str, payload: str) -> bool {
+        std.sync.Shared.with_mutex(seen) { mut all => all.push(payload.clone()) }
+        true
+    }
+    fn kept() -> Vec<FakedEvent> { read_faked(std.sync.Shared.with_mutex(seen) { mut all => all.clone() }) }
+}
+
+/// Fakes the named events; the others reach their listeners.
+pub layer Events.Only(move names: Vec<str>): Events {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(Vec.new())
+
+    fn take(name: str, payload: str) -> bool {
+        if !names.contains(name) { return false }
+        std.sync.Shared.with_mutex(seen) { mut all => all.push(payload.clone()) }
+        true
+    }
+    fn kept() -> Vec<FakedEvent> { read_faked(std.sync.Shared.with_mutex(seen) { mut all => all.clone() }) }
+}
+
+/// Fakes every event but the named ones.
+pub layer Events.Except(move names: Vec<str>): Events {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(Vec.new())
+
+    fn take(name: str, payload: str) -> bool {
+        if names.contains(name) { return false }
+        std.sync.Shared.with_mutex(seen) { mut all => all.push(payload.clone()) }
+        true
+    }
+    fn kept() -> Vec<FakedEvent> { read_faked(std.sync.Shared.with_mutex(seen) { mut all => all.clone() }) }
+}
+
+/// The variant's name in an encoded event: `"Name"` or `{"Name":{..}}`.
+fn event_name(payload: str) -> str {
+    let parts = payload.split("\"")
+    parts.get_cloned(1) ?? ""
+}
+
+fn read_faked(payloads: Vec<str>) -> Vec<FakedEvent> {
+    let found: Vec<FakedEvent> = []
+    for payload in payloads {
+        found.push(FakedEvent { name: event_name(payload), payload: payload.clone() })
+    }
+    found
+}
+
+/// The events a fake kept under `name`, oldest first; every one when it is empty.
+pub fn faked_events(name: str = "") -> Vec<FakedEvent> needs { Events } {
+    let found: Vec<FakedEvent> = []
+    for event in Events.kept() {
+        if name.is_empty() || event.name == name {
+            found.push(FakedEvent { name: event.name.clone(), payload: event.payload.clone() })
+        }
+    }
+    found
+}
+
+/// Dispatches an event. Its listeners are taken in order: `run` is called for
+/// each one that is not queued, and a job is queued for each one that is. The
+/// first failure stops the rest. Inside a transaction, queued listeners are
+/// seen by workers only once it commits and are dropped if it rolls back; the
+/// others run at once, inside it.
+pub fn emit<T: std.Json>(event: T, listeners: Vec<Listener>, run: (str, T) -> () fails E) needs { Events, sql.Db, std.sys.Clock } fails { sql.Error, E } {
+    let payload = std.json.encode(event)
+    if Events.take(event_name(payload), payload) { return }
+    for listener in listeners {
+        match listener.queued {
+            .None => run(listener.name, event)?
+            .Some(options) => {
+                let job = ListenerJob { listener: listener.name.clone(), event: payload.clone() }
+                push_job(LISTENER_JOB, std.json.encode(job), options, "", "", 0)?
+            }
+        }
+    }
+}
+
+/// Runs the listener a `LISTENER_JOB` holds. A payload that no longer matches
+/// the event enum fails with `std.json.Bad`.
+pub fn run_listener<T: std.Json>(job: Job, run: (str, T) -> () fails E) fails { std.json.Bad, E } {
+    let queued = std.json.decode<ListenerJob>(job.payload)?
+    let event = std.json.decode<T>(queued.event)?
+    run(queued.listener, event)?
 }
 "## },
         File { path: "vendor/marrow/core/features.blood", text: r##"namespace marrow
