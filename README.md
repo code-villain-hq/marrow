@@ -523,9 +523,9 @@ A presence channel is refused unless the same layer also defines `member`. It an
     }
 ```
 
-Send with `marrow.broadcast_presence("room.1", "moved", json)?`. Joining takes the signature from `/broadcasting/auth`, and the connection's own sign-in and your rule are checked again when it joins, before each message and every 5 seconds; a connection that fails is closed. Signed-in members of a private or presence channel may whisper (`client-` events) to each other; the server adds the sender's `user_id` on presence channels. The handshake needs this site's `Origin`.
+Send with `marrow.broadcast_presence("room.1", "moved", json)?`. Joining takes the signature from `/broadcasting/auth`, and the connection's own sign-in and your rule are checked again when it joins, before each message and every 5 seconds; a connection that fails is closed. Client events and members coming and going trust a check up to 3 seconds old. Signed-in members of a private or presence channel may whisper (`client-` events) to each other; the server adds the sender's `user_id` on presence channels. The handshake needs this site's `Origin`, with the scheme of `APP_URL`: behind HTTPS, set `APP_URL` to the `https://` address, or browsers are refused (streams that send an `Origin` too).
 
-Limits: 32 channels and 100 messages in 10 seconds per connection, 10 KiB per message from a client, 100 members per presence channel. Connections count against the same two settings as streams. Presence is held in one process: behind several, each lists only its own members, though broadcasts reach all. There is no `toOthers`, cache channels, Pusher HTTP API or TLS of its own (put a proxy in front).
+Limits: 32 channels and 100 messages in 10 seconds per connection, 10 client events a second per user, 10 KiB per message from a client, 100 members per presence channel. Connections count against the same two settings as streams. A connection that does not keep reading is dropped after 10 seconds, or sooner when more than 8 MiB wait for it. Presence is held in one process: behind several, each lists only its own members, though broadcasts reach all. There is no `toOthers`, cache channels, Pusher HTTP API or TLS of its own (put a proxy in front).
 
 ### Limits and streams
 

@@ -27,8 +27,15 @@ const RATE_WINDOW_MS: u64 = 10_000
 /// it is closed.
 const PING_AFTER_MS: u64 = 60_000
 const PONG_WITHIN_MS: u64 = 30_000
-/// The messages that may wait to be written to one connection.
-const MAX_WAITING: u64 = 1024
+/// The messages, and their bytes, that may wait for one connection. Past
+/// either it reads too slowly to keep and is dropped.
+const MAX_WAITING: u64 = 4096
+const MAX_WAITING_BYTES: u64 = 8_388_608
+/// Client events one user may send in a second, over all their connections.
+const WHISPERS_PER_SECOND: u64 = 10
+/// How long a grant is trusted for what other clients do (client events,
+/// members coming and going). A broadcast of the server's is checked anew.
+const SOCKET_GRANT_MS: u64 = 3000
 
 /// A channel a connection is on.
 struct JoinedChannel {
@@ -37,6 +44,8 @@ struct JoinedChannel {
     info: str = ""
     /// The last broadcast there was when it joined; it gets none older.
     since: i64
+    /// When the rule last allowed it.
+    checked_ms: u64 = 0
 }
 
 /// One WebSocket connection, as the protocol sees it.
@@ -46,8 +55,11 @@ struct Peer {
     who: Listening
     socket_id: str
     joined: Vec<JoinedChannel> = []
-    /// Messages to write.
+    /// Messages to write, and their bytes.
     out: Vec<str> = []
+    out_bytes: u64 = 0
+    /// Too much was waiting: the connection is to be dropped.
+    overflowed: bool = false
     /// The WebSocket close code, once the connection is to end.
     ending: Option<u16> = .None
     seen_ms: u64
@@ -63,8 +75,22 @@ fn Peer.find(p: Peer, channel: str) -> Option<u64> {
     .None
 }
 
+/// Queues `message`. One that does not fit is not skipped silently: the
+/// connection is dropped.
 fn Peer.push(mut p: Peer, message: str) {
-    if p.out.len() < MAX_WAITING { p.out.push(message.clone()) }
+    if p.out.len() >= MAX_WAITING || p.out_bytes + message.len() > MAX_WAITING_BYTES {
+        p.overflowed = true
+        return
+    }
+    p.out_bytes += message.len()
+    p.out.push(message.clone())
+}
+
+/// One user's client events in the current second.
+@derive(Copy)
+struct Whispers {
+    since_ms: u64
+    sent: u64
 }
 
 /// The connections of one server process.
@@ -74,6 +100,9 @@ struct Hub {
     peers: Vec<Peer> = []
     cursor: BroadcastCursor = BroadcastCursor {}
     next: u64 = 0
+    /// The time of the message or tick in hand.
+    now_ms: u64 = 0
+    whispers: Map<i64, Whispers> = Map.new<i64, Whispers>()
 }
 
 /// The key `auth` signatures are made with.
@@ -151,11 +180,21 @@ fn Hub.index(h: Hub, key: u64) -> Option<u64> {
 fn Hub.drop_peer(mut h: Hub, key: u64) needs { sql.Db, Channels, std.sys.Stdio } {
     let .Some(i) = h.index(key) else { return }
     h.leave_all(i)
-    let kept: Vec<Peer> = []
-    for peer in h.peers {
-        if peer.key != key { kept.push(peer.clone()) }
+    // Moved, not copied: their waiting messages can be large.
+    let all = std.mem.replace(mut h.peers, Vec.new<Peer>())
+    for peer in move all {
+        if peer.key != key { h.peers.push(move peer) }
     }
-    h.peers = kept
+}
+
+/// Whether peer `i` may still be sent what is on the guarded `channel`, asking
+/// the rule unless it allowed it less than `trust_ms` ago.
+fn Hub.may(mut h: Hub, i: u64, channel: str, trust_ms: u64) -> bool needs { sql.Db, Channels, std.sys.Stdio } {
+    let .Some(at) = h.peers[i].find(channel) else { return false }
+    if h.now_ms < h.peers[i].joined[at].checked_ms + trust_ms { return true }
+    if h.peers[i].who.grant(channel) is .None { return false }
+    h.peers[i].joined[at].checked_ms = h.now_ms
+    true
 }
 
 /// Takes peer `i` off every channel and marks it to be closed with `code`.
@@ -199,12 +238,11 @@ fn Hub.leave(mut h: Hub, i: u64, channel: str) needs { sql.Db, Channels, std.sys
 }
 
 /// Queues `message` for every connection on `channel` except peer `except`.
-/// On a guarded channel each one is asked about again first, and one no longer
-/// allowed is closed instead.
+/// On a guarded channel one no longer allowed is closed instead.
 fn Hub.publish(mut h: Hub, except: u64, channel: str, message: str) needs { sql.Db, Channels, std.sys.Stdio } {
     for j in 0..h.peers.len() {
         if j == except || h.peers[j].ending is .Some(_) || h.peers[j].find(channel) is .None { continue }
-        if guarded(channel) && h.peers[j].who.grant(channel) is .None {
+        if guarded(channel) && !h.may(j, channel, SOCKET_GRANT_MS) {
             h.refuse(j)
             continue
         }
@@ -301,6 +339,7 @@ fn Hub.heard_from(mut h: Hub, key: u64, now_ms: u64) {
 fn Hub.receive(mut h: Hub, key: u64, text: str, now_ms: u64) needs { sql.Db, Channels, std.sys.Stdio } fails { sql.Error } {
     let .Some(i) = h.index(key) else { return }
     if h.peers[i].ending is .Some(_) { return }
+    h.now_ms = now_ms
     h.heard_from(key, now_ms)
     if now_ms - h.peers[i].window_ms >= RATE_WINDOW_MS {
         h.peers[i].window_ms = now_ms
@@ -369,7 +408,7 @@ fn Hub.join(mut h: Hub, i: u64, message: Incoming) needs { sql.Db, Channels, std
     }
     if !already {
         let since = last_broadcast()?
-        h.peers[i].joined.push(JoinedChannel { channel: channel.clone(), info: info.clone(), since })
+        h.peers[i].joined.push(JoinedChannel { channel: channel.clone(), info: info.clone(), since, checked_ms: h.now_ms })
     }
     let data = if presence { h.roster(channel) } else { "{}" }
     h.peers[i].push(wire_message("pusher_internal:subscription_succeeded", channel, data))
@@ -394,10 +433,18 @@ fn Hub.whisper(mut h: Hub, i: u64, message: Incoming) needs { sql.Db, Channels, 
         h.peers[i].push(error_message(4009, "The client is not a member of the specified channel."))
         return
     }
-    if h.peers[i].who.grant(channel) is .None {
+    if !h.may(i, channel, SOCKET_GRANT_MS) {
         h.refuse(i)
         return
     }
+    let user = h.peers[i].who.user
+    let window = h.whispers.lookup(user) ?? Whispers { since_ms: h.now_ms, sent: 0 }
+    if h.now_ms >= window.since_ms + 1000 { window = Whispers { since_ms: h.now_ms, sent: 0 } }
+    if window.sent >= WHISPERS_PER_SECOND {
+        h.peers[i].push(error_message(4301, "Rate limit exceeded"))
+        return
+    }
+    h.whispers.insert(user, Whispers { since_ms: window.since_ms, sent: window.sent + 1 })
     let from = if channel.starts_with(PRESENCE_PREFIX) { ",\"user_id\":${std.json.encode("${h.peers[i].who.user}")}" } else { "" }
     h.publish(i, channel, "{\"event\":${std.json.encode(message.event)},\"channel\":${std.json.encode(channel)},\"data\":${message.payload}$from}")
 }
@@ -405,6 +452,10 @@ fn Hub.whisper(mut h: Hub, i: u64, message: Incoming) needs { sql.Db, Channels, 
 /// What time brings: new broadcasts, rechecks of guarded channels, pings and
 /// the end of old connections.
 fn Hub.tick(mut h: Hub, now_ms: u64) needs { sql.Db, Channels, std.sys.Clock, std.sys.Stdio } {
+    h.now_ms = now_ms
+    for user in h.whispers.keys() {
+        if h.whispers.lookup(user) is .Some(window) && now_ms >= window.since_ms + 1000 { let _ = h.whispers.remove(user) }
+    }
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let start: Option<i64> = .None
     for i in 0..h.peers.len() {
@@ -430,7 +481,8 @@ fn Hub.tick(mut h: Hub, now_ms: u64) needs { sql.Db, Channels, std.sys.Clock, st
                 if guarded(joined.channel) { channels.push(joined.channel.clone()) }
             }
             for channel in channels {
-                if h.peers[i].who.grant(channel) is .None {
+                // Asked whatever was asked a moment ago.
+                if !h.may(i, channel, 0) {
                     h.refuse(i)
                     break
                 }
@@ -463,7 +515,8 @@ fn Hub.tick(mut h: Hub, now_ms: u64) needs { sql.Db, Channels, std.sys.Clock, st
             if h.peers[i].ending is .Some(_) { continue }
             let .Some(at) = h.peers[i].find(row.channel) else { continue }
             if row.id <= h.peers[i].joined[at].since { continue }
-            if guarded(row.channel) && h.peers[i].who.grant(row.channel) is .None {
+            // Asked once for all the rows of this tick.
+            if guarded(row.channel) && !h.may(i, row.channel, 1) {
                 h.refuse(i)
                 continue
             }
