@@ -528,6 +528,22 @@ Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting 
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`.
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
 
+## Authentication events
+
+The sign-in pages record what happened: registering, sign-in attempts, failures and limits, signing in and out, password and email changes, and two-factor steps. Read them after `marrow.auth`, and after `marrow.auth_api_heard` for `POST /api/tokens`:
+
+```blood
+let response = marrow.auth(req, mut session, config)
+for event in session.auth_events() {
+    match event {
+        .LoginFailed { login, .. } => std.sys.Stdio.eprintln("failed sign-in for $login")
+        _ => {}
+    }
+}
+```
+
+Calling `marrow.delete_account` or the like yourself records nothing. Your code runs in the request, so queue slow work with `marrow.dispatch`. Events carry account ids and what was typed as the login, never a password, code or token.
+
 ## Two-factor and notifications
 
 - Signed-in users turn on two-factor sign-in at `/two-factor`. The setup page shows a QR code, drawn by Marrow itself, and the key to type instead. Recovery codes are shown once; the same page makes new ones after asking for the password. Turning it off signs out the account's other sessions.

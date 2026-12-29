@@ -66,7 +66,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Concurrency and tasks, Processes | Partial | requests are served on several threads with connection and time limits; `std.tasks` and `marrow.together` run work beside each other, only as far as threads are spare; no async, so hashing and queries hold their thread |
 | Feature flags | Partial | on or off for everyone, `feature:on` and `feature:off` |
 | Localization | Partial | `lang/<locale>.txt` and `Accept-Language`; built-in pages and messages stay English |
-| Events | Blood | call a function, or `marrow.dispatch` a job |
+| Events | Blood | call a function, or `marrow.dispatch` a job; the sign-in pages record authentication events for the app to read, with no registered listeners |
 | Workflows | Partial | recorded steps a retried job skips; no timers or signals |
 | Broadcasting | Blood | `pkg/http` server-sent events and WebSockets |
 | Package development | Blood | Blood packages |

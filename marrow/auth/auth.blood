@@ -145,7 +145,10 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
     }
     if route == AUTH + 2 { return .Some(login_form(mut session)) }
     if route == AUTH + 3 {
-        if client_limited(req, config, "login", CLIENT_LOGINS)? { return .Some(too_many_attempts()) }
+        if client_limited(req, config, "login", CLIENT_LOGINS)? {
+            session.events.push(AuthEvent.LoginThrottled { login: params(req).text("email").clone() })
+            return .Some(too_many_attempts())
+        }
         return .Some(login(req, mut session)?)
     }
     if route == AUTH + 11 || route == AUTH + 12 {
@@ -162,9 +165,13 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
     if route == AUTH + 13 || route == AUTH + 14 || route == AUTH + 15 || route == AUTH + 31 { return .Some(two_factor_route(req, mut session, config)?) }
     if route == AUTH + 16 || route == AUTH + 17 { return .Some(challenge_route(req, mut session, config)?) }
     if route == AUTH + 18 || route == AUTH + 19 {
-        if current_user(session)? is .None { return .Some(to_login(req, mut session)) }
+        let user = match current_user(session)? {
+            .Some(found) => found
+            .None => return .Some(to_login(req, mut session))
+        }
         if route == AUTH + 19 {
             end_other_sign_ins(session)?
+            session.events.push(AuthEvent.OtherDevicesLoggedOut { user: user.id })
             return .Some(redirect("/sessions"))
         }
         return .Some(sign_in_page(session, session.token())?)
@@ -205,6 +212,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         if route == AUTH + 29 { return .Some(delete_account_page(session.token())) }
         delete_account(user.id)?
         session.logout()?
+        session.events.push(AuthEvent.LoggedOut { user: user.id })
         session.flash("Your account has been deleted.")
         return .Some(redirect("/"))
     }
@@ -222,8 +230,10 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
     if route == AUTH + 7 { return .Some(reset_form(req, mut session)?) }
     if route == AUTH + 8 { return .Some(reset(req, mut session)?) }
     if route == AUTH + 4 {
+        let leaving = current_user(session)?
         end_sign_in(session)?
         session.logout()?
+        if leaving is .Some(user) { session.events.push(AuthEvent.LoggedOut { user: user.id }) }
         session.flash("Signed out.")
         return .Some(redirect("/"))
     }
@@ -305,7 +315,9 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
         return back(req, mut session, "/register", ["name", "email"], errors)
     }
     let id = sql"SELECT id FROM users WHERE email = $email".scalar<i64>()?
+    session.events.push(AuthEvent.Registered { user: id })
     sign_in(req, mut session, id, 0)?
+    session.events.push(AuthEvent.LoggedIn { user: id, remember: false })
     send_verification(User { id, name: name.clone(), email: email.clone(), role: "user" }, config)?
     session.flash("Welcome. Check your email to verify your address.")
     redirect(session.take_intended("/"))
@@ -313,7 +325,8 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
 
 fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let form = params(req)
-    match check_password(form.text("email"), form.text("password"))? {
+    let remember = form.text("remember") == "on"
+    match check_password(form.text("email"), form.text("password"), remember, mut session.events)? {
         .Limited => too_many_attempts()
         .Wrong => {
             let errors = Errors.new()
@@ -323,10 +336,12 @@ fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.D
         .Right(found) => {
             if two_factor_enabled(found.id)? {
                 let until = std.sys.Clock.wall().ns / 1_000_000_000 + CHALLENGE_SECONDS
-                session.challenge(found.id, found.session_version, form.text("remember") == "on", until)
+                session.challenge(found.id, found.session_version, remember, until)
+                session.events.push(AuthEvent.TwoFactorChallenged { user: found.id })
                 return redirect("/two-factor/challenge")
             }
-            sign_in(req, mut session, found.id, found.session_version, form.text("remember") == "on")?
+            sign_in(req, mut session, found.id, found.session_version, remember)?
+            session.events.push(AuthEvent.LoggedIn { user: found.id, remember })
             redirect(session.take_intended("/"))
         }
     }
@@ -342,25 +357,37 @@ enum Attempt {
 
 /// Checks a password, for the sign-in page and for API token sign-in alike, so
 /// both count against the same limit.
-fn check_password(typed: str, password: str) -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+fn check_password(typed: str, password: str, remember: bool, mut heard: Vec<AuthEvent>) -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let email = normalize_email(typed)
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let since = now - WINDOW_SECONDS
     sql"DELETE FROM login_attempts WHERE at < $since".exec()?
     // Taken before the password is checked: checking is slow, and requests that
     // arrive meanwhile must already see this one.
-    if !take_login_attempt(email, now)? { return .Limited }
+    if !take_login_attempt(email, now)? {
+        heard.push(AuthEvent.LoginThrottled { login: typed.clone() })
+        return .Limited
+    }
+    heard.push(AuthEvent.AttemptingLogin { login: typed.clone(), remember })
     let known = stored_email(typed)? ?? ""
     let account = sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $known".query_opt<Account>()?
     let stored = match account {
         .Some(found) => found.password.clone()
         .None => NO_ACCOUNT.clone()
     }
-    if !verify_password(password, stored)? { return .Wrong }
+    if !verify_password(password, stored)? {
+        let user: Option<i64> = match account {
+            .Some(found) => .Some(found.id)
+            .None => .None
+        }
+        heard.push(AuthEvent.LoginFailed { user, login: typed.clone() })
+        return .Wrong
+    }
     match account {
         .Some(found) => {
             sql"DELETE FROM login_attempts WHERE email = $email".exec()?
             if needs_rehash(stored) { rehash_password(found.id, password, stored)? }
+            heard.push(AuthEvent.CredentialsValidated { user: found.id })
             .Right(found)
         }
         .None => .Wrong
@@ -402,7 +429,7 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
     let enabled = two_factor_enabled(user.id)?
     if route != AUTH + 13 {
         let id = user.id
-        if too_many("2fa:$id", 5, 60)? { return too_many_attempts() }
+        if codes_limited(mut session.events, id)? { return too_many_attempts() }
         let form = params(req)
         let stored = sql"SELECT password FROM users WHERE id = $id".scalar<str>()?
         if !verify_password(form.text("password"), stored)? {
@@ -412,12 +439,17 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
         if route == AUTH + 15 {
             disable_two_factor(id)?
             sign_out_others(req, mut session, id)?
+            session.events.push(AuthEvent.TwoFactorDisabled { user: id })
+            session.events.push(AuthEvent.OtherDevicesLoggedOut { user: id })
             session.flash("Two-factor sign-in is off. Other devices are signed out.")
             return redirect("/two-factor")
         }
         if route == AUTH + 31 {
             return match regenerate_recovery_codes(id)? {
-                .Some(codes) => recovery_codes_page("New recovery codes", codes)
+                .Some(codes) => {
+                    session.events.push(AuthEvent.RecoveryCodesGenerated { user: id })
+                    recovery_codes_page("New recovery codes", codes)
+                }
                 .None => redirect("/two-factor")
             }
         }
@@ -426,7 +458,10 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
             session.flash("That code is not right. Check your device's clock.")
             return redirect("/two-factor")
         }
-        return recovery_codes_page("Two-factor sign-in is on", enable_two_factor(id)?)
+        let codes = enable_two_factor(id)?
+        session.events.push(AuthEvent.TwoFactorEnabled { user: id })
+        session.events.push(AuthEvent.RecoveryCodesGenerated { user: id })
+        return recovery_codes_page("Two-factor sign-in is on", codes)
     }
     let flash = notice(session.take_notice())
     let csrf = csrf_field(session.token())
@@ -474,12 +509,14 @@ fn challenge_route(req: http.Request, mut session: Session, config: SessionConfi
             """
         return page(200, "Second step", body)
     }
-    if too_many("2fa:$id", 5, 60)? { return too_many_attempts() }
-    if !check_second_factor(id, params(req).text("code"), config)? {
+    if codes_limited(mut session.events, id)? { return too_many_attempts() }
+    if !answer_challenge(id, params(req).text("code"), config, mut session.events)? {
         session.flash("That code is not right.")
         return redirect("/two-factor/challenge")
     }
-    sign_in(req, mut session, id, session.version(), session.remembered())?
+    let remember = session.remembered()
+    sign_in(req, mut session, id, session.version(), remember)?
+    session.events.push(AuthEvent.LoggedIn { user: id, remember })
     redirect(session.take_intended("/"))
 }
 
@@ -502,7 +539,9 @@ fn verify(req: http.Request, mut session: Session, config: SessionConfig) -> htt
             session.flash("That verification link is for another account.")
             return redirect("/verify")
         }
+        let already = verified(id)?
         if verify_email(config.key, id, expires, signature)? {
+            if !already { session.events.push(AuthEvent.EmailVerified { user: id }) }
             session.flash("Email address verified.")
             return redirect(session.take_intended("/"))
         }
@@ -532,6 +571,7 @@ fn forgot(req: http.Request, mut session: Session, config: SessionConfig) -> htt
     if create_reset(email)? is .Some(token) {
         let link = "${config.url}/reset?token=$token&email=${escape_segment(email)}"
         send_mail(Mail { to: email.clone(), subject: "Reset your password", body: "Open this link within an hour: $link" }, config.queue_mail)?
+        if user_by_email(email)? is .Some(user) { session.events.push(AuthEvent.PasswordResetLinkSent { user: user.id }) }
     }
     // The same answer either way, so it does not tell who has an account.
     session.flash("If that address has an account, a reset link is on its way.")
@@ -575,6 +615,7 @@ fn reset(req: http.Request, mut session: Session) -> http.Response needs { sql.D
         session.flash("That reset link is invalid or has expired.")
         return redirect("/forgot")
     }
+    if user_by_email(email)? is .Some(user) { session.events.push(AuthEvent.PasswordReset { user: user.id }) }
     session.flash("Password changed. Sign in with the new one.")
     redirect("/login")
 }
