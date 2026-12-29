@@ -592,6 +592,17 @@ Names are checked and quoted and values are bound, so neither can inject SQL; a 
 - `marrow make:migration <name> [column...]` adds a numbered file to `database/migrations/` and lists it. `create_tags name:string:unique` makes a table; `add_slug_to_posts slug:string:nullable:unique` adds columns, each of which must be nullable or have a default. Without columns, any other name gives a blank file whose line in `database/migrations.blood` is commented out until you have written it. It does not change your models: add the fields yourself.
 - `queue:failed` lists jobs that used up their tries; `queue:retry` queues them again.
 
+### Retries, unique jobs, chains, batches and locks
+
+Needs `marrow.queue_migrations(n)` (two versions); apps made earlier must add it before the worker runs.
+
+- `marrow.dispatch_with(name, payload, marrow.JobOptions { tries: 5, backoff: [10, 60] })`: the last wait repeats.
+- `marrow.dispatch_unique(name, payload, id, unique_for)` queues nothing (and answers `false`) while the same job is waiting or running.
+- `marrow.dispatch_chain([marrow.QueuedJob { name, payload }, ...])` runs jobs one after another.
+- `marrow.dispatch_batch(jobs, marrow.BatchOptions { then_job: "report" })` counts jobs together; `find_batch`, `cancel_batch`. A cancelled batch's jobs still run unless they check.
+- A job dispatched inside a transaction is queued only if it commits.
+- `marrow.lock(name, seconds)` returns an owner token or `.None`; `release_lock(name, owner)`, `force_release_lock(name)`.
+
 Needs Blood 0.0.26 (`blood toolchain install 0.0.26`, then `blood toolchain default 0.0.26`).
 
 See [DEPLOY.md](DEPLOY.md) to put an app online.

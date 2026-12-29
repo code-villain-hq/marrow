@@ -56,7 +56,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 |---|---|---|
 | Console | Partial | your own commands in `console/commands.blood`, arguments read by hand; `marrow make:resource` |
 | Cache | Partial | database driver: put, get, forget, increment, flush; an in-memory page cache for public routes, used by the home page and generated resources and warmed at startup; no remember, locks or stale-while-revalidate |
-| Queues | Partial | database queue, three tries, `queue:failed` and `queue:retry`, one handler file; a job dispatches the next itself, no batches |
+| Queues | Partial | database queue, tries and backoff per job, unique jobs, chains, batches, sent only after commit, `queue:failed` and `queue:retry`; one handler file, one queue, no job middleware or timeouts |
 | Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC |
 | Rate limiting | Partial | atomic on SQLite and, under an advisory lock, on PostgreSQL; sign-in by email, API by account, `marrow.too_many` for your own; sign-in, register and forgot by client address behind a trusted proxy only |
 | Static files | Done | `public/`, content-fingerprinted links, `ETag` and `304` |
