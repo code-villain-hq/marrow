@@ -272,3 +272,59 @@ test "a queue without the column for names still works" {
         assert failed_jobs()?.len() == 1
     }
 }
+
+test "failed jobs are retried, forgotten and flushed one at a time or by age" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        let all = queue_tables()
+        all.append_move(failed_time_migrations(7))
+        let _ = sql.migrate(all)?
+        for name in ["a", "b", "c", "d"] { dispatch_with(name, "", JobOptions { tries: 1 })? }
+        let a = next_job("a")?
+        let b = next_job("b")?
+        let c = next_job("c")?
+        fail_job(a, "no")?
+        fail_job(b, "no")?
+        fail_job(c, "no")?
+        let ids = queued_jobs()?
+        let running = next_job("d")?
+        // A running job is neither forgotten nor flushed.
+        assert !forget_failed(running.id)?
+        assert failed_command(["queue:retry", "${ids[0].id}"])?
+        assert !failed_command(["queue:retry", "${ids[0].id}"])?
+        assert failed_command(["queue:forget", "${ids[1].id}"])?
+        assert !forget_failed(ids[1].id)?
+        // `c` failed at 0 on the fixed clock: recent by no measure but its age.
+        let _ = sql"UPDATE jobs SET failed_at = 0 - 7200 WHERE name = 'c'".exec()?
+        assert flush_failed(3)? == 0
+        assert failed_command(["queue:flush", "--hours=2"])?
+        assert failed_jobs()?.is_empty()
+        fail_job(running, "no")?
+        assert flush_failed()? == 1
+        assert queued_jobs()?.len() == 1
+        assert refused_command(["queue:forget"])?
+        assert refused_command(["queue:retry", "x"])?
+        assert refused_command(["queue:flush", "--hours=-1"])?
+    }
+}
+
+fn refused_command(args: Vec<str>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    try {
+        let _ = failed_command(args)?
+        false
+    } catch {
+        std.Malformed { .. } => true
+        _ => ?
+    }
+}
+
+test "forgetting a lost job gives up its unique claim" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(queue_tables())?
+        assert dispatch_unique("report", "", "7")?
+        let _ = sql"UPDATE jobs SET max_tries = 1".exec()?
+        let job = next_job("report")?
+        let _ = sql"UPDATE jobs SET available = -1".exec()?
+        assert forget_failed(job.id)?
+        assert dispatch_unique("report", "", "7")?
+    }
+}

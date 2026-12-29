@@ -45,6 +45,7 @@ The server listens on localhost only. Put a reverse proxy that terminates HTTPS 
 - One serving process uses several CPUs through its threads; there is no need to start several. This has been measured on macOS only.
 - `./app queue:work` delivers queued mail and jobs. Keep it running with your process supervisor, set to restart it when it exits. On SIGTERM it finishes the job in hand first, so give the supervisor's stop timeout more than your longest job (systemd: `TimeoutStopSec`). After deploying a new build run `./app queue:restart`: each worker stops after its job and the supervisor starts the new one (systemd: `Restart=always`).
 - Cron, once a minute: `* * * * * cd /path/to/app && ./app schedule:run`
+- Failed jobs stay until removed: run `./app queue:prune-failed --hours=168` from cron, once a day.
 - `./app user:admin you@example.com` makes the first administrator, after you register.
 
 ## Caching in front of the app

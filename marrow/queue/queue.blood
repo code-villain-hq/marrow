@@ -112,6 +112,16 @@ pub fn job_timeout_migrations(first: i64) -> Vec<sql.Migration> {
     }]
 }
 
+/// The column `queue:flush --hours` and `queue:prune-failed` go by. Uses
+/// version `first`.
+pub fn failed_time_migrations(first: i64) -> Vec<sql.Migration> {
+    [sql.Migration {
+        version: first,
+        name: "add_job_failed_at",
+        up: alter_table("jobs").integer("failed_at").default_int(0).build(),
+    }]
+}
+
 /// Queues a job to run after `delay` seconds. Inside a transaction the job is
 /// seen by workers only once it commits, and is dropped if it rolls back.
 pub fn dispatch(name: str, payload: str, delay: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -308,6 +318,12 @@ pub fn fail_job(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { s
     sql.tx_write(|mut tx: sql.Tx| -> () {
         provide { sql.InTx(tx.id()) } { record_failure(job, reason)? }
     })?
+    // Apart from the rest, so that an app without `failed_time_migrations`
+    // still records the failure.
+    let id = job.id
+    let attempts = job.attempts
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let _ = try sql"UPDATE jobs SET failed_at = $now WHERE id = $id AND attempts = $attempts AND attempts >= max_tries AND available = 0 AND failed_at = 0".exec()
 }
 
 fn record_failure(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -345,12 +361,98 @@ pub fn failed_jobs() -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Err
 
 /// Gives every failed job its tries again. Returns how many.
 pub fn retry_failed() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    retry(0)?
+}
+
+/// Gives one failed job its tries again, and says whether there was one.
+pub fn retry_job(id: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    id > 0 && retry(id)? == 1
+}
+
+/// Retries the failed job `id`, or every one when it is 0.
+fn retry(id: i64) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     sql.tx_write(|mut tx: sql.Tx| -> i64 {
         provide { sql.InTx(tx.id()) } {
             // Only the failures a batch has counted are taken off it.
-            let _ = sql"UPDATE job_batches SET failed = failed - (SELECT COUNT(*) FROM jobs WHERE jobs.batch = job_batches.id AND jobs.attempts >= jobs.max_tries AND jobs.available = 0)".exec()?
-            sql"UPDATE jobs SET attempts = 0, available = 0 WHERE attempts >= max_tries AND available <= $now".exec()?
+            let _ = sql"UPDATE job_batches SET failed = failed - (SELECT COUNT(*) FROM jobs WHERE jobs.batch = job_batches.id AND jobs.attempts >= jobs.max_tries AND jobs.available = 0 AND ($id = 0 OR jobs.id = $id))".exec()?
+            sql"UPDATE jobs SET attempts = 0, available = 0 WHERE attempts >= max_tries AND available <= $now AND ($id = 0 OR id = $id)".exec()?
         }
     })?
+}
+
+/// Deletes one failed job for good, and says whether there was one. A job a
+/// worker still has is left.
+pub fn forget_failed(id: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    fail_lost_jobs(false)?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    sql"DELETE FROM jobs WHERE id = $id AND attempts >= max_tries AND available <= $now".exec()? > 0
+}
+
+/// Deletes the failed jobs, and returns how many. With `hours` above 0, only
+/// those that failed at least that long ago, which needs
+/// `failed_time_migrations`; a job that failed before the column was added
+/// counts as old.
+pub fn flush_failed(hours: i64 = 0) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    fail_lost_jobs(false)?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let remove = if hours > 0 {
+        let before = now - hours * 3600
+        sql"DELETE FROM jobs WHERE attempts >= max_tries AND available <= $now AND failed_at <= $before"
+    } else {
+        sql"DELETE FROM jobs WHERE attempts >= max_tries AND available <= $now"
+    }
+    remove.exec()?
+}
+
+/// The commands about failed jobs: `queue:failed`, `queue:retry [id...|all]`,
+/// `queue:forget <id>`, `queue:flush [--hours=N]` and
+/// `queue:prune-failed [--hours=N]`, which keeps a day's worth unless told
+/// otherwise. Prints what was done, and answers `false` when an id named no
+/// failed job.
+pub fn failed_command(args: Vec<str>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.Malformed } {
+    let command = args.get_cloned(0) ?? ""
+    if command == "queue:failed" {
+        for line in failed_jobs()? { std.sys.Stdio.eprintln(line) }
+    } else if command == "queue:retry" && (args.len() == 1 || (args.get_cloned(1) ?? "") == "all") {
+        std.sys.Stdio.eprintln("${retry_failed()?} job(s) queued again")
+    } else if command == "queue:retry" || command == "queue:forget" {
+        if args.len() < 2 || (command == "queue:forget" && args.len() != 2) { fail std.Malformed { at: 1 } }
+        let ids: Vec<i64> = []
+        for i in 1..args.len() { ids.push(number_of(args[i].clone(), i)?) }
+        let all = true
+        for id in ids {
+            let found = if command == "queue:retry" { retry_job(id)? } else { forget_failed(id)? }
+            if !found {
+                std.sys.Stdio.eprintln("no failed job has the ID $id")
+                all = false
+            } else if command == "queue:retry" {
+                std.sys.Stdio.eprintln("failed job $id queued again")
+            } else {
+                std.sys.Stdio.eprintln("failed job $id deleted")
+            }
+        }
+        return all
+    } else if command == "queue:flush" || command == "queue:prune-failed" {
+        let hours: i64 = if command == "queue:flush" { 0 } else { 24 }
+        if args.len() > 1 {
+            let parts = args[1].clone().split("=")
+            if args.len() != 2 || parts.len() != 2 || parts[0].clone() != "--hours" { fail std.Malformed { at: 1 } }
+            hours = number_of(parts[1].clone(), 1)?
+        }
+        std.sys.Stdio.eprintln("${flush_failed(hours)?} failed job(s) deleted")
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+    true
+}
+
+/// A whole number from 0 to a thousand million, or `Malformed` at `at`.
+fn number_of(text: str, at: u64) -> i64 fails { std.Malformed } {
+    let number: i64 = try { std.num.parse_i64(text)? } catch {
+        std.Overflow { .. } => fail std.Malformed { at }
+        std.Malformed { .. } => fail std.Malformed { at }
+    }
+    if number < 0 || number > 1_000_000_000 { fail std.Malformed { at } }
+    number
 }
