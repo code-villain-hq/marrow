@@ -152,7 +152,7 @@ Apps made earlier keep working without it. To add it, copy `after` into your mid
 
 ### Optional parameters
 
-A `?` makes the last segments of a `get`, `post` or `delete` route optional:
+A `?` makes the last segments of a `get`, `post`, `put`, `patch` or `delete` route optional:
 
 ```blood
 r.get("archive", "/archive/{year?}/{month?}", ARCHIVE)
