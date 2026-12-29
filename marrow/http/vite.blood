@@ -1,0 +1,217 @@
+namespace marrow
+
+// Vite, as Laravel's `@vite`: tags for entry points, from the manifest of a
+// build or from the dev server while it runs.
+
+/// What Vite's plugin writes while its dev server runs: the server's address.
+const HOT_FILE: str = "public/hot"
+const VITE_MARK: str = "<meta name=\"marrow-vite\" content=\""
+/// The most chunks one page's imports are followed through.
+const MAX_CHUNKS: u64 = 200
+
+/// The scripts and styles of these entry points, as
+/// `vite_tags(["resources/css/app.css", "resources/js/app.js"])`. It may go
+/// anywhere in a page, public ones too: `stamped` moves the tags to the head.
+pub fn vite_tags(entries: [str]) -> html.Html {
+    let names = ""
+    for one in entries {
+        if !names.is_empty() { names.push(",") }
+        names.push(one)
+    }
+    html"""
+        <meta name="marrow-vite" content="$names">
+        """
+}
+
+/// Letters, digits and what else a path in a tag needs. Nothing that could end
+/// an attribute.
+fn tag_safe(path: str) -> bool {
+    if path.is_empty() || path.contains("..") { return false }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '/' || c == '@'
+        if !plain { return false }
+    }
+    true
+}
+
+/// The origin of a dev server on this machine, or `.None`: no other may be put
+/// in a page or its policy.
+pub fn vite_origin(text: str) -> Option<str> {
+    let url = trim_slashes(text.trim())
+    let rest = if url.starts_with("http://") {
+        url.replace("http://", "")
+    } else if url.starts_with("https://") {
+        url.replace("https://", "")
+    } else {
+        return .None
+    }
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        if rest == name { return .Some(url) }
+        let start = "$name:"
+        if !rest.starts_with(start) { continue }
+        let port: view str = rest[start.len()..]
+        let number = std.num.parse_u64(port.to_owned()) ?? 0
+        if number > 0 && number <= 65535 { return .Some(url) }
+    }
+    .None
+}
+
+/// The running dev server, from `public/hot`.
+fn vite_server() -> Option<str> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(HOT_FILE)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    vite_origin(std.text.from_utf8_slice(bytes.view_of()) ?? "")
+}
+
+fn vite_manifest() -> Option<std.json.Value> needs { std.sys.Fs } {
+    for path in ["public/build/manifest.json", "public/build/.vite/manifest.json"] {
+        let bytes = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { .. } => continue
+        }
+        return try { .Some(std.json.Value.parse_bytes(bytes.view_of())?) } catch {
+            std.json.Bad { .. } => .None
+        }
+    }
+    .None
+}
+
+fn member(value: std.json.Value, name: str) -> Option<std.json.Value> {
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == name { return .Some(values[i].clone()) }
+        }
+    }
+    .None
+}
+
+fn member_text(value: std.json.Value, name: str) -> str {
+    if member(value, name) is .Some(found) && found is .Str { value: text } { return text.clone() }
+    ""
+}
+
+fn member_list(value: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if member(value, name) is .Some(found) && found is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { value: text } { out.push(text.clone()) }
+        }
+    }
+    out
+}
+
+/// A built file as a stylesheet or a module script.
+fn built_tag(file: str) -> str {
+    if file.ends_with(".css") { return "<link rel=\"stylesheet\" href=\"/build/$file\">\n" }
+    "<script type=\"module\" src=\"/build/$file\"></script>\n"
+}
+
+fn add_once(mut tags: Vec<str>, tag: str) {
+    if !tags.contains(tag) { tags.push(tag.clone()) }
+}
+
+/// Adds the tags for `entry` out of a build's manifest: the styles of the
+/// chunks it imports and its own, the entry, and a preload of each import.
+/// `false` when the manifest does not have it.
+fn chunk_tags(manifest: std.json.Value, entry: str, mut styles: Vec<str>, mut scripts: Vec<str>, mut preloads: Vec<str>) -> bool {
+    let .Some(chunk) = member(manifest, entry) else { return false }
+    let file = member_text(chunk, "file")
+    if !tag_safe(file) { return false }
+    let queue: Vec<str> = [entry.clone()]
+    let at: u64 = 0
+    while at < queue.len() && at < MAX_CHUNKS {
+        let key = queue[at].clone()
+        at += 1
+        let .Some(one) = member(manifest, key) else { continue }
+        for style in member_list(one, "css") {
+            if tag_safe(style) { add_once(mut styles, built_tag(style)) }
+        }
+        for next in member_list(one, "imports") {
+            if queue.contains(next) { continue }
+            queue.push(next.clone())
+            let .Some(imported) = member(manifest, next) else { continue }
+            let script = member_text(imported, "file")
+            if tag_safe(script) { add_once(mut preloads, "<link rel=\"modulepreload\" href=\"/build/$script\">\n") }
+        }
+    }
+    if file.ends_with(".css") { add_once(mut styles, built_tag(file)) } else { add_once(mut scripts, built_tag(file)) }
+    true
+}
+
+/// The tags for the entry points of a page. An entry the build lacks leaves a
+/// comment that says so; a name that cannot be used leaves nothing.
+fn entry_tags(entries: [str]) -> str needs { std.sys.Fs } {
+    let styles: Vec<str> = []
+    let scripts: Vec<str> = []
+    let preloads: Vec<str> = []
+    let out = ""
+    if vite_server() is .Some(origin) {
+        add_once(mut scripts, "<script type=\"module\" src=\"$origin/@vite/client\"></script>\n")
+        for entry in entries {
+            if !tag_safe(entry) { continue }
+            if entry.ends_with(".css") {
+                add_once(mut styles, "<link rel=\"stylesheet\" href=\"$origin/$entry\">\n")
+            } else {
+                add_once(mut scripts, "<script type=\"module\" src=\"$origin/$entry\"></script>\n")
+            }
+        }
+    } else {
+        let manifest = vite_manifest()
+        for entry in entries {
+            if !tag_safe(entry) { continue }
+            let found = match manifest {
+                .Some(listed) => chunk_tags(listed, entry, mut styles, mut scripts, mut preloads)
+                .None => false
+            }
+            if !found { out.push("<!-- vite: $entry is not in public/build/manifest.json -->\n") }
+        }
+    }
+    for tag in styles { out.push(tag.clone()) }
+    for tag in scripts { out.push(tag.clone()) }
+    for tag in preloads { out.push(tag.clone()) }
+    out
+}
+
+/// `text` with each `vite_tags` mark taken out and its tags put in the head.
+fn load_vite(text: str) -> str needs { std.sys.Fs } {
+    if !text.contains(VITE_MARK) { return text.clone() }
+    let out = ""
+    let entries: Vec<str> = []
+    let first = true
+    for part in text.split(VITE_MARK) {
+        if first {
+            out.push(part.clone())
+            first = false
+            continue
+        }
+        // `content` is escaped, so the first quote ends it.
+        let pieces = part.split("\">")
+        let names = pieces.get_cloned(0) ?? ""
+        for name in names.split(",") {
+            if !entries.contains(name) { entries.push(name.clone()) }
+        }
+        let rest: view str = part[std.num.min(names.len() + 2, part.len())..]
+        out.push(rest.to_owned())
+    }
+    let tags = entry_tags(entries.view_of())
+    if out.contains("</head>") { return out.replace("</head>", "$tags</head>") }
+    "$tags$out"
+}
+
+/// Lets a page that loads from the running Vite dev server do so: its content
+/// security policy allows that server and its hot-reload socket. Only while
+/// `debug` is on, so a `public/hot` left on a server widens nothing. Call it on
+/// the finished response, after `secure`.
+pub fn allow_vite(debug: bool, move response: http.Response) -> http.Response needs { std.sys.Fs } {
+    if !debug || !is_html(response) { return response }
+    let .Some(origin) = vite_server() else { return response }
+    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+    if !text.contains("src=\"$origin/@vite/client\"") { return response }
+    let policy = response.header("Content-Security-Policy") ?? ""
+    if policy.is_empty() { return response }
+    let socket = origin.replace("http://", "ws://").replace("https://", "wss://")
+    let scripts = if policy.contains("script-src ") { policy.replace("script-src 'self'", "script-src 'self' $origin") } else { "$policy; script-src 'self' $origin" }
+    let allowed = scripts.replace("style-src 'self'", "style-src 'self' $origin")
+    response.with_header("Content-Security-Policy", "$allowed; connect-src 'self' $origin $socket; img-src 'self' $origin; font-src 'self' $origin")
+}
