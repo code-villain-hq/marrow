@@ -125,6 +125,27 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 - Middleware runs on `/api/` routes too, where a refusal is 401 or 403 as JSON. The `token` middleware signs the request in (see [API](#api)); the ones after it see that account. The session there is thrown away, so `flash` and `put` do nothing lasting.
 - `r.get`, `r.post` and `r.delete` add one route.
 
+### Absolute and signed URLs
+
+```blood
+let path = routes.table().url_with("posts.index", [], [("q", "blood")])   // /posts?q=blood
+let link = marrow.absolute_url(config, path)                               // on the host of APP_URL
+
+r.get("unsubscribe", "/unsubscribe/{user}", UNSUBSCRIBE)
+r.protect("unsubscribe", "signed")
+
+let path = routes.table().url("unsubscribe", ["5"])
+let link = marrow.signed_url(config, path)?                                // works until APP_KEY changes
+let soon = marrow.temporary_signed_url(config, path, now + 1800)?          // and until then, in Unix seconds
+```
+
+- `marrow.with_query(path, pairs)` adds a query string to any path, percent-encoded.
+- The `signed` middleware answers 403 ("Invalid signature.", or "This link has expired.") unless the path and every query parameter are as signed. `signed:utm_source,utm_campaign` lets those parameters be added or changed; do not trust their values. `expires` is always checked.
+- The host comes from `APP_URL` alone, never from the `Host` header. The key is derived from `APP_KEY` and is not the one that signs sessions. Changing `APP_KEY` or `APP_URL` ends every link.
+- A signed URL can be used any number of times by anyone who has it.
+- `signed_url` fails with `marrow.UnsignableUrl` when the path does not start with `/`, has a `#` or already has an `expires` or `signature` parameter.
+- `signed` works on web routes. Under `/api/` it refuses every request.
+
 ### Webhooks and other writes without a CSRF token
 
 ```blood

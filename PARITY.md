@@ -32,7 +32,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Requests | Partial | urlencoded and multipart forms, trimmed except passwords, one or several files per field |
 | Validation | Partial | presence, length, email, url, date, alpha-dash, accepted, confirmed, same, different, one of, integer, boolean, timestamp, numeric bounds, uuid, exists, required if/with, unique (generated); custom messages; written as calls, no nested or array rules |
 | Responses | Partial | pages, redirects (back and to the intended page), error pages, JSON under `/api/` and for clients that ask, `created` and `no_content` |
-| URL generation | Partial | `routes.url(name, args)`; mistakes show up at run time, not compile time |
+| URL generation | Partial | `routes.url(name, args)` and `url_with` for a query string, `absolute_url`; `signed_url`, `temporary_signed_url` and `signed` middleware on web routes only; no typed URL functions, so mistakes show up at run time |
 | Session | Partial | signed cookie (readable, about 1.8 KB) with text values and flash; sign-ins are recorded on the server and can be ended at `/sessions` |
 | Cookies | Blood | `http.Cookie` |
 | CSRF | Done | token and same-origin check; a route can opt out, and then has no session |

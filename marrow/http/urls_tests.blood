@@ -1,0 +1,105 @@
+namespace marrow
+
+/// The path and query of a URL signed for `testing_config`.
+fn target_of(url: str) -> str {
+    let origin = "http://localhost:3000"
+    if !url.starts_with(origin) { return url.clone() }
+    let rest: view str = url[origin.len()..]
+    rest.to_owned()
+}
+
+fn refusal_of(target: str, ignore: str, now: i64) -> Option<str> {
+    let config = testing_config()
+    let (path, query) = split_query(target)
+    signature_refusal(config.key, config.url, path, query, ignore, now)
+}
+
+fn signed(path: str) -> str {
+    try { target_of(signed_url(testing_config(), path)?) } catch { UnsignableUrl {} => "unsignable" }
+}
+
+fn expiring(path: str, expires: i64) -> str {
+    try { target_of(temporary_signed_url(testing_config(), path, expires)?) } catch { UnsignableUrl {} => "unsignable" }
+}
+
+test "URLs take a query string and the configured host" {
+    assert with_query("/posts", [("q", "a b&c=d"), ("page", "2")]) == "/posts?q=a%20b%26c%3Dd&page=2"
+    assert with_query("/posts?sort=new", [("page", "2")]) == "/posts?sort=new&page=2"
+    assert with_query("/posts", []) == "/posts"
+    let routes = Routes.new()
+    routes.get("posts.show", "/posts/{id}", 1)
+    assert routes.url_with("posts.show", ["5"], [("tab", "x")]) == "/posts/5?tab=x"
+    let config = SessionConfig { key: "k", url: "https://example.com/" }
+    assert absolute_url(config, "/posts") == "https://example.com/posts"
+}
+
+test "a signed URL is refused once anything in it changes" {
+    let url = signed("/unsubscribe/5?list=news")
+    assert url.starts_with("/unsubscribe/5?list=news&signature=")
+    assert refusal_of(url, "", 0) is .None
+    let changed = [url.replace("/5?", "/6?"), url.replace("news", "ads"), url.replace("list=news&", ""), "$url&admin=1", "$url&signature=0", "${url}0", "/unsubscribe/5?list=news", url.replace("list=news", "list=news&list=ads")]
+    for other in changed {
+        assert refusal_of(other, "", 0) is .Some(why) && why == "Invalid signature."
+    }
+    assert refusal_of("$url&utm_source=mail", "utm_source", 0) is .None
+    assert refusal_of("$url&admin=1", "utm_source", 0) is .Some(_)
+}
+
+test "a temporary signed URL expires, and its expiry cannot be changed" {
+    let url = expiring("/invoices/1", 2000)
+    assert url.contains("?expires=2000&signature=")
+    assert refusal_of(url, "", 2000) is .None
+    assert refusal_of(url, "", 2001) is .Some(why) && why == "This link has expired."
+    for other in [url.replace("2000", "9000"), url.replace("expires=2000&", ""), "$url&expires=9000"] {
+        assert refusal_of(other, "expires", 2001) is .Some(why) && why == "Invalid signature."
+    }
+}
+
+test "the signature depends on the key and host, and not on sessions" {
+    let url = signed("/a")
+    let config = testing_config()
+    let (path, query) = split_query(url)
+    assert signature_refusal("another key of thirty-two bytes!", config.url, path, query, "", 0) is .Some(_)
+    assert signature_refusal(config.key, "http://evil.test", path, query, "", 0) is .Some(_)
+    assert signature_refusal(config.key, "HTTP://LOCALHOST:3000/", path, query, "", 0) is .None
+    assert origin_of("https://Example.com:443/") == "https://example.com"
+    let plain = std.enc.hex_str(std.crypto.hmac_sha256(config.key, "http://localhost:3000/a"))
+    assert !url.contains(plain)
+}
+
+test "reserved parameters and relative paths are not signed" {
+    for path in ["/a?signature=1", "/a?expires=1", "/a?%65xpires=1", "a", "/a#b"] {
+        assert signed(path) == "unsignable"
+    }
+}
+
+layer Linking: http.App needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/open/{id}", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let session = Session.guest()
+        if req.route_id() == 1 { session.trust_links(testing_config()) }
+        let answer = try { route_middleware(req, "signed", mut session)? } catch { e => {
+            std.sys.Stdio.eprintln("$e")
+            .Some(server_error())
+        } }
+        match answer {
+            .Some(found) => found
+            .None => redirect("/opened")
+        }
+    }
+}
+
+test "the signed middleware answers 403 whatever the Host header says" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, Linking } {
+        let url = signed("/open/1")
+        assert http.call(.Get, url, "host: evil.test\r\n").status == 303
+        assert http.call(.Get, url.replace("/1?", "/2?")).status == 403
+        assert http.call(.Get, "/open/1").status == 403
+        let old = http.call(.Get, expiring("/open/1", -1), "accept: application/json\r\n")
+        assert old.status == 403
+        assert body_text(old).contains("message")
+    }
+}
