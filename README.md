@@ -169,6 +169,10 @@ let comment = models.Comment.viewable(id, user)?     // also changeable, deletab
 
 It answers 404 when there is no such record, and the policy's 403 or 404 when `user` may not. For your own models, `find_or_fail` then `can_view(user).authorize()?` does the same. A nested route still has to check that the record belongs to its parent.
 
+### Typed URL functions
+
+`marrow make:resource comment ..` adds `comments_index_url()`, `comments_show_url(id)`, and the same for `create`, `store`, `edit`, `update` and `destroy` to `routes/web.blood`. Call them as `routes.comments_show_url(comment.id)`: a misspelt name or a missing id does not compile. An action dropped with `only` or `except` still has its function, which then gives `/missing-route/..`. For routes you write yourself, add a function beside them in the same way. The generator does this only for resources it makes from now on.
+
 ### Partial and nested resources
 
 ```blood
