@@ -54,7 +54,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Console | Partial | your own commands in `console/commands.blood`, arguments typed through `marrow.Input` (no generated help, unknown options are ignored), `ask`, `confirm` and `choice` prompts (no hidden input); `marrow make:resource` |
+| Console | Partial | your own commands in `console/commands.blood`, arguments typed through `marrow.Input` (no generated help, unknown options are ignored), `ask`, `confirm` and `choice` prompts (no hidden input); `marrow make:resource` (with `api` for JSON API routes) |
 | Cache | Partial | database driver: put, get, forget, increment, flush, owner locks; an in-memory page cache for public routes, used by the home page and generated resources and warmed at startup; no remember or stale-while-revalidate |
 | Queues | Partial | database queue, tries and backoff per job, unique jobs, chains, batches, sent only after commit, `queue:failed` and `queue:retry`; one handler file, one queue, no job middleware or timeouts |
 | Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC; overlap protection by holding a cache lock, `on_one_server`; no cron expressions, sub-minute tasks or output handling |
@@ -66,7 +66,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Concurrency and tasks, Processes | Partial | requests are served on several threads with connection and time limits; `std.tasks` and `marrow.together` run work beside each other, only as far as threads are spare; no async, so hashing and queries hold their thread |
 | Feature flags | Partial | on or off for everyone, `feature:on` and `feature:off` |
 | Localization | Partial | `lang/<locale>.txt` and `Accept-Language`; built-in pages and messages stay English |
-| Events | Blood | call a function, or `marrow.dispatch` a job |
+| Events | Blood | call a function, or `marrow.dispatch` a job; the sign-in pages record authentication events for the app to read, with no registered listeners |
 | Workflows | Partial | recorded steps a retried job skips; no timers or signals |
 | Broadcasting | Blood | `pkg/http` server-sent events and WebSockets |
 | Package development | Blood | Blood packages |
@@ -98,7 +98,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | API authentication | Partial | `token` route middleware for bearer tokens with optional expiry, 60 requests a minute; `scope:` middleware and `has_scope`; a `/tokens` page to make, list and revoke with last use; `POST /api/tokens` for mobile apps, with two-factor; pruning of expired tokens. No way for an app to revoke its own token, no any-of scopes, no token prefix setting or checksum, no expiry choice on the page or for apps |
 | Password reset | Partial | one-hour link, ends other sessions and API tokens, and turns two-factor off for a never-verified address; a dead link shows no form |
 | Email verification | Partial | signed one-day link that only the signed-in account can use, resend once a minute, `verified` middleware; a changed address is verified again |
-| Two-factor | Partial | authenticator app codes and eight recovery codes; secrets encrypted with AES-256-GCM under a key derived from `APP_KEY`; re-keyed as used when `APP_KEY` is replaced; no QR image |
+| Two-factor | Partial | authenticator app codes, a QR code drawn locally, and eight recovery codes that can be regenerated; secrets encrypted with AES-256-GCM under a key derived from `APP_KEY`; re-keyed as used when `APP_KEY` is replaced |
 | Social login | No | skipped: needs accounts with the providers |
 | Encryption | Partial | `encrypter()` for columns (AES-256-GCM, bound to a context); `APP_PREVIOUS_KEYS`; no encrypted column type or re-encrypt command |
 

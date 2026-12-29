@@ -550,9 +550,25 @@ Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting 
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`.
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
 
+## Authentication events
+
+The sign-in pages record what happened: registering, sign-in attempts, failures and limits, signing in and out, password and email changes, and two-factor steps. Read them after `marrow.auth`, and after `marrow.auth_api_heard` for `POST /api/tokens`:
+
+```blood
+let response = marrow.auth(req, mut session, config)
+for event in session.auth_events() {
+    match event {
+        .LoginFailed { login, .. } => std.sys.Stdio.eprintln("failed sign-in for $login")
+        _ => {}
+    }
+}
+```
+
+Calling `marrow.delete_account` or the like yourself records nothing. Your code runs in the request, so queue slow work with `marrow.dispatch`. Events carry account ids and what was typed as the login, never a password, code or token.
+
 ## Two-factor and notifications
 
-- Signed-in users turn on two-factor sign-in at `/two-factor`. Recovery codes are shown once. Turning it off signs out the account's other sessions.
+- Signed-in users turn on two-factor sign-in at `/two-factor`. The setup page shows a QR code, drawn by Marrow itself, and the key to type instead. Recovery codes are shown once; the same page makes new ones after asking for the password. Turning it off signs out the account's other sessions.
 - Secrets are stored encrypted under a key derived from `APP_KEY`, so set it to something permanent. After it changes without the old key in `APP_PREVIOUS_KEYS`, codes from the app are refused (the second step is still asked for): sign in with a recovery code, turn two-factor off and set it up again.
 - A secret saved by an earlier version still works and is encrypted the first time it is used.
 - `marrow.notify(user_id, message, url)` adds to the user's `/notifications` page.
@@ -641,6 +657,7 @@ marrow.alter_table("notes").string("state").default_text("open").rename_column("
 ```
 
 - Columns: `id`, `string`, `text`, `integer`, `boolean` (`false` unless told otherwise), `date`, `timestamp`, `references`, `timestamps` for `created_at` and `updated_at`, and `soft_deletes` for a nullable `deleted_at`.
+- `api` also adds a JSON API at `/api/<names>`: `GET` and `POST` on the list, `GET`, `PUT` and `DELETE` on one record, behind the `token` middleware, with the same validation and policies as the pages, and a test of it. `PUT` replaces the whole record. The API has no `deleted_at` or timestamp fields. Apps made earlier need a `// marrow:api` line in `routes/api.blood`, above its final 404.
 - Change the column just added with `nullable`, `default_text`, `default_int`, `default_bool` or `default_now`. A nullable reference is emptied, not deleted, when its parent goes.
 - Table: `unique`, `index`, `drop_index`, `rename_column`, `drop_column`, `rename`. Indexes are named `<table>_<columns>_index` or `_unique`. Drop a column's index before the column.
 - On an existing table an added column must be `nullable` or have a default (SQLite refuses `default_now` there), and `timestamps` adds two nullable columns. SQLite cannot change a column's type.

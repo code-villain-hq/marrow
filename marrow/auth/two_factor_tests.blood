@@ -64,6 +64,91 @@ test "another app key or another account cannot use an encrypted secret" {
     }
 }
 
+test "new recovery codes need the password and replace the old ones" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, ConfirmPages } {
+        confirm_setup()?
+        let _ = sql.migrate(two_factor_migrations(30))?
+        assert regenerate_recovery_codes(1)? is .None
+        let setup = body_text(http.call(.Get, "/two-factor", acting_as(1)))
+        assert setup.contains("<svg") && setup.contains("Or add")
+        let _ = enable_two_factor(1)?
+        let _ = sql"INSERT INTO recovery_codes(user_id, hash) VALUES(1, 'old')".exec()?
+        let refused = http.call(.Post, "/two-factor/recovery-codes", acting_as(1), "_token=t&password=nope")
+        assert refused.header("Location") is .Some(at) && at == "/two-factor"
+        assert sql"SELECT COUNT(*) FROM recovery_codes".scalar<i64>()? == 9
+        let shown = body_text(http.call(.Post, "/two-factor/recovery-codes", acting_as(1), "_token=t&password=correct+horse"))
+        assert shown.contains("New recovery codes")
+        assert sql"SELECT COUNT(*) FROM recovery_codes".scalar<i64>()? == 8
+        assert sql"SELECT COUNT(*) FROM recovery_codes WHERE hash = 'old'".scalar<i64>()? == 0
+        assert body_text(http.call(.Get, "/two-factor", acting_as(1))).contains("Unused codes left: 8")
+    }
+}
+
+layer HeardPages: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = testing_config()
+        let session = try { Session.open(req, config)? } catch { e => {
+            std.sys.Stdio.eprintln("$e")
+            return server_error()
+        } }
+        let answer = auth(req, mut session, config)
+        for event in session.auth_events() {
+            let name = heard_name(event)
+            let _ = try { sql"INSERT INTO heard(name) VALUES($name)".exec()? } catch { e => {
+                std.sys.Stdio.eprintln("$e")
+                0i64
+            } }
+        }
+        match answer {
+            .Some(found) => session.save(found, config)
+            .None => http.Response.text(404, "none")
+        }
+    }
+}
+
+fn heard_name(event: AuthEvent) -> str {
+    match event {
+        .AttemptingLogin { login, .. } => "attempting $login"
+        .CredentialsValidated(user) => "validated $user"
+        .LoginFailed { login, .. } => "failed $login"
+        .LoggedIn { user, .. } => "in $user"
+        .TwoFactorChallenged(user) => "challenged $user"
+        .TwoFactorFailed(user) => "code failed $user"
+        .RecoveryCodeUsed { user, remaining } => "recovery $user $remaining"
+        _ => "other"
+    }
+}
+
+fn heard() -> str needs { sql.Db } fails { sql.Error } {
+    let names: Vec<str> = []
+    for row in sql"SELECT name AS email FROM heard".query_as<EmailRow>()? { names.push(row.email.clone()) }
+    let _ = sql"DELETE FROM heard".exec()?
+    std.text.join(names, ", ")
+}
+
+test "sign-in records events, each once, without secrets" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, HeardPages } {
+        confirm_setup()?
+        let _ = sql.migrate(two_factor_migrations(30))?
+        let _ = sql"CREATE TABLE heard(name TEXT NOT NULL)".exec()?
+        let _ = http.call(.Post, "/login", acting_as(0), "_token=t&email=ada%40example.com&password=nope")
+        assert heard()? == "attempting ada@example.com, failed ada@example.com"
+        let codes = enable_two_factor(1)?
+        let first = http.call(.Post, "/login", acting_as(0), "_token=t&email=ada%40example.com&password=correct+horse")
+        assert heard()? == "attempting ada@example.com, validated 1, challenged 1"
+        let wrong = http.call(.Post, "/two-factor/challenge", headers_after(first), "_token=t&code=nope")
+        assert heard()? == "code failed 1"
+        let code = codes[0].clone()
+        let _ = http.call(.Post, "/two-factor/challenge", headers_after(wrong), "_token=t&code=$code")
+        // The fixed random source makes all eight codes alike, so none is left.
+        assert heard()? == "recovery 1 0, in 1"
+    }
+}
+
 test "setting up again replaces a secret that cannot be read, only while off" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         plaintext_account()?
