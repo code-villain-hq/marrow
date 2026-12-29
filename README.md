@@ -403,6 +403,10 @@ errors.exists("team_id", team_id, "teams")?             // or "teams.slug"
 
 Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`. Replace a message before the rules run: `errors.message("title.presence", "Give it a title")` for one field, or `errors.message("presence", ":field is needed")` for every field. A message that starts with a capital or the field's name is shown on its own, and any other follows the name.
 
+### Debug page
+
+Set `APP_DEBUG=true` in `.env` and a failed page request on your own machine says why: the error, the method and the path, never the query, headers, cookies, body or environment. Keys, `name=value` pairs, addresses with credentials and long tokens in the error are blanked, as a precaution rather than a promise. It is off by default, and stays off when `APP_HTTPS`, `APP_TRUST_PROXY` or `APP_URL` shows a deployment, when `APP_ENV` is anything but `local` or `development`, and for a request that came through a proxy or names another host. API and JSON clients always get the plain answer. In your own app, answer a caught error with `marrow.failed(req, config, "$e")`.
+
 ## Serving
 
 One process serves on several threads (on 12 CPUs, 60), so one slow request does not hold up the rest. The threads share one [page cache](#caching-and-public-pages); a write, by any of them or by another process, is seen by the next request.

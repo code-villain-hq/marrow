@@ -36,7 +36,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Session | Partial | encrypted cookie (AES-256-GCM, about 1.8 KB) with text values and flash; sign-ins are recorded on the server and can be ended at `/sessions` |
 | Cookies | Blood | `http.Cookie` |
 | CSRF | Done | token and same-origin check; a route can opt out, and then has no session |
-| Error handling | Partial | `marrow.abort` with any status, 422 with per-field errors, JSON errors for API clients, your own 403, 404 and 500 pages in `http/errors.blood`; no custom error types |
+| Error handling | Partial | `marrow.abort` with any status, 422 with per-field errors, JSON errors for API clients, your own 403, 404 and 500 pages in `http/errors.blood`; an `APP_DEBUG` page on this machine only, with no stack trace or request data; no custom error types |
 | Logging | Partial | one line per request on stderr |
 | Tracing | Blood | `pkg/otel` |
 

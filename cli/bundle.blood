@@ -92,7 +92,7 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
             let menu = try { marrow.account_fragment(req, config)? } catch {
                 e => {
                     std.sys.Stdio.eprintln("request failed: $e")
-                    marrow.server_error()
+                    marrow.failed(req, config, "$e")
                 }
             }
             return marrow.secure(menu)
@@ -114,7 +114,7 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
                 try { marrow.public_response(req, visit, kind, pages, config)? } catch {
                     e => {
                         std.sys.Stdio.eprintln("request failed: $e")
-                        marrow.server_error()
+                        marrow.failed(req, config, "$e")
                     }
                 }
             }
@@ -141,7 +141,7 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
                 marrow.Abort { status, message, errors } => marrow.abort_response(req, status, message, errors)
                 e => {
                     std.sys.Stdio.eprintln("request failed: $e")
-                    marrow.server_error()
+                    marrow.failed(req, config, "$e")
                 }
             }
         }
@@ -338,7 +338,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
             return
         }
         if command == "serve" {
-            let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: mail_port()? != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", log_requests: marrow.setting("LOG_REQUESTS", "true") == "true" }
+            let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: mail_port()? != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", log_requests: marrow.setting("LOG_REQUESTS", "true") == "true" }
             let options = marrow.server_options(port.to_u16())?
             // `DB_CONNECTION=pgsql` and `DB_URL` pick PostgreSQL. Its pool holds
             // up to ten connections.
@@ -4928,6 +4928,136 @@ pub fn cross_origin(req: http.Request, move response: http.Response, cors: Cors)
     answer.with_header("Access-Control-Expose-Headers", cors.exposed)
 }
 "## },
+        File { path: "vendor/marrow/http/debug.blood", text: r##"namespace marrow
+
+// Laravel's debug page, kept narrow: the error, the method and the path. No
+// query, headers, cookies, body or environment, and what looks like a secret in
+// the error or the path is blanked. It shows only when `APP_DEBUG=true` asked
+// for it and nothing says the app is deployed.
+
+const REDACTED: str = "[redacted]"
+/// The most of an error that is shown.
+const MAX_ERROR_BYTES: u64 = 2000
+
+/// `SessionConfig.debug` from the settings: `APP_DEBUG=true`, unless `APP_ENV`
+/// names something other than local development.
+pub fn debug_setting() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let env = setting("APP_ENV", "")
+    setting("APP_DEBUG", "false") == "true" && (env.is_empty() || env == "local" || env == "development")
+}
+
+/// Whether `host`, with or without a port, is this machine.
+fn local_host(host: str) -> bool {
+    if host.contains("@") { return false }
+    let parts = if host.starts_with("[") { host.split("]") } else { host.split(":") }
+    let name = parts.get_cloned(0) ?? ""
+    name == "[::1" || name == "localhost" || name == "127.0.0.1" || name.ends_with(".localhost") || name.ends_with(".test")
+}
+
+/// Whether this request may be shown why it failed. Any sign of a deployment
+/// says no: HTTPS, a proxy, or an address that is not this machine's.
+fn may_debug(req: http.Request, config: SessionConfig) -> bool {
+    if !config.debug || config.secure || config.trust_proxy { return false }
+    for name in ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "forwarded", "via"] {
+        if req.header(name) is .Some(_) { return false }
+    }
+    if !config.url.starts_with("http://") { return false }
+    let rest: view str = config.url["http://".len()..]
+    let address = rest.to_owned().split("/").get_cloned(0) ?? ""
+    local_host(address) && local_host(req.header("host") ?? "")
+}
+
+/// A character a token may be made of.
+fn token_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '+'
+}
+
+/// Blanks runs long enough to be a key, token or signature.
+fn without_tokens(word: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let kept: u64 = 0
+    while at < word.len() {
+        if !token_byte(word.byte(at)) {
+            at += 1
+            continue
+        }
+        let end = at
+        let digit = false
+        while end < word.len() && token_byte(word.byte(end)) {
+            digit = digit || (word.byte(end) >= '0' && word.byte(end) <= '9')
+            end += 1
+        }
+        if end - at >= 32 || (digit && end - at >= 20) {
+            let before: view str = word[kept..at]
+            out.push(before.to_owned())
+            out.push(REDACTED)
+            kept = end
+        }
+        at = end
+    }
+    let after: view str = word[kept..]
+    out.push(after.to_owned())
+    out
+}
+
+/// Whether a label such as "password:" names something secret.
+fn names_secret(word: str) -> bool {
+    let lower = std.text.ascii_lower_str(word)
+    for name in ["password", "secret", "token", "key", "cookie", "authorization", "bearer"] {
+        if lower.contains(name) { return true }
+    }
+    false
+}
+
+/// `text` without the app's keys, addresses with credentials, `name=value`
+/// values, what follows "password:" and the like, and long tokens.
+fn redact(text: str, config: SessionConfig) -> str {
+    let clean = text.clone()
+    if !config.key.is_empty() { clean = clean.replace(config.key, REDACTED) }
+    for old in config.previous_keys { clean = clean.replace(old, REDACTED) }
+    let words: Vec<str> = []
+    let hide = false
+    for word in clean.split(" ") {
+        let label = names_secret(word) && (word.ends_with(":") || word.ends_with("=") || word == "Bearer")
+        let shown = if hide && !word.is_empty() {
+            REDACTED.clone()
+        } else if word.contains("://") && word.contains("@") {
+            REDACTED.clone()
+        } else if word.contains("=") {
+            "${word.split("=").get_cloned(0) ?? ""}=$REDACTED"
+        } else {
+            without_tokens(word)
+        }
+        words.push(shown)
+        hide = label || (hide && word.is_empty())
+    }
+    std.text.join(words, " ")
+}
+
+/// The answer to a request that failed with `error`: `server_error()`, or in
+/// local development with `APP_DEBUG=true` a page that says why. Log the error
+/// yourself either way.
+pub fn failed(req: http.Request, config: SessionConfig, error: str) -> http.Response {
+    if wants_json(req) || !may_debug(req, config) { return server_error() }
+    let text = redact(error, config)
+    if text.len() > MAX_ERROR_BYTES {
+        // Cut between characters, not inside one.
+        let cut = MAX_ERROR_BYTES
+        while cut > 0 && text.byte(cut) >= 128 && text.byte(cut) < 192 { cut -= 1 }
+        let head: view str = text[..cut]
+        text = head.to_owned()
+    }
+    let method = req.method().name()
+    let path = redact(std.text.from_utf8_slice(req.path()) ?? "", config)
+    let body = html"""
+        <h1>Server error</h1><p><code>$method $path</code></p><pre>$text</pre>
+        <p>Shown because <code>APP_DEBUG=true</code> on this machine.</p>
+        """
+    // Marked as explained, so that the app's own error pages leave it alone.
+    page(500, "Server error", body).with_header(EXPLAINED, "1").with_header("Cache-Control", "no-store")
+}
+"## },
         File { path: "vendor/marrow/http/downloads.blood", text: r##"namespace marrow
 
 // Files the browser saves rather than shows. None of these is ever cached.
@@ -6969,6 +7099,9 @@ pub struct SessionConfig {
     /// Write a line to stderr for every request. It costs a system call each
     /// time; a proxy's access log records the same.
     pub log_requests: bool = true
+    /// Show why a request failed, on this machine only: see `marrow.failed`.
+    /// Set it from `marrow.debug_setting()`, which reads `APP_DEBUG`.
+    pub debug: bool = false
 }
 
 /// One submitted field, kept so a form can be filled in again.
