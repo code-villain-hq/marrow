@@ -21249,6 +21249,629 @@ pub fn fake_date(n: i64) -> str {
     std.time.format_date(std.time.civil_from_days(20819 + n % 100_000))
 }
 "## },
+        File { path: "vendor/marrow/workflow/runs.blood", text: r##"namespace marrow
+
+// Running workflows: one you start, follow, cancel and signal, which may sleep
+// for days or wait for something outside. Each is a row in `workflow_runs` that
+// queued jobs move forward.
+//
+// The body is run from its top every time. A step that has finished is not run
+// again, its recorded result is returned instead, so the body must take the same
+// steps in the same order for the same recorded results. Where it has to stop,
+// to sleep, to wait or because a step failed, the call answers `.None` or
+// `false` and the body returns:
+//
+//     fn order(mut flow: marrow.Flow) -> str {
+//         let .Some(receipt) = flow.step("charge", { => charge(flow.input) }) else { return "" }
+//         if !flow.sleep("cooling off", 3600) { return "" }
+//         let .Some(answer) = flow.wait_for("approval", 86400) else { return "" }
+//         receipt
+//     }
+//
+// In `jobs/handle.blood`:
+//
+//     if job.name == marrow.WORKFLOW_JOB { return marrow.run_workflow(job, { flow => order(mut flow) }) }
+//
+// A `transaction` step is given the transaction, for its queries:
+//
+//     flow.transaction("ship", { tx => provide { sql.InTx(tx.id()) } { ship(flow.input) } })
+//
+// A step runs at least once: its worker may stop after the step has acted and
+// before the step is recorded, and then it runs again. Give outside services a
+// key to drop the repeat by, such as `"${flow.id}:charge"`. `transaction` has
+// no such gap for what it writes to the database.
+
+/// The name of the job that moves a run forward.
+pub const WORKFLOW_JOB: str = "marrow:workflow"
+
+/// The queue job's tries. They are large because the run counts its own, in
+/// `workflow_runs.attempts`.
+const WORKFLOW_JOB_TRIES: i64 = 1_000_000
+
+/// The tables running workflows need. Uses versions `first` and `first + 1`.
+/// Also needs `workflow_migrations`, `service_migrations` and
+/// `queue_migrations`.
+pub fn workflow_run_migrations(first: i64) -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: first,
+            name: "create_workflow_runs",
+            up: create_table("workflow_runs").id().string("name").text("input").string("status").text("result").default_text("").text("error").default_text("").string("queue").integer("tries").integer("attempts").default_int(0).big_integer("ticket").integer("lease").integer("leased_until").default_int(0).string("owner").default_text("").string("waiting_for").default_text("").integer("wake_at").default_int(0).integer("created_at").integer("finished_at").default_int(0).index("status").build(),
+        },
+        sql.Migration {
+            version: first + 1,
+            name: "create_workflow_signals",
+            up: create_table("workflow_signals").id().big_integer("run_id").string("name").text("payload").index("run_id").build(),
+        },
+    ]
+}
+
+/// How a run is to be started.
+pub struct WorkflowOptions {
+    /// The named queue its jobs wait on: see `queue_name_migrations`.
+    pub queue: str = "default"
+    /// Seconds to wait before the first step.
+    pub delay: i64 = 0
+    /// How many times one step may fail, or be lost with its worker, before the
+    /// run fails. Each finished step starts the count again.
+    pub tries: i64 = 3
+    /// Seconds a step may take before another worker may take the run over, and
+    /// run that step a second time. Make it longer than the slowest step.
+    pub lease: i64 = 300
+}
+
+/// What a run is doing. `status` is `pending` (a job is queued for it),
+/// `running`, `waiting` (asleep, or waiting for `waiting_for`), `completed`,
+/// `failed` or `cancelled`.
+@derive(sql.Row)
+pub struct WorkflowRun {
+    pub id: i64
+    pub name: str
+    pub input: str
+    pub status: str
+    /// What the body returned, once completed.
+    pub result: str
+    /// Why the last failed try failed.
+    pub error: str
+    pub attempts: i64
+    /// The signal it waits for, or "".
+    pub waiting_for: str
+    /// When a waiting or delayed run is due, in seconds since 1970; 0 for none.
+    pub wake_at: i64
+    pub created_at: i64
+    pub finished_at: i64
+}
+
+/// What `wait_for` found.
+pub enum Waited {
+    Signal { payload: str }
+    TimedOut
+}
+
+/// The run a workflow body is moving forward.
+pub struct Flow {
+    pub id: i64
+    pub name: str
+    pub input: str
+    priv owner: str
+    priv lease: i64
+    priv tries: i64
+    priv queue: str
+    /// Set once the body is to do nothing more.
+    priv halted: bool
+    /// A database error, which the queue job is failed with.
+    priv broken: str
+    /// How often each step name has been used in this pass.
+    priv names: Map<str, u64>
+}
+
+/// Why a transaction step is undone.
+struct StepUndone {
+    reason: str
+    /// The run was cancelled or taken over, so there is nothing to record.
+    lost: bool
+}
+
+fn run_key(id: i64) -> str { "workflow:$id" }
+
+/// The record a call named `name` has: the second use of a name is another
+/// record, so a step may be in a loop.
+fn Flow.record_of(mut f: Flow, kind: str, name: str) -> str {
+    let key = "$kind:$name"
+    let used = (f.names.lookup(key.clone()) ?? 0) + 1
+    f.names.insert(key.clone(), used)
+    if used == 1 { key.clone() } else { "$kind$used:$name" }
+}
+
+/// Whether the body should return: the run sleeps, waits, has failed, was
+/// cancelled, or another worker has it.
+pub fn Flow.stopped(f: Flow) -> bool { f.halted }
+
+fn Flow.stop(mut f: Flow) { f.halted = true }
+
+fn Flow.broke(mut f: Flow, error: str) {
+    f.halted = true
+    f.broken = error.clone()
+}
+
+/// Keeps the run for another `lease` seconds, and says whether it is still this
+/// worker's to run. Also locks its row until the transaction ends.
+fn Flow.hold(f: Flow) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = f.id
+    let owner = f.owner.clone()
+    let until = now_seconds() + f.lease
+    sql"UPDATE workflow_runs SET leased_until = $until WHERE id = $id AND owner = $owner AND status = 'running'".exec()? == 1
+}
+
+fn Flow.record(f: Flow, record: str, result: str) needs { sql.Db } fails { sql.Error } {
+    finish_step(run_key(f.id), record, result)?
+    let id = f.id
+    let _ = sql"UPDATE workflow_runs SET attempts = 0, error = '' WHERE id = $id".exec()?
+}
+
+/// Runs `run` once and records what it returns. `.Err` is a failed try: the
+/// step is run again later, and the run fails once it has no tries left.
+/// Answers `.None` when the body should return.
+pub fn Flow.step(mut f: Flow, name: str, run: () -> Result<str, str>) -> Option<str> needs { sql.Db, std.sys.Clock } {
+    if f.halted { return .None }
+    let record = f.record_of("step", name)
+    let found: Option<str> = try {
+        if step_result(run_key(f.id), record)? is .Some(done) { return .Some(done.clone()) }
+        // Cancelled, or taken over, since the last step.
+        if !f.hold()? {
+            f.stop()
+            return .None
+        }
+        match run() {
+            .Ok(value) => {
+                let kept: bool = sql.tx_write(|mut tx: sql.Tx| -> bool {
+                    provide { sql.InTx(tx.id()) } {
+                        if !f.hold()? { false } else {
+                            f.record(record, value)?
+                            true
+                        }
+                    }
+                })?
+                if kept { .Some(value.clone()) } else {
+                    f.stop()
+                    .None
+                }
+            }
+            .Err(reason) => {
+                f.stop()
+                failed_try(f, "$name: $reason")?
+                .None
+            }
+        }
+    } catch {
+        e => {
+            f.broke("$e")
+            .None
+        }
+    }
+    found
+}
+
+/// `step` for work on the database: what `run` writes is committed together
+/// with the record of the step, so it happens exactly once, and `.Err` undoes
+/// it. It holds a transaction, on SQLite the only writer: do nothing slow in
+/// it, and nothing outside the database.
+pub fn Flow.transaction(mut f: Flow, name: str, run: (mut sql.Tx) -> Result<str, str>) -> Option<str> needs { sql.Db, std.sys.Clock } {
+    if f.halted { return .None }
+    let record = f.record_of("step", name)
+    let found: Option<str> = try {
+        if step_result(run_key(f.id), record)? is .Some(done) { return .Some(done.clone()) }
+        try {
+            let value: str = sql.tx_write(|mut tx: sql.Tx| -> str {
+                provide { sql.InTx(tx.id()) } {
+                    if !f.hold()? { fail StepUndone { reason: "", lost: true } }
+                    let value: str = match run(mut tx) {
+                        .Ok(value) => value.clone()
+                        .Err(reason) => fail StepUndone { reason: reason.clone(), lost: false }
+                    }
+                    f.record(record, value)?
+                    value
+                }
+            })?
+            .Some(value)
+        } catch {
+            StepUndone { reason, lost } => {
+                f.stop()
+                if !lost { failed_try(f, "$name: $reason")? }
+                .None
+            }
+            _ => ?
+        }
+    } catch {
+        e => {
+            f.broke("$e")
+            .None
+        }
+    }
+    found
+}
+
+/// Waits `seconds`, counted from the first time the body gets here, without
+/// keeping a worker. Answers `false` while the body should return.
+pub fn Flow.sleep(mut f: Flow, name: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } {
+    if f.halted { return false }
+    let record = f.record_of("sleep", name)
+    let awake: bool = try {
+        let now = now_seconds()
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            provide { sql.InTx(tx.id()) } {
+                if !f.hold()? { false } else {
+                    let until = deadline(f.id, record, now + seconds)?
+                    if now >= until { true } else {
+                        suspend(f, "", until)?
+                        false
+                    }
+                }
+            }
+        })?
+    } catch {
+        e => {
+            f.broke("$e")
+            false
+        }
+    }
+    if !awake { f.stop() }
+    awake
+}
+
+/// Takes the oldest signal sent under `name`, whether it came before or after
+/// the body got here, and waits for one if there is none. With `timeout` above
+/// 0 it gives up after that many seconds. Answers `.None` while the body should
+/// return.
+pub fn Flow.wait_for(mut f: Flow, name: str, timeout: i64 = 0) -> Option<Waited> needs { sql.Db, std.sys.Clock } {
+    if f.halted { return .None }
+    let record = f.record_of("wait", name)
+    let found: Option<Waited> = try {
+        let now = now_seconds()
+        let got: str = sql.tx_write(|mut tx: sql.Tx| -> str {
+            provide { sql.InTx(tx.id()) } { take_signal(f, name, record, timeout, now)? }
+        })?
+        // "s" and the payload, "t" for a timeout, or "" to stop here.
+        if got.starts_with("s") {
+            let payload: view str = got[1..]
+            .Some(.Signal { payload: payload.to_owned() })
+        } else if got == "t" { .Some(.TimedOut) } else { .None }
+    } catch {
+        e => {
+            f.broke("$e")
+            .None
+        }
+    }
+    if found.is_none() { f.stop() }
+    found
+}
+
+fn take_signal(f: Flow, name: str, record: str, timeout: i64, now: i64) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // Holding the row makes a signal sent now wait until this has committed.
+    if !f.hold()? { return "" }
+    let id = f.id
+    if step_result(run_key(id), record)? is .Some(done) { return done.clone() }
+    let oldest = sql"SELECT COALESCE(MIN(id), 0) FROM workflow_signals WHERE run_id = $id AND name = $name".scalar<i64>()?
+    if oldest != 0 {
+        let payload = sql"DELETE FROM workflow_signals WHERE id = $oldest RETURNING payload AS value".returning_one<CachedValue>()?.value.clone()
+        f.record(record, "s$payload")?
+        return "s$payload"
+    }
+    let until: i64 = if timeout > 0 { deadline(id, record, now + timeout)? } else { 0 }
+    if until != 0 && now >= until {
+        f.record(record, "t")?
+        return "t"
+    }
+    suspend(f, name, until)?
+    ""
+}
+
+/// The time a sleep or wait ends, kept from the first pass that asked.
+fn deadline(id: i64, record: str, wanted: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let key = "until:$record"
+    finish_step(run_key(id), key, "$wanted")?
+    let kept = step_result(run_key(id), key)? ?? ""
+    std.num.parse_i64(kept) ?? wanted
+}
+
+/// Fails the run for good, whatever tries are left.
+pub fn Flow.fail_run(mut f: Flow, reason: str) needs { sql.Db, std.sys.Clock } {
+    if f.halted { return }
+    f.stop()
+    try {
+        end_run(f, "failed", "", reason)?
+    } catch { e => f.broke("$e") }
+}
+
+/// The body's answer for a name it does not know, such as a run started by a
+/// newer version of the app.
+pub fn Flow.unknown(mut f: Flow) -> str needs { sql.Db, std.sys.Clock } {
+    f.fail_run("no workflow is named `${f.name}`")
+    ""
+}
+
+fn end_run(f: Flow, status: str, result: str, error: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = f.id
+    let owner = f.owner.clone()
+    let now = now_seconds()
+    let _ = sql"UPDATE workflow_runs SET status = $status, result = $result, error = $error, owner = '', leased_until = 0, waiting_for = '', wake_at = 0, finished_at = $now WHERE id = $id AND owner = $owner AND status = 'running'".exec()?
+}
+
+/// Lets the run go and, when `until` is set, queues the job that wakes it.
+/// Runs inside a transaction that holds the row.
+fn suspend(f: Flow, waiting_for: str, until: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = f.id
+    let _ = sql"UPDATE workflow_runs SET status = 'waiting', owner = '', leased_until = 0, waiting_for = $waiting_for, wake_at = $until, ticket = ticket + 1 WHERE id = $id".exec()?
+    if until != 0 { queue_run(id, f.queue, until - now_seconds())? }
+}
+
+/// Queues the job for the run's current ticket. Jobs for earlier tickets do
+/// nothing.
+fn queue_run(id: i64, queue: str, delay: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let ticket = sql"SELECT ticket FROM workflow_runs WHERE id = $id".scalar<i64>()?
+    let wait = if delay > 0 { delay } else { 0 }
+    dispatch_with(WORKFLOW_JOB, "$id:$ticket", JobOptions { delay: wait, tries: WORKFLOW_JOB_TRIES, queue: queue.clone() })?
+}
+
+/// One more failed try: the run is queued again, or fails.
+fn failed_try(f: Flow, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            if f.hold()? {
+                let id = f.id
+                let attempts = sql"UPDATE workflow_runs SET attempts = attempts + 1 WHERE id = $id RETURNING attempts AS number".returning_one<CachedNumber>()?.number
+                if attempts >= f.tries {
+                    end_run(f, "failed", "", reason)?
+                } else {
+                    let delay = 10 * attempts
+                    let due = now_seconds() + delay
+                    let _ = sql"UPDATE workflow_runs SET status = 'pending', error = $reason, owner = '', leased_until = 0, wake_at = $due, ticket = ticket + 1 WHERE id = $id".exec()?
+                    queue_run(id, f.queue, delay)?
+                }
+            }
+        }
+    })?
+}
+
+/// What a worker reads to take a run.
+@derive(sql.Row)
+struct Claimable {
+    name: str
+    input: str
+    status: str
+    queue: str
+    tries: i64
+    attempts: i64
+    ticket: i64
+    lease: i64
+    leased_until: i64
+}
+
+/// Moves the run of a `WORKFLOW_JOB` forward, for `jobs/handle.blood`. `body`
+/// is chosen by `flow.name` and returns the run's result, which is ignored when
+/// `flow.stopped()`. `.Some` is a database error, and the job is tried again.
+pub fn run_workflow(job: Job, body: (mut Flow) -> str) -> Option<str> needs { sql.Db, std.sys.Clock } {
+    let broken: Option<str> = try {
+        if claim_run(job)? is .Some(flow) {
+            let taken: Flow = flow
+            let result = body(mut taken)
+            if !taken.halted { end_run(taken, "completed", result, "")? }
+            if taken.broken.is_empty() { .None } else { .Some(taken.broken.clone()) }
+        } else { .None }
+    } catch { e => .Some("$e") }
+    broken
+}
+
+/// The run the job is for, made this worker's, or `.None` when the job has
+/// nothing to do.
+fn claim_run(job: Job) -> Option<Flow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let parts = job.payload.split(":")
+    let id: i64 = std.num.parse_i64(parts.get_cloned(0) ?? "") ?? 0
+    let ticket: i64 = std.num.parse_i64(parts.get_cloned(1) ?? "") ?? 0
+    let .Some(run) = sql"SELECT name, input, status, queue, tries, attempts, ticket, lease, leased_until FROM workflow_runs WHERE id = $id".query_opt<Claimable>()? else { return .None }
+    let active = run.status == "pending" || run.status == "waiting" || run.status == "running"
+    if !active || run.ticket != ticket { return .None }
+    let now = now_seconds()
+    let lost = run.status == "running"
+    if lost && run.leased_until > now {
+        // Another worker has it. Look again once it must have finished or died.
+        release_job(job, run.leased_until - now)?
+        return .None
+    }
+    let owner = "${job.id}:${job.attempts}:${std.sys.Clock.wall().ns}"
+    let attempts = if lost { run.attempts + 1 } else { run.attempts }
+    let held = run.leased_until
+    let was = run.status.clone()
+    if attempts >= run.tries {
+        let _ = sql"UPDATE workflow_runs SET status = 'failed', attempts = $attempts, error = 'its worker stopped before a step finished', owner = '', leased_until = 0, finished_at = $now WHERE id = $id AND ticket = $ticket AND status = $was AND leased_until = $held".exec()?
+        return .None
+    }
+    let until = now + run.lease
+    if sql"UPDATE workflow_runs SET status = 'running', owner = $owner, attempts = $attempts, leased_until = $until, waiting_for = '', wake_at = 0 WHERE id = $id AND ticket = $ticket AND status = $was AND leased_until = $held".exec()? != 1 {
+        release_job(job, 1)?
+        return .None
+    }
+    .Some(Flow { id, name: run.name.clone(), input: run.input.clone(), owner, lease: run.lease, tries: run.tries, queue: run.queue.clone(), halted: false, broken: "", names: Map.new() })
+}
+
+/// Starts the workflow `name` with `input`, and returns the run's id. Inside a
+/// transaction the run starts only if it commits.
+pub fn start_workflow(name: str, input: str = "", options: WorkflowOptions = WorkflowOptions {}) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            let now = now_seconds()
+            let queue = options.queue.clone()
+            let tries = if options.tries < 1 { 1 } else { options.tries }
+            let lease = if options.lease < 1 { 1 } else { options.lease }
+            let due: i64 = if options.delay > 0 { now + options.delay } else { now }
+            // A ticket no earlier run can have had, as ids may be used again.
+            let ticket = std.sys.Clock.wall().ns / 1_000
+            let id = sql"INSERT INTO workflow_runs(name, input, status, queue, tries, ticket, lease, wake_at, created_at) VALUES($name, $input, 'pending', $queue, $tries, $ticket, $lease, $due, $now) RETURNING id AS number".returning_one<CachedNumber>()?.number
+            queue_run(id, queue, options.delay)?
+            id
+        }
+    })?
+}
+
+/// The run with this id.
+pub fn find_workflow(id: i64) -> Option<WorkflowRun> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, input, status, result, error, attempts, waiting_for, wake_at, created_at, finished_at FROM workflow_runs WHERE id = $id".query_opt<WorkflowRun>()?
+}
+
+/// The newest runs first, of one status unless it is "".
+pub fn list_workflows(status: str = "", limit: i64 = 50) -> Vec<WorkflowRun> needs { sql.Db } fails { sql.Error } {
+    let query = if status.is_empty() {
+        sql"SELECT id, name, input, status, result, error, attempts, waiting_for, wake_at, created_at, finished_at FROM workflow_runs ORDER BY id DESC LIMIT $limit"
+    } else {
+        sql"SELECT id, name, input, status, result, error, attempts, waiting_for, wake_at, created_at, finished_at FROM workflow_runs WHERE status = $status ORDER BY id DESC LIMIT $limit"
+    }
+    query.query_as<WorkflowRun>()?
+}
+
+/// Stops a run that has not ended, and says whether there was one. A step that
+/// is running finishes, but it is not recorded and no other follows; what a
+/// `transaction` step writes is committed first.
+pub fn cancel_workflow(id: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_seconds()
+    sql"UPDATE workflow_runs SET status = 'cancelled', owner = '', leased_until = 0, waiting_for = '', wake_at = 0, ticket = ticket + 1, finished_at = $now WHERE id = $id AND status IN ('pending', 'running', 'waiting')".exec()? == 1
+}
+
+/// Sends `payload` to a run that has not ended, and says whether there was one.
+/// A signal the run is not waiting for yet is kept until it does.
+pub fn signal_workflow(id: i64, name: str, payload: str = "") -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            // Locks the row, against a run that is just deciding to wait.
+            if sql"UPDATE workflow_runs SET leased_until = leased_until WHERE id = $id AND status IN ('pending', 'running', 'waiting')".exec()? != 1 { false } else {
+                let _ = sql"INSERT INTO workflow_signals(run_id, name, payload) VALUES($id, $name, $payload)".exec()?
+                if sql"UPDATE workflow_runs SET status = 'pending', waiting_for = '', wake_at = 0, ticket = ticket + 1 WHERE id = $id AND status = 'waiting' AND waiting_for = $name".exec()? == 1 {
+                    let queue = sql"SELECT queue AS value FROM workflow_runs WHERE id = $id".query_opt<CachedValue>()?.map({ move row => row.value.clone() }) ?? "default"
+                    queue_run(id, queue, 0)?
+                }
+                true
+            }
+        }
+    })?
+}
+
+/// Runs a failed run again from the step that failed, with its tries back.
+/// Finished steps are not repeated.
+pub fn retry_workflow(id: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            if sql"UPDATE workflow_runs SET status = 'pending', attempts = 0, error = '', finished_at = 0, ticket = ticket + 1 WHERE id = $id AND status = 'failed'".exec()? != 1 { false } else {
+                let queue = sql"SELECT queue AS value FROM workflow_runs WHERE id = $id".query_opt<CachedValue>()?.map({ move row => row.value.clone() }) ?? "default"
+                queue_run(id, queue, 0)?
+                true
+            }
+        }
+    })?
+}
+
+/// What `recover_workflows` reads.
+@derive(sql.Row)
+struct Stranded {
+    id: i64
+    status: str
+    queue: str
+    ticket: i64
+    leased_until: i64
+    wake_at: i64
+}
+
+/// Queues the job again for every run that should have one and has none, as
+/// after `queue:flush`, and returns how many. Worth scheduling.
+pub fn recover_workflows() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            let now = now_seconds()
+            let count: i64 = 0
+            let runs = sql"SELECT id, status, queue, ticket, leased_until, wake_at FROM workflow_runs WHERE status IN ('pending', 'running') OR (status = 'waiting' AND wake_at > 0)".query_as<Stranded>()?
+            for run in runs {
+                let id = run.id
+                let payload = "$id:${run.ticket}"
+                let name = WORKFLOW_JOB
+                // One that used up its tries stays in the table with 0.
+                if sql"SELECT COUNT(*) FROM jobs WHERE name = $name AND payload = $payload AND (attempts < max_tries OR available <> 0)".scalar<i64>()? > 0 { continue() }
+                let due = if run.status == "running" { run.leased_until } else { run.wake_at }
+                // Only a job for this ticket may move the run, so a second one
+                // cannot be made while this one is queued.
+                queue_run(id, run.queue, due - now)?
+                count += 1
+            }
+            count
+        }
+    })?
+}
+
+/// Deletes the runs that ended at least `hours` ago, with their steps and
+/// signals, and returns how many.
+pub fn prune_workflows(hours: i64 = 168) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let before = now_seconds() - hours * 3600
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            let ids = sql"SELECT id AS number FROM workflow_runs WHERE status IN ('completed', 'failed', 'cancelled') AND finished_at <= $before".query_as<CachedNumber>()?
+            for one in ids {
+                let id = one.number
+                forget_run(run_key(id))?
+                let _ = sql"DELETE FROM workflow_signals WHERE run_id = $id".exec()?
+                let _ = sql"DELETE FROM workflow_runs WHERE id = $id".exec()?
+            }
+            ids.len().to_i64()
+        }
+    })?
+}
+
+/// `workflow:list [status]`, `workflow:show <id>`, `workflow:cancel <id>`,
+/// `workflow:retry <id>`, `workflow:signal <id> <name> [payload]`,
+/// `workflow:recover` and `workflow:prune [hours]`. Prints what was done, and
+/// answers `false` when there was no such run to act on.
+pub fn workflow_command(args: Vec<str>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.Malformed } {
+    let command = args.get_cloned(0) ?? ""
+    let first = args.get_cloned(1) ?? ""
+    if command == "workflow:list" {
+        for run in list_workflows(first)? { std.sys.Stdio.eprintln("${run.id}  ${run.name}  ${run.status}  ${run.error}") }
+        return true
+    }
+    if command == "workflow:recover" {
+        std.sys.Stdio.eprintln("${recover_workflows()?} run(s) queued again")
+        return true
+    }
+    if command == "workflow:prune" {
+        let hours: i64 = if first.is_empty() { 168 } else { whole(first, 1)? }
+        std.sys.Stdio.eprintln("${prune_workflows(hours)?} run(s) deleted")
+        return true
+    }
+    let id = whole(first, 1)?
+    let done: bool = if command == "workflow:show" {
+        if find_workflow(id)? is .Some(run) {
+            std.sys.Stdio.eprintln("${run.id}  ${run.name}  ${run.status}\ninput: ${run.input}\nwaiting for: ${run.waiting_for}\nresult: ${run.result}\nerror: ${run.error}")
+            true
+        } else { false }
+    } else if command == "workflow:cancel" {
+        cancel_workflow(id)?
+    } else if command == "workflow:retry" {
+        retry_workflow(id)?
+    } else if command == "workflow:signal" {
+        let name = args.get_cloned(2) ?? ""
+        if name.is_empty() { fail std.Malformed { at: 2 } }
+        signal_workflow(id, name, args.get_cloned(3) ?? "")?
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+    std.sys.Stdio.eprintln(if done { "$command $id: done" } else { "$command $id: no run it applies to" })
+    done
+}
+
+fn whole(text: str, at: u64) -> i64 fails { std.Malformed } {
+    let number: i64 = try { std.num.parse_i64(text)? } catch {
+        std.Overflow { .. } => fail std.Malformed { at }
+        std.Malformed { .. } => fail std.Malformed { at }
+    }
+    if number < 0 { fail std.Malformed { at } }
+    number
+}
+"## },
         File { path: "vendor/marrow/workflow/workflow.blood", text: r##"namespace marrow
 
 // A workflow is a queued job made of steps. Each finished step is recorded, so

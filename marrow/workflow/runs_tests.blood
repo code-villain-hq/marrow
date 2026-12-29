@@ -1,0 +1,257 @@
+namespace marrow
+
+fn run_tables() -> Vec<sql.Migration> {
+    let all = service_migrations(1)
+    all.append_move(queue_migrations(3))
+    all.append_move(queue_name_migrations(5))
+    all.append_move(job_timeout_migrations(6))
+    all.append_move(workflow_migrations(7))
+    all.append_move(workflow_run_migrations(8))
+    all.push(sql.Migration { version: 10, name: "create_log", up: create_table("log").string("line").build() })
+    all
+}
+
+fn logged(line: str) -> Result<str, str> needs { sql.Db } {
+    let done: Result<str, str> = try {
+        let _ = sql"INSERT INTO log(line) VALUES($line)".exec()?
+        .Ok(line.clone())
+    } catch { e => .Err("$e") }
+    done
+}
+
+fn times(line: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM log WHERE line = $line".scalar<i64>()?
+}
+
+/// The workflows of these tests.
+fn flows(mut flow: Flow) -> str needs { sql.Db, std.sys.Clock } {
+    if flow.name == "order" {
+        let .Some(charge) = flow.step("charge", { => logged("charge") }) else { return "" }
+        if !flow.sleep("cooling", 3600) { return "" }
+        let .Some(answer) = flow.wait_for("approval", 86400) else { return "" }
+        let said: str = match answer {
+            .Signal { payload } => payload.clone()
+            .TimedOut => "nobody"
+        }
+        let .Some(_) = flow.transaction("ship", { tx => provide { sql.InTx(tx.id()) } { logged("ship $said") } }) else { return "" }
+        return "$charge for $said"
+    }
+    if flow.name == "flaky" {
+        let .Some(_) = flow.step("one", { => logged("one") }) else { return "" }
+        let .Some(_) = flow.step("two", {
+            =>
+            let found: Result<i64, sql.Error> = try times("fixed")
+            let ready: bool = match found {
+                .Ok(n) => n > 0
+                .Err(_) => false
+            }
+            if ready { logged("two") } else { .Err("not yet") }
+        }) else { return "" }
+        return "ok"
+    }
+    if flow.name == "undo" {
+        let .Some(_) = flow.transaction("write", {
+            tx =>
+            provide { sql.InTx(tx.id()) } { let _ = logged("undone") }
+            .Err("no")
+        }) else { return "" }
+        return "wrote"
+    }
+    if flow.name == "loop" {
+        for i in 0..3 {
+            let .Some(_) = flow.step("tick", { => logged("tick $i") }) else { return "" }
+        }
+        return "ticked"
+    }
+    if flow.name == "cancelled" {
+        let id = flow.id
+        let .Some(_) = flow.step("cancel", {
+            =>
+            let ran: Result<str, str> = try {
+                let _ = cancel_workflow(id)?
+                logged("cancel")
+            } catch { e => .Err("$e") }
+            ran
+        }) else { return "" }
+        let .Some(_) = flow.step("after", { => logged("after") }) else { return "" }
+        return "ran on"
+    }
+    flow.unknown()
+}
+
+/// Makes every delayed job ready and works the queue until none is.
+fn work_runs() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let count = 0
+    loop {
+        let .Some(job) = reserve_job()? else { break }
+        let reserved: Job = job
+        let outcome = run_workflow(reserved, { flow => flows(mut flow) })
+        let _ = settle_job(reserved, outcome)?
+        count += 1
+    }
+    count
+}
+
+fn state(id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let run = find_workflow(id)?
+    run.map({ move row => row.status.clone() }) ?? "none"
+}
+
+/// As if every delay and sleep had passed.
+fn pass_time() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE jobs SET available = 1 WHERE available > 0".exec()?
+    let _ = sql"UPDATE workflow_steps SET result = '1' WHERE step LIKE 'until:%'".exec()?
+}
+
+fn a_whole_order() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.migrate(run_tables())?
+    let id = start_workflow("order", "42")?
+    assert state(id)? == "pending"
+    assert work_runs()? == 1
+    assert state(id)? == "waiting" && times("charge")? == 1
+    assert work_runs()? == 0
+    pass_time()?
+    assert work_runs()? == 1
+    let waiting = find_workflow(id)?
+    assert waiting.map({ move row => row.waiting_for.clone() }) is .Some(name) && name == "approval"
+    assert signal_workflow(id, "other")?
+    assert work_runs()? == 0
+    assert signal_workflow(id, "approval", "ann")?
+    assert work_runs()? == 1
+    assert state(id)? == "completed" && times("charge")? == 1 && times("ship ann")? == 1
+    assert find_workflow(id)?.map({ move row => row.result.clone() }) is .Some(result) && result == "charge for ann"
+    // The timer of the answered wait does nothing.
+    pass_time()?
+    let _ = work_runs()?
+    assert state(id)? == "completed" && times("ship ann")? == 1
+    assert !signal_workflow(id, "approval")? && !cancel_workflow(id)? && !retry_workflow(id)?
+    assert prune_workflows(1)? == 0 && prune_workflows(0)? == 1
+    assert state(id)? == "none" && sql"SELECT COUNT(*) FROM workflow_steps".scalar<i64>()? == 0 && sql"SELECT COUNT(*) FROM workflow_signals".scalar<i64>()? == 0
+}
+
+fn early_signals_and_timeouts() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.migrate(run_tables())?
+    let early = start_workflow("order")?
+    assert signal_workflow(early, "approval", "first")?
+    let _ = work_runs()?
+    pass_time()?
+    let _ = work_runs()?
+    assert state(early)? == "completed" && times("ship first")? == 1
+    let late = start_workflow("order")?
+    let _ = work_runs()?
+    pass_time()?
+    let _ = work_runs()?
+    assert state(late)? == "waiting"
+    pass_time()?
+    let _ = work_runs()?
+    assert state(late)? == "completed" && times("ship nobody")? == 1
+}
+
+fn failures() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.migrate(run_tables())?
+    let id = start_workflow("flaky", "", WorkflowOptions { tries: 2 })?
+    assert work_runs()? == 1
+    assert state(id)? == "pending"
+    pass_time()?
+    assert work_runs()? == 1
+    assert state(id)? == "failed"
+    assert find_workflow(id)?.map({ move row => row.error.clone() }) is .Some(error) && error == "two: not yet"
+    let _ = logged("fixed")
+    assert retry_workflow(id)?
+    assert work_runs()? == 1
+    assert state(id)? == "completed" && times("one")? == 1 && times("two")? == 1
+    let undo = start_workflow("undo", "", WorkflowOptions { tries: 1 })?
+    let _ = work_runs()?
+    assert state(undo)? == "failed" && times("undone")? == 0
+    let unknown = start_workflow("nothing")?
+    let _ = work_runs()?
+    assert state(unknown)? == "failed"
+    let looping = start_workflow("loop")?
+    let _ = work_runs()?
+    assert state(looping)? == "completed" && times("tick 0")? == 1 && times("tick 2")? == 1
+    let cancelled = start_workflow("cancelled")?
+    let _ = work_runs()?
+    assert state(cancelled)? == "cancelled" && times("cancel")? == 1 && times("after")? == 0
+}
+
+fn lost_workers() needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.Malformed } {
+    let _ = sql.migrate(run_tables())?
+    // A worker that dies after a step, leaving the run and its job taken.
+    let id = start_workflow("loop", "", WorkflowOptions { tries: 2 })?
+    let .Some(job) = reserve_job()? else { return }
+    let first: Job = job
+    assert claim_run(first)? is .Some(_)
+    assert state(id)? == "running" && recover_workflows()? == 0
+    pass_time()?
+    // The job comes back while the run is still held: it is put off.
+    assert work_runs()? == 1
+    assert state(id)? == "running" && times("tick 0")? == 0
+    let _ = sql"UPDATE workflow_runs SET leased_until = 1".exec()?
+    pass_time()?
+    assert work_runs()? == 1
+    assert state(id)? == "completed" && times("tick 0")? == 1
+    // Lost as often as it has tries.
+    let poison = start_workflow("loop", "", WorkflowOptions { tries: 1 })?
+    let .Some(taken) = reserve_job()? else { return }
+    assert claim_run(taken)? is .Some(_)
+    let _ = sql"UPDATE workflow_runs SET leased_until = 1".exec()?
+    pass_time()?
+    let _ = work_runs()?
+    assert state(poison)? == "failed"
+    // A job that is gone is queued again, once.
+    let stranded = start_workflow("loop")?
+    let _ = sql"DELETE FROM jobs".exec()?
+    assert recover_workflows()? == 1 && recover_workflows()? == 0
+    assert work_runs()? == 1
+    assert state(stranded)? == "completed"
+    assert workflow_command(["workflow:show", "$stranded"])?
+    assert !workflow_command(["workflow:cancel", "$stranded"])?
+}
+
+test "a workflow sleeps, waits for its signal and runs each step once" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } { a_whole_order()? }
+}
+
+test "a signal sent early is kept, and a wait can time out" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } { early_signals_and_timeouts()? }
+}
+
+test "a failed step is tried again, then fails the run, which can be retried" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } { failures()? }
+}
+
+test "a run outlives its worker and a lost job" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } { lost_workers()? }
+}
+
+test "PostgreSQL: workflows sleep, wait, fail, undo and recover" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_workflow_runs")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            a_whole_order()?
+            fresh_tables()?
+            early_signals_and_timeouts()?
+            fresh_tables()?
+            failures()?
+            fresh_tables()?
+            lost_workers()?
+            drop_schema("marrow_t_workflow_runs")?
+        }
+    } }
+}
+
+/// Empties the scratch schema for the next part of the PostgreSQL test.
+fn fresh_tables() needs { sql.Db } fails { sql.Error } {
+    sql.Db.exec_script("DROP SCHEMA marrow_t_workflow_runs CASCADE; CREATE SCHEMA marrow_t_workflow_runs")?
+}
+
+test "the run tables can be rolled back" {
+    for migration in workflow_run_migrations(1) {
+        assert down_of(migration.up) is .Some(_)
+    }
+}
