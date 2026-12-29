@@ -30,6 +30,10 @@ fn tokens_route(req: http.Request, mut session: Session, user: User, config: Ses
     let name = form.text("name")
     errors.presence("name", name)
     errors.max_length("name", name, MAX_TOKEN_NAME)
+    // Empty is no expiry; anything else must be a number of days.
+    let typed = form.text("expires_in_days")
+    let days = std.num.parse_i64(typed) ?? 0
+    if !typed.is_empty() && (days < 1 || days > MAX_TOKEN_DAYS) { errors.add("expires_in_days", "is not a number of days from 1 to $MAX_TOKEN_DAYS") }
     if !errors.is_empty() { return tokens_page(422, id, session.token(), config, error_list(errors), name)? }
     // Only scopes the application declares can be picked.
     let picked: Vec<str> = []
@@ -38,7 +42,7 @@ fn tokens_route(req: http.Request, mut session: Session, user: User, config: Ses
     }
     let full = config.token_scopes.is_empty() || form.text("full_access") == "on"
     let scopes = if full { ALL_SCOPES.clone() } else { std.text.join(picked, " ") }
-    let token = match issue_token(id, session.version(), name, scopes)? {
+    let token = match issue_token(id, session.version(), name, scopes, days, config.token_prefix)? {
         .Some(made) => made
         .None => return redirect("/tokens")
     }
@@ -76,8 +80,10 @@ fn tokens_page(status: u16, user: i64, csrf_token: str, config: SessionConfig, n
     }
     if !choices.is_empty() { choices.push(check_field("full_access", "Full access")) }
     let name_field = text_field("name", "Name", name)
+    // Constant markup: `html"..."` leaves it out of a `<select>`.
+    let expiry = html.Html.raw_trusted("<label>Expires<select name=\"expires_in_days\"><option value=\"\">Never</option><option value=\"7\">In 7 days</option><option value=\"30\">In 30 days</option><option value=\"90\">In 90 days</option><option value=\"365\">In a year</option></select></label>")
     let body = html"""
-        $note<h1>API tokens</h1>$list<h2>New token</h2><form method="post" action="/tokens">$csrf$name_field$choices$password<button>Create token</button></form>
+        $note<h1>API tokens</h1>$list<h2>New token</h2><form method="post" action="/tokens">$csrf$name_field$expiry$choices$password<button>Create token</button></form>
         <p><a href="/">Home</a></p>
         """
     page(status, "API tokens", body)
@@ -103,6 +109,8 @@ struct TokenRequest {
     code: str
     /// `.None` when not sent, which asks for full access.
     scopes: Option<Vec<str>>
+    /// `.None` when not sent: the token does not expire.
+    expires_in_days: Option<i64>
 }
 
 fn read_token_request(body: [u8]) -> TokenRequest fails { std.json.Bad } {
@@ -114,12 +122,18 @@ fn read_token_request(body: [u8]) -> TokenRequest fails { std.json.Bad } {
         while list.next_elem()? is .Some(one) { names.push(one.as_str()?) }
         scopes = .Some(names)
     }
+    let expires_in_days: Option<i64> = .None
+    if json.opt_field("expires_in_days")? is .Some(found) {
+        let value = found
+        expires_in_days = .Some(value.as_i64()?)
+    }
     TokenRequest {
         email: json.str_or("email", "")?,
         password: json.str_or("password", "")?,
         device_name: json.str_or("device_name", "")?,
         code: json.str_or("code", "")?,
         scopes,
+        expires_in_days,
     }
 }
 
@@ -131,7 +145,8 @@ pub struct IssuedToken {
 }
 
 /// Answers `POST /api/tokens`, where an app without a browser session trades an
-/// email, password and, if two-factor is on, a code for a token. `.None` when
+/// email, password and, if two-factor is on, a code for a token, and
+/// `DELETE /api/tokens/current`, which revokes the token that asks. `.None` when
 /// the request is for something else. Call it for `/api/` requests before your
 /// own handler.
 pub fn auth_api(req: http.Request, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
@@ -141,13 +156,33 @@ pub fn auth_api(req: http.Request, config: SessionConfig) -> Option<http.Respons
 
 /// `auth_api`, adding the authentication events of the request to `heard`.
 pub fn auth_api_heard(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEvent>) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    if req.route_id() != AUTH + 26 || req.method() != .Post || (std.text.from_utf8_slice(req.path()) ?? "") != "/api/tokens" { return .None }
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    if req.route_id() == AUTH + 32 && req.method() == .Delete && path == "/api/tokens/current" {
+        return try { .Some(revoke_current(req)?) } catch {
+            e => {
+                std.sys.Stdio.eprintln("token revocation failed")
+                .Some(api_error(500, "server error"))
+            }
+        }
+    }
+    if req.route_id() != AUTH + 26 || req.method() != .Post || path != "/api/tokens" { return .None }
     try { .Some(token_sign_in(req, config, mut heard)?) } catch {
         e => {
             std.sys.Stdio.eprintln("token sign-in failed")
             .Some(api_error(500, "server error"))
         }
     }
+}
+
+/// `DELETE /api/tokens/current`: an app signing out removes the token it sent,
+/// whatever its scopes, and no other.
+fn revoke_current(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let found = match bearer(req)? {
+        .Some(known) => known
+        .None => return unauthenticated()
+    }
+    let _ = revoke_token(found.user.id, found.token)?
+    no_content()
 }
 
 fn token_sign_in(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEvent>) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError } {
@@ -175,6 +210,11 @@ fn token_sign_in(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEv
         }
         scopes = std.text.join(asked, " ")
     }
+    let days: i64 = 0
+    if input.expires_in_days is .Some(asked) {
+        if asked < 1 || asked > MAX_TOKEN_DAYS { errors.add("expires_in_days", "is not a number of days from 1 to $MAX_TOKEN_DAYS") }
+        days = asked
+    }
     if !errors.is_empty() { return invalid(errors) }
     let account = match check_password(input.email, input.password, false, mut heard)? {
         .Limited => return api_error(429, "too many attempts")
@@ -197,7 +237,7 @@ fn token_sign_in(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEv
             return invalid(errors)
         }
     }
-    let token = match issue_token(id, account.session_version, input.device_name, scopes)? {
+    let token = match issue_token(id, account.session_version, input.device_name, scopes, days, config.token_prefix)? {
         .Some(made) => made
         .None => return api_error(409, "the account changed, try again")
     }

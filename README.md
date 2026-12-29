@@ -520,10 +520,10 @@ A token is shown once, when it is made; only its digest is stored. There are thr
 - A mobile app, which has no browser session, sends `POST /api/tokens` with JSON:
 
   ```json
-  {"email": "ada@example.com", "password": "..", "device_name": "Ada's phone", "code": "123456", "scopes": ["posts.write"]}
+  {"email": "ada@example.com", "password": "..", "device_name": "Ada's phone", "code": "123456", "scopes": ["posts.write"], "expires_in_days": 90}
   ```
 
-  The answer is 201 with `{"token": "mt_..", "scopes": [..]}`. `code` is an authenticator or recovery code and is needed only when two-factor sign-in is on; without `scopes` the token has full access. Wrong input is a 422 and too many tries a 429. It shares the sign-in page's limits, 5 tries a minute for an address (and by client address behind a trusted proxy), and the second step's 5 codes a minute.
+  The answer is 201 with `{"token": "mt_..", "scopes": [..]}`. `code` is an authenticator or recovery code and is needed only when two-factor sign-in is on; without `scopes` the token has full access, and without `expires_in_days` (1 to 3650) it does not expire. Wrong input is a 422 and too many tries a 429. It shares the sign-in page's limits, 5 tries a minute for an address (and by client address behind a trusted proxy), and the second step's 5 codes a minute.
 - On the server: `blood run -- token:create <email> <name> [days] [scopes]`.
 
 **Scopes** limit what a token may do. They are names of your choosing: declare them in the `SessionConfig` as `token_scopes: ["posts.read", "posts.write"]`, so `/tokens` can offer them and `/api/tokens` accept them, and ask for one with route middleware:
@@ -534,16 +534,18 @@ api.protect("posts.store", "scope:posts.write")
 
 Resources made with `make:resource ... api` ask for `<name>.read` to list and show and `<name>.write` to create, update and delete, and add both to `routes.token_scopes()`. Tokens with full access (the default, and every token made before scopes) keep doing everything; a token limited to other scopes can no longer use those routes, and one with only `.write` cannot read. Resources generated earlier are not changed: add the `api.protect` lines yourself.
 
-A token without it gets 403 with `WWW-Authenticate: Bearer error="insufficient_scope", scope="posts.write"`. Several `scope:` middleware on a route ask for all of them. `scope:` only checks the token; put it after `token`, and keep your [policy](#policies) checks. **A route with no `scope:` is open to every token, even one with no scopes.** In a handler, `session.has_scope("posts.write")` asks the same; someone signed in by a browser session has every scope.
+A token without it gets 403 with `WWW-Authenticate: Bearer error="insufficient_scope", scope="posts.write"`. Several `scope:` middleware on a route ask for all of them; `scope:posts.write|posts.admin` asks for any one. `scope:` only checks the token; put it after `token`, and keep your [policy](#policies) checks. **A route with no `scope:` is open to every token, even one with no scopes.** In a handler, `session.has_scope("posts.write")` asks the same; someone signed in by a browser session has every scope.
 
 No token can widen its own scopes: a token does not open `/tokens`, `/api/tokens` asks for the password, and nothing changes a token once made. If your own API handler calls `marrow.create_token`, you give that up.
 
-Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting the password removes them all. `blood run -- token:prune`, or `marrow.prune_tokens()` on a schedule (new apps do it daily), deletes those that expired more than a day ago. An app cannot revoke its own token over the API; the user does it at `/tokens`.
+`/tokens` offers an expiry of 7, 30, 90 or 365 days; the default is none. Changing or resetting the password removes them all. `blood run -- token:prune`, or `marrow.prune_tokens()` on a schedule (new apps do it daily), deletes those that expired more than a day ago. An app signs out with `DELETE /api/tokens/current`, which answers 204 and removes only the token sent, whatever its scopes; the user can revoke any of theirs at `/tokens`.
+
+Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the same as `create_token`'s `prefix`) to use your own; tokens made before keep working.
 
 **Apps made earlier** need, all as in `starter/`:
 
 - `marrow.token_migrations(n)` in the migration list, after `account_migrations` and `limit_migrations`. Without it every bearer token request fails with a 500. Tokens made before keep full access.
-- For `POST /api/tokens`, the `marrow.auth_api(req, config)` call in the `/api/` branch of `app.blood`. `marrow.auth_routes` now registers `/tokens`, `/tokens/revoke` and `/api/tokens`, so routes of your own at those paths conflict.
+- For `POST /api/tokens`, the `marrow.auth_api(req, config)` call in the `/api/` branch of `app.blood`. `marrow.auth_routes` now registers `/tokens`, `/tokens/revoke`, `/api/tokens` and `/api/tokens/current`, so routes of your own at those paths conflict.
 
 **Apps made earlier** (breaking): `marrow.route_middleware` now needs the clock, so add `std.sys.Clock` to the `needs` of `middleware.run` and `routes.dispatch`. Their `api.blood` keeps working as it is. To move to route middleware, copy `dispatch` from `starter/routes/api.blood` and put the `/api/` routes in a `token` group; a route left out of it then has no user.
 
