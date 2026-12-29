@@ -4783,7 +4783,7 @@ pub fn PrefixedCache.remember<T: std.Json>(cache: PrefixedCache, key: str, secon
     cache_remember(cache.key(key), seconds, make)?
 }
 
-pub fn PrefixedCache.flexible<T: std.Json>(cache: PrefixedCache, key: str, fresh: i64, stale: i64, make: () -> T) -> T needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn PrefixedCache.flexible<T: std.Json>(cache: PrefixedCache, key: str, fresh: i64, stale: i64, make: () -> T) -> T needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
     cache_flexible(cache.key(key), fresh, stale, make)?
 }
 
@@ -5048,7 +5048,7 @@ const REFRESH_CLAIM_SECONDS: i64 = 60
 /// caller waits for `make`. With nothing kept, each caller runs `make`.
 ///
 /// Keeps when the value was made under `<key>:marrow_flexible`.
-pub fn cache_flexible<T: std.Json>(key: str, fresh: i64, stale: i64, make: () -> T) -> T needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn cache_flexible<T: std.Json>(key: str, fresh: i64, stale: i64, make: () -> T) -> T needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let made_key = "$key:marrow_flexible"
     let found = cache_many([key.clone(), made_key.clone()])?
     if found[0] is .Some(text) && found[1] is .Some(made) {
@@ -5056,8 +5056,10 @@ pub fn cache_flexible<T: std.Json>(key: str, fresh: i64, stale: i64, make: () ->
         if kept is .Some(value) {
             if now_seconds() < (std.num.parse_i64(made) ?? 0) + fresh { return value }
             let claim = "flexible:$key"
-            if !take_lock(claim, made, REFRESH_CLAIM_SECONDS)? { return value }
-            defer drop_claim(claim, made)?
+            // Not `made`: a claim that lapsed must not release a later one.
+            let owner = random_hex(16)?
+            if !take_lock(claim, owner, REFRESH_CLAIM_SECONDS)? { return value }
+            defer drop_claim(claim, owner)?
             // Another caller may have finished between the read and the claim.
             if (cache_get(made_key)? ?? "") != made { return value }
             return put_flexible(key, made_key, stale, make)?
@@ -5235,8 +5237,9 @@ pub layer MemoryStore(max: u64): CacheStore needs { std.sys.Clock, std.sys.Rando
 
 /// Failover: `provide { marrow.DatabaseStore, marrow.MemoryFallback(1000) }`.
 /// While the store underneath fails, this process's memory answers, so values
-/// and counts then differ between processes. `forget` and `flush` still fail
-/// with it, as what it keeps would come back.
+/// and counts then differ between processes. A write that succeeds drops the
+/// memory copy of its key. `forget` and `flush` still fail with the store, as
+/// what it keeps would come back.
 pub layer MemoryFallback(max: u64): CacheStore needs { CacheStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let items: std.sync.Mutex<std.SecureMap<str, MemoryEntry>> = empty_memory()?
 
@@ -5256,13 +5259,21 @@ pub layer MemoryFallback(max: u64): CacheStore needs { CacheStore, std.sys.Clock
         } }
     }
     fn add(key: str, value: str, seconds: i64) -> bool fails { CacheFailed } {
-        try { CacheStore.add(key, value, seconds)? } catch { e => {
+        try {
+            let added = CacheStore.add(key, value, seconds)?
+            memory_forget(items, key)
+            added
+        } catch { e => {
             using_memory("$e")
             memory_add(items, key, value, seconds, now_seconds(), max)
         } }
     }
     fn increment(key: str, seconds: i64, by: i64) -> i64 fails { CacheFailed } {
-        try { CacheStore.increment(key, seconds, by)? } catch { e => {
+        try {
+            let total = CacheStore.increment(key, seconds, by)?
+            memory_forget(items, key)
+            total
+        } catch { e => {
             using_memory("$e")
             memory_increment(items, key, seconds, by, now_seconds(), max)?
         } }
@@ -6870,12 +6881,17 @@ fn Session.translated(s: Session, errors: Errors) -> Errors {
         for e in errors.list { out.add(e.field, e.message) }
         return out
     }
+    // `told` is in the order of the errors, so one walk goes through both.
+    let next: u64 = 0
     for i in 0..errors.list.len() {
         let e = errors.list[i].clone()
         let found: Option<str> = .None
         let ruled = false
-        for told in errors.told {
-            if told.at != i { continue }
+        while next < errors.told.len() && errors.told[next].at <= i {
+            let j = next
+            next += 1
+            if errors.told[j].at != i { continue }
+            let told = errors.told[j]
             ruled = true
             if told.custom { continue }
             let any = any_item(e.field)
@@ -11692,11 +11708,12 @@ fn in_transaction() -> bool needs { sql.Db } fails { sql.Error } {
 /// Savepoint numbers clear of those `sql.savepoint` hands out.
 const NESTED_FROM: u64 = 1000000
 
-/// Runs `body` in a savepoint of `work`'s transaction. If it fails, what it
+/// Runs `body` in a savepoint of `work`'s transaction. Its body returns a
+/// `Result`, as that of `transaction` does. On `.Err`, or if it fails, what it
 /// wrote and what it named for after the commit are undone, the failure goes
 /// on, and the transaction around it can carry on if the caller catches it.
 /// Call it under `provide { sql.InTx(work.tx) }`.
-pub fn nested<T>(mut work: Work, body: (mut Work) -> T fails E) -> T needs { sql.Db } fails { sql.Error, E } {
+pub fn nested<T>(mut work: Work, body: (mut Work) -> Result<T, sql.Error> fails E) -> T needs { sql.Db } fails { sql.Error, E } {
     let mark: u64 = work.deferred.len()
     let seq = NESTED_FROM + work.depth
     sql.Db.run_savepoint(work.tx, .Save, seq)?
@@ -11706,10 +11723,14 @@ pub fn nested<T>(mut work: Work, body: (mut Work) -> T fails E) -> T needs { sql
         work.depth -= 1
         if !kept { undo_nested(mut work, mark, seq) }
     }
-    let out = body(mut work)?
+    let out: Result<T, sql.Error> = body(mut work)?
+    let value: T = match out {
+        .Ok(value) => value
+        .Err(e) => fail e
+    }
     sql.Db.run_savepoint(work.tx, .Release, seq)?
     kept = true
-    out
+    value
 }
 
 fn undo_nested(mut work: Work, mark: u64, seq: u64) needs { sql.Db } {
@@ -11844,15 +11865,24 @@ pub struct InvalidBody {
 pub fn invalid(errors: Errors) -> http.Response { invalid_response(422, errors.list) }
 
 fn invalid_response(status: u16, errors: Vec<FieldError>) -> http.Response {
-    let fields: Map<str, Vec<str>> = Map.new()
+    // One pass: the fields in the order they first failed.
+    let at = std.BTreeMap.new<str, u64>()
+    let names: Vec<str> = []
+    let messages: Vec<Vec<str>> = []
     for e in errors {
-        if fields.contains(e.field) { continue }
-        let messages: Vec<str> = []
-        for other in errors {
-            if other.field == e.field { messages.push(other.message.clone()) }
+        let i = match at.get_cloned(e.field) {
+            .Some(i) => i
+            .None => {
+                at.insert(e.field.clone(), names.len())
+                names.push(e.field.clone())
+                messages.push([])
+                names.len() - 1
+            }
         }
-        fields.insert(e.field.clone(), messages)
+        messages[i].push(e.message.clone())
     }
+    let fields: Map<str, Vec<str>> = Map.new()
+    for i in 0..names.len() { fields.insert(names[i].clone(), std.mem.take(mut messages[i])) }
     http.Response.json(status, InvalidBody { message: INVALID, errors: fields })
 }
 
@@ -12895,6 +12925,11 @@ pub trait FormRequest {
     fn rules(made: Self, input: Params, mut errors: Errors) {}
 }
 
+/// The longest name of a JSON field, its brackets included.
+const MAX_NAME: u64 = 512
+/// The most bytes all the names of a JSON body's fields may add up to.
+const MAX_NAME_BYTES: u64 = 1_048_576
+
 /// A submission read as a `T`, with what was wrong with it so far.
 struct Read<T> {
     made: T
@@ -12905,6 +12940,7 @@ struct Read<T> {
 priv fn read_request<T: Input + FormRequest>(req: http.Request, session: Session) -> Read<T> needs { sql.Db } fails { sql.Error, Abort } {
     if !FormRequest.authorize<T>(current_user(session)?) { fail Abort { status: 403 } }
     let input = if (req.header("content-type") ?? "").contains("json") { nested_json_params(req)? } else { params(req) }
+    if input.pairs.len() > MAX_PAIRS { fail Abort { status: 413 } }
     let errors = Errors.new()
     FormRequest.prepare<T>(mut errors)
     let made: T = Input.from_params<T>(input, mut errors)
@@ -12938,9 +12974,10 @@ pub fn validated_with<T: Input + FormRequest, E>(req: http.Request, mut session:
 /// The fields worth showing again: all but passwords and the form's own.
 fn kept_fields(p: Params) -> Vec<str> {
     let names: Vec<str> = []
+    let seen = std.BTreeSet.new<str>()
     for pair in p.pairs {
         let name = pair.0.clone()
-        if name.starts_with("_") || std.text.lower(name).contains("password") || holds(names, name) { continue }
+        if name.starts_with("_") || std.text.lower(name).contains("password") || !seen.insert(name.clone()) { continue }
         names.push(name)
     }
     names
@@ -12948,36 +12985,51 @@ fn kept_fields(p: Params) -> Vec<str> {
 
 /// The fields of a JSON object, nested ones named as a form names them:
 /// `address[city]`, `items[0][name]`, `tags[0]`. Text is trimmed and values read
-/// as in `json_params`. A key with `[` or `]`, or more than 16 levels, is a 422.
+/// as in `json_params`. A key with `[` or `]`, a name over 512 bytes, or more than
+/// 16 levels, is a 422. More than 10,000 fields, or a megabyte of names, is a 413.
 pub fn nested_json_params(req: http.Request) -> Params fails { Abort } {
     let value = try { std.json.Value.parse_bytes(req.body_bytes())? } catch {
         std.json.Bad { .. } => fail Abort { status: 400, message: "The body is not valid JSON." }
     }
-    let pairs: Vec<(str, str)> = []
+    let out = Flat { pairs: [], name_bytes: 0 }
     match value {
         .Object { keys, values } => {
-            for i in 0..keys.len() { flatten(keys[i], keys[i], values[i], mut pairs, 0)? }
+            for i in 0..keys.len() { flatten(keys[i], keys[i], values[i], mut out, 0)? }
         }
         _ => fail Abort { status: 422, message: "Send a JSON object." }
     }
-    Params { pairs }
+    Params { pairs: std.mem.take(mut out.pairs) }
 }
 
-fn flatten(name: str, key: str, value: std.json.Value, mut pairs: Vec<(str, str)>, depth: u64) fails { Abort } {
-    if depth > 16 || key.contains("[") || key.contains("]") { fail Abort { status: 422, message: INVALID } }
+/// The fields flattened so far.
+struct Flat {
+    pairs: Vec<(str, str)>
+    name_bytes: u64
+}
+
+/// Keeps one field, within the limits on how many and how long.
+fn Flat.put(mut out: Flat, name: str, value: str) fails { Abort } {
+    out.name_bytes += name.len()
+    if out.pairs.len() >= MAX_PAIRS || out.name_bytes > MAX_NAME_BYTES { fail Abort { status: 413 } }
+    out.pairs.push((name.clone(), value.clone()))
+}
+
+fn flatten(name: str, key: str, value: std.json.Value, mut out: Flat, depth: u64) fails { Abort } {
+    // The length is checked before the names below are made from this one.
+    if depth > 16 || name.len() > MAX_NAME || key.contains("[") || key.contains("]") { fail Abort { status: 422, message: INVALID } }
     match value {
         .Object { keys, values } => {
             // An empty object in a list is still one of its items.
-            if keys.len() == 0 && key.is_empty() { pairs.push((name.clone(), "")) }
-            for i in 0..keys.len() { flatten("$name[${keys[i]}]", keys[i], values[i], mut pairs, depth + 1)? }
+            if keys.len() == 0 && key.is_empty() { out.put(name, "")? }
+            for i in 0..keys.len() { flatten("$name[${keys[i]}]", keys[i], values[i], mut out, depth + 1)? }
         }
         .List { items } => {
-            for i in 0..items.len() { flatten("$name[$i]", "", items[i], mut pairs, depth + 1)? }
+            for i in 0..items.len() { flatten("$name[$i]", "", items[i], mut out, depth + 1)? }
         }
-        .Null => pairs.push((name.clone(), ""))
-        .Bool { value: ticked } => pairs.push((name.clone(), if ticked { "on" } else { "" }))
-        .Str { value: text } => pairs.push((name.clone(), tidy(key, text)))
-        .Number { .. } => pairs.push((name.clone(), std.json.Value.encode(value)))
+        .Null => out.put(name, "")?
+        .Bool { value: ticked } => out.put(name, if ticked { "on" } else { "" })?
+        .Str { value: text } => out.put(name, tidy(key, text))?
+        .Number { .. } => out.put(name, std.json.Value.encode(value))?
     }
 }
 "## },
@@ -13714,8 +13766,17 @@ pub struct Params {
     priv pairs: Vec<(str, str)>
 }
 
-/// Fields whose spaces are kept, as typed.
-fn keeps_spaces(name: str) -> bool {
+/// The most fields a form or a JSON body is read for.
+const MAX_PAIRS: u64 = 10_000
+
+/// Fields whose spaces are kept, as typed: a password, also one inside a group
+/// as `user[password]`.
+fn keeps_spaces(field: str) -> bool {
+    let name = field.clone()
+    if field.ends_with("]") {
+        let groups = field.split("[")
+        name = (groups.get_cloned(groups.len() - 1) ?? "").replace("]", "")
+    }
     name == "password" || name == "password_confirmation" || name == "current_password"
 }
 
@@ -13725,7 +13786,8 @@ fn tidy(name: str, value: str) -> str {
 }
 
 /// Reads a form body, trimming every field but `password`,
-/// `password_confirmation` and `current_password`. A body that is not UTF-8 reads as an empty form.
+/// `password_confirmation` and `current_password`, in a group too. A body that is not UTF-8 reads as an empty form.
+/// Fields after the first 10,000 are dropped (a form request answers 413).
 pub fn params(req: http.Request) -> Params {
     let boundary = boundary_of(req.header("content-type") ?? "")
     if !boundary.is_empty() {
@@ -13733,13 +13795,18 @@ pub fn params(req: http.Request) -> Params {
         let pairs: Vec<(str, str)> = []
         for part in parts(raw, boundary) {
             if !part.filename.is_empty() { continue }
+            // One more than the limit, so that a form request can tell.
+            if pairs.len() > MAX_PAIRS { break }
             pairs.push((part.name.clone(), tidy(part.name, std.text.from_utf8_slice(raw[part.from..part.to]) ?? "")))
         }
         return Params { pairs }
     }
     let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
     let pairs: Vec<(str, str)> = []
-    for pair in http.Form.parse(body) { pairs.push((pair.0.clone(), tidy(pair.0, pair.1))) }
+    for pair in http.Form.parse(body) {
+        if pairs.len() > MAX_PAIRS { break }
+        pairs.push((pair.0.clone(), tidy(pair.0, pair.1)))
+    }
     Params { pairs }
 }
 
@@ -16583,7 +16650,12 @@ pub fn Session.remember(mut s: Session, form: str, req: http.Request, fields: [s
     let submitted = params(req)
     s.data.form = form.clone()
     s.data.input = []
-    for name in fields { s.data.input.push(Field { name: name.clone(), value: submitted.text(name) }) }
+    // Looked up once each: searching the form for every field is quadratic.
+    let first = std.BTreeMap.new<str, str>()
+    for pair in submitted.pairs {
+        if !first.contains(pair.0) { first.insert(pair.0.clone(), pair.1.clone()) }
+    }
+    for name in fields { s.data.input.push(Field { name: name.clone(), value: first.get_cloned(name) ?? "" }) }
     s.data.errors = []
     for e in errors.list {
         s.data.errors.push(FieldError { field: e.field.clone(), message: e.message.clone() })
@@ -16793,9 +16865,18 @@ pub fn named_throttle(req: http.Request, name: str, limits: Vec<Limit>, mut sess
     let client = throttle_client(req, session)?
     let counted: Vec<str> = []
     let tightest = RouteCount { name: name.clone(), limit: 0, remaining: std.i64.MAX }
+    let windows: Vec<str> = []
     for limit in limits {
         let seconds = limit.seconds
-        let key = if limit.key.is_empty() { "throttle:named|$seconds|$name|$client" } else { "throttle:named|$seconds|$name|by:${limit.key}" }
+        let who = if limit.key.is_empty() { client.clone() } else { "by:${limit.key}" }
+        // Limits of one window and key would share a count, and each request
+        // would be counted twice: a later one counts apart.
+        let window = "$seconds|$who"
+        let again: u64 = 0
+        for earlier in windows { if earlier == window { again += 1 } }
+        windows.push(window)
+        let part = if again == 0 { "$seconds" } else { "$seconds#$again" }
+        let key = "throttle:named|$part|$name|$who"
         let quota = take_use(key, limit.max, seconds)?
         if quota.refused {
             for earlier in counted { take_back(earlier)? }
@@ -16902,15 +16983,18 @@ pub fn input_strings(p: Params, mut errors: Errors, key: str, min: u64, max: u64
     values
 }
 
-/// A list of structs in a derived `Input`.
+/// A list of structs in a derived `Input`. It is empty when more than `max`
+/// items were sent.
 pub fn input_list<T: Input>(p: Params, mut errors: Errors, key: str, min: u64, max: u64) -> Vec<T> {
     let indexes = p.indexes(key)
     check_count(mut errors, key, indexes.len(), min, max)
-    let inside = p.nested(key)
     let made: Vec<T> = []
-    for index in indexes {
-        errors.within("$key.$index")
-        made.push(T.from_params(inside.nested(index), mut errors))
+    // Over `max`, nothing is built: the items are not wanted.
+    if max < INPUT_MAX && indexes.len() > max { return made }
+    let entries = p.entries(key, indexes)
+    for i in 0..indexes.len() {
+        errors.within("$key.${indexes[i]}")
+        made.push(T.from_params(Params { pairs: std.mem.take(mut entries[i].pairs) }, mut errors))
         errors.leave()
     }
     made
@@ -23852,12 +23936,11 @@ pub fn Errors.max_items(mut e: Errors, field: str, values: Vec<str>, max: u64) {
 
 /// Rejects a list that holds the same value twice.
 pub fn Errors.distinct(mut e: Errors, field: str, values: Vec<str>) {
-    for i in 0..values.len() {
-        for j in i + 1..values.len() {
-            if values[i] == values[j] {
-                e.reject(field, "distinct", "has a duplicate value")
-                return
-            }
+    let seen = std.BTreeSet.new<str>()
+    for value in values {
+        if !seen.insert(value.clone()) {
+            e.reject(field, "distinct", "has a duplicate value")
+            return
         }
     }
 }
@@ -23910,18 +23993,34 @@ fn holds(seen: Vec<str>, value: str) -> bool {
 
 /// The entries of a list sent as `key[0][name]`, `key[1][name]`, one `Params`
 /// per index, in the order the indexes first appear.
-pub fn Params.list(p: Params, key: str) -> Vec<Params> {
-    let inside = p.nested(key)
+pub fn Params.list(p: Params, key: str) -> Vec<Params> { p.entries(key, p.indexes(key)) }
+
+/// What `nested(key).nested(index)` gives for each of `indexes`, reading the
+/// fields once however many indexes there are.
+fn Params.entries(p: Params, key: str, indexes: Vec<str>) -> Vec<Params> {
     let entries: Vec<Params> = []
-    for index in p.indexes(key) { entries.push(inside.nested(index)) }
+    let at = std.BTreeMap.new<str, u64>()
+    for i in 0..indexes.len() {
+        at.insert(indexes[i].clone(), i)
+        entries.push(Params { pairs: [] })
+    }
+    for pair in p.pairs {
+        if below(pair.0, key) is .Some(parts) && at.get_cloned(parts.0) is .Some(i) && below(parts.1, "") is .Some(field) {
+            // `below(.., "")` reads `[name]rest`.
+            let name = field.0.clone()
+            name.push(field.1)
+            entries[i].pairs.push((name, pair.1.clone()))
+        }
+    }
     entries
 }
 
 /// The indexes of the list `key`, in the order they first appear.
 fn Params.indexes(p: Params, key: str) -> Vec<str> {
     let found: Vec<str> = []
+    let seen = std.BTreeSet.new<str>()
     for pair in p.pairs {
-        if below(pair.0, key) is .Some(parts) && is_index(parts.0) && !holds(found, parts.0) {
+        if below(pair.0, key) is .Some(parts) && is_index(parts.0) && seen.insert(parts.0.clone()) {
             found.push(parts.0.clone())
         }
     }
