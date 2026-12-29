@@ -622,7 +622,31 @@ let form = SignUp.from_params(marrow.params(req), mut errors)
 errors.check()?
 ```
 
-The field types are `str`, `i64`, `bool`, `Option<str>` and `Option<i64>`; another type does not compile. `min` and `max` bound a text's length or a number's value, and `email` and `url` check text. Other rules are written as calls on `errors`.
+The field types are `str`, `i64`, `bool`, `Option<str>`, `Option<i64>`, another `Input` struct or an `Option` of one (read from `address[city]`, errors named `address.city`), `Vec<str>` (`tags[]`) and a `Vec` of an `Input` struct (`items[0][name]`); another type does not compile. `min` and `max` bound a text's length, a number's value or a list's items, and `email` and `url` check text. Other rules are written as calls on `errors`.
+
+### Form requests
+
+A struct that also implements `marrow.FormRequest` says who may submit it and what else must hold:
+
+```blood
+impl marrow.FormRequest for NewPost {
+    fn authorize(user: Option<marrow.User>) -> bool { user is .Some(_) }   // false is a 403
+    fn prepare(mut errors: marrow.Errors) { errors.bail("title") }         // optional
+    fn rules(post: NewPost, input: marrow.Params, mut errors: marrow.Errors) {
+        errors.different("body", post.body, ("title", post.title.clone()))
+    }
+}
+
+let checked = marrow.validated_with<NewPost, sql.Error>(req, mut session, "/posts/new") { post: NewPost, mut errors: marrow.Errors =>
+    errors.unique("title", post.title, "posts.title")?
+}?
+let post = match checked {
+    .Ok(input) => input
+    .Err(response) => return response
+}
+```
+
+It reads a form or a JSON body (nested objects and lists included). `.Err` sends a browser back to the form with the errors and what it typed, without passwords, and gives an API client a 422. `marrow.validated(req, mut session, form)` is the same without the closure. Trait methods cannot use the database, so rules that do go in the closure.
 
 A handler stops with a status by failing: give it `fails { sql.Error, marrow.Abort }` and write `marrow.abort(403)?`, `marrow.abort_if(condition, 409, "Already published")?` or `marrow.abort_unless(..)?`. The page shows the message. `http/errors.blood` replaces the 403, 404 and 500 pages with yours, except a page that carries its own message (`marrow.explained(response)`); apps made earlier add that line to show messages.
 
@@ -680,6 +704,19 @@ errors.unique("email", email, "users.email", record.id)?  // `unique_where` adds
 errors.date_format("day", day, ["%d.%m.%Y"])            // %Y %y %m %d %H %M %S only
 errors.multiple_of("price", price, "0.05")
 errors.regex("sku", sku, r"^[A-Z]{3}-\d{4}$")           // `not_regex`
+errors.decimal("price", price, 2)                       // or 0, 2 for up to two places
+errors.doesnt_start_with("slug", slug, ["-"])           // `doesnt_end_with`
+errors.date_equals("day", day, ("start", start))
+errors.timezone("zone", zone)                           // needs std.sys.Fs and the system's zone files
+errors.declined("opt_out", opt_out)                     // `accepted_if`, `declined_if`
+errors.required_with_all("end", end, [("start", start), ("day", day)])  // `required_without_all`
+errors.required_if_accepted("vat", vat, ("company", company))          // `required_if_declined`
+errors.prohibited_unless("note", note, is_admin)        // `prohibited_if_accepted`, `prohibited_if_declined`
+errors.prohibits("card", card, [("voucher", voucher)])
+errors.present(form, "nickname")                        // `present_if`, `_unless`, `_with`, `_with_all`
+errors.missing(form, "role")                            // `missing_if`, `_unless`, `_with`, `_with_all`
+errors.contains("tags", tags, ["public"])               // `doesnt_contain`
+errors.allowed_keys(form, "prefs", ["theme", "size"])   // `required_keys`
 ```
 
 `PasswordRule` asks for 8 to 200 characters unless told otherwise, and can ask for `letters`, `mixed_case`, `numbers` and `symbols`; there is no breached-password lookup. Set `SessionConfig { .., passwords: .. }` for what the register, reset and account pages ask. `current_password` shares the limit of five wrong tries a minute with the account pages. `unique` is for your own handlers: keep the unique index, and ask inside the transaction that writes.
@@ -697,6 +734,10 @@ for i in 0..lines.len() {
     errors.leave()
 }
 ```
+
+A field that may be left out altogether needs no rule of its own: `if form.has("nickname") { .. }`. `errors.bail("email")` keeps only a field's first error and `errors.stop_on_first_failure()` only the first of all; call them before the rules, and database rules after a failure are then not run.
+
+A rule used in many places implements `marrow.ValidationRule` (`name`, and `check`, which gives `.Some(message)` for a bad value) and is run with `errors.rule("seats", seats, Even {})`; its name works with `errors.message` and language files.
 
 A custom message may use `*` for any index, as `items.*.name.presence`.
 

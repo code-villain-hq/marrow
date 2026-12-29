@@ -1,0 +1,132 @@
+namespace marrow
+
+// Form requests: a typed input that says who may send it and what else must
+// hold, checked in one call.
+
+/// Beside `@derive(marrow.Input)`, what a submitted struct needs, as Laravel's
+/// form requests:
+///
+///     @derive(marrow.Input)
+///     struct NewPost {
+///         @marrow.Input(max: 80)
+///         title: str
+///         body: str
+///     }
+///
+///     impl marrow.FormRequest for NewPost {
+///         fn authorize(user: Option<marrow.User>) -> bool { user is .Some(_) }
+///         fn rules(post: NewPost, input: marrow.Params, mut errors: marrow.Errors) {
+///             errors.different("body", post.body, ("title", post.title.clone()))
+///         }
+///     }
+///
+///     let checked = marrow.validated_with<NewPost, sql.Error>(req, mut session, "/posts/new") { post: NewPost, mut errors: marrow.Errors =>
+///         errors.unique("title", post.title, "posts.title")?
+///     }?
+///     let post = match checked {
+///         .Ok(input) => input
+///         .Err(response) => return response
+///     }
+///
+/// A trait's methods cannot use the database, so rules that do (`unique`,
+/// `exists`, `current_password`) are the closure of `validated_with`, and a
+/// decision about one record stays with its policy.
+pub trait FormRequest {
+    /// Who may submit it; a guest is `.None`. It runs before the input is read,
+    /// and `false` is a 403.
+    fn authorize(user: Option<User>) -> bool;
+
+    /// Runs before any rule: `errors.message`, `errors.bail` and
+    /// `errors.stop_on_first_failure` go here.
+    fn prepare(mut errors: Errors) {}
+
+    /// Rules beyond the field attributes, run on what was read. A field that
+    /// was wrong holds "" or 0. `input` is everything submitted.
+    fn rules(made: Self, input: Params, mut errors: Errors) {}
+}
+
+/// A submission read as a `T`, with what was wrong with it so far.
+struct Read<T> {
+    made: T
+    input: Params
+    errors: Errors
+}
+
+priv fn read_request<T: Input + FormRequest>(req: http.Request, session: Session) -> Read<T> needs { sql.Db } fails { sql.Error, Abort } {
+    if !FormRequest.authorize<T>(current_user(session)?) { fail Abort { status: 403 } }
+    let input = if (req.header("content-type") ?? "").contains("json") { nested_json_params(req)? } else { params(req) }
+    let errors = Errors.new()
+    FormRequest.prepare<T>(mut errors)
+    let made: T = Input.from_params<T>(input, mut errors)
+    FormRequest.rules(made, input, mut errors)
+    Read { made, input, errors }
+}
+
+priv fn finish<T>(req: http.Request, mut session: Session, form: str, move read: Read<T>) -> Result<T, http.Response> {
+    if read.errors.is_empty() { return .Ok(read.made) }
+    .Err(back(req, mut session, form, kept_fields(read.input), read.errors))
+}
+
+/// The request's form or JSON body as a `T`, once `T` allows the visitor and
+/// every rule holds. `.Err` is the answer to a rejected submission: a browser
+/// is sent back to `form` with the errors and what it typed (never a password),
+/// and an API client gets a 422.
+pub fn validated<T: Input + FormRequest>(req: http.Request, mut session: Session, form: str) -> Result<T, http.Response> needs { sql.Db } fails { sql.Error, Abort } {
+    let read: Read<T> = read_request(req, session)?
+    finish(req, mut session, form, read)
+}
+
+/// `validated` with more rules, which may use the database. Name both types at
+/// the call: the input's, and the closure's error, as
+/// `validated_with<NewPost, sql.Error>`.
+pub fn validated_with<T: Input + FormRequest, E>(req: http.Request, mut session: Session, form: str, more: (T, mut Errors) -> () fails E) -> Result<T, http.Response> needs { sql.Db } fails { sql.Error, Abort, E } {
+    let read: Read<T> = read_request(req, session)?
+    more(read.made, mut read.errors)?
+    finish(req, mut session, form, read)
+}
+
+/// The fields worth showing again: all but passwords and the form's own.
+fn kept_fields(p: Params) -> Vec<str> {
+    let names: Vec<str> = []
+    for pair in p.pairs {
+        let name = pair.0.clone()
+        if name.starts_with("_") || std.text.lower(name).contains("password") || holds(names, name) { continue }
+        names.push(name)
+    }
+    names
+}
+
+/// The fields of a JSON object, nested ones named as a form names them:
+/// `address[city]`, `items[0][name]`, `tags[0]`. Text is trimmed and values read
+/// as in `json_params`. A key with `[` or `]`, or more than 16 levels, is a 422.
+pub fn nested_json_params(req: http.Request) -> Params fails { Abort } {
+    let value = try { std.json.Value.parse_bytes(req.body_bytes())? } catch {
+        std.json.Bad { .. } => fail Abort { status: 400, message: "The body is not valid JSON." }
+    }
+    let pairs: Vec<(str, str)> = []
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { flatten(keys[i], keys[i], values[i], mut pairs, 0)? }
+        }
+        _ => fail Abort { status: 422, message: "Send a JSON object." }
+    }
+    Params { pairs }
+}
+
+fn flatten(name: str, key: str, value: std.json.Value, mut pairs: Vec<(str, str)>, depth: u64) fails { Abort } {
+    if depth > 16 || key.contains("[") || key.contains("]") { fail Abort { status: 422, message: INVALID } }
+    match value {
+        .Object { keys, values } => {
+            // An empty object in a list is still one of its items.
+            if keys.len() == 0 && key.is_empty() { pairs.push((name.clone(), "")) }
+            for i in 0..keys.len() { flatten("$name[${keys[i]}]", keys[i], values[i], mut pairs, depth + 1)? }
+        }
+        .List { items } => {
+            for i in 0..items.len() { flatten("$name[$i]", "", items[i], mut pairs, depth + 1)? }
+        }
+        .Null => pairs.push((name.clone(), ""))
+        .Bool { value: ticked } => pairs.push((name.clone(), if ticked { "on" } else { "" }))
+        .Str { value: text } => pairs.push((name.clone(), tidy(key, text)))
+        .Number { .. } => pairs.push((name.clone(), std.json.Value.encode(value)))
+    }
+}
