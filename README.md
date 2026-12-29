@@ -742,7 +742,7 @@ pub fn body(screen: marrow.Screen) -> Option<html.Html> {
 pub fn layout(screen: marrow.Screen, body: html.Html) -> html.Html { marrow.layout(screen.title, body) }
 ```
 
-`.None` keeps the built-in page; `screen.body` is its markup, to wrap. `marrow.ScreenData` lists each page's data and the fields its forms post. Write no CSRF field: every `<form method="post">` to this site that has none is given one. Use `html"..."` so that values stay escaped. Flash messages are in `screen.notice`, translated errors in `screen.errors`.
+`.None` keeps the built-in page; `screen.body` is its markup, to wrap. `marrow.ScreenData` lists each page's data and the fields its forms post. Write no CSRF field: every `<form method="post">` to this site that has none is given one. A form that could send it to another site, by `action`, `formaction` or a `<base>`, is left without. Use `html"..."` so that values stay escaped. Flash messages are in `screen.notice`, translated errors in `screen.errors`.
 
 ## Authentication events
 
