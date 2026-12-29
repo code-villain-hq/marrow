@@ -417,6 +417,9 @@ One process serves on several threads (on 12 CPUs, 60), so one slow request does
 | `WEB_STALL_SECONDS` | 10 | longest silence while a request arrives |
 | `WEB_DRAIN_SECONDS` | 10 | time to finish open requests after Ctrl-C or SIGTERM |
 | `LOG_REQUESTS` | `true` | `false` stops the line written to stderr for each request |
+| `LOG_FORMAT` | `text` | `json` writes each request's line as one JSON object |
+
+Every response of the served app has an `X-Request-Id` header, and the request's line names it. An incoming `X-Request-Id` of 1 to 128 ASCII letters, digits, `-`, `_`, `.` or `:` is kept; otherwise a new one is made. The line has the path only: no query string, headers, cookies or body. On SIGINT or SIGTERM the server stops accepting and finishes requests in progress, for up to `WEB_DRAIN_SECONDS`.
 
 A handler runs on the thread that read its request and keeps it until it answers. Password hashing and slow queries therefore occupy threads; hand longer work to the queue with `marrow.dispatch`. A connection already held by a busy thread waits for it.
 

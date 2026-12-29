@@ -37,7 +37,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Cookies | Blood | `http.Cookie` |
 | CSRF | Done | token and same-origin check; a route can opt out, and then has no session |
 | Error handling | Partial | `marrow.abort` with any status, 422 with per-field errors, JSON errors for API clients, your own 403, 404 and 500 pages in `http/errors.blood`; no custom error types |
-| Logging | Partial | one line per request on stderr |
+| Logging | Partial | one line per request on stderr, text or JSON, with an `X-Request-Id`; no levels setting, channels or log calls from app code |
 | Tracing | Blood | `pkg/otel` |
 
 ## Frontend
