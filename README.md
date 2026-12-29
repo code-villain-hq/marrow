@@ -1513,3 +1513,23 @@ if !errors.is_empty() { .. }
 `marrow.secret(question)` asks without showing what is typed, and answers `.None` when input has ended or Ctrl+C was pressed. It needs `std.sys.Tty`, on `run` in `console/commands.blood` and on `console` in `main.blood`. Piped input is read as it is.
 
 `marrow.text_table(headers, rows)` returns the rows boxed, to write with `std.sys.Stdio`.
+
+**Help.** `blood run -- help migrate:fresh`, or `--help` after a built-in command, says what it takes and runs nothing. `help` with one of your commands prints its line from `commands.list()`; its `--help` is its own to handle, with `marrow.signature`.
+
+**Progress.** `let bar = marrow.progress_bar(total)`, then `bar.advance()` for each step and `bar.finish()`. It draws on stderr; outside a terminal only `finish` writes.
+
+**Calling a command.** `marrow.call_command("queue:retry", ["all"])` runs any command in a process of its own and answers `.None` when it worked, `.Some(why)` when not; `call_command_silently` discards its output. It needs `std.sys.Process`, on your function and on `run` in `console/commands.blood`; a test that calls `commands.run` then provides `std.sys.Process.Test`. Call it outside a transaction.
+
+## Generators
+
+Run in the app's folder. None overwrites a file, and a name is lowercase letters, digits and `_`.
+
+| Command | Makes |
+|---|---|
+| `marrow make:mail welcome` | `mail/welcome.blood`: `mail.welcome(address)` returns a `marrow.Mail` |
+| `marrow make:policy reports.view` | an ability in `policies/`, defined in `http/abilities.blood` |
+| `marrow make:middleware business_hours` | `http/middleware/business_hours.blood` and its branch in `app.blood` |
+| `marrow make:test comments` | `tests/comments_tests.blood` |
+| `marrow make:seeder demo_accounts` | `database/seeders/demo_accounts.blood`, listed for `db:seed` |
+
+Apps made earlier get `help` by copying the `marrow.help_for` lines from `starter/main.blood`.
