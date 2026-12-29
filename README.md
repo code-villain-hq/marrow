@@ -681,6 +681,15 @@ Calls that arrive at once make one row: the search and insert share a write tran
 
 **Unions.** `marrow.union([first, second])` gives the rows of any of the queries, without repeats; `union_all` keeps them. Each query keeps its own conditions, order and `take`. What you add afterwards applies to the combined rows, which go by the first query's table name. All must give the same columns in the same order.
 
+**Subqueries.** `where_exists`, `where_not_exists`, `where_in_query`, `where_not_in_query` and `marrow.from_sub(query, name)` take another query. `where_column` compares two columns, which ties the two together:
+
+```blood
+let comments = marrow.query("comments").where_column("comments.post_id", "posts.id")
+marrow.query("posts").where_exists(comments)
+```
+
+Policies and soft deletes are not applied inside a subquery by themselves, and there are no table aliases, so a subquery cannot be tied to its own table.
+
 A scope is a function that narrows a query:
 
 ```blood
@@ -690,7 +699,7 @@ pub fn Post.titled(move q: marrow.Select) -> marrow.Select { q.filter(sql.ne(mod
 marrow.query("posts").scope(models.Post.titled).scope({ move q => models.Post.by(q, id) }).count()?
 ```
 
-Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no subqueries or other bulk updates here (write `sql"..."` or use `sql.Update`), no `where_<column>` methods made up from names, and no scopes applied to every query by themselves.
+Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no other bulk updates here (write `sql"..."` or use `sql.Update`), no `where_<column>` methods made up from names, and no scopes applied to every query by themselves.
 
 Joins and groups:
 
