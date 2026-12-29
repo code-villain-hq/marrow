@@ -44,7 +44,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Views, Templates | Partial | `html"..."` functions, escaped; `public/app.css` restyles every page; the built-in pages' markup is fixed |
+| Views, Templates | Partial | `html"..."` functions, escaped; `public/app.css` restyles every page; the built-in auth, account, token, two-factor and notification pages take your own markup (`session.use_screens`), with CSRF fields added for you |
 | Head metadata | Partial | title, description and canonical link with `marrow.page_with`; prefetch and preload hints are added by themselves |
 | Cache headers middleware | Done | `cache_headers` per route with ETag; stricter than Laravel: never for a request with a session cookie or token |
 | Islands (not in Laravel Rust) | Partial | `marrow make:island`, Blood compiled to WebAssembly |
@@ -65,7 +65,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | WebSockets | Blood | `pkg/http` |
 | Concurrency and tasks, Processes | Partial | requests are served on several threads with connection and time limits; `std.tasks` and `marrow.together` run work beside each other, only as far as threads are spare; no async, so hashing and queries hold their thread |
 | Feature flags | Partial | on or off for everyone (`feature:on`, `feature:off`), and text or on/off values per user or other scope, resolved once and kept (`feature_value`, `activate_feature`, `set_feature_everyone`, `feature:purge`); flags are names in calls, not declared, so there is no route middleware, eager loading or sharing with pages |
-| Localization | Partial | `lang/<locale>.txt` and `Accept-Language`; placeholders and plural forms; validation errors and flash messages of built-in and generated forms are translated once `SessionConfig.languages` is set, with a fallback language. No translated headings or labels of built-in pages, emails or error pages, no JSON or nested language files, no locale switch kept in the session |
+| Localization | Partial | `lang/<locale>.txt` and `Accept-Language`; placeholders and plural forms; validation errors and flash messages of built-in and generated forms are translated once `SessionConfig.languages` is set, with a fallback language. Built-in auth, account, token, two-factor and notification pages and `abort_page` are translated; no translated emails or default 403, 404 and 500 pages, no JSON or nested language files, no locale switch kept in the session |
 | Events | Blood | call a function, or `marrow.dispatch` a job; the sign-in pages record authentication events for the app to read, with no registered listeners |
 | Workflows | Partial | recorded steps a retried job skips; no timers or signals |
 | Broadcasting | Blood | `pkg/http` server-sent events and WebSockets |

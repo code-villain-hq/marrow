@@ -643,7 +643,32 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - Add your own commands in `console/commands.blood`.
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`.
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
-- Set `SessionConfig { .., languages: marrow.languages(["en", "pl"]) }` and rejected forms and flash messages follow `Accept-Language`. In `lang/pl.txt`, a rule's line is `validation.min_length=:Attribute: co najmniej :min` (or `validation.field.rule`), an upload's rules are `file_type` (`:values`) and `file_size` (`:max`, in bytes), a name is `validation.attributes.email=adres`, and any other message is keyed by its English text (`Signed out.=Wylogowano.`). Start translated messages with a capital. `session.t(key, values)` and `session.t_choice(key, count)` (`plik|pliki|plików`, `{0}`, `[5,*]`) translate your own pages. Headings and labels of the built-in pages stay English.
+- Set `SessionConfig { .., languages: marrow.languages(["en", "pl"]) }` and rejected forms and flash messages follow `Accept-Language`. In `lang/pl.txt`, a rule's line is `validation.min_length=:Attribute: co najmniej :min` (or `validation.field.rule`), an upload's rules are `file_type` (`:values`) and `file_size` (`:max`, in bytes), a name is `validation.attributes.email=adres`, and any other message is keyed by its English text (`Signed out.=Wylogowano.`). Start translated messages with a capital. `session.t(key, values)` and `session.t_choice(key, count)` (`plik|pliki|plików`, `{0}`, `[5,*]`) translate your own pages. The built-in pages' headings and labels are keyed by their English text too (`Sign in=Zaloguj się`), as are an `abort`'s message and status name on `marrow.abort_page`. Emails stay English, as do `marrow.account_links`, the plain 403, 404 and 500 pages (yours are in `http/errors.blood`), and token scope names.
+
+## Your own markup for the built-in pages
+
+Before `marrow.auth` in `app.blood`, give the session your own markup for the sign-in, account, token, two-factor, sign-ins, notification and refusal pages:
+
+```blood
+session.use_screens(marrow.Screens { body: .Some(views.auth.body), layout: .Some(views.auth.layout) })
+
+pub fn body(screen: marrow.Screen) -> Option<html.Html> {
+    match screen.data {
+        .Login { email } => {
+            let title = screen.t("Sign in")
+            let errors = screen.error_list()
+            .Some(html"""
+                <h1>$title</h1>$errors<form method="post" action="/login"><input name="email" value="$email"><input type="password" name="password"><button>$title</button></form>
+                """)
+        }
+        _ => .None
+    }
+}
+
+pub fn layout(screen: marrow.Screen, body: html.Html) -> html.Html { marrow.layout(screen.title, body) }
+```
+
+`.None` keeps the built-in page; `screen.body` is its markup, to wrap. `marrow.ScreenData` lists each page's data and the fields its forms post. Write no CSRF field: every `<form method="post">` to this site that has none is given one. Use `html"..."` so that values stay escaped. Flash messages are in `screen.notice`, translated errors in `screen.errors`.
 
 ## Authentication events
 
