@@ -883,6 +883,8 @@ The framework in `marrow/` is grouped into `core`, `database`, `http`, `validati
 
 ## Command arguments and prompts
 
+`marrow.signature(name, about, arguments, options)` describes a command: `help()` writes its usage, `wants_help(std.os.args())` spots `--help`, and `params(std.os.args(), mut errors)` reads the arguments and refuses unknown options. An option is `("days=", help)` when it takes a value, `("weekly", help)` when it is a flag. Plain `command_params` accepts any option.
+
 In `console/commands.blood`, read arguments by type with a `@derive(marrow.Input)` struct (`str`, `i64` and `bool` fields):
 
 ```

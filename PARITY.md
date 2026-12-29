@@ -54,7 +54,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Console | Partial | your own commands in `console/commands.blood`, arguments typed through `marrow.Input` (no generated help, unknown options are ignored), `ask`, `confirm` and `choice` prompts (no hidden input); `marrow make:resource` (with `api` for JSON API routes) |
+| Console | Partial | your own commands in `console/commands.blood`, arguments typed through `marrow.Input`, and a `marrow.signature` that writes a command's help and refuses unknown options (no list of your commands, short or repeated options; the built-in commands do not use it), `ask`, `confirm` and `choice` prompts (no hidden input); `marrow make:resource` (with `api` for JSON API routes) |
 | Cache | Partial | database driver: put, get, forget, increment, flush, owner locks; an in-memory page cache for public routes, used by the home page and generated resources and warmed at startup; no remember or stale-while-revalidate |
 | Queues | Partial | database queue, tries and backoff per job, unique jobs, chains, batches, sent only after commit, `queue:failed` and `queue:retry`; one handler file, one queue, no job middleware or timeouts |
 | Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC; overlap protection by holding a cache lock, `on_one_server`; no cron expressions, sub-minute tasks or output handling |
