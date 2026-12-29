@@ -1,0 +1,113 @@
+namespace marrow
+
+const DELIVERY_KEY: str = "0123456789abcdef0123456789abcdef"
+const OLDER_KEY: str = "fedcba9876543210fedcba9876543210"
+
+fn plain_mail(to: str) -> Mail { Mail { to: to.clone(), subject: "Reset", body: "https://app.test/reset/secret-token" } }
+
+test "a queued payload is encrypted, opens with a previous key and leaves older jobs readable" {
+    let json = std.json.encode(plain_mail("ada@example.com"))
+    let sealed = seal_queued(OLDER_KEY, MAIL_JOB, json, 1) ?? ""
+    assert sealed.starts_with(SEALED) && !sealed.contains("secret-token")
+    assert sealed != (seal_queued(OLDER_KEY, MAIL_JOB, json, 2) ?? "")
+    assert (queued_plain(MAIL_JOB, sealed, DELIVERY_KEY, [OLDER_KEY]) ?? "") == json
+    assert queued_plain(MAIL_JOB, sealed, DELIVERY_KEY, []) is .None
+    // Sealed as one kind of job, it does not open as another.
+    assert queued_plain(NOTIFICATION_JOB, sealed, OLDER_KEY, []) is .None
+    assert (queued_plain(MAIL_JOB, json, DELIVERY_KEY, []) ?? "") == json
+}
+
+test "queued mail is stored encrypted and a bad address is not queued" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Stdio.Null } {
+        let all = service_migrations(1)
+        all.append_move(queue_migrations(3))
+        let _ = sql.migrate(all)?
+        send_mail_with(plain_mail("ada@example.com"), true, DELIVERY_KEY)?
+        send_mail_with(plain_mail("not an address"), true, DELIVERY_KEY)?
+        let jobs = queued_jobs(MAIL_JOB)?
+        assert jobs.len() == 1
+        assert !jobs[0].payload.contains("secret-token") && !jobs[0].payload.contains("ada@")
+        assert queued_mail(DELIVERY_KEY)?[0].to == "ada@example.com"
+        assert queued_mail()?[0].subject == UNREADABLE_MAIL
+    }
+}
+
+test "only addresses that could be delivered to are taken" {
+    assert email_address("ada@example.com")
+    assert email_address("a.b+c_d@mail.example.co.uk")
+    assert email_address("app@localhost")
+    let long = "a".repeat(64)
+    assert email_address("$long@example.com")
+    assert !email_address("a$long@example.com")
+    let label = "b".repeat(63)
+    assert !email_address("$long@$label.$label.$label.com")
+    for bad in ["", "ada", "@example.com", "ada@", "a@b@c", "ada@-a.com", "ada@a..com", "ada@a.com.", ".ada@a.com", "a..b@a.com", "adé@a.com", "ada@exämple.com", "a b@a.com", "a@a.com\r\n"] {
+        assert !email_address(bad)
+    }
+    assert mail_fault(plain_mail("Zoë <zoe@example.com>")) is .None
+    assert mail_fault(plain_mail("ada")) is .Some(_)
+    assert mail_fault(Mail { to: "a@b.c", subject: "bell\u{7}", body: "" }) is .Some(_)
+    assert smtp_message(Mail { to: "a@b.c", subject: "tab\there", body: "" }, "app@localhost") is .None
+}
+
+test "a message has a date and the message id it was given" {
+    assert mail_date(0) == "Thu, 1 Jan 1970 00:00:00 +0000"
+    assert mail_date(1798538405) == "Tue, 29 Dec 2026 10:00:05 +0000"
+    let message = smtp_message(plain_mail("a@b.c"), "app@example.com", "", mail_date(0), "abc@example.com") ?? ""
+    assert message.starts_with("Date: Thu, 1 Jan 1970 00:00:00 +0000\r\nFrom: ")
+    assert message.contains("\r\nMessage-ID: <abc@example.com>\r\n")
+}
+
+test "only a 5xx reply is permanent, and mail waits ten seconds then a minute" {
+    assert refused_for_good("a recipient was refused (550)")
+    assert refused_for_good("the mail server refused the sign-in (535)")
+    assert !refused_for_good("a recipient was refused (451)")
+    assert !refused_for_good("the mail server took too long")
+    let job = Job { id: 1, name: MAIL_JOB, payload: "", attempts: 1, max_tries: 3, backoff: "", unique_key: "", chain: "", batch: 0 }
+    assert retry_delay(job) == 10
+    assert retry_delay(Job { id: 1, name: MAIL_JOB, payload: "", attempts: 2, max_tries: 3, backoff: "", unique_key: "", chain: "", batch: 0 }) == 60
+}
+
+test "a job given up on fails at once and keeps its tries for a retry" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let all = service_migrations(1)
+        all.append_move(queue_migrations(3))
+        let _ = sql.migrate(all)?
+        dispatch(MAIL_JOB, "{}", 0)?
+        let .Some(job) = reserve_job()? else { assert false; return }
+        give_up(job, "a recipient was refused (550)")?
+        // What `queue:work` does next changes nothing.
+        fail_job(job, "a recipient was refused (550)")?
+        assert reserve_job()? is .None
+        assert failed_jobs()?.len() == 1
+        assert retry_job(job.id)?
+        let .Some(again) = reserve_job()? else { assert false; return }
+        assert again.attempts == 1 && again.max_tries == 3
+    }
+}
+
+test "mail settings that cannot work are named" {
+    provide { std.sys.MemFs, std.sys.TlsRoots.Live } {
+        let good = MailConfig { port: 25, from: "app@example.com", key: DELIVERY_KEY }
+        assert mail_config_fault(good) is .None
+        assert mail_config_fault(MailConfig { port: 0, from: "nobody" }) is .None
+        assert mail_config_fault(MailConfig { port: 25, from: "nobody", key: DELIVERY_KEY }) is .Some(_)
+        assert mail_config_fault(MailConfig { port: 25, from: "app@example.com" }) is .Some(_)
+        assert mail_config_fault(MailConfig { port: 25, from: "app@example.com", key: DELIVERY_KEY, host: "mail.example.com", password: "p" }) is .Some(_)
+        assert mail_config_fault(MailConfig { port: 465, from: "app@example.com", key: DELIVERY_KEY, security: .Tls, ca_file: "/missing.pem" }) is .Some(_)
+    }
+}
+
+test "a queued notification is asserted with the key it was sealed with" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Stdio.Null } {
+        let all = service_migrations(1)
+        all.append_move(queue_migrations(3))
+        all.append_move(notification_migrations(10))
+        let _ = sql.migrate(all)?
+        dispatch_sealed(DELIVERY_KEY, NOTIFICATION_JOB, std.json.encode(QueuedNotification { user: 1, message: "Paid", url: "/bills" }), 0)?
+        assert_notified(1, "Paid", DELIVERY_KEY)?
+        assert_notified_times(1, 1, "", DELIVERY_KEY)?
+        assert_not_notified(2, "", DELIVERY_KEY)?
+        assert notified()?[0].message == UNREADABLE_NOTICE
+    }
+}

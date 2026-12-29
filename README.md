@@ -343,10 +343,19 @@ In a test, `provide { std.sys.MemFs }` fakes every disk: each starts empty and n
 | `MAIL_PORT` | 0 (the default) prints mail |
 | `MAIL_ENCRYPTION` | `starttls`, `tls` or `none`. Unset: `tls` for port 465, `none` for this machine, else `starttls` |
 | `MAIL_USERNAME`, `MAIL_PASSWORD` | sign in with `AUTH PLAIN` or `AUTH LOGIN` |
-| `MAIL_FROM`, `MAIL_FROM_NAME` | the sender |
+| `MAIL_FROM_ADDRESS` | the sender's address; `MAIL_FROM` is read when it is unset |
+| `MAIL_FROM_NAME` | the sender's name, else `APP_NAME` |
 | `MAIL_CA_FILE` | a PEM file trusted **instead of** the system's authorities, for a private mail server |
 
 Certificates are always checked. `starttls` fails when the server does not offer it, and a password is never sent unencrypted to another machine. A delivery is given up after 30 seconds. Blood's TLS speaks **TLS 1.3 only**, so a server limited to TLS 1.2 is refused; it is also unaudited. For such a server, or one needing another sign-in method (OAuth, CRAM-MD5), keep a relay on this machine. There is no HTTP provider transport.
+
+With a mail server set, `serve` and `queue:work` need `APP_KEY` and refuse to start on a `MAIL_` setting that cannot work, before any job loses a try. Queued mail and notifications are encrypted with `APP_KEY` in the `jobs` table; keys in `APP_PREVIOUS_KEYS` still open them, and jobs queued before an upgrade are delivered as they are. Without a key they are stored in the clear with a warning.
+
+A 5xx reply fails the job at once (`queue:retry` gives its tries back). A 4xx reply or a network error is tried again after 10 seconds, then 60. Every message has `Date` and a `Message-ID` that is the same on each try.
+
+An address needs an `@`, at most 64 bytes before it and 254 in all, a domain of letters, digits and hyphens, and only ASCII; a subject has no control characters. `send_mail` and `queue_notification` queue nothing that fails this and print why; `marrow.mail_fault(mail)` tells you first.
+
+Apps made before this need `marrow.require_mail_settings()?` at the start of `serve` and `queue:work` in `main.blood` (with `marrow.BadMailSettings` in the `fails` lists) for the startup check. `send_mail`, `queue_notification` and `deliver_notification` now need `std.sys.Env` and `std.sys.Fs`; add them where `blood check` asks.
 
 ## Mail extras
 
@@ -739,7 +748,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
 - **Mail is printed to the terminal** until `MAIL_PORT` names a mail server. Then it is queued, and `blood run -- queue:work` delivers it. See [Sending mail](#sending-mail).
 - For HTML mail set `html` on the `Mail`, usually `marrow.mail_layout(title, html"<p>$text</p>", footer)`; `body` stays the plain-text version. Attach files with `attachments: [marrow.attach("invoice.pdf", bytes, "application/pdf")]`, at most 25 MiB together. File names must be plain ASCII.
-- In tests nothing is sent: with `queue_mail: true`, `marrow.queued_mail()?` reads back the messages waiting, and `marrow.queued_jobs(name)?` the jobs.
+- In tests nothing is sent: with `queue_mail: true`, `marrow.queued_mail(config.key)?` reads back the messages waiting (they are encrypted; the `assert_mail_*` helpers take the key as their last argument), and `marrow.queued_jobs(name)?` the jobs.
 - [API](#api) requests sign in with a bearer token.
 - Apps made earlier need `marrow.account_migrations(n)` and `marrow.verify_migrations(m)` in their migration list.
 
@@ -1213,7 +1222,7 @@ let _ = marrow.tested(http.call(.Get, "/api/posts"))
 - Validation, from the session or a JSON 422: `assert_invalid`, `assert_invalid_message`, `assert_valid`. A 422 HTML page has no list to read: use `assert_see`.
 - JSON: `assert_json_path`, `assert_json_missing_path`, `assert_json_count`, `assert_json`, `assert_exact_json`, `assert_json_fragment`, `assert_json_missing`, `assert_json_structure`. Documents are JSON text; a number given to `assert_json_path` needs its type (`1i64`).
 
-Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed and cannot be asserted, so set `queue_mail: true` in tests.
+Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed and cannot be asserted, so set `queue_mail: true` in tests, and give each `assert_mail_*` the key the mail was queued with as its last argument (arguments are positional, so pass `""` for a filter you skip).
 
 ### Building requests
 
@@ -1256,7 +1265,7 @@ provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, sql.sqli
 
 Also `assert_output`, `assert_output_missing`, `assert_error_output_missing` and `assert_no_output`. Secret prompts read the same input.
 
-Notifications need no switch either: `assert_notified(user, message)`, `assert_notified_times(times, user, message)`, `assert_notified_where`, `assert_not_notified` and `assert_nothing_notified` (each needs `?`) read both those stored by `notify` and those waiting in the queue; `marrow.notified()` lists them. A notice's mail is asserted with `assert_mail_queued`.
+Notifications need no switch either: `assert_notified(user, message)`, `assert_notified_times(times, user, message)`, `assert_notified_where`, `assert_not_notified` and `assert_nothing_notified` (each needs `?`) read both those stored by `notify` and those waiting in the queue; `marrow.notified()` lists them. Queued ones are encrypted, so give each the `APP_KEY` they were queued with as its last argument; without it they are only listed as unreadable, and `assert_not_notified` fails. A notice's mail is asserted with `assert_mail_queued`.
 
 ## Database assertions
 

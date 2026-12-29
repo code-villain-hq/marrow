@@ -28,6 +28,9 @@ pub struct MailConfig {
     pub ca_file: str = ""
     /// The longest one delivery may take.
     pub timeout_ms: u64 = 30000
+    /// `APP_KEY` and `APP_PREVIOUS_KEYS`, which open queued mail.
+    pub key: str = ""
+    pub previous_keys: Vec<str> = []
 }
 
 /// Whether `host` names this machine.
@@ -69,10 +72,58 @@ pub fn mail_config() -> MailConfig needs { std.sys.Env, std.sys.Fs } fails { std
         port: port.to_u16(),
         username: setting("MAIL_USERNAME", ""),
         password: setting("MAIL_PASSWORD", ""),
-        from: setting("MAIL_FROM", "app@localhost"),
-        from_name: setting("MAIL_FROM_NAME", ""),
+        from: setting("MAIL_FROM_ADDRESS", setting("MAIL_FROM", "app@localhost")),
+        from_name: setting("MAIL_FROM_NAME", setting("APP_NAME", "")),
         ca_file: setting("MAIL_CA_FILE", ""),
+        key: setting("APP_KEY", ""),
+        previous_keys: parse_keys(setting("APP_PREVIOUS_KEYS", "")),
     }
+}
+
+/// A `MAIL_` setting that no delivery could work with.
+@derive(Copy, Show)
+pub struct BadMailSettings {}
+
+/// Why the mail settings cannot work, or `.None`. Nothing is connected to. With
+/// `MAIL_PORT` 0 mail is printed, so the rest is not looked at.
+fn mail_settings_fault() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } {
+    let config = try { mail_config()? } catch {
+        std.Malformed { .. } => return .Some("MAIL_PORT must be a number up to 65535 and MAIL_ENCRYPTION one of starttls, tls and none")
+        std.Overflow { .. } => return .Some("MAIL_PORT must be a number up to 65535")
+    }
+    mail_config_fault(config)
+}
+
+fn mail_config_fault(config: MailConfig) -> Option<str> needs { std.sys.Fs, std.sys.TlsRoots } {
+    if config.port == 0 { return .None }
+    if config.key.len() < 32 { return .Some("APP_KEY must be at least 32 bytes to encrypt queued mail") }
+    if !email_address(config.from) { return .Some("MAIL_FROM_ADDRESS (or MAIL_FROM) is not an email address") }
+    if !shown_name(config.from_name) { return .Some("MAIL_FROM_NAME (or APP_NAME) cannot be a sender's name") }
+    if unsafe_sign_in(config) { return .Some(UNSAFE_SIGN_IN) }
+    if config.security is .Plain { return .None }
+    try {
+        let _ = client_config(config)?
+        .None
+    } catch {
+        Stopped { why } => .Some(why.clone())
+    }
+}
+
+/// For a worker's or a server's start: prints what is wrong with the mail
+/// settings and fails, so no job is reserved and loses a try to them.
+pub fn require_mail_settings() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots } fails { BadMailSettings } {
+    if mail_settings_fault() is .Some(why) {
+        std.sys.Stdio.eprintln("bad mail settings: $why")
+        fail BadMailSettings {}
+    }
+}
+
+const UNSAFE_SIGN_IN: str = "refusing to send a password unencrypted to another machine; set MAIL_ENCRYPTION"
+
+/// Whether signing in would send the password where others could read it.
+fn unsafe_sign_in(config: MailConfig) -> bool {
+    let signs_in = !config.username.is_empty() || !config.password.is_empty()
+    signs_in && config.security is .Plain && !this_machine(config.host)
 }
 
 /// The connection, before or after TLS.
@@ -544,12 +595,22 @@ fn hand_over(move link: Link, mut seen: std.bytes.Bytes, ehlo: str, to: [str], m
 
 /// Hands a message to the mail server. `.None` means accepted; `.Some` says
 /// why not. Signing in needs TLS unless the server is on this machine.
-pub fn smtp_send(mail: Mail, config: MailConfig) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
-    let signs_in = !config.username.is_empty() || !config.password.is_empty()
-    if signs_in && config.security is .Plain && !this_machine(config.host) {
-        return .Some("refusing to send a password unencrypted to another machine; set MAIL_ENCRYPTION")
+/// `message_id` is the part before the `@` of `Message-ID`; a retry should give
+/// the same one. Left empty it is random.
+pub fn smtp_send(mail: Mail, config: MailConfig, message_id: str = "") -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
+    if unsafe_sign_in(config) { return .Some(UNSAFE_SIGN_IN) }
+    let unique = if !message_id.is_empty() { message_id.clone() } else {
+        try {
+            let bytes = std.sys.Random.bytes(16)?
+            std.enc.hex_str(bytes.view_of())
+        } catch {
+            std.os.Errno { .. } => return .Some("no random bytes for Message-ID")
+        }
     }
-    let .Some(message) = smtp_message(mail, config.from, config.from_name) else {
+    let parts = config.from.clone().split("@")
+    let domain = parts.get_cloned(1) ?? "localhost"
+    let date = mail_date(std.sys.Clock.wall().ns / 1_000_000_000)
+    let .Some(message) = smtp_message(mail, config.from, config.from_name, date, "$unique@$domain") else {
         return .Some("an address, a name, the subject or a file is not allowed")
     }
     let deadline = std.sys.Clock.now() + config.timeout_ms * 1_000_000
