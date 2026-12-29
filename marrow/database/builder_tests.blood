@@ -1,0 +1,246 @@
+namespace marrow
+
+// The write and subquery methods of the builder, on SQLite.
+
+@derive(sql.Row)
+struct Stocked {
+    id: i64
+    name: str
+    score: i64
+}
+
+@derive(sql.Row)
+struct Unscored {
+    id: i64
+    name: str
+}
+
+@derive(Copy, sql.Row)
+struct Score {
+    score: i64
+}
+
+fn stock() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE stock(id INTEGER PRIMARY KEY, name TEXT NOT NULL, score INTEGER)")?
+    let _ = sql"INSERT INTO stock(id, name, score) VALUES(1, 'a', 1), (2, 'b', 2), (3, 'c', 2)".exec()?
+}
+
+test "increment and decrement change the matching rows and count them" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        stock()?
+        assert query("stock").where_eq("id", 1i64).increment("score")? == 1
+        assert query("stock").where_eq("score", 2i64).increment("score", 5)? == 3
+        assert query("stock").where_eq("id", 3i64).decrement("score", 10)? == 1
+        assert query("stock").where_eq("id", 9i64).decrement("score")? == 0
+        assert query("stock").sum<i64>("score")? is .Some(total) && total == 11
+        assert query("stock").where_eq("name", "x' OR '1'='1").increment("score")? == 0
+
+        assert (try query("stock").increment("score = 0, name")).is_err()
+        assert (try query("stock; DROP TABLE stock").increment("score")).is_err()
+        assert (try query("stock").take(1).increment("score")).is_err()
+        assert (try query("stock").order_by("id").decrement("score")).is_err()
+        assert (try query("stock").join("stock", "stock.id", "stock.id").increment("score")).is_err()
+        assert query("stock").sum<i64>("score")? is .Some(same) && same == 11
+    }
+}
+
+test "increment changes the version the page cache keeps pages by" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        stock()?
+        let cache = PageCache.new()
+        defer PageCache.close(move cache)
+        let before = cache.data_version()?
+        let _ = query("stock").increment("score")?
+        let between = cache.data_version()?
+        assert between != before
+        let _ = query("stock").decrement("score")?
+        assert cache.data_version()? != between
+    }
+}
+
+test "first_or_create inserts once, and update_or_create changes what it finds" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        stock()?
+        let made = first_or_create<Stocked>("stock", [("name", sql.text("d"))], [("score", sql.int(7))])?
+        assert made.created && made.record.score == 7 && made.record.name == "d"
+        let again = first_or_create<Stocked>("stock", [("name", sql.text("d"))], [("score", sql.int(9))])?
+        assert !again.created && again.record.id == made.record.id && again.record.score == 7
+
+        let changed = update_or_create<Stocked>("stock", [("name", sql.text("d"))], [("score", sql.int(9))])?
+        assert !changed.created && changed.record.id == made.record.id && changed.record.score == 9
+        let added = update_or_create<Stocked>("stock", [("name", sql.text("e"))], [("score", sql.int(1))])?
+        assert added.created && added.record.score == 1
+        // Of several that match, the first is changed.
+        let _ = update_or_create<Stocked>("stock", [("score", sql.int(2))], [("name", sql.text("z"))])?
+        assert query("stock").where_eq("name", "z").count()? == 1 && query("stock").where_eq("name", "z").where_eq("id", 2i64).exists()?
+
+        // A null is looked for as a null.
+        let blank = first_or_create<Unscored>("stock", [("name", sql.text("n")), ("score", sql.null())])?
+        assert blank.created
+        assert !first_or_create<Unscored>("stock", [("name", sql.text("n")), ("score", sql.null())])?.created
+
+        // A clash with a row that does not match is not taken for it.
+        assert (try first_or_create<Stocked>("stock", [("name", sql.text("q"))], [("id", sql.int(1)), ("score", sql.int(1))])).is_err()
+        assert (try first_or_create<Stocked>("stock", [])).is_err()
+        assert (try first_or_create<Stocked>("stock", [("name = '' OR 1", sql.int(1))])).is_err()
+        assert (try update_or_create<Stocked>("stock; --", [("name", sql.text("a"))])).is_err()
+        assert query("stock").count()? == 6
+    }
+}
+
+test "first_or_create from several threads at once makes one row, with or without a unique index" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-first")?
+        defer dir.close() ?? ()
+        let file = "${dir.path()}/app.db"
+        provide { sql.sqlite.Open(file, .{}) } {
+            sql.exec_script("CREATE TABLE stock(id INTEGER PRIMARY KEY, name TEXT NOT NULL, score INTEGER); CREATE TABLE tags(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, score INTEGER)")?
+        }
+        provide { sql.sqlite.Open(file, .{ readers: 4 }) } {
+            for round in 0..25u64 {
+                for table in ["stock", "tags"] {
+                    let name = "n$round"
+                    scope {
+                        let a = fork { try claim(table, name) }
+                        let b = fork { try claim(table, name) }
+                        let c = fork { try claim(table, name) }
+                        let d = fork { try claim(table, name) }
+                        let made: u64 = 0
+                        for answer in [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move d)] {
+                            assert answer.is_ok()
+                            if answer.ok() ?? false { made += 1 }
+                        }
+                        assert made == 1
+                    }
+                    assert query(table).where_eq("name", name).count()? == 1
+                }
+            }
+        }
+    } }
+}
+
+/// Whether this call was the one that made the row.
+fn claim(table: str, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    first_or_create<Stocked>(table, [("name", sql.text(name))], [("score", sql.int(1))])?.created
+}
+
+test "distinct drops repeated rows, in counts and totals too" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        stock()?
+        let scores = query("stock").select(["score"]).distinct().order_by("score").all<Score>()?
+        assert scores.len() == 2 && scores[0].score == 1 && scores[1].score == 2
+        assert query("stock").select(["score"]).distinct().count()? == 2
+        assert query("stock").select(["stock.score"]).distinct().sum<i64>("stock.score")? is .Some(total) && total == 3
+        assert query("stock").select(["score"]).distinct().avg("score")? is .Some(mean) && mean == 1.5
+        assert query("stock").distinct().count()? == 3
+        assert (try query("stock").distinct().increment("score")).is_err()
+        assert (try query("stock").distinct().take(1).load_by<Stocked>("score", [1i64, 2], { r => r.score })).is_err()
+    }
+}
+
+test "a union reads the rows of each query as one table" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        stock()?
+        let low = query("stock").where_eq("score", 1i64)
+        let named = query("stock").where_in("name", ["a", "c"])
+        let both = union([low, named]).order_by("id").all<Stocked>()?
+        assert both.len() == 2 && both[0].name == "a" && both[1].name == "c"
+        let every = union_all([query("stock").where_eq("score", 1i64), query("stock").where_in("name", ["a", "c"])])
+        assert every.count()? == 3
+        let top = query("stock").order_by_desc("id").take(1)
+        let bottom = query("stock").order_by("id").take(1)
+        assert union([top, bottom]).sum<i64>("stock.id")? is .Some(total) && total == 4
+        let narrowed = union([query("stock"), query("stock")]).where_eq("stock.score", 2i64).latest().first<Stocked>()?
+        assert narrowed is .Some(row) && row.id == 3
+        let paged = union([query("stock"), query("stock")]).cursor_page<Stocked>("n3", 1, { r => r.id })?
+        assert paged.items.len() == 1 && paged.items[0].id == 2 && paged.exact
+        assert (try union([query("stock")]).increment("score")).is_err()
+        let none: Vec<Select> = []
+        assert (try union(none).count()).is_err()
+        assert (try union([query("stock; --")]).count()).is_err()
+    }
+}
+
+test "subqueries narrow by what another query finds, with bound values" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        stock()?
+        sql.exec_script("CREATE TABLE sales(id INTEGER PRIMARY KEY, stock_id INTEGER NOT NULL, amount INTEGER NOT NULL); INSERT INTO sales(stock_id, amount) VALUES(1, 5), (3, 9), (3, 2)")?
+        let sold = query("sales").where_column("sales.stock_id", "stock.id")
+        assert query("stock").where_exists(sold).count()? == 2
+        let none = query("sales").where_column("sales.stock_id", "stock.id")
+        let unsold = query("stock").where_not_exists(none).all<Stocked>()?
+        assert unsold.len() == 1 && unsold[0].id == 2
+        let big = query("sales").select(["stock_id"]).where_eq("amount", 9i64)
+        assert query("stock").where_eq("score", 2i64).where_in_query("id", big).count()? == 1
+        let same = query("sales").select(["stock_id"]).where_eq("amount", 9i64)
+        assert query("stock").where_not_in_query("id", same).count()? == 2
+        // A subquery keeps its order and take.
+        let first = query("sales").select(["stock_id"]).order_by_desc("amount").take(1)
+        assert query("stock").where_in_query("id", first).first<Stocked>()? is .Some(row) && row.id == 3
+        let marked = query("sales").where_column("sales.stock_id", "stock.id")
+        assert query("stock").where_exists(marked).increment("score", 10)? == 2
+        let totals = query("sales").select(["stock_id"]).select_count("total").group_by(["stock_id"])
+        assert from_sub(totals, "totals").filter(sql.gt(sql.ident("total"), 1i64)).count()? == 1
+        let odd = query("sales").where_eq("amount", "1 OR 1=1")
+        assert query("stock").where_exists(odd).count()? == 0
+        assert (try query("stock").where_exists(query("sales; --")).count()).is_err()
+        assert (try query("stock").where_column("id", "1 = 1 OR id").count()).is_err()
+    }
+}
+
+fn numbered(rows: i64) needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE stock(id INTEGER PRIMARY KEY, name TEXT NOT NULL, score INTEGER)")?
+    for n in 1i64..rows + 1 {
+        let _ = sql"INSERT INTO stock(id, name, score) VALUES($n, 'x', 0)".exec()?
+    }
+}
+
+fn mark(rows: Vec<Stocked>) -> bool needs { sql.Db } fails { sql.Error } {
+    for row in rows { let _ = query("stock").where_eq("id", row.id).increment("score")? }
+    true
+}
+
+test "chunk reads a sorted query in parts and can stop" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        numbered(7)?
+        assert query("stock").order_by("id").chunk<Stocked>(3, { rows => mark(rows)? })?
+        assert query("stock").sum<i64>("score")? is .Some(total) && total == 7
+        assert !query("stock").order_by("id").chunk<Stocked>(2, { rows => mark(rows)? && false })?
+        assert query("stock").sum<i64>("score")? is .Some(stopped) && stopped == 9
+        assert query("stock").order_by("id").skip(1).take(4).chunk<Stocked>(3, { rows => mark(rows)? })?
+        assert query("stock").where_eq("score", 3i64).count()? == 1 && query("stock").sum<i64>("score")? is .Some(after) && after == 13
+        let sizes: Vec<u64> = []
+        assert query("stock").order_by("id").chunk<Stocked>(3, { rows => { sizes.push(rows.len()); true } })?
+        assert sizes.len() == 3 && sizes[0] == 3 && sizes[2] == 1
+        assert (try query("stock").chunk<Stocked>(3, { rows => mark(rows)? })).is_err()
+        assert (try query("stock").order_by("id").chunk<Stocked>(0, { rows => mark(rows)? })).is_err()
+    }
+}
+
+test "chunk_by_id keeps its place while the rows it reads change" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        numbered(7)?
+        // Each part leaves the query once marked, and none is skipped.
+        assert query("stock").where_eq("score", 0i64).chunk_by_id<Stocked>(2, { r => r.id }, { rows => mark(rows)? })?
+        assert query("stock").where_eq("score", 1i64).count()? == 7
+        assert query("stock").skip(1).take(3).chunk_by_id<Stocked>(2, { r => r.id }, { rows => mark(rows)? }, true)?
+        let marked = query("stock").where_eq("score", 2i64).order_by("id").all<Stocked>()?
+        assert marked.len() == 3 && marked[0].id == 4 && marked[2].id == 6
+        assert (try query("stock").chunk_by_id<Stocked>(2, { _ => 1 }, { rows => mark(rows)? })).is_err()
+        assert (try query("stock").join("stock", "stock.id", "stock.id").chunk_by_id<Stocked>(2, { r => r.id }, { rows => mark(rows)? })).is_err()
+    }
+}
+
+test "SQLite leaves a row lock out, and no lock is dropped unseen" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        stock()?
+        assert query("stock").lock_for_update().all<Stocked>()?.len() == 3
+        assert query("stock").shared_lock().first<Stocked>()? is .Some(_)
+        assert query("stock").where_eq("id", 2i64).skip_locked().all<Stocked>()?.len() == 1
+        assert query("stock").lock_for_update().order_by("id").chunk<Stocked>(2, { _ => true })?
+        assert (try query("stock").where_in_query("id", query("stock").select(["id"]).lock_for_update()).count()).is_err()
+        assert (try union([query("stock").shared_lock()]).count()).is_err()
+        assert (try query("stock").lock_for_update().increment("score")).is_err()
+        assert (try query("stock").lock_for_update().take(1).load_by<Stocked>("score", [1i64], { r => r.score })).is_err()
+    }
+}

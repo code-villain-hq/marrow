@@ -4525,6 +4525,78 @@ pub fn together<T: std.Portable>(count: u64, limit: u64, work: |u64| -> T from {
     std.tasks.for_n_bounded(count, std.num.max(limit, 1), work)
 }
 "## },
+        File { path: "vendor/marrow/database/chunks.blood", text: r##"namespace marrow
+
+// Reading a long list a part at a time, so it is never all in memory.
+
+/// Calls `each` with the rows of the query, `size` at a time, until none are
+/// left or `each` returns false; false when it did. The query needs a sort, so
+/// that the parts do not overlap. Rows that `each` removes from the query's
+/// results, or adds before its place, make later parts skip or repeat rows:
+/// use `chunk_by_id` then.
+///
+///     let _ = marrow.query("users").order_by("id").chunk<models.User>(500, { users => greet(users)? })?
+pub fn Select.chunk<T: sql.Row + Clone>(move q: Select, size: i64, each: (Vec<T>) -> bool fails E) -> bool needs { sql.Db } fails { sql.Error, E } {
+    if size < 1 || q.orders.is_empty() { fail sql.Error.Usage }
+    let next = q
+    let offset = next.offset
+    let left = next.limit
+    while true {
+        let take = smaller(left, size)
+        if take < 1 { break }
+        next.offset = offset
+        let rows = next.locked(next.rows(.Some(take))).query_as<T>()?
+        let count = rows.len().to_i64()
+        if count == 0 { break }
+        if !each(rows)? { return false }
+        if count < take { break }
+        offset += count
+        if left is .Some(n) { left = .Some(n - count) }
+    }
+    true
+}
+
+/// As `chunk`, in the order of `id`, each part starting after the last row of
+/// the one before, so `each` may change or delete rows. It replaces the query's
+/// sort, and takes no joins or groups. `id_of` gives a row's id:
+///
+///     let _ = marrow.query("posts").where_eq("draft", 1).chunk_by_id<models.Post>(100, { p => p.id }, { posts => publish(posts)? })?
+pub fn Select.chunk_by_id<T: sql.Row + Clone>(move q: Select, size: i64, id_of: (T) -> i64, each: (Vec<T>) -> bool fails E, newest_first: bool = false) -> bool needs { sql.Db } fails { sql.Error, E } {
+    if size < 1 || !q.joins.is_empty() || !q.groups.is_empty() || !q.havings.is_empty() { fail sql.Error.Usage }
+    let narrowed = q
+    narrowed.orders = []
+    narrowed = if newest_first { narrowed.order_by_desc("id") } else { narrowed.order_by("id") }
+    let offset = narrowed.offset
+    let left = narrowed.limit
+    let filtered = narrowed.filters.len()
+    let after: Option<i64> = .None
+    while true {
+        let take = smaller(left, size)
+        if take < 1 { break }
+        while narrowed.filters.len() > filtered { let _ = (try narrowed.filters.pop()).ok() }
+        if after is .Some(id) { narrowed.filters.push(if newest_first { sql"id < $id" } else { sql"id > $id" }) }
+        // The query's own `skip` is past after the first part.
+        narrowed.offset = if after is .None { offset } else { 0 }
+        let rows = narrowed.locked(narrowed.rows(.Some(take))).query_as<T>()?
+        let count = rows.len().to_i64()
+        if count == 0 { break }
+        let last = id_of(rows[rows.len() - 1])
+        // An `id_of` that gives something else would read the same rows forever.
+        if after is .Some(before) && (if newest_first { last >= before } else { last <= before }) { fail sql.Error.Usage }
+        after = .Some(last)
+        if !each(rows)? { return false }
+        if count < take { break }
+        if left is .Some(n) { left = .Some(n - count) }
+    }
+    true
+}
+
+/// `size`, or what is left of the query's `take` when that is less.
+fn smaller(left: Option<i64>, size: i64) -> i64 {
+    let n = left ?? size
+    if n < size { n } else { size }
+}
+"## },
         File { path: "vendor/marrow/database/decimal.blood", text: r##"namespace marrow
 
 /// The value of a decimal column, as its digits: PostgreSQL gives every place
@@ -4554,6 +4626,150 @@ impl sql.ToVal for Decimal {
 /// So that `$price` can be written in `sql"..."`.
 impl sql.Param for Decimal {
     fn write_sql(x: Decimal, mut b: sql.QueryBuilder) { b.push_val(sql.text(x.text)) }
+}
+"## },
+        File { path: "vendor/marrow/database/find_or_create.blood", text: r##"namespace marrow
+
+// Find a row by some of its values, or make it: Laravel's `firstOrCreate` and
+// `updateOrCreate`. Two requests at once get one row between them: the search
+// and the insert are one transaction, which SQLite runs one at a time and
+// which takes a lock on the table's name on PostgreSQL. A unique index on the
+// columns searched also holds against writes that do not come through here.
+
+/// The row, and whether this call inserted it.
+pub struct Found<T> {
+    pub record: T
+    pub created: bool
+}
+
+/// The row of `table` whose columns hold `matching`; when there is none, a new
+/// one with `matching` and `values`. A row that exists is left as it is. It runs
+/// no model hook.
+///
+///     let tag = marrow.first_or_create<models.Tag>("tags", [("name", sql.text("blood"))])?
+///
+/// It fails with `sql.Error.UniqueViolation` when the new row clashes with a
+/// different one, and with `sql.Error.Usage` when `matching` is empty or
+/// `values` names one of its columns.
+pub fn first_or_create<T: sql.Row>(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)] = []) -> Found<T> needs { sql.Db } fails { sql.Error } {
+    searchable(matching, values)?
+    // Most calls find the row, and need no write transaction for that.
+    if matching_row<T>(table, matching)? is .Some(record) { return Found { record, created: false } }
+    let created = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } { insert_unless_found(table, matching, values)? }
+    })?
+    let .Some(record) = matching_row<T>(table, matching)? else { fail sql.Error.NotFound }
+    Found { record, created }
+}
+
+/// As `first_or_create`, but a row that exists takes `values` first. `table`
+/// needs an `id`: of several rows that match, the lowest is changed.
+pub fn update_or_create<T: sql.Row>(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)] = []) -> Found<T> needs { sql.Db } fails { sql.Error } {
+    searchable(matching, values)?
+    // Above 0 the id of the row changed, below it that of the row inserted.
+    let marked = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } { update_or_insert(table, matching, values)? }
+    })?
+    let created = marked < 0
+    let id = if created { -marked } else { marked }
+    let from = sql.ident(table)
+    let .Some(record) = sql"SELECT * FROM $from WHERE id = $id".query_opt<T>()? else { fail sql.Error.NotFound }
+    Found { record, created }
+}
+
+/// A value for a searched column would insert a row the search cannot find.
+fn searchable(matching: [(str, sql.Val)], values: [(str, sql.Val)]) fails { sql.Error } {
+    if matching.is_empty() { fail sql.Error.Usage }
+    for pair in matching {
+        let (column, _) = pair
+        for other in values {
+            let (name, _) = other
+            if name == column { fail sql.Error.Usage }
+        }
+    }
+}
+
+/// Whether a row was inserted.
+fn insert_unless_found(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)]) -> bool needs { sql.Db } fails { sql.Error } {
+    lock_for_transaction("first_or_create:$table")?
+    if rows_holding(table, matching)? > 0 { return false }
+    if insert_row(table, matching, values)? { return true }
+    // Another writer got there between the two, without the lock.
+    if rows_holding(table, matching)? > 0 { return false }
+    fail sql.Error.UniqueViolation
+}
+
+fn update_or_insert(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    lock_for_transaction("first_or_create:$table")?
+    let held = lowest_id(table, matching)?
+    if held is .None && insert_row(table, matching, values)? {
+        let .Some(made) = lowest_id(table, matching)? else { fail sql.Error.NotFound }
+        return -made
+    }
+    let .Some(id) = lowest_id(table, matching)? else { fail sql.Error.UniqueViolation }
+    if !values.is_empty() {
+        let target = sql.ident(table)
+        let changes: Vec<sql.Query> = []
+        for pair in values {
+            let (column, value) = pair
+            let name = sql.ident(column)
+            let bound = sql.bind(value.clone())
+            changes.push(sql"$name = $bound")
+        }
+        let assigned = sql.join_queries(changes, ", ")
+        let _ = sql"UPDATE $target SET $assigned WHERE id = $id".exec()?
+    }
+    id
+}
+
+fn rows_holding(table: str, matching: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let from = sql.ident(table)
+    let filter = holding(matching)
+    sql"SELECT COUNT(*) FROM $from $filter".scalar<i64>()?
+}
+
+fn lowest_id(table: str, matching: [(str, sql.Val)]) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let from = sql.ident(table)
+    let filter = holding(matching)
+    sql"SELECT MIN(id) FROM $from $filter".scalar_opt<i64>()?
+}
+
+fn holding(matching: [(str, sql.Val)]) -> sql.Query {
+    let conditions: Vec<sql.Query> = []
+    for pair in matching {
+        let (column, value) = pair
+        let name = sql.ident(column)
+        if value.is_null() {
+            conditions.push(sql"$name IS NULL")
+        } else {
+            let bound = sql.bind(value.clone())
+            conditions.push(sql"$name = $bound")
+        }
+    }
+    sql.where_all(conditions)
+}
+
+fn matching_row<T: sql.Row>(table: str, matching: [(str, sql.Val)]) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    let from = sql.ident(table)
+    let filter = holding(matching)
+    sql"SELECT * FROM $from $filter LIMIT 1".query_opt<T>()?
+}
+
+/// Whether the row went in: false when a unique index already holds it.
+fn insert_row(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)]) -> bool needs { sql.Db } fails { sql.Error } {
+    let names: Vec<sql.Query> = []
+    let bound: Vec<sql.Query> = []
+    for list in [matching, values] {
+        for pair in list {
+            let (column, value) = pair
+            names.push(sql.ident(column))
+            bound.push(sql.bind(value.clone()))
+        }
+    }
+    let target = sql.ident(table)
+    let columns = sql.join_queries(names, ", ")
+    let listed = sql.join_queries(bound, ", ")
+    sql"INSERT INTO $target($columns) VALUES($listed) ON CONFLICT DO NOTHING".exec()? > 0
 }
 "## },
         File { path: "vendor/marrow/database/ids.blood", text: r##"namespace marrow
@@ -5053,11 +5269,55 @@ pub struct Select {
     priv orders: Vec<sql.Query>
     priv limit: Option<i64>
     priv offset: i64
+    priv distinct: bool
+    /// What is read instead of the table, under the table's name.
+    priv from: Option<sql.Query>
+    priv lock: RowLock
+    priv skips_locked: bool
 }
 
+@derive(Copy)
+enum RowLock { Open, Update, Share }
+
 pub fn query(table: str) -> Select {
-    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], orders: [], limit: .None, offset: 0 }
+    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false }
 }
+
+/// The rows of any of these queries, without repeats. What follows applies to
+/// all of them together, as one table named after the first query's:
+///
+///     marrow.union([drafts, pinned]).latest().take(10).all<models.Post>()?
+///
+/// Each keeps its own conditions, order and `take`. All must give the same
+/// columns, in the same order.
+pub fn union(queries: [Select]) -> Select { combined(queries, "UNION") }
+
+/// As `union`, keeping rows that more than one query gives.
+pub fn union_all(queries: [Select]) -> Select { combined(queries, "UNION ALL") }
+
+fn combined(queries: [Select], how: str) -> Select {
+    if queries.is_empty() {
+        let nothing = query("union")
+        nothing.from = .Some(unusable())
+        return nothing
+    }
+    let members: Vec<sql.Query> = []
+    for i in 0..queries.len() {
+        // SQLite takes no parentheses here, so each is read as a table.
+        let rows = queries[i].inner()
+        let alias = sql.ident("marrow_union_$i")
+        members.push(sql"SELECT * FROM ($rows) AS $alias")
+    }
+    let joined = sql.join_queries(members, " $how ")
+    let whole = query(queries[0].table)
+    let name = sql.ident(queries[0].table)
+    whole.from = .Some(sql"($joined) AS $name")
+    whole
+}
+
+/// A part that makes its query fail with `sql.Error.Usage`, for what would
+/// otherwise be silently left out.
+fn unusable() -> sql.Query { sql.ident("") }
 
 /// `name` or `table.name`, quoted; `table.*` for all of a table. Anything else
 /// makes the query fail with `sql.Error.Usage`.
@@ -5127,6 +5387,54 @@ pub fn Select.select_as(move q: Select, column: str, alias: str) -> Select {
     q.selecting(sql"$name AS $other")
 }
 
+/// Leaves out rows that are the same in every selected column. `count`, `sum`,
+/// `min`, `max` and `avg` are then over the rows that remain.
+///
+///     marrow.query("posts").select(["user_id"]).distinct().count()?
+pub fn Select.distinct(move q: Select) -> Select {
+    let next = q
+    next.distinct = true
+    next
+}
+
+/// Holds the rows read until the transaction ends, so that no one else changes
+/// or locks them meanwhile. It applies to `all`, `first`, `chunk`,
+/// `chunk_by_id`, `cursor_page` and `load_by`, and means nothing outside a
+/// transaction. SQLite has no row locks and leaves it out: read and write in
+/// `sql.tx_write` there, which runs one at a time.
+///
+///     let seat = marrow.query("seats").where_eq("id", id).lock_for_update().first<models.Seat>()?
+pub fn Select.lock_for_update(move q: Select) -> Select {
+    let next = q
+    next.lock = .Update
+    next
+}
+
+/// As `lock_for_update`, but others may still read the rows with a shared lock.
+pub fn Select.shared_lock(move q: Select) -> Select {
+    let next = q
+    next.lock = .Share
+    next
+}
+
+/// Leaves out rows another transaction holds instead of waiting for them, so
+/// that workers each take different ones. It locks for update unless the query
+/// has a shared lock.
+pub fn Select.skip_locked(move q: Select) -> Select {
+    let next = q
+    next.skips_locked = true
+    if next.lock is .Open { next.lock = .Update }
+    next
+}
+
+/// The query with its lock, where the database has one.
+fn Select.locked(q: Select, move rows: sql.Query) -> sql.Query needs { sql.Db } {
+    if q.lock is .Open || !on_postgres() { return rows }
+    let how = sql.frag(if q.lock is .Share { "FOR SHARE" } else { "FOR UPDATE" })
+    let wait = sql.frag(if q.skips_locked { "SKIP LOCKED" } else { "" })
+    sql"$rows $how $wait"
+}
+
 /// The number of rows, of each group when grouped.
 pub fn Select.select_count(move q: Select, alias: str) -> Select {
     let other = sql.ident(alias)
@@ -5194,6 +5502,67 @@ pub fn Select.where_in<T: sql.ToVal>(move q: Select, column: str, values: [T]) -
     q.filter(sql.in_list(column_ref(column), values))
 }
 
+/// Rows where the two columns are equal. It ties a subquery to the query
+/// around it:
+///
+///     let comments = marrow.query("comments").where_column("comments.post_id", "posts.id")
+///     marrow.query("posts").where_exists(comments)
+pub fn Select.where_column(move q: Select, first: str, second: str) -> Select {
+    let left = column_ref(first)
+    let right = column_ref(second)
+    q.filter(sql"$left = $right")
+}
+
+/// Rows for which `sub` finds anything. `sub` sees their columns by table
+/// name; it cannot read the same table as the query around it.
+pub fn Select.where_exists(move q: Select, sub: Select) -> Select {
+    let rows = sub.inner()
+    q.filter(sql"EXISTS ($rows)")
+}
+
+/// Rows for which `sub` finds nothing.
+pub fn Select.where_not_exists(move q: Select, sub: Select) -> Select {
+    let rows = sub.inner()
+    q.filter(sql"NOT EXISTS ($rows)")
+}
+
+/// Rows whose column is among what `sub` reads, which is one column:
+///
+///     let authors = marrow.query("users").select(["id"]).where_eq("role", "admin")
+///     marrow.query("posts").where_in_query("user_id", authors)
+pub fn Select.where_in_query(move q: Select, column: str, sub: Select) -> Select {
+    let name = column_ref(column)
+    let rows = sub.inner()
+    q.filter(sql"$name IN ($rows)")
+}
+
+/// Rows whose column is not among what `sub` reads. As in SQL, a null among
+/// those leaves no row at all.
+pub fn Select.where_not_in_query(move q: Select, column: str, sub: Select) -> Select {
+    let name = column_ref(column)
+    let rows = sub.inner()
+    q.filter(sql"$name NOT IN ($rows)")
+}
+
+/// Reads the rows of `sub` as a table called `name`:
+///
+///     let totals = marrow.query("votes").select(["post_id"]).select_count("total").group_by(["post_id"])
+///     marrow.from_sub(totals, "totals").filter(sql"total > $least")
+pub fn from_sub(sub: Select, name: str) -> Select {
+    let rows = sub.inner()
+    let alias = sql.ident(name)
+    let whole = query(name)
+    whole.from = .Some(sql"($rows) AS $alias")
+    whole
+}
+
+/// This query as part of another.
+fn Select.inner(q: Select) -> sql.Query {
+    // A lock inside another query would not be taken.
+    if !(q.lock is .Open) { return unusable() }
+    q.rows(q.limit)
+}
+
 /// Leaves out soft-deleted rows: those with a `deleted_at`.
 pub fn Select.without_trashed(move q: Select) -> Select {
     let deleted = column_ref("${q.table}.deleted_at")
@@ -5238,8 +5607,16 @@ pub fn Select.skip(move q: Select, count: i64) -> Select {
     next
 }
 
+/// The table read, or what stands in for it.
+fn Select.from_part(q: Select) -> sql.Query {
+    match q.from {
+        .Some(derived) => derived.clone()
+        .None => sql.ident(q.table)
+    }
+}
+
 fn Select.source(q: Select) -> sql.Query {
-    let table = sql.ident(q.table)
+    let table = q.from_part()
     let joins = sql.join_queries(q.joins, " ")
     let filter = sql.where_all(q.filters)
     sql"FROM $table $joins $filter"
@@ -5263,33 +5640,49 @@ fn Select.selection(q: Select) -> sql.Query {
     column_ref("${q.table}.*")
 }
 
-fn Select.rows(q: Select, limit: Option<i64>) -> sql.Query {
+/// `SELECT` and what it reads.
+fn Select.head(q: Select) -> sql.Query {
     let columns = q.selection()
+    if q.distinct { sql"SELECT DISTINCT $columns" } else { sql"SELECT $columns" }
+}
+
+/// What `sum` and the like read, and the column as named there. A distinct
+/// query is totalled over its own rows.
+fn Select.totalled(q: Select, column: str) -> (sql.Query, sql.Query) {
+    if !q.distinct || !q.groups.is_empty() { return (column_ref(column), q.source()) }
+    let head = q.head()
+    let source = q.source()
+    let parts = column.split(".")
+    (sql.ident(parts[parts.len() - 1]), sql"FROM ($head $source) AS marrow_distinct")
+}
+
+fn Select.rows(q: Select, limit: Option<i64>) -> sql.Query {
+    let head = q.head()
     let source = q.source()
     let grouping = q.grouping()
     let order = sql.order_by(q.orders)
     let offset = q.offset
     // Both databases want a limit before an offset.
     let count = limit ?? (if offset > 0 { std.i64.MAX } else { -1 })
-    if count < 0 { return sql"SELECT $columns $source $grouping $order" }
-    sql"SELECT $columns $source $grouping $order LIMIT $count OFFSET $offset"
+    if count < 0 { return sql"$head $source $grouping $order" }
+    sql"$head $source $grouping $order LIMIT $count OFFSET $offset"
 }
 
 pub fn Select.all<T: sql.Row>(move q: Select) -> Vec<T> needs { sql.Db } fails { sql.Error } {
-    q.rows(q.limit).query_as<T>()?
+    q.locked(q.rows(q.limit)).query_as<T>()?
 }
 
 pub fn Select.first<T: sql.Row>(move q: Select) -> Option<T> needs { sql.Db } fails { sql.Error } {
-    q.rows(.Some(1)).query_opt<T>()?
+    q.locked(q.rows(.Some(1))).query_opt<T>()?
 }
 
 pub fn Select.count(move q: Select) -> i64 needs { sql.Db } fails { sql.Error } {
     let source = q.source()
-    if q.groups.is_empty() && q.havings.is_empty() { return sql"SELECT COUNT(*) $source".scalar<i64>()? }
-    // The number of groups.
-    let columns = q.selection()
+    if q.groups.is_empty() && q.havings.is_empty() && !q.distinct { return sql"SELECT COUNT(*) $source".scalar<i64>()? }
+    // The number of groups, or of distinct rows.
+    let head = q.head()
     let grouping = q.grouping()
-    sql"SELECT COUNT(*) FROM (SELECT $columns $source $grouping) AS grouped".scalar<i64>()?
+    sql"SELECT COUNT(*) FROM ($head $source $grouping) AS grouped".scalar<i64>()?
 }
 
 pub fn Select.exists(move q: Select) -> bool needs { sql.Db } fails { sql.Error } {
@@ -5299,16 +5692,13 @@ pub fn Select.exists(move q: Select) -> bool needs { sql.Db } fails { sql.Error 
 /// `.None` when no row has a value in the column; the same for `min`, `max`
 /// and `avg`. All four are over every matching row, whatever `group_by` says.
 pub fn Select.sum<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
-    let name = column_ref(column)
-    let source = q.source()
+    let (name, source) = q.totalled(column)
     // PostgreSQL adds whole numbers up into a type of its own, read as text.
     if on_postgres() {
-        let again = column_ref(column)
-        let rows = q.source()
+        let (again, rows) = q.totalled(column)
         let kind = sql"SELECT CAST(pg_typeof(SUM($again)) AS TEXT) $rows".scalar<str>()?
         // A decimal column's sum stays a decimal.
-        let summed = column_ref(column)
-        let from = q.source()
+        let (summed, from) = q.totalled(column)
         let held = sql"SELECT CAST(pg_typeof(MIN($summed)) AS TEXT) $from".scalar<str>()?
         if kind == "numeric" && held != "numeric" { return sql"SELECT CAST(SUM($name) AS BIGINT) $source".scalar_opt<T>()? }
     }
@@ -5316,21 +5706,49 @@ pub fn Select.sum<T: sql.FromVal>(move q: Select, column: str) -> Option<T> need
 }
 
 pub fn Select.min<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
-    let name = column_ref(column)
-    let source = q.source()
+    let (name, source) = q.totalled(column)
     sql"SELECT MIN($name) $source".scalar_opt<T>()?
 }
 
 pub fn Select.max<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
-    let name = column_ref(column)
-    let source = q.source()
+    let (name, source) = q.totalled(column)
     sql"SELECT MAX($name) $source".scalar_opt<T>()?
 }
 
 pub fn Select.avg(move q: Select, column: str) -> Option<f64> needs { sql.Db } fails { sql.Error } {
-    let name = column_ref(column)
-    let source = q.source()
+    let (name, source) = q.totalled(column)
     sql"SELECT CAST(AVG($name) AS DOUBLE PRECISION) $source".scalar_opt<f64>()?
+}
+
+/// Adds `by` to `column` in every matching row, in one statement, so two at once
+/// both count. Returns how many rows matched. A null stays null, and no hook
+/// runs or `updated_at` changes. A query with anything but conditions fails.
+///
+///     marrow.query("posts").where_eq("id", id).increment("views")?
+pub fn Select.increment(move q: Select, column: str, by: i64 = 1) -> i64 needs { sql.Db } fails { sql.Error } {
+    let name = sql.ident(column)
+    q.change(column, sql"$name + $by")?
+}
+
+/// Takes `by` from `column`, as `increment` adds it.
+pub fn Select.decrement(move q: Select, column: str, by: i64 = 1) -> i64 needs { sql.Db } fails { sql.Error } {
+    let name = sql.ident(column)
+    q.change(column, sql"$name - $by")?
+}
+
+/// Sets `column` to `value` in the matching rows. An update has no room for
+/// joins, groups, sorting or limits, so rather than change more rows than the
+/// query reads, it refuses them.
+fn Select.change(move q: Select, column: str, value: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {
+    if !q.only_filters() { fail sql.Error.Usage }
+    let table = sql.ident(q.table)
+    let name = sql.ident(column)
+    let filter = sql.where_all(q.filters)
+    sql"UPDATE $table SET $name = $value $filter".exec()?
+}
+
+fn Select.only_filters(q: Select) -> bool {
+    q.from is .None && q.lock is .Open && !q.distinct && q.joins.is_empty() && q.selects.is_empty() && q.groups.is_empty() && q.havings.is_empty() && q.orders.is_empty() && q.limit is .None && q.offset == 0
 }
 
 /// A page of `per_page` rows by `id`, newest first unless `oldest_first`,
@@ -5351,13 +5769,12 @@ pub fn Select.cursor_page<T: sql.Row + Clone>(move q: Select, asked: str, per_pa
         back = c.back
         let id = c.id
         // Only a cursor naming a row of this list is worth keeping a page for.
-        let filter = sql.where_all(narrowed.filters)
-        let table = sql.ident(narrowed.table)
-        let found = if narrowed.filters.is_empty() {
-            sql"SELECT COUNT(*) FROM $table WHERE id = $id".scalar<i64>()?
-        } else {
-            sql"SELECT COUNT(*) FROM $table $filter AND id = $id".scalar<i64>()?
-        }
+        let filters: Vec<sql.Query> = []
+        for part in narrowed.filters { filters.push(part.clone()) }
+        filters.push(sql"id = $id")
+        let filter = sql.where_all(filters)
+        let from = narrowed.from_part()
+        let found = sql"SELECT COUNT(*) FROM $from $filter".scalar<i64>()?
         exact = found > 0
         // Going back reads away from the cursor, then turns the rows round.
         narrowed = narrowed.filter(if back == oldest_first { sql"id < $id" } else { sql"id > $id" })
@@ -5366,7 +5783,7 @@ pub fn Select.cursor_page<T: sql.Row + Clone>(move q: Select, asked: str, per_pa
     narrowed = if ascending { narrowed.order_by("id") } else { narrowed.order_by_desc("id") }
     narrowed.offset = 0
     // One more than the page holds tells whether another page follows.
-    let rows = narrowed.rows(.Some(size + 1)).query_as<T>()?
+    let rows = narrowed.locked(narrowed.rows(.Some(size + 1))).query_as<T>()?
     let more = rows.len().to_i64() > size
     let shown: Vec<T> = []
     let count = if more { size.to_u64() } else { rows.len() }
@@ -5475,8 +5892,12 @@ pub fn Select.load_by<T: sql.Row + Clone>(move q: Select, column: str, ids: [i64
     let found: Map<i64, Vec<T>> = Map.new()
     if ids.is_empty() { return found }
     let narrowed = q.where_in(column, ids)
+    // Numbering the rows of each id would make every one distinct.
+    if narrowed.distinct && (narrowed.limit is .Some(_) || narrowed.offset != 0) { fail sql.Error.Usage }
     let tiebreak = column_ref("${narrowed.table}.id")
     narrowed.orders.push(sql.asc(tiebreak))
+    // PostgreSQL cannot lock rows it has numbered.
+    if !(narrowed.lock is .Open) && (narrowed.limit is .Some(_) || narrowed.offset != 0) { fail sql.Error.Usage }
     let columns = narrowed.selection()
     let source = narrowed.source()
     let parent = column_ref(column)
@@ -5485,7 +5906,8 @@ pub fn Select.load_by<T: sql.Row + Clone>(move q: Select, column: str, ids: [i64
     for part in narrowed.orders { grouped.push(part.clone()) }
     let rows = if narrowed.limit is .None && narrowed.offset == 0 {
         let sorted = sql.order_by(grouped)
-        sql"SELECT $columns $source $sorted".query_as<T>()?
+        let head = narrowed.head()
+        narrowed.locked(sql"$head $source $sorted").query_as<T>()?
     } else {
         let past = narrowed.offset
         let take = narrowed.limit ?? (std.i64.MAX - past)

@@ -700,6 +700,48 @@ let _ = marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabl
 - Run: `all`, `first`, `count`, `exists`, `sum`, `min`, `max`, `avg`. Aggregates ignore `take` and `skip`; all but `count` and `exists` are `.None` over no values.
 - `marrow.upsert` needs a unique index or primary key on the columns it matches, and every required column in the row.
 
+**Counters.** `increment` and `decrement` change a column of every matching row in one statement, so two requests at once both count. They return how many rows matched.
+
+```blood
+marrow.query("posts").where_eq("id", id).increment("views")?
+marrow.query("products").where_eq("id", id).filter(sql.ge(sql.ident("stock"), 1i64)).decrement("stock")?
+```
+
+They take conditions only: a query with a join, group, sort, `take` or `skip` fails. No hook runs, `updated_at` is left alone and a null stays null. The page cache sees them like any other write.
+
+**Find or make.** `first_or_create` returns the row whose columns hold the first list, or inserts one with both lists. `update_or_create` also writes the second list to a row it finds (the lowest `id` of several). Both give `.record` and `.created`.
+
+```blood
+let tag = marrow.first_or_create<models.Tag>("tags", [("name", sql.text("blood"))])?
+let seat = marrow.update_or_create<models.Seat>("seats", [("user_id", sql.int(id))], [("row", sql.int(4))])?
+```
+
+Calls that arrive at once make one row: the search and insert share a write transaction, with a lock on the table's name on PostgreSQL. Add a unique index on the columns you search too, which also holds against inserts made any other way. They run no model hooks and set no `updated_at`.
+
+**Distinct.** `marrow.query("posts").select(["user_id"]).distinct()` leaves out repeated rows. `count`, `sum`, `min`, `max` and `avg` are then over the rows that remain. `load_by` refuses `distinct` with `take` or `skip`.
+
+**Unions.** `marrow.union([first, second])` gives the rows of any of the queries, without repeats; `union_all` keeps them. Each query keeps its own conditions, order and `take`. What you add afterwards applies to the combined rows, which go by the first query's table name. All must give the same columns in the same order.
+
+**Subqueries.** `where_exists`, `where_not_exists`, `where_in_query`, `where_not_in_query` and `marrow.from_sub(query, name)` take another query. `where_column` compares two columns, which ties the two together:
+
+```blood
+let comments = marrow.query("comments").where_column("comments.post_id", "posts.id")
+marrow.query("posts").where_exists(comments)
+```
+
+Policies and soft deletes are not applied inside a subquery by themselves, and there are no table aliases, so a subquery cannot be tied to its own table.
+
+**In parts.** `chunk` and `chunk_by_id` hand a long list to your function a part at a time; return `false` to stop, and they return `false` too.
+
+```blood
+let _ = marrow.query("users").order_by("id").chunk<models.User>(500, { users => greet(users)? })?
+let _ = marrow.query("posts").where_eq("draft", 1).chunk_by_id<models.Post>(100, { p => p.id }, { posts => publish(posts)? })?
+```
+
+Use `chunk_by_id` when the function changes or deletes what the query reads: `chunk` counts its way along the sort, so rows that leave make it skip others. `chunk` needs an `order_by`; `chunk_by_id` sorts by `id` (pass `true` last for newest first) and takes no joins or groups. The function's failures come out of the call.
+
+**Row locks.** `lock_for_update` and `shared_lock` hold the rows a query reads until the transaction ends, and `skip_locked` leaves out rows someone else holds. Use them inside `sql.tx_write` or `sql.tx`; outside a transaction they hold nothing. SQLite has no row locks and leaves them out, where `sql.tx_write` already runs one transaction at a time. A lock in a subquery or union fails rather than being dropped.
+
 A scope is a function that narrows a query:
 
 ```blood
@@ -709,7 +751,7 @@ pub fn Post.titled(move q: marrow.Select) -> marrow.Select { q.filter(sql.ne(mod
 marrow.query("posts").scope(models.Post.titled).scope({ move q => models.Post.by(q, id) }).count()?
 ```
 
-Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no subqueries or bulk updates here (write `sql"..."` or use `sql.Update`), no `where_<column>` methods made up from names, and no scopes applied to every query by themselves.
+Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no other bulk updates here (write `sql"..."` or use `sql.Update`), no `where_<column>` methods made up from names, and no scopes applied to every query by themselves.
 
 Joins and groups:
 
