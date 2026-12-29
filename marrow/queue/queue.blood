@@ -34,6 +34,9 @@ pub struct JobOptions {
     /// Seconds the job may run before it is killed, or 0 for the worker's own
     /// limit. Needs `queue_name_migrations` and `job_timeout_migrations`.
     pub timeout: i64 = 0
+    /// Context to carry to the job, from `marrow.Context.carried()`. Needs
+    /// `job_context_migrations`.
+    pub context: str = ""
 }
 
 /// What a batch queues as it goes, by job name, and whether it survives failures.
@@ -47,6 +50,8 @@ pub struct BatchOptions {
     pub allow_failures: bool = false
     /// The named queue of the batch's jobs.
     pub queue: str = "default"
+    /// Context to carry to the batch's jobs and callbacks, as in `JobOptions`.
+    pub context: str = ""
 }
 
 /// One job of a chain or a batch.
@@ -112,6 +117,31 @@ pub fn job_timeout_migrations(first: i64) -> Vec<sql.Migration> {
     }]
 }
 
+/// The column context carried to jobs is kept in. Uses version `first`, after
+/// `job_timeout_migrations`.
+pub fn job_context_migrations(first: i64) -> Vec<sql.Migration> {
+    [sql.Migration {
+        version: first,
+        name: "add_job_context",
+        up: alter_table("jobs").string("context").default_text("").build(),
+    }]
+}
+
+@derive(sql.Row)
+struct KeptContext {
+    context: str
+}
+
+/// The context a job was queued with; "" when it has none, or the table has no
+/// column for it. It goes where the job goes: its chain and batch callbacks.
+pub fn job_context(id: i64) -> str needs { sql.Db } {
+    let found = try sql"SELECT context FROM jobs WHERE id = $id".query_opt<KeptContext>()
+    match found {
+        .Ok(.Some(row)) => row.context.clone()
+        _ => ""
+    }
+}
+
 /// The column `queue:flush --hours` and `queue:prune-failed` go by. Uses
 /// version `first`.
 pub fn failed_time_migrations(first: i64) -> Vec<sql.Migration> {
@@ -136,9 +166,12 @@ fn push_job(name: str, payload: str, options: JobOptions, unique_key: str, chain
     for wait in options.backoff { waits.push("$wait") }
     let backoff = std.text.join(waits, ",")
     let queue = options.queue.clone()
+    let context = options.context.clone()
     // A default is left to the column's own, so that it needs no column.
     let timeout = options.timeout
-    let add = if timeout > 0 {
+    let add = if !context.is_empty() {
+        sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout, context) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout, $context)"
+    } else if timeout > 0 {
         sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout)"
     } else if queue == "default" {
         sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch)"
@@ -151,6 +184,12 @@ fn push_job(name: str, payload: str, options: JobOptions, unique_key: str, chain
 /// `dispatch` with its own delay, number of tries and backoff.
 pub fn dispatch_with(name: str, payload: str, options: JobOptions) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     push_job(name, payload, options, "", "", 0)?
+}
+
+/// `dispatch_with` that carries the current context to the job. Needs
+/// `job_context_migrations`.
+pub fn dispatch_in_context(name: str, payload: str, delay: i64 = 0, queue: str = "default") needs { sql.Db, std.sys.Clock, Context } fails { sql.Error } {
+    push_job(name, payload, JobOptions { delay, queue: queue.clone(), context: Context.carried() }, "", "", 0)?
 }
 
 /// Queues the job unless one with the same name and `id` is still waiting or
@@ -170,18 +209,18 @@ pub fn dispatch_unique(name: str, payload: str, id: str, unique_for: i64 = 0, de
 
 /// Queues the first job; each of the others is queued when the one before it
 /// succeeds. A job that uses up its tries stops the chain there.
-pub fn dispatch_chain(jobs: Vec<QueuedJob>, queue: str = "default") needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn dispatch_chain(jobs: Vec<QueuedJob>, queue: str = "default", context: str = "") needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if jobs.is_empty() { return }
-    push_link(jobs, 0, queue)?
+    push_link(jobs, 0, queue, context)?
 }
 
-fn push_link(jobs: Vec<QueuedJob>, batch: i64, queue: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn push_link(jobs: Vec<QueuedJob>, batch: i64, queue: str, context: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let rest: Vec<QueuedJob> = []
     for i in 1..jobs.len() {
         rest.push(QueuedJob { name: jobs[i].name.clone(), payload: jobs[i].payload.clone() })
     }
     let chain = if rest.is_empty() { "" } else { std.json.encode(rest) }
-    push_job(jobs[0].name, jobs[0].payload, JobOptions { queue: queue.clone() }, "", chain, batch)?
+    push_job(jobs[0].name, jobs[0].payload, JobOptions { queue: queue.clone(), context: context.clone() }, "", chain, batch)?
 }
 
 /// Queues jobs that are counted together and returns the batch's id, which is
@@ -197,7 +236,7 @@ pub fn dispatch_batch(jobs: Vec<QueuedJob>, options: BatchOptions) -> i64 needs 
             let finally_job = options.finally_job.clone()
             let id = sql"INSERT INTO job_batches(total, pending, failed, cancelled, then_job, catch_job, finally_job, allow_failures) VALUES($total, $total, 0, 0, $then_job, $catch_job, $finally_job, $allow) RETURNING id AS number".returning_one<CachedNumber>()?.number
             for job in jobs {
-                push_job(job.name, job.payload, JobOptions { queue: options.queue.clone() }, "", "", id)?
+                push_job(job.name, job.payload, JobOptions { queue: options.queue.clone(), context: options.context.clone() }, "", "", id)?
             }
             id
         }
@@ -267,12 +306,20 @@ pub fn reserve_from(queues: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Clo
 /// Removes a job that succeeded, queues the next of its chain and counts it off
 /// its batch.
 pub fn finish_job(job: Job) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let context = followed_context(job)
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        provide { sql.InTx(tx.id()) } { complete_job(job)? }
+        provide { sql.InTx(tx.id()) } { complete_job(job, context)? }
     })?
 }
 
-fn complete_job(job: Job) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// The context to hand on, read outside the transaction, only for a job that
+/// something may follow.
+fn followed_context(job: Job) -> str needs { sql.Db } {
+    if job.chain.is_empty() && job.batch == 0 { return "" }
+    job_context(job.id)
+}
+
+fn complete_job(job: Job, context: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let id = job.id
     let batch_id = job.batch
     // A worker slower than its reservation may finish a job already counted as
@@ -286,20 +333,20 @@ fn complete_job(job: Job) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         let rest = try { std.json.decode<Vec<QueuedJob>>(job.chain.clone())? } catch {
             std.json.Bad { .. } => Vec.new()
         }
-        if !rest.is_empty() { push_link(rest, job.batch, job.queue)? }
+        if !rest.is_empty() { push_link(rest, job.batch, job.queue, context)? }
     }
     if job.batch == 0 { return }
     let _ = sql"UPDATE job_batches SET pending = pending - 1 WHERE id = $batch_id".exec()?
     if find_batch(batch_id)? is .Some(batch) {
-        if batch.pending == 0 && !batch.then_job.is_empty() { push_callback(batch.then_job, batch_id, job.queue)? }
+        if batch.pending == 0 && !batch.then_job.is_empty() { push_callback(batch.then_job, batch_id, job.queue, context)? }
         // A batch with failures ended when its last other job did.
-        if batch.pending == batch.failed && !batch.finally_job.is_empty() { push_callback(batch.finally_job, batch_id, job.queue)? }
+        if batch.pending == batch.failed && !batch.finally_job.is_empty() { push_callback(batch.finally_job, batch_id, job.queue, context)? }
     }
 }
 
 /// Queues a batch's callback on the queue of the job that set it off.
-fn push_callback(name: str, batch: i64, queue: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    push_job(name, "$batch", JobOptions { tries: 3, queue: queue.clone() }, "", "", 0)?
+fn push_callback(name: str, batch: i64, queue: str, context: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    push_job(name, "$batch", JobOptions { tries: 3, queue: queue.clone(), context: context.clone() }, "", "", 0)?
 }
 
 /// The wait before the next try.
@@ -317,8 +364,9 @@ fn retry_delay(job: Job) -> i64 {
 /// Records why a job failed. It is tried again later while it has tries left,
 /// and then stays in the table for inspection.
 pub fn fail_job(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let context = followed_context(job)
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        provide { sql.InTx(tx.id()) } { record_failure(job, reason)? }
+        provide { sql.InTx(tx.id()) } { record_failure(job, reason, context)? }
     })?
     // Apart from the rest, so that an app without `failed_time_migrations`
     // still records the failure.
@@ -328,7 +376,7 @@ pub fn fail_job(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { s
     let _ = try sql"UPDATE jobs SET failed_at = $now WHERE id = $id AND attempts = $attempts AND attempts >= max_tries AND available = 0 AND failed_at = 0".exec()
 }
 
-fn record_failure(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn record_failure(job: Job, reason: str, context: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let id = job.id
     // A job with no tries left is marked with 0: a running one holds the time
     // its reservation ends.
@@ -345,8 +393,8 @@ fn record_failure(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails {
     let _ = sql"UPDATE job_batches SET failed = failed + 1 WHERE id = $batch_id".exec()?
     if find_batch(batch_id)? is .Some(batch) {
         if batch.allow_failures == 0 { cancel_batch(batch_id)? }
-        if batch.failed == 1 && !batch.catch_job.is_empty() { push_callback(batch.catch_job, batch_id, job.queue)? }
-        if batch.pending == batch.failed && !batch.finally_job.is_empty() { push_callback(batch.finally_job, batch_id, job.queue)? }
+        if batch.failed == 1 && !batch.catch_job.is_empty() { push_callback(batch.catch_job, batch_id, job.queue, context)? }
+        if batch.pending == batch.failed && !batch.finally_job.is_empty() { push_callback(batch.finally_job, batch_id, job.queue, context)? }
     }
 }
 
