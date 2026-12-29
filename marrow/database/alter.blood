@@ -1,0 +1,679 @@
+namespace marrow
+
+// The changes a single `ALTER TABLE` cannot make, or cannot make safely. The
+// builder writes them as `MARROW ALTER TABLE ..` statements (and `change()` as
+// the four statements it always has), and `marrow.migrate` carries them out.
+// Plain `sql.migrate` refuses a `MARROW` statement, so none is ever skipped.
+//
+// PostgreSQL has `ALTER TABLE` for all of them. SQLite does not, so there the
+// table is made again from its own definition, edited, and its rows, ids,
+// indexes, triggers and views are carried across.
+
+@derive(Copy)
+struct Span {
+    from: u64
+    to: u64
+}
+
+fn text_of(s: str, from: u64, to: u64) -> str {
+    let part: view str = s[from..to]
+    part.to_owned()
+}
+
+/// The words, quoted names and marks of a statement, without the comments.
+fn tokens(s: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            i += 1
+            continue
+        }
+        let past = skipped(s, i)
+        if past > i {
+            if c == '\'' || c == '"' { out.push(Span { from: i, to: past }) }
+            i = past
+            continue
+        }
+        let end = i + 1
+        if c == '[' || c == '`' {
+            let close: u8 = if c == '[' { ']' } else { '`' }
+            while end < n && s.byte(end) != close { end += 1 }
+            end = std.num.min(end + 1, n)
+        } else if word_byte(c) {
+            while end < n && word_byte(s.byte(end)) { end += 1 }
+        }
+        out.push(Span { from: i, to: end })
+        i = end
+    }
+    out
+}
+
+/// A token without the quotes around it, in lower case, to compare names.
+fn bare(s: str, at: Span) -> str {
+    let token = text_of(s, at.from, at.to)
+    let first = token.byte(0)
+    if token.len() >= 2 && (first == '"' || first == '\'' || first == '`' || first == '[') {
+        return std.text.ascii_lower_str(text_of(token, 1, token.len() - 1))
+    }
+    std.text.ascii_lower_str(token)
+}
+
+/// The token at `i`, bare; empty past the end.
+fn word_at(s: str, list: Vec<Span>, i: u64) -> str {
+    if i < list.len() { bare(s, list[i]) } else { "" }
+}
+
+/// A `CREATE TABLE` statement, split into its columns and constraints.
+struct Definition {
+    items: Vec<str>
+    /// What follows the brackets, such as `WITHOUT ROWID`.
+    options: str
+}
+
+fn parse_table(create: str) -> Option<Definition> {
+    let list = tokens(create)
+    let items: Vec<str> = []
+    let depth: u64 = 0
+    let from: u64 = 0
+    let to: u64 = 0
+    let started = false
+    for i in 0..list.len() {
+        let at = list[i]
+        let mark = create.byte(at.from)
+        if mark == '(' && depth == 0 {
+            depth = 1
+            continue
+        }
+        if depth == 0 { continue }
+        if depth == 1 && (mark == ')' || mark == ',') {
+            if !started { return .None }
+            items.push(text_of(create, from, to))
+            started = false
+            if mark == ')' {
+                let rest = text_of(create, at.to, create.len())
+                return .Some(Definition { items, options: rest.trim_view().to_owned() })
+            }
+            continue
+        }
+        if mark == '(' { depth += 1 }
+        if mark == ')' { depth -= 1 }
+        if !started {
+            from = at.from
+            started = true
+        }
+        to = at.to
+    }
+    .None
+}
+
+/// Whether an item of a table is a constraint and not a column.
+fn is_table_constraint(item: str) -> bool {
+    let list = tokens(item)
+    if list.is_empty() { return false }
+    let first = text_of(item, list[0].from, list[0].to)
+    let word = std.text.ascii_upper_str(first)
+    word == "CONSTRAINT" || word == "PRIMARY" || word == "UNIQUE" || word == "CHECK" || word == "FOREIGN"
+}
+
+/// A table constraint's name (empty when it has none), its kind and the
+/// comma-separated columns of its first brackets.
+struct Constraint {
+    name: str
+    kind: str
+    columns: str
+}
+
+fn read_constraint(item: str) -> Constraint {
+    let list = tokens(item)
+    let at: u64 = 0
+    let name = ""
+    if word_at(item, list, 0) == "constraint" {
+        name = word_at(item, list, 1)
+        at = 2
+    }
+    let kind = word_at(item, list, at)
+    let columns: Vec<str> = []
+    let depth: u64 = 0
+    let first = true
+    for i in at..list.len() {
+        let mark = item.byte(list[i].from)
+        if mark == '(' {
+            depth += 1
+        } else if mark == ')' {
+            if depth == 1 { break }
+            depth -= 1
+        } else if depth == 1 {
+            // Only a column's own name, not `ASC` or `COLLATE nocase` after it.
+            if first { columns.push(bare(item, list[i])) }
+            first = mark == ','
+        }
+    }
+    Constraint { name, kind, columns: std.text.join(columns, ",") }
+}
+
+/// One constraint written after a column's type, such as `DEFAULT 0`.
+struct Clause {
+    kind: str
+    name: str
+    text: str
+}
+
+struct ColumnDef {
+    name: str
+    /// The name and the type, as written.
+    head: str
+    type_text: str
+    clauses: Vec<Clause>
+}
+
+fn starts_clause(word: str, before: str, after: str) -> bool {
+    match word {
+        "constraint" => true
+        "primary" => true
+        "unique" => true
+        "check" => true
+        "collate" => true
+        "references" => true
+        "generated" => true
+        "as" => before != "always"
+        "not" => after != "deferrable"
+        "null" => before != "not" && before != "set" && before != "default"
+        "default" => before != "set"
+        _ => false
+    }
+}
+
+fn read_column(item: str) -> ColumnDef {
+    let list = tokens(item)
+    let starts: Vec<u64> = []
+    let depth: u64 = 0
+    let named = false
+    for i in 1..list.len() {
+        let mark = item.byte(list[i].from)
+        if mark == '(' { depth += 1 }
+        if mark == ')' && depth > 0 { depth -= 1 }
+        // Quoted text is never a keyword.
+        if depth != 0 || mark == '\'' || mark == '"' { continue }
+        let word = word_at(item, list, i)
+        if !starts_clause(word, word_at(item, list, i - 1), word_at(item, list, i + 1)) { continue }
+        // The keyword after `CONSTRAINT name` belongs to that clause.
+        if named && word != "constraint" {
+            named = false
+            continue
+        }
+        named = word == "constraint"
+        starts.push(i)
+    }
+    let first = if starts.is_empty() { list.len() } else { starts[0] }
+    let head = text_of(item, 0, list[first - 1].to)
+    let type_text = if first > 1 { text_of(item, list[1].from, list[first - 1].to) } else { "" }
+    let clauses: Vec<Clause> = []
+    for i in 0..starts.len() {
+        let at = starts[i]
+        let end = if i + 1 < starts.len() { starts[i + 1] } else { list.len() }
+        let name = ""
+        let kind = word_at(item, list, at)
+        if kind == "constraint" {
+            name = word_at(item, list, at + 1)
+            kind = word_at(item, list, at + 2)
+        }
+        clauses.push(Clause { kind, name, text: text_of(item, list[at].from, list[end - 1].to) })
+    }
+    ColumnDef { name: word_at(item, list, 0), head, type_text, clauses }
+}
+
+fn written_column(head: str, clauses: Vec<Clause>) -> str {
+    let out = head.clone()
+    for clause in clauses { out.push(" ${clause.text}") }
+    out
+}
+
+fn column_list(columns: str) -> str { std.text.ascii_lower_str(columns.replace(" ", "")) }
+
+/// What a change does to a table's items. `.None` when it names a column or a
+/// constraint the table does not have.
+enum Edit {
+    Add(str)
+    DropNamed(str)
+    DropForeign(str)
+    DropUnique(str)
+    DropPrimary
+    Change { name: str, definition: str }
+}
+
+fn edited(items: Vec<str>, edit: Edit) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let found = false
+    match edit {
+        .Add(definition) => {
+            // Columns come before constraints, and this is one of those.
+            for item in items { out.push(item.clone()) }
+            out.push(definition.clone())
+            return .Some(out)
+        }
+        .Change { name, definition } => {
+            let wanted = read_column(definition)
+            let replaced: Vec<str> = []
+            for clause in wanted.clauses { replaced.push(clause.kind.clone()) }
+            for item in items {
+                if is_table_constraint(item) {
+                    let c = read_constraint(item)
+                    // The new definition's own reference takes over.
+                    if c.kind == "foreign" && c.columns == column_list(name) && replaced.contains("references") { continue }
+                    out.push(item.clone())
+                    continue
+                }
+                let old = read_column(item)
+                if old.name != column_list(name) {
+                    out.push(item.clone())
+                    continue
+                }
+                found = true
+                let clauses: Vec<Clause> = wanted.clauses.clone()
+                for clause in old.clauses {
+                    // Its values are worked out, not stored; there is nothing to copy.
+                    if clause.kind == "as" || clause.kind == "generated" { return .None }
+                    let kept = clause.kind == "primary" || clause.kind == "unique" || clause.kind == "collate" || clause.kind == "references"
+                    if kept && !replaced.contains(clause.kind) { clauses.push(clause.clone()) }
+                }
+                out.push(written_column(wanted.head, clauses))
+            }
+        }
+        _ => {
+            for item in items {
+                if is_table_constraint(item) {
+                    let c = read_constraint(item)
+                    let goes = match edit {
+                        .DropNamed(name) => c.name == std.text.ascii_lower_str(name)
+                        .DropForeign(columns) => c.kind == "foreign" && c.columns == column_list(columns)
+                        .DropUnique(columns) => c.kind == "unique" && c.columns == column_list(columns)
+                        .DropPrimary => c.kind == "primary"
+                        _ => false
+                    }
+                    if goes { found = true } else { out.push(item.clone()) }
+                    continue
+                }
+                let column = read_column(item)
+                let clauses: Vec<Clause> = []
+                for clause in column.clauses {
+                    let goes = match edit {
+                        .DropNamed(name) => clause.name == std.text.ascii_lower_str(name)
+                        .DropForeign(columns) => clause.kind == "references" && column.name == column_list(columns)
+                        .DropUnique(columns) => clause.kind == "unique" && column.name == column_list(columns)
+                        .DropPrimary => clause.kind == "primary"
+                        _ => false
+                    }
+                    if goes {
+                        found = true
+                        // Its rows would get no new ids.
+                        if edit is .DropPrimary && std.text.ascii_lower_str(clause.text).contains("autoincrement") { return .None }
+                    } else {
+                        clauses.push(clause.clone())
+                    }
+                }
+                out.push(written_column(column.head, clauses))
+            }
+        }
+    }
+    if found { .Some(out) } else { .None }
+}
+
+@derive(sql.Row)
+struct Stored {
+    kind: str
+    name: str
+    sql: str
+}
+
+@derive(sql.Row)
+struct TableField {
+    name: str
+    pk: i64
+    hidden: i64
+}
+
+/// Rows that break a foreign key, as `PRAGMA foreign_key_check` lists them.
+@derive(sql.Row)
+struct Violation {
+    table: str
+    parent: str
+}
+
+fn quoted_id(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+/// One statement built from the schema or a migration. Inside a transaction
+/// `exec_script` is refused.
+fn run_statement(text: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.frag(text).exec()?
+}
+
+fn stored_table(name: str) -> Stored needs { sql.Db } fails { sql.Error } {
+    let .Some(found) = sql"SELECT type AS kind, name, sql FROM sqlite_master WHERE type = 'table' AND name = $name COLLATE NOCASE".query_opt<Stored>()? else { fail sql.Error.NotFound }
+    found
+}
+
+fn stored_fields(table: str) -> Vec<TableField> needs { sql.Db } fails { sql.Error } {
+    sql.frag("PRAGMA table_xinfo(${quoted_id(table)})").query_as<TableField>()?
+}
+
+/// Whether the table's primary key is its rowid: one column, with no index of
+/// its own.
+fn keyed_by_rowid(table: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let keys: u64 = 0
+    for f in stored_fields(table)? {
+        if f.pk > 0 { keys += 1 }
+    }
+    let own = false
+    for index in sql.frag("PRAGMA index_list(${quoted_id(table)})").query_as<ListedIndex>()? {
+        if index.origin == "pk" { own = true }
+    }
+    keys == 1 && !own
+}
+
+fn rows_in(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag("SELECT COUNT(*) FROM ${quoted_id(table)}").scalar<i64>()?
+}
+
+/// Makes the table `name` again with `create`, which makes a table called
+/// `next`, and gives it the old one's name, rows, ids, indexes and triggers.
+/// Call it in a transaction with foreign keys off, or dropping the old table
+/// would delete the rows that point at it.
+fn swap_table(name: str, next: str, create: str) needs { sql.Db } fails { sql.Error } {
+    let old = stored_table(name)?
+    let table = old.name.clone()
+    // SQLite refuses to rename a table while a view or trigger names a missing
+    // one, so these are set aside and made again.
+    let aside = sql"SELECT type AS kind, name, sql FROM sqlite_master WHERE type IN ('view', 'trigger') ORDER BY type = 'trigger', rowid".query_as<Stored>()?
+    for item in aside {
+        if item.kind == "trigger" { run_statement("DROP TRIGGER ${quoted_id(item.name)}")? }
+    }
+    for item in aside {
+        if item.kind == "view" { run_statement("DROP VIEW ${quoted_id(item.name)}")? }
+    }
+    let indexes = sql"SELECT type AS kind, name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = $table AND sql IS NOT NULL".query_as<Stored>()?
+    let counted = std.text.ascii_lower_str(old.sql).contains("autoincrement")
+    let last: Option<i64> = if counted { sql"SELECT seq FROM sqlite_sequence WHERE name = $table".scalar_opt<i64>()? } else { .None }
+
+    run_statement(create)?
+    let kept: Vec<str> = []
+    let without = std.text.ascii_lower_str("${old.sql} $create").contains("without rowid")
+    // A rowid that no column holds is carried over as well.
+    if !without && !keyed_by_rowid(table)? && !keyed_by_rowid(next)? { kept.push("rowid") }
+    let targets = stored_fields(next)?
+    for field in stored_fields(table)? {
+        if field.hidden != 0 { continue }
+        for target in targets {
+            if target.name == field.name && target.hidden == 0 { kept.push(quoted_id(field.name)) }
+        }
+    }
+    let columns = std.text.join(kept, ", ")
+    let before = rows_in(table)?
+    // `OR ABORT`, so that no conflict clause of the table can replace rows.
+    run_statement("INSERT OR ABORT INTO ${quoted_id(next)}($columns) SELECT $columns FROM ${quoted_id(table)}")?
+    if rows_in(next)? != before { fail sql.Error.Constraint }
+    run_statement("DROP TABLE ${quoted_id(table)}")?
+    run_statement("ALTER TABLE ${quoted_id(next)} RENAME TO ${quoted_id(table)}")?
+    // The ids of deleted rows stay used.
+    if last is .Some(seq) && std.text.ascii_lower_str(create).contains("autoincrement") {
+        let _ = sql"DELETE FROM sqlite_sequence WHERE name IN ($table, $next)".exec()?
+        let _ = sql"INSERT INTO sqlite_sequence(name, seq) VALUES($table, $seq)".exec()?
+    }
+    for index in indexes { run_statement(index.sql)? }
+    for item in aside { run_statement(item.sql)? }
+}
+
+/// Edits a SQLite table's definition and makes the table again.
+fn remake(table: str, edit: Edit) needs { sql.Db } fails { sql.Error } {
+    let stored = stored_table(table)?
+    let .Some(definition) = parse_table(stored.sql) else { fail sql.Error.Usage }
+    let .Some(items) = edited(definition.items, edit) else { fail sql.Error.NotFound }
+    let next = "marrow_new_${stored.name}"
+    let body = std.text.join(items, ", ")
+    swap_table(stored.name, next, "CREATE TABLE ${quoted_id(next)}($body) ${definition.options}")?
+}
+
+@derive(sql.Row)
+struct Named {
+    name: str
+}
+
+/// Carries out one `MARROW ALTER TABLE <table> ..` statement.
+fn run_directive(statement: str) needs { sql.Db } fails { sql.Error } {
+    let list = tokens(statement)
+    if list.len() < 6 || word_at(statement, list, 1) != "alter" || word_at(statement, list, 2) != "table" { fail sql.Error.Usage }
+    let table = text_of(statement, list[3].from, list[3].to)
+    let action = word_at(statement, list, 4)
+    let what = word_at(statement, list, 5)
+    let columns = read_constraint(text_of(statement, list[5].from, statement.len())).columns
+    let rest = text_of(statement, list[5].from, statement.len())
+    let name = text_of(statement, list[list.len() - 1].from, list[list.len() - 1].to)
+    let postgres = on_postgres()
+    if action == "add" {
+        if postgres { run_statement("ALTER TABLE $table ADD $rest")? } else { remake(table, Edit.Add(rest))? }
+        return
+    }
+    if action != "drop" { fail sql.Error.Usage }
+    if what == "constraint" {
+        if postgres { run_statement("ALTER TABLE $table DROP CONSTRAINT $name")? } else { remake(table, Edit.DropNamed(bare(name, Span { from: 0, to: name.len() })))? }
+    } else if what == "primary" {
+        if postgres {
+            drop_postgres_constraints(table, "p", "")?
+        } else {
+            remake(table, Edit.DropPrimary)?
+        }
+    } else if what == "foreign" {
+        if postgres { drop_postgres_constraints(table, "f", columns)? } else { remake(table, Edit.DropForeign(columns))? }
+    } else if what == "unique" {
+        drop_unique_on(table, columns)?
+    } else {
+        fail sql.Error.Usage
+    }
+}
+
+/// Drops PostgreSQL's constraints of one kind on these columns, whatever it
+/// named them.
+fn drop_postgres_constraints(table: str, kind: str, columns: str) needs { sql.Db } fails { sql.Error } {
+    let found: u64 = 0
+    for c in postgres_constraints(table, kind)? {
+        if !columns.is_empty() && c.columns != column_list(columns) { continue }
+        run_statement("ALTER TABLE $table DROP CONSTRAINT ${quoted_id(c.name)}")?
+        found += 1
+    }
+    if found == 0 { fail sql.Error.NotFound }
+}
+
+/// Removes what keeps these columns unique: a constraint of the table or a
+/// unique index.
+fn drop_unique_on(table: str, columns: str) needs { sql.Db } fails { sql.Error } {
+    let wanted = column_list(columns)
+    let found = false
+    if on_postgres() {
+        for c in postgres_constraints(table, "u")? {
+            if c.columns != wanted { continue }
+            run_statement("ALTER TABLE $table DROP CONSTRAINT ${quoted_id(c.name)}")?
+            found = true
+        }
+    }
+    let constrained = false
+    for index in indexes(table)? {
+        if !index.unique || index.primary || column_list(std.text.join(index.columns, ",")) != wanted { continue }
+        // SQLite's own name for the index behind a constraint in the table.
+        if index.name.starts_with("sqlite_autoindex_") {
+            constrained = true
+        } else {
+            run_statement("DROP INDEX ${quoted_id(index.name)}")?
+            found = true
+        }
+    }
+    if constrained {
+        remake(table, Edit.DropUnique(wanted))?
+        found = true
+    }
+    if !found { fail sql.Error.NotFound }
+}
+
+/// What the four statements of `TableSpec.change` mean.
+struct Change {
+    table: str
+    name: str
+    kind: str
+    definition: str
+}
+
+/// The change that begins at statement `i`, if these are its four statements.
+fn change_at(all: Vec<str>, i: u64) -> Option<Change> {
+    if i + 4 > all.len() { return .None }
+    let w = words(all[i])
+    if w.len() < 7 || w[0] != "ALTER" || w[1] != "TABLE" || w[3] != "ADD" || w[4] != "COLUMN" || !w[5].ends_with("__new") { return .None }
+    let table = w[2].clone()
+    let next = w[5].clone()
+    let name = text_of(next, 0, next.len() - 5)
+    let cast = "UPDATE $table SET $next = $name /*::"
+    if !all[i + 1].starts_with(cast) || !all[i + 1].ends_with("*/") { return .None }
+    if all[i + 2] != "ALTER TABLE $table DROP COLUMN $name" || all[i + 3] != "ALTER TABLE $table RENAME COLUMN $next TO $name" { return .None }
+    let added = "ALTER TABLE $table ADD COLUMN $next "
+    if !all[i].starts_with(added) { return .None }
+    let rest = text_of(all[i], added.len(), all[i].len())
+    let definition = "$name ${rest.replace("CHECK ($next IN", "CHECK ($name IN")}"
+    let kind = text_of(all[i + 1], cast.len(), all[i + 1].len() - 2)
+    .Some(Change { table, name, kind, definition })
+}
+
+/// Changes a column in place on PostgreSQL, so that its indexes and keys stay.
+fn change_postgres(change: Change) needs { sql.Db } fails { sql.Error } {
+    let table = change.table.clone()
+    let name = change.name.clone()
+    let column = read_column(change.definition)
+    let alter = "ALTER TABLE $table ALTER COLUMN $name"
+    run_statement("$alter DROP DEFAULT")?
+    // The names PostgreSQL gives a check written on the column. Checks named
+    // by `check` stay.
+    for old in ["${table}_${name}_check", "${table}_${name}__new_check"] {
+        run_statement("ALTER TABLE $table DROP CONSTRAINT IF EXISTS $old")?
+    }
+    run_statement("$alter TYPE ${change.kind} USING CAST($name AS ${change.kind})")?
+    let required = false
+    for clause in column.clauses {
+        if clause.kind == "not" { required = true }
+    }
+    run_statement(if required { "$alter SET NOT NULL" } else { "$alter DROP NOT NULL" })?
+    for clause in column.clauses {
+        if clause.kind == "default" {
+            run_statement("$alter SET ${clause.text}")?
+        } else if clause.kind == "check" {
+            run_statement("ALTER TABLE $table ADD ${clause.text}")?
+        } else if clause.kind == "references" {
+            for c in postgres_constraints(table, "f")? {
+                if c.columns == column_list(name) { run_statement("ALTER TABLE $table DROP CONSTRAINT ${quoted_id(c.name)}")? }
+            }
+            run_statement("ALTER TABLE $table ADD FOREIGN KEY ($name) ${clause.text}")?
+        }
+    }
+}
+
+/// PostgreSQL drops a column's indexes with it without a word, where SQLite
+/// refuses. Refuse on both, so that no index is lost unnoticed.
+fn refuse_indexed_drop(statement: str) needs { sql.Db } fails { sql.Error } {
+    let w = words(statement)
+    if w.len() != 6 || w[0] != "ALTER" || w[1] != "TABLE" || w[3] != "DROP" || w[4] != "COLUMN" { return }
+    let column = column_list(w[5])
+    for index in indexes(w[2])? {
+        for c in index.columns {
+            if column_list(c) == column { fail sql.Error.Constraint }
+        }
+    }
+}
+
+fn is_directive(statement: str) -> bool {
+    let list = tokens(statement)
+    word_at(statement, list, 0) == "marrow"
+}
+
+/// Whether `sql.migrate` cannot be left to run this script.
+fn needs_marrow(script: str, postgres: bool) -> bool {
+    let all = statements(script)
+    for i in 0..all.len() {
+        if is_directive(all[i]) || change_at(all, i) is .Some(_) { return true }
+        if postgres {
+            let w = words(all[i])
+            if w.len() == 6 && w[0] == "ALTER" && w[3] == "DROP" && w[4] == "COLUMN" { return true }
+        }
+    }
+    false
+}
+
+/// Runs a script's statements in the current transaction. With `guard`, a
+/// column that an index covers is not dropped.
+fn run_script(script: str, guard: bool) needs { sql.Db } fails { sql.Error } {
+    let all = statements(script)
+    let postgres = on_postgres()
+    let i: u64 = 0
+    while i < all.len() {
+        if change_at(all, i) is .Some(change) {
+            if postgres { change_postgres(change)? } else { remake(change.table, Edit.Change { name: change.name.clone(), definition: change.definition.clone() })? }
+            i += 4
+            continue
+        }
+        if is_directive(all[i]) {
+            run_directive(all[i])?
+        } else {
+            if guard && postgres { refuse_indexed_drop(all[i])? }
+            run_statement(all[i])?
+        }
+        i += 1
+    }
+}
+
+/// A migration to apply, or to undo with `script`.
+struct Step {
+    version: i64
+    name: str
+    script: str
+    checksum: str
+}
+
+/// Runs the steps and records them, all in one transaction. Undoing deletes
+/// each step's record.
+fn run_steps(steps: Vec<Step>, undo: bool) needs { sql.Db } fails { sql.Error } {
+    if on_postgres() {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } { record_steps(steps, undo)? }
+        })?
+        return
+    }
+    // Foreign keys off, so that making a table again deletes nothing that
+    // points at it. They are checked before the transaction is committed, and
+    // the connection gets its setting back afterwards.
+    let (id, _) = sql.Db.begin_with_foreign_keys(.Off)?
+    let committed = false
+    defer {
+        if !committed { let _ = (try sql.Db.rollback(id)).ok() }
+    }
+    provide { sql.InTx(id) } {
+        let broken = sql.frag("PRAGMA foreign_key_check").query_as<Violation>()?.len()
+        record_steps(steps, undo)?
+        if sql.frag("PRAGMA foreign_key_check").query_as<Violation>()?.len() > broken { fail sql.Error.ForeignKeyViolation }
+    }
+    sql.Db.commit(id)?
+    committed = true
+}
+
+fn record_steps(steps: Vec<Step>, undo: bool) needs { sql.Db } fails { sql.Error } {
+    for step in steps {
+        let version = step.version
+        let ran = sql"SELECT COUNT(*) FROM schema_migrations WHERE version = $version".scalar<i64>()? != 0
+        // Another process got there first.
+        if ran != undo { continue }
+        run_script(step.script, !undo)?
+        if undo {
+            let _ = sql"DELETE FROM schema_migrations WHERE version = $version".exec()?
+        } else {
+            let name = step.name.clone()
+            let checksum = step.checksum.clone()
+            let _ = sql"INSERT INTO schema_migrations (version, name, checksum) VALUES ($version, $name, $checksum)".exec()?
+        }
+    }
+}

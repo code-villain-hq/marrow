@@ -44,6 +44,8 @@ fn statements(script: str) -> Vec<str> {
 /// The statement that undoes one statement, or `.None`.
 fn reverse(statement: str) -> Option<str> {
     let w = words(statement)
+    // A constraint added by name can be dropped by it.
+    if w.len() >= 7 && w[0] == "MARROW" && w[4] == "ADD" && w[5] == "CONSTRAINT" { return .Some("MARROW ALTER TABLE ${w[3]} DROP CONSTRAINT ${w[6]}") }
     if w.len() >= 3 && w[0] == "CREATE" && w[1] == "TABLE" && w[2] != "IF" { return .Some("DROP TABLE ${w[2]}") }
     if w.len() >= 3 && w[0] == "CREATE" && w[1] == "INDEX" && w[2] != "IF" { return .Some("DROP INDEX ${w[2]}") }
     if w.len() >= 4 && w[0] == "CREATE" && w[1] == "UNIQUE" && w[2] == "INDEX" && w[3] != "IF" { return .Some("DROP INDEX ${w[3]}") }
@@ -75,30 +77,66 @@ pub fn down_of(up: str) -> Option<str> {
 }
 
 /// Runs the migrations not yet applied and returns how many ran. Use it in
-/// place of `sql.migrate`: it takes the page cache's triggers away first, and
-/// afterwards stops tables from reusing the ids of deleted rows (`keep_ids`).
+/// place of `sql.migrate`: it takes the page cache's triggers away first, carries
+/// out the builder's changes to existing tables, and afterwards stops tables from
+/// reusing the ids of deleted rows (`keep_ids`).
 ///
-/// On PostgreSQL a lock makes servers that start together take turns.
+/// Each migration runs in its own transaction. On PostgreSQL a lock makes
+/// servers that start together take turns.
 pub fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
     if on_postgres() {
         // The lock is held by one connection while the migrations, each in its
         // own transaction, use others.
         return sql.tx_write(|mut tx: sql.Tx| -> u64 {
             provide { sql.InTx(tx.id()) } { lock_for_transaction("migrate")? }
-            sql.migrate(migrations)?
+            apply(migrations)?
         })?
     }
     if migrations_table()? {
+        let ran = applied()?
         let pending = false
         for m in migrations {
-            let version = m.version
-            if sql"SELECT COUNT(*) FROM schema_migrations WHERE version = $version".scalar<i64>()? == 0 { pending = true }
+            if !has_run(ran, m.version) { pending = true }
         }
         if pending { unwatch()? }
     }
-    let count = sql.migrate(migrations)?
+    let count = apply(migrations)?
     let _ = keep_ids()?
     count
+}
+
+/// `sql.migrate`, with the migrations it cannot run done here.
+fn apply(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
+    let postgres = on_postgres()
+    let done: Vec<Applied> = if !migrations_table()? { [] } else { applied()? }
+    let before: Vec<sql.Migration> = []
+    let count: u64 = 0
+    for m in migrations {
+        if !has_run(done, m.version) && needs_marrow(m.up, postgres) {
+            count += sql.migrate(before)?
+            // With nothing before it, the table of records is not there yet.
+            let columns = if postgres { "version BIGINT PRIMARY KEY" } else { "version INTEGER PRIMARY KEY" }
+            let _ = sql.frag("CREATE TABLE IF NOT EXISTS schema_migrations ($columns, name TEXT NOT NULL, checksum TEXT NOT NULL)").exec()?
+            // As `sql.migrate` does, refuse one that comes before a later one that ran.
+            let version = m.version
+            if sql"SELECT COUNT(*) FROM schema_migrations WHERE version > $version".scalar<i64>()? != 0 { fail sql.Error.Usage }
+            run_steps([Step { version, name: m.name.clone(), script: m.up.clone(), checksum: sql.Migration.checksum(m.up) }], false)?
+            count += 1
+        }
+        before.push(m.clone())
+    }
+    count + sql.migrate(migrations)?
+}
+
+fn applied() -> Vec<Applied> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT version, name FROM schema_migrations ORDER BY version".query_as<Applied>()?
+}
+
+fn has_run(ran: Vec<Applied>, version: i64) -> bool {
+    for a in ran {
+        if a.version == version { return true }
+    }
+    false
 }
 
 /// Whether any migration has ever run.
@@ -114,30 +152,97 @@ fn migrations_table() -> bool needs { sql.Db } fails { sql.Error } {
 /// Undoes the highest-numbered migration that has run, **deleting what it
 /// holds**. Returns a line saying what happened.
 pub fn rollback(migrations: Vec<sql.Migration>) -> str needs { sql.Db } fails { sql.Error } {
-    let last: i64 = if !migrations_table()? { 0 } else {
-        sql"SELECT COALESCE(MAX(version), 0) FROM schema_migrations".scalar<i64>()?
-    }
-    if last == 0 { return "nothing to roll back" }
-    for m in migrations {
-        if m.version != last { continue }
-        let down = match down_of(m.up) {
-            .Some(found) => found
-            .None => return "cannot undo ${m.name}: write its reverse yourself"
+    undo(migrations, .Some(1))?.line
+}
+
+/// What `undo` did, or why it did nothing.
+struct Undone {
+    done: bool
+    line: str
+}
+
+/// Undoes the last `steps` migrations that ran, or all of them, newest first
+/// and in one transaction. Nothing changes unless every one can be undone.
+fn undo(migrations: Vec<sql.Migration>, steps: Option<u64>) -> Undone needs { sql.Db } fails { sql.Error } {
+    let ran: Vec<Applied> = if !migrations_table()? { [] } else { applied()? }
+    let count = std.num.min(steps ?? ran.len(), ran.len())
+    if count == 0 { return Undone { done: true, line: "nothing to roll back" } }
+    let planned: Vec<Step> = []
+    let lines: Vec<str> = []
+    for i in 0..count {
+        let last = ran[ran.len() - 1 - i].version
+        let found = false
+        for m in migrations {
+            if m.version != last { continue }
+            found = true
+            let down = match down_of(m.up) {
+                .Some(script) => script
+                .None => return Undone { done: false, line: "cannot undo ${m.name}: write its reverse yourself" }
+            }
+            planned.push(Step { version: last, name: m.name.clone(), script: down, checksum: "" })
+            lines.push("rolled back ${m.version} ${m.name}")
         }
-        unwatch()?
-        sql.Db.exec_script("BEGIN; $down; DELETE FROM schema_migrations WHERE version = $last; COMMIT;")?
-        return "rolled back ${m.version} ${m.name}"
+        if !found { return Undone { done: false, line: "version $last is not in the migration list" } }
     }
-    "version $last is not in the migration list"
+    unwatch()?
+    run_steps(planned, true)?
+    Undone { done: true, line: std.text.join(lines, "\n") }
 }
 
-@derive(sql.Row)
-struct Named {
-    name: str
+/// `migrate:rollback [--step=N]`, `migrate:reset --force` and
+/// `migrate:refresh [--step=N] --force`, given the program's arguments. Says
+/// what happened, and returns false when nothing was done: a missing `--force`,
+/// an option it does not know, or a migration that cannot be undone.
+pub fn migration_command(args: Vec<str>, migrations: Vec<sql.Migration>) -> bool needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    let command = args.get_cloned(0) ?? ""
+    let force = false
+    let steps: Option<u64> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        let value = ""
+        if arg == "--force" {
+            force = true
+        } else if arg == "--step" && i + 1 < args.len() {
+            i += 1
+            value = args[i].clone()
+        } else if arg.starts_with("--step=") {
+            value = text_of(arg, 7, arg.len())
+        } else {
+            std.sys.Stdio.eprintln("$command does not take `$arg`")
+            return false
+        }
+        if arg.starts_with("--step") {
+            let n = std.num.parse_i64(value) ?? 0
+            if n < 1 || command == "migrate:reset" {
+                std.sys.Stdio.eprintln("$command does not take `--step` of `$value`")
+                return false
+            }
+            steps = .Some(n.to_u64())
+        }
+        i += 1
+    }
+    if command == "migrate:rollback" {
+        let out = undo(migrations, .Some(steps ?? 1))?
+        std.sys.Stdio.eprintln(out.line)
+        return out.done
+    }
+    if command != "migrate:reset" && command != "migrate:refresh" {
+        std.sys.Stdio.eprintln("unknown command `$command`")
+        return false
+    }
+    if !force {
+        std.sys.Stdio.eprintln("$command deletes the data in the tables it undoes. Run `$command --force` if you mean it.")
+        return false
+    }
+    let out = undo(migrations, steps)?
+    std.sys.Stdio.eprintln(out.line)
+    if out.done && command == "migrate:refresh" {
+        std.sys.Stdio.eprintln("applied ${migrate(migrations)?} migration(s)")
+    }
+    out.done
 }
 
-/// A name quoted for a statement.
-fn quoted_name(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
 
 /// Drops every table and view, with **all the data in them**, then runs every
 /// migration again. Returns how many ran. On PostgreSQL that is every table and
@@ -151,8 +256,8 @@ pub fn fresh(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql
     let tables = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite^_%' ESCAPE '^'".query_as<Named>()?
     // Tables that point at each other can only be dropped with checks off.
     let script = "PRAGMA foreign_keys = OFF; BEGIN; "
-    for view_row in views { script.push("DROP VIEW IF EXISTS ${quoted_name(view_row.name)}; ") }
-    for table in tables { script.push("DROP TABLE IF EXISTS ${quoted_name(table.name)}; ") }
+    for view_row in views { script.push("DROP VIEW IF EXISTS ${quoted_id(view_row.name)}; ") }
+    for table in tables { script.push("DROP TABLE IF EXISTS ${quoted_id(table.name)}; ") }
     script.push("COMMIT; PRAGMA foreign_keys = ON;")
     sql.Db.exec_script(script)?
     migrate(migrations)?
@@ -163,8 +268,8 @@ fn drop_postgres_tables() needs { sql.Db } fails { sql.Error } {
     let tables = sql"SELECT tablename AS name FROM pg_tables WHERE schemaname = current_schema()".query_as<Named>()?
     // One transaction, so a table that cannot be dropped leaves all the others.
     let script = "BEGIN; "
-    for view_row in views { script.push("DROP VIEW IF EXISTS ${quoted_name(view_row.name)} CASCADE; ") }
-    for table in tables { script.push("DROP TABLE IF EXISTS ${quoted_name(table.name)} CASCADE; ") }
+    for view_row in views { script.push("DROP VIEW IF EXISTS ${quoted_id(view_row.name)} CASCADE; ") }
+    for table in tables { script.push("DROP TABLE IF EXISTS ${quoted_id(table.name)} CASCADE; ") }
     script.push("COMMIT;")
     sql.Db.exec_script(script)?
 }
