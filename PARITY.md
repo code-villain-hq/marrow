@@ -54,7 +54,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 
 | Laravel Rust | Marrow | Notes |
 |---|---|---|
-| Console | Partial | your own commands in `console/commands.blood`, arguments read by hand; `marrow make:resource` |
+| Console | Partial | your own commands in `console/commands.blood`, arguments read by hand; `marrow make:resource` (with `api` for JSON API routes) |
 | Cache | Partial | database driver: put, get, forget, increment, flush; an in-memory page cache for public routes, used by the home page and generated resources and warmed at startup; no remember, locks or stale-while-revalidate |
 | Queues | Partial | database queue, three tries, `queue:failed` and `queue:retry`, one handler file; a job dispatches the next itself, no batches |
 | Task scheduling | Partial | `schedule:run` from cron: every N minutes, hourly, daily, weekly, in UTC |

@@ -624,6 +624,7 @@ marrow.alter_table("notes").string("state").default_text("open").rename_column("
 ```
 
 - Columns: `id`, `string`, `text`, `integer`, `boolean` (`false` unless told otherwise), `date`, `timestamp`, `references`, `timestamps` for `created_at` and `updated_at`, and `soft_deletes` for a nullable `deleted_at`.
+- `api` also adds a JSON API at `/api/<names>`: `GET` and `POST` on the list, `GET`, `PUT` and `DELETE` on one record, behind the `token` middleware, with the same validation and policies as the pages, and a test of it. `PUT` replaces the whole record. The API has no `deleted_at` or timestamp fields. Apps made earlier need a `// marrow:api` line in `routes/api.blood`, above its final 404.
 - Change the column just added with `nullable`, `default_text`, `default_int`, `default_bool` or `default_now`. A nullable reference is emptied, not deleted, when its parent goes.
 - Table: `unique`, `index`, `drop_index`, `rename_column`, `drop_column`, `rename`. Indexes are named `<table>_<columns>_index` or `_unique`. Drop a column's index before the column.
 - On an existing table an added column must be `nullable` or have a default (SQLite refuses `default_now` there), and `timestamps` adds two nullable columns. SQLite cannot change a column's type.
