@@ -409,6 +409,15 @@ errors.uuid("key", key)
 errors.required_if("reason", reason, status == "closed")
 errors.required_with("city", city, postcode)
 errors.exists("team_id", team_id, "teams")?             // or "teams.slug"
+errors.alpha("name", name)                              // `alpha_num`, `lowercase`, `uppercase`
+errors.starts_with("phone", phone, ["+47"])             // `ends_with`, `not_one_of`
+errors.digits("pin", pin, 4)                            // `digits_between`
+errors.between("rating", rating, 0.0, 5.0)
+errors.gt("max", max, ("min", min))                     // `gte`, `lt`, `lte`
+errors.after("ends_on", ends_on, ("starts_on", starts)) // `before`, `after_or_equal`, `before_or_equal`
+errors.required_unless("reason", reason, approved)      // `required_without`
+errors.prohibited_if("coupon", coupon, trial)           // `prohibited`
+errors.ip("address", address)                           // `json`
 ```
 
 Lists and nested input name their fields by dot paths, as `items.0.name`. A form sends them as `tags[]` (read with `p.all("tags")`), `items[0][name]` (`p.list("items")`, one `Params` per entry) or `address[city]` (`p.nested("address")`):
@@ -427,7 +436,7 @@ for i in 0..lines.len() {
 
 A custom message may use `*` for any index, as `items.*.name.presence`.
 
-Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`. Replace a message before the rules run: `errors.message("title.presence", "Give it a title")` for one field, or `errors.message("presence", ":field is needed")` for every field. A message that starts with a capital or the field's name is shown on its own, and any other follows the name.
+Lengths count characters, not bytes, and letters may be of any language. There is no `regex` rule, because Blood's standard library has no regular expressions. Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`. Replace a message before the rules run: `errors.message("title.presence", "Give it a title")` for one field, or `errors.message("presence", ":field is needed")` for every field. A message that starts with a capital or the field's name is shown on its own, and any other follows the name.
 
 ## Serving
 
