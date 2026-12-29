@@ -276,6 +276,18 @@ marrow.download_file(req, "storage/reports", name, "Report.pdf")  // a file on d
 
 Check first that the visitor may have the file. `download_file`'s path may come from a visitor: `..`, a leading `/`, a backslash, control characters, names starting with a dot and symbolic links all answer 404. The download name is safe in the header whatever it holds. Downloads are `private, no-store`.
 
+## Application cache
+
+Needs `marrow.service_migrations(n)`. Every entry has a lifetime in seconds.
+
+```blood
+marrow.cache_put("greeting", "Hello", 600)?
+let greeting = marrow.cache_get("greeting")?
+let total = marrow.cache_remember("posts:total", 3600, || -> i64 { 42 })?
+```
+
+Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `cache_forget`, `cache_flush`, `cache_increment`, and `cache_put_json`/`cache_get_json` for types with `@derive(std.Json)`. The `make` closure of `cache_remember` cannot fail: handle errors inside it, or use `cache_get_json` and `cache_put_json`. As in Laravel Rust there is no forever and there are no tags.
+
 ## Cache headers
 
 Responses are `private, no-store` unless you say otherwise. Let a route be cached in `routes.table`:
