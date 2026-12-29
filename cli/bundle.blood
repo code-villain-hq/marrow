@@ -1882,6 +1882,8 @@ pub fn auth_table() -> Routes {
     r.post("two-factor.recovery-codes", "/two-factor/recovery-codes", AUTH + 31)
     r.delete("api.tokens.current", "/api/tokens/current", AUTH + 32)
     r.get("broadcasting", "/broadcasting", AUTH + 33)
+    r.get("broadcasting.socket", "/broadcasting/app/{key}", AUTH + 34)
+    r.post("broadcasting.auth", "/broadcasting/auth", AUTH + 35)
     r
 }
 
@@ -1900,9 +1902,10 @@ pub fn auth(req: http.Request, mut session: Session, config: SessionConfig) -> O
 
 fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError, std.Malformed } {
     let route = req.route_id()
-    // Only `serve_broadcasting` turns this into a stream. An app's error pages
-    // replace a 403 or 404, so the answer is neither.
-    if route == AUTH + 33 { return .Some(http.Response.empty(501).with_header(BROADCAST_MARK, "ready")) }
+    // Only `serve_broadcasting` turns these into a stream, a socket or a
+    // channel's signature. An app's error pages replace a 403 or 404, so the
+    // answer is neither.
+    if route >= AUTH + 33 && route <= AUTH + 35 { return .Some(http.Response.empty(501).with_header(BROADCAST_MARK, "ready")) }
     if route == AUTH { return .Some(register_form(mut session, config)) }
     if route == AUTH + 1 {
         if client_limited(req, config, "register", CLIENT_REGISTERS)? { return .Some(too_many_attempts(session)) }
@@ -3978,9 +3981,11 @@ pub struct EmailRow {
         File { path: "vendor/marrow/broadcast/broadcasting.blood", text: r##"namespace marrow
 
 // Broadcasting: events the server pushes to open pages, on public and private
-// channels, over server-sent events (stream.blood). Ideas from
-// laravel/rust-framework: `private-` names, `{parameter}` patterns, and private
-// channels that only an application's own rule opens.
+// channels, over server-sent events (stream.blood) and WebSockets speaking the
+// Pusher protocol (protocol.blood, socket.blood), which also has presence
+// channels. Ideas from laravel/rust-framework: `private-` and `presence-`
+// names, `{parameter}` patterns, and channels that only an application's own
+// rule opens.
 //
 // A broadcast is a row in the `broadcasts` table, so it reaches the streams of
 // every serving thread and process, a queue worker's included, and one sent in
@@ -3995,6 +4000,9 @@ const MAX_CHANNEL_BYTES: u64 = 100
 const BROADCAST_KEEP_SECONDS: i64 = 60
 
 const PRIVATE_PREFIX: str = "private-"
+const PRESENCE_PREFIX: str = "presence-"
+/// The most bytes a presence member's `user_info` may be.
+const MAX_MEMBER_BYTES: u64 = 2048
 /// Marks the answer to a stream that the app's middleware let by.
 const BROADCAST_MARK: str = "x-marrow-broadcasting"
 
@@ -4003,8 +4011,9 @@ const BROADCAST_MARK: str = "x-marrow-broadcasting"
 @derive(Copy, Show)
 pub struct BroadcastRefused {}
 
-/// Who may listen to the private channels. `serve_broadcasting` asks it when a
-/// stream is opened, again before each message it sends, and every few seconds.
+/// Who may listen to the private and presence channels. `serve_broadcasting`
+/// asks it when a channel is joined, again before each message it sends on it,
+/// and every few seconds.
 ///
 ///     layer App.Channels: marrow.Channels needs { sql.Db } {
 ///         fn allows(user: marrow.User, channel: str) -> bool fails { sql.Error } {
@@ -4014,11 +4023,17 @@ pub struct BroadcastRefused {}
 ///     }
 ///
 /// `channel` is the name without `private-`. Anything not allowed is refused.
+///
+/// `member` opens a presence channel: `.Some` lets the user in, with the JSON
+/// its other members see about them (`{}` for nothing), and `.None` refuses.
+/// Unless a layer defines it, every presence channel is refused. It is given
+/// the name without `presence-`, and is apart from `allows`.
 pub service Channels {
     fn allows(user: User, channel: str) -> bool fails { sql.Error }
+    fn member(user: User, channel: str) -> Option<str> fails { sql.Error } { .None }
 }
 
-/// Refuses every private channel. For an app with public channels only.
+/// Refuses every private and presence channel. For an app with public channels only.
 pub layer Channels.Refuse: Channels {
     fn allows(user: User, channel: str) -> bool fails { sql.Error } { false }
 }
@@ -4056,7 +4071,42 @@ fn plain_channel(name: str) -> bool {
 /// A name an app may give a channel: the `private-` and `presence-` prefixes
 /// are the framework's.
 fn channel_name(name: str) -> bool {
-    plain_channel(name) && !name.starts_with(PRIVATE_PREFIX) && !name.starts_with("presence-")
+    plain_channel(name) && !name.starts_with(PRIVATE_PREFIX) && !name.starts_with(PRESENCE_PREFIX)
+}
+
+/// Whether listening to the channel `wire` needs permission.
+fn guarded(wire: str) -> bool { wire.starts_with(PRIVATE_PREFIX) || wire.starts_with(PRESENCE_PREFIX) }
+
+/// `wire` without its `private-` or `presence-`.
+fn bare_channel(wire: str) -> str {
+    let skip = if wire.starts_with(PRIVATE_PREFIX) { PRIVATE_PREFIX.len() } else if wire.starts_with(PRESENCE_PREFIX) { PRESENCE_PREFIX.len() } else { 0 }
+    wire[skip..wire.len()].clone()
+}
+
+/// Whether `text` is one JSON value and nothing else.
+fn whole_json(text: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        c.skip_value()?
+        c.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// What lets `user` onto the guarded channel `wire`: the member's `user_info`
+/// on a presence channel, nothing on a private one, `.None` when refused.
+fn channel_grant(user: User, wire: str) -> Option<str> needs { Channels, std.sys.Stdio } fails { sql.Error } {
+    if wire.starts_with(PRIVATE_PREFIX) {
+        return if Channels.allows(user, bare_channel(wire))? { .Some("") } else { .None }
+    }
+    if !wire.starts_with(PRESENCE_PREFIX) { return .None }
+    let .Some(info) = Channels.member(user, bare_channel(wire))? else { return .None }
+    if info.len() > MAX_MEMBER_BYTES || !whole_json(info) {
+        std.sys.Stdio.eprintln("broadcasting: `member` must answer JSON of at most $MAX_MEMBER_BYTES bytes")
+        return .None
+    }
+    .Some(info)
 }
 
 /// The migration for `broadcast` and `broadcast_private`. One version.
@@ -4076,6 +4126,13 @@ pub fn broadcast(channel: str, event: str, data: str) needs { sql.Db, std.sys.Cl
 pub fn broadcast_private(channel: str, event: str, data: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, BroadcastRefused } {
     if !channel_name(channel) { fail BroadcastRefused {} }
     record_broadcast("$PRIVATE_PREFIX$channel", event, data)?
+}
+
+/// `broadcast` for the presence channel `channel`, whose members are those
+/// `Channels.member` lets in. Only WebSocket clients can join one.
+pub fn broadcast_presence(channel: str, event: str, data: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, BroadcastRefused } {
+    if !channel_name(channel) { fail BroadcastRefused {} }
+    record_broadcast("$PRESENCE_PREFIX$channel", event, data)?
 }
 
 fn record_broadcast(wire: str, event: str, data: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, BroadcastRefused } {
@@ -4112,9 +4169,794 @@ fn last_broadcast() -> i64 needs { sql.Db } fails { sql.Error } {
     sql"SELECT COALESCE(MAX(id), 0) FROM broadcasts".scalar<i64>()?
 }
 "## },
+        File { path: "vendor/marrow/broadcast/protocol.blood", text: r##"namespace marrow
+
+// The Pusher protocol (version 7) that Laravel Echo and pusher-js speak, as
+// Reverb does in laravel/rust-framework. Nothing here touches a socket:
+// messages come in as text and go out in each peer's `out`, and socket.blood
+// carries them.
+//
+// Joining a private or presence channel takes two things: the signature
+// `/broadcasting/auth` gave for this connection, and, checked again here and
+// before every message, the sign-in the connection was opened with and the
+// application's own rule. So a signature alone opens nothing, and signing out
+// ends what it opened.
+
+/// The application key clients connect with. It is not a secret.
+pub const BROADCAST_KEY: str = "marrow"
+/// The most channels one connection may be on.
+const MAX_SOCKET_CHANNELS: u64 = 32
+/// The most members one presence channel may have.
+const MAX_PRESENCE_MEMBERS: u64 = 100
+/// The most bytes of one message from a client.
+const MAX_CLIENT_MESSAGE: u64 = 10_240
+/// Messages a connection may send in one `RATE_WINDOW_MS`. Past three times
+/// as many it is closed.
+const RATE_MESSAGES: u64 = 100
+const RATE_WINDOW_MS: u64 = 10_000
+/// How long a connection may be silent before it is pinged, and then before
+/// it is closed.
+const PING_AFTER_MS: u64 = 60_000
+const PONG_WITHIN_MS: u64 = 30_000
+/// The messages that may wait to be written to one connection.
+const MAX_WAITING: u64 = 1024
+
+/// A channel a connection is on.
+struct JoinedChannel {
+    channel: str
+    /// The member's `user_info`, on a presence channel.
+    info: str = ""
+    /// The last broadcast there was when it joined; it gets none older.
+    since: i64
+}
+
+/// One WebSocket connection, as the protocol sees it.
+struct Peer {
+    key: u64
+    /// The sign-in it was opened with. `channels` is not used here.
+    who: Listening
+    socket_id: str
+    joined: Vec<JoinedChannel> = []
+    /// Messages to write.
+    out: Vec<str> = []
+    /// The WebSocket close code, once the connection is to end.
+    ending: Option<u16> = .None
+    seen_ms: u64
+    pinged_ms: u64 = 0
+    window_ms: u64 = 0
+    sent: u64 = 0
+}
+
+fn Peer.find(p: Peer, channel: str) -> Option<u64> {
+    for i in 0..p.joined.len() {
+        if p.joined[i].channel == channel { return .Some(i) }
+    }
+    .None
+}
+
+fn Peer.push(mut p: Peer, message: str) {
+    if p.out.len() < MAX_WAITING { p.out.push(message.clone()) }
+}
+
+/// The connections of one server process.
+struct Hub {
+    /// Derived from the application's key, to check `auth` signatures.
+    secret: str
+    peers: Vec<Peer> = []
+    cursor: BroadcastCursor = BroadcastCursor {}
+    next: u64 = 0
+}
+
+/// The key `auth` signatures are made with.
+fn socket_secret(config: SessionConfig) -> str {
+    std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(config.key), std.bytes.of_str("marrow-broadcasting-channels")))
+}
+
+/// The `auth` value that lets the connection `socket_id` join `channel`, with
+/// `member` as its `channel_data` on a presence channel.
+fn socket_signature(secret: str, socket_id: str, channel: str, member: Option<str>) -> str {
+    let signed = match member {
+        .Some(data) => "$socket_id:$channel:$data"
+        .None => "$socket_id:$channel"
+    }
+    "$BROADCAST_KEY:${std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(signed)))}"
+}
+
+/// Whether `id` has the `digits.digits` form of a socket ID.
+fn socket_id_form(id: str) -> bool {
+    if id.len() > 64 { return false }
+    let parts = id.split(".")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if b < '0' || b > '9' { return false }
+        }
+    }
+    true
+}
+
+/// A presence member as the protocol writes one.
+fn member_json(user: i64, info: str) -> str {
+    "{\"user_id\":${std.json.encode("$user")},\"user_info\":$info}"
+}
+
+/// A message whose `data` is JSON in a string, as Pusher sends its own.
+fn wire_message(event: str, channel: str, data: str) -> str {
+    let on = if channel.is_empty() { "" } else { ",\"channel\":${std.json.encode(channel)}" }
+    "{\"event\":${std.json.encode(event)}$on,\"data\":${std.json.encode(data)}}"
+}
+
+fn error_message(code: u16, message: str) -> str {
+    wire_message("pusher:error", "", "{\"code\":$code,\"message\":${std.json.encode(message)}}")
+}
+
+fn subscription_error(channel: str, kind: str, message: str, status: u16) -> str {
+    wire_message("pusher:subscription_error", channel, "{\"type\":${std.json.encode(kind)},\"error\":${std.json.encode(message)},\"status\":$status}")
+}
+
+/// Adds a connection, told its socket ID, and answers its key.
+fn Hub.open(mut h: Hub, who: Listening, nonce: u64, now_ms: u64) -> u64 {
+    h.next += 1
+    let key = h.next
+    let socket_id = "${nonce % 1_000_000_000 + 1}.$key"
+    let peer = Peer { key, who: who.clone(), socket_id, seen_ms: now_ms }
+    peer.push(wire_message("pusher:connection_established", "", "{\"socket_id\":${std.json.encode(peer.socket_id)},\"activity_timeout\":30}"))
+    h.peers.push(move peer)
+    key
+}
+
+/// Where connection `key` is. Peers are kept in the order of their keys.
+fn Hub.index(h: Hub, key: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = h.peers.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if h.peers[middle].key < key { low = middle + 1 } else { high = middle }
+    }
+    if low < h.peers.len() && h.peers[low].key == key { .Some(low) } else { .None }
+}
+
+/// Forgets a connection that is gone, telling presence channels.
+fn Hub.drop_peer(mut h: Hub, key: u64) needs { sql.Db, Channels, std.sys.Stdio } {
+    let .Some(i) = h.index(key) else { return }
+    h.leave_all(i)
+    let kept: Vec<Peer> = []
+    for peer in h.peers {
+        if peer.key != key { kept.push(peer.clone()) }
+    }
+    h.peers = kept
+}
+
+/// Takes peer `i` off every channel and marks it to be closed with `code`.
+fn Hub.end(mut h: Hub, i: u64, code: u16) needs { sql.Db, Channels, std.sys.Stdio } {
+    if h.peers[i].ending is .Some(_) { return }
+    h.peers[i].ending = .Some(code)
+    h.leave_all(i)
+}
+
+fn Hub.refuse(mut h: Hub, i: u64) needs { sql.Db, Channels, std.sys.Stdio } {
+    h.peers[i].push(error_message(4009, "Connection is unauthorized"))
+    h.end(i, 4009)
+}
+
+fn Hub.leave_all(mut h: Hub, i: u64) needs { sql.Db, Channels, std.sys.Stdio } {
+    while !h.peers[i].joined.is_empty() {
+        let channel = h.peers[i].joined[0].channel.clone()
+        h.leave(i, channel)
+    }
+}
+
+/// Whether a connection other than peer `i` is on `channel` as `user`.
+fn Hub.also_there(h: Hub, i: u64, channel: str, user: i64) -> bool {
+    for j in 0..h.peers.len() {
+        if j != i && h.peers[j].who.user == user && h.peers[j].find(channel) is .Some(_) { return true }
+    }
+    false
+}
+
+fn Hub.leave(mut h: Hub, i: u64, channel: str) needs { sql.Db, Channels, std.sys.Stdio } {
+    let .Some(at) = h.peers[i].find(channel) else { return }
+    let kept: Vec<JoinedChannel> = []
+    for n in 0..h.peers[i].joined.len() {
+        if n != at { kept.push(h.peers[i].joined[n].clone()) }
+    }
+    h.peers[i].joined = kept
+    let user = h.peers[i].who.user
+    if channel.starts_with(PRESENCE_PREFIX) && !h.also_there(i, channel, user) {
+        h.publish(i, channel, wire_message("pusher_internal:member_removed", channel, "{\"user_id\":${std.json.encode("$user")}}"))
+    }
+}
+
+/// Queues `message` for every connection on `channel` except peer `except`.
+/// On a guarded channel each one is asked about again first, and one no longer
+/// allowed is closed instead.
+fn Hub.publish(mut h: Hub, except: u64, channel: str, message: str) needs { sql.Db, Channels, std.sys.Stdio } {
+    for j in 0..h.peers.len() {
+        if j == except || h.peers[j].ending is .Some(_) || h.peers[j].find(channel) is .None { continue }
+        if guarded(channel) && h.peers[j].who.grant(channel) is .None {
+            h.refuse(j)
+            continue
+        }
+        h.peers[j].push(message)
+    }
+}
+
+fn commas(parts: Vec<str>) -> str {
+    let all = ""
+    for part in parts {
+        if !all.is_empty() { all.push(",") }
+        all.push(part)
+    }
+    all
+}
+
+/// The `data` of `subscription_succeeded` on a presence channel: each user
+/// once, however many connections they have.
+fn Hub.roster(h: Hub, channel: str) -> str {
+    let ids: Vec<str> = []
+    let hash: Vec<str> = []
+    let seen: Map<i64, bool> = Map.new<i64, bool>()
+    for peer in h.peers {
+        let .Some(at) = peer.find(channel) else { continue }
+        let user = peer.who.user
+        if seen.contains(user) { continue }
+        seen.insert(user, true)
+        ids.push(std.json.encode("$user"))
+        hash.push("${std.json.encode("$user")}:${peer.joined[at].info}")
+    }
+    "{\"presence\":{\"count\":${ids.len()},\"ids\":[${commas(ids)}],\"hash\":{${commas(hash)}}}}"
+}
+
+/// A message from a client, read.
+struct Incoming {
+    event: str
+    channel: str = ""
+    auth: str = ""
+    channel_data: Option<str> = .None
+    /// The `data` of a client event, as sent.
+    payload: str = "null"
+}
+
+/// The string field `key`, empty when it is missing or `null`.
+fn json_text(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(found) = c.get_field(key)? else { return "" }
+    if found.kind()? is .Null { return "" }
+    found.as_str()?
+}
+
+/// `text` as a Pusher message, or `.None` when it is not one. `data` may be an
+/// object or JSON in a string.
+fn read_message(text: str) -> Option<Incoming> {
+    if text.len() > MAX_CLIENT_MESSAGE || !whole_json(text) { return .None }
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        let message = Incoming { event: json_text(c, "event")?, channel: json_text(c, "channel")? }
+        if message.event.is_empty() { return .None }
+        let .Some(data) = c.get_field("data")? else { return .Some(message) }
+        message.payload = std.text.from_utf8_slice(data.raw()?) ?? "null"
+        if !message.event.starts_with("pusher:") { return .Some(message) }
+        let inner = if data.kind()? is .Str { data.as_str()? } else { message.payload.clone() }
+        if !whole_json(inner) { return .Some(message) }
+        let fields = std.json.Cursor.new(std.bytes.of_str(inner))
+        if !(fields.kind()? is .Object) { return .Some(message) }
+        message.channel = json_text(fields, "channel")?
+        message.auth = json_text(fields, "auth")?
+        let member = json_text(fields, "channel_data")?
+        if !member.is_empty() { message.channel_data = .Some(member) }
+        .Some(message)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Whether `data`, the `channel_data` a signature covers, names `user`.
+fn names_user(data: str, user: i64) -> bool {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(data))
+        json_text(c, "user_id")? == "$user"
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// The connection `key` is still there.
+fn Hub.heard_from(mut h: Hub, key: u64, now_ms: u64) {
+    let .Some(i) = h.index(key) else { return }
+    h.peers[i].seen_ms = now_ms
+    h.peers[i].pinged_ms = 0
+}
+
+/// Handles one message from the connection `key`.
+fn Hub.receive(mut h: Hub, key: u64, text: str, now_ms: u64) needs { sql.Db, Channels, std.sys.Stdio } fails { sql.Error } {
+    let .Some(i) = h.index(key) else { return }
+    if h.peers[i].ending is .Some(_) { return }
+    h.heard_from(key, now_ms)
+    if now_ms - h.peers[i].window_ms >= RATE_WINDOW_MS {
+        h.peers[i].window_ms = now_ms
+        h.peers[i].sent = 0
+    }
+    h.peers[i].sent += 1
+    if h.peers[i].sent > RATE_MESSAGES {
+        h.peers[i].push(error_message(4301, "Rate limit exceeded"))
+        if h.peers[i].sent > RATE_MESSAGES * 3 { h.end(i, 4301) }
+        return
+    }
+    let .Some(message) = read_message(text) else {
+        h.peers[i].push(error_message(4200, "Invalid message format"))
+        return
+    }
+    let event = message.event.clone()
+    if event == "pusher:ping" {
+        h.peers[i].push("{\"event\":\"pusher:pong\",\"data\":\"{}\"}")
+    } else if event == "pusher:pong" {
+        return
+    } else if event == "pusher:subscribe" {
+        h.join(i, message)?
+    } else if event == "pusher:unsubscribe" {
+        h.leave(i, message.channel)
+    } else if event.starts_with("client-") {
+        h.whisper(i, message)
+    } else {
+        h.peers[i].push(error_message(4200, "Invalid message format"))
+    }
+}
+
+fn Hub.join(mut h: Hub, i: u64, message: Incoming) needs { sql.Db, Channels, std.sys.Stdio } fails { sql.Error } {
+    let channel = message.channel.clone()
+    if !channel_name(bare_channel(channel)) {
+        h.peers[i].push(subscription_error(channel, "InvalidChannelName", "Channel name is not plain", 400))
+        return
+    }
+    if h.peers[i].find(channel) is .None && h.peers[i].joined.len() >= MAX_SOCKET_CHANNELS {
+        h.peers[i].push(subscription_error(channel, "LimitReached", "Connection is over channel quota", 429))
+        return
+    }
+    let presence = channel.starts_with(PRESENCE_PREFIX)
+    let info = ""
+    if guarded(channel) {
+        // The signature first: an unsigned request reaches no rule.
+        let member: Option<str> = if presence { message.channel_data.clone() } else { .None }
+        let user = h.peers[i].who.user
+        let signed = std.crypto.ct_eq(message.auth, socket_signature(h.secret, h.peers[i].socket_id, channel, member)) && match member {
+            .Some(data) => names_user(data, user)
+            .None => !presence
+        }
+        let granted: Option<str> = if signed { h.peers[i].who.grant(channel) } else { .None }
+        let .Some(found) = granted else {
+            h.leave(i, channel)
+            h.peers[i].push(subscription_error(channel, "AuthError", "Connection is unauthorized", 403))
+            return
+        }
+        info = found
+    }
+    let user = h.peers[i].who.user
+    let already = h.peers[i].find(channel) is .Some(_)
+    let there = presence && h.also_there(i, channel, user)
+    if presence && !already && !there && h.member_count(channel) >= MAX_PRESENCE_MEMBERS {
+        h.peers[i].push(subscription_error(channel, "LimitReached", "Channel is over member quota", 429))
+        return
+    }
+    if !already {
+        let since = last_broadcast()?
+        h.peers[i].joined.push(JoinedChannel { channel: channel.clone(), info: info.clone(), since })
+    }
+    let data = if presence { h.roster(channel) } else { "{}" }
+    h.peers[i].push(wire_message("pusher_internal:subscription_succeeded", channel, data))
+    if presence && !already && !there {
+        h.publish(i, channel, wire_message("pusher_internal:member_added", channel, member_json(user, info)))
+    }
+}
+
+fn Hub.member_count(h: Hub, channel: str) -> u64 {
+    let seen: Map<i64, bool> = Map.new<i64, bool>()
+    for peer in h.peers {
+        if peer.find(channel) is .Some(_) { seen.insert(peer.who.user, true) }
+    }
+    seen.len()
+}
+
+/// Relays a client event to the others on a guarded channel the sender is on.
+/// The event is rebuilt, so a sender cannot claim another's `user_id`.
+fn Hub.whisper(mut h: Hub, i: u64, message: Incoming) needs { sql.Db, Channels, std.sys.Stdio } {
+    let channel = message.channel.clone()
+    if !guarded(channel) || h.peers[i].find(channel) is .None || !plain_channel(message.event) {
+        h.peers[i].push(error_message(4009, "The client is not a member of the specified channel."))
+        return
+    }
+    if h.peers[i].who.grant(channel) is .None {
+        h.refuse(i)
+        return
+    }
+    let from = if channel.starts_with(PRESENCE_PREFIX) { ",\"user_id\":${std.json.encode("${h.peers[i].who.user}")}" } else { "" }
+    h.publish(i, channel, "{\"event\":${std.json.encode(message.event)},\"channel\":${std.json.encode(channel)},\"data\":${message.payload}$from}")
+}
+
+/// What time brings: new broadcasts, rechecks of guarded channels, pings and
+/// the end of old connections.
+fn Hub.tick(mut h: Hub, now_ms: u64) needs { sql.Db, Channels, std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let start: Option<i64> = .None
+    for i in 0..h.peers.len() {
+        if h.peers[i].ending is .Some(_) { continue }
+        // 4200: the client connects again at once, and is checked anew.
+        if now >= h.peers[i].who.until {
+            h.end(i, 4200)
+            continue
+        }
+        if h.peers[i].pinged_ms != 0 && now_ms - h.peers[i].pinged_ms >= PONG_WITHIN_MS {
+            h.peers[i].push(error_message(4201, "Pong reply not received in time"))
+            h.end(i, 4201)
+            continue
+        }
+        if h.peers[i].pinged_ms == 0 && now_ms - h.peers[i].seen_ms >= PING_AFTER_MS {
+            h.peers[i].pinged_ms = now_ms
+            h.peers[i].push("{\"event\":\"pusher:ping\",\"data\":\"{}\"}")
+        }
+        if now_ms - h.peers[i].who.checked_ms >= BROADCAST_CHECK_MS {
+            h.peers[i].who.checked_ms = now_ms
+            let channels: Vec<str> = []
+            for joined in h.peers[i].joined {
+                if guarded(joined.channel) { channels.push(joined.channel.clone()) }
+            }
+            for channel in channels {
+                if h.peers[i].who.grant(channel) is .None {
+                    h.refuse(i)
+                    break
+                }
+            }
+        }
+        for joined in h.peers[i].joined {
+            start = .Some(match start {
+                .Some(low) => std.num.min(low, joined.since)
+                .None => joined.since
+            })
+        }
+    }
+    let .Some(low) = start else {
+        h.cursor = BroadcastCursor {}
+        return
+    }
+    if now_ms - h.cursor.polled_ms < BROADCAST_POLL_MS { return }
+    h.cursor.polled_ms = now_ms
+    let cursor = h.cursor.clone()
+    let rows: Vec<SentBroadcast> = try { cursor.read(low, now_ms)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("broadcasting: cannot read broadcasts: $e")
+            return
+        }
+    }
+    h.cursor = cursor
+    for row in rows {
+        let message = "{\"event\":${std.json.encode(row.event)},\"channel\":${std.json.encode(row.channel)},\"data\":${std.json.encode(row.data)}}"
+        for i in 0..h.peers.len() {
+            if h.peers[i].ending is .Some(_) { continue }
+            let .Some(at) = h.peers[i].find(row.channel) else { continue }
+            if row.id <= h.peers[i].joined[at].since { continue }
+            if guarded(row.channel) && h.peers[i].who.grant(row.channel) is .None {
+                h.refuse(i)
+                continue
+            }
+            h.peers[i].push(message)
+        }
+    }
+}
+"## },
+        File { path: "vendor/marrow/broadcast/socket.blood", text: r##"namespace marrow
+
+// The WebSocket side of `serve_broadcasting`: `GET /broadcasting/app/marrow`
+// and `POST /broadcasting/auth`.
+//
+// A serving thread answers the handshake and hands the connection to one socket
+// thread, which holds them all, so a process has one list of who is on each
+// presence channel. With several processes each has its own list: members on
+// another process are not shown, though broadcasts reach every one.
+
+/// Where clients connect: `wsPath` `/broadcasting` and the key `marrow`.
+const SOCKET_PATH: str = "/broadcasting/app/"
+/// Where pusher-js asks to join a private or presence channel.
+const SOCKET_AUTH_PATH: str = "/broadcasting/auth"
+/// How long the socket thread waits for something to read before looking at
+/// the time and for broadcasts.
+const SOCKET_WAIT_NS: u64 = 50_000_000
+/// Bytes that may wait for a slow reader before its connection is dropped.
+const SOCKET_QUEUE_BYTES: u64 = 262_144
+/// Bytes read from one connection at a time.
+const SOCKET_READ_BYTES: u64 = 16_384
+
+/// A connection a serving thread has upgraded.
+struct Arrival {
+    fd: i32
+    /// What it sent right behind the handshake.
+    early: std.bytes.Bytes
+    who: Listening
+}
+
+/// The handshake a request asks for, or the status that refuses it.
+enum Handshake {
+    Accepted { accept: str, who: Listening }
+    Declined(u16)
+}
+
+/// Unlike a stream, a socket must name its origin: every browser does, and a
+/// cookie would otherwise be usable from anywhere that leaves it out.
+fn socket_handshake(id: http.ConnId, req: http.Request, path: str, config: SessionConfig) -> Handshake needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if path != "$SOCKET_PATH$BROADCAST_KEY" { return .Declined(404) }
+    let upgrade = std.text.ascii_lower_str(req.header("upgrade") ?? "")
+    let connection = std.text.ascii_lower_str(req.header("connection") ?? "")
+    if upgrade != "websocket" || !connection.contains("upgrade") || (req.header("sec-websocket-version") ?? "") != "13" { return .Declined(400) }
+    let accept = http.websocket_accept_key(req.header("sec-websocket-key") ?? "")
+    if accept.is_empty() { return .Declined(400) }
+    if (req.header("origin") ?? "").is_empty() || other_origin(req) { return .Declined(403) }
+    .Accepted { accept, who: listener_of(id, req, config)? }
+}
+
+/// The answer to `POST /broadcasting/auth`: the signature that lets the
+/// connection `socket_id` join `channel_name`. The application's CSRF check has
+/// passed by now.
+fn socket_auth(req: http.Request, config: SessionConfig) -> http.Response needs { sql.Db, Channels, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if other_origin(req) { return refused_stream(403) }
+    let form = params(req)
+    let socket_id = form.text("socket_id").clone()
+    let channel = form.text("channel_name").clone()
+    if !socket_id_form(socket_id) || !guarded(channel) || !channel_name(bare_channel(channel)) { return refused_stream(400) }
+    let who = listener_of(http.ConnId { slot: 0, gen: 0 }, req, config)?
+    let .Some(info) = who.grant(channel) else { return refused_stream(403) }
+    let secret = socket_secret(config)
+    let body = if channel.starts_with(PRESENCE_PREFIX) {
+        let member = member_json(who.user, info)
+        "{\"auth\":${std.json.encode(socket_signature(secret, socket_id, channel, .Some(member.clone())))},\"channel_data\":${std.json.encode(member)}}"
+    } else {
+        "{\"auth\":${std.json.encode(socket_signature(secret, socket_id, channel, .None))}}"
+    }
+    secure(http.Response.text(200, body)).with_header("Content-Type", "application/json").with_header("Cache-Control", "no-store")
+}
+
+/// What a client's frames come to.
+enum SocketInput {
+    Text(str)
+    Ping(Vec<u8>)
+    Pong
+    /// The connection is to end with this close code.
+    Close(u16)
+}
+
+/// The message being put together from fragments.
+struct Fragments {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    open: bool = false
+}
+
+/// Takes the whole frames off the front of `rx`. A client's frames are masked,
+/// and a message is at most `MAX_CLIENT_MESSAGE`, fragments together.
+fn client_frames(mut rx: std.bytes.Bytes, mut part: Fragments) -> Vec<SocketInput> {
+    let inputs: Vec<SocketInput> = []
+    let at: u64 = 0
+    loop {
+        match http.ws_decode_frame(rx.view_range(at, rx.len()), MAX_CLIENT_MESSAGE) {
+            .Incomplete => break
+            .TooLarge { .. } => {
+                inputs.push(.Close(1009))
+                break
+            }
+            .Malformed => {
+                inputs.push(.Close(1002))
+                break
+            }
+            .Frame { frame, consumed } => {
+                at += consumed
+                let opcode = frame.opcode
+                if !frame.masked || (opcode == 0 && !part.open) || ((opcode == 1 || opcode == 2) && part.open) {
+                    inputs.push(.Close(1002))
+                    break
+                }
+                if opcode == 8 {
+                    inputs.push(.Close(1000))
+                    break
+                }
+                if opcode == 9 {
+                    inputs.push(.Ping(frame.payload.clone()))
+                    continue
+                }
+                if opcode == 10 {
+                    inputs.push(.Pong)
+                    continue
+                }
+                if part.bytes.len() + frame.payload.len() > MAX_CLIENT_MESSAGE {
+                    inputs.push(.Close(1009))
+                    break
+                }
+                part.bytes.push_bytes(frame.payload.view_of())
+                part.open = !frame.fin
+                if part.open { continue }
+                try {
+                    inputs.push(.Text(std.text.from_utf8_slice(part.bytes.view_range(0, part.bytes.len()))?.clone()))
+                } catch {
+                    std.Malformed { .. } => inputs.push(.Close(1007))
+                }
+                part.bytes = std.bytes.Bytes.new()
+            }
+        }
+    }
+    rx.consume(at)
+    inputs
+}
+
+/// The bytes of one open connection.
+linear struct Wire {
+    key: u64
+    user: i64
+    stream: http.Duplex
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    part: Fragments
+}
+
+fn close_frame(mut tx: std.bytes.Bytes, code: u16) {
+    let payload: Vec<u8> = [(code >> 8).to_u8(), (code & 0xff).to_u8()]
+    http.ws_encode_frame_into(mut tx, true, 8, payload.view_of(), .None)
+}
+
+/// Reads and handles what `wire` has sent, writes what waits for it, and gives
+/// it back unless the connection is over.
+fn turn(move wire: Wire, mut hub: Hub, read: bool, now_ms: u64) -> Option<Wire> needs { sql.Db, Channels, std.sys.Net, std.sys.Stdio } {
+    let Wire { key, user, stream, rx, tx, part } = move wire
+    let stream = stream
+    let lost = false
+    let code: Option<u16> = .None
+    if read {
+        let (next, flow) = http.Duplex.read(move stream, mut rx, SOCKET_READ_BYTES)
+        stream = next
+        match flow {
+            .Moved { .. } | .Blocked => {}
+            .Ended | .Failed { .. } => lost = true
+        }
+    }
+    // What came with the handshake is here before anything is read.
+    for input in client_frames(mut rx, mut part) {
+        match input {
+            .Text(text) => {
+                try { hub.receive(key, text, now_ms)? } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("broadcasting: cannot handle a message: $e")
+                        code = .Some(1011)
+                    }
+                }
+            }
+            .Ping(payload) => {
+                hub.heard_from(key, now_ms)
+                http.ws_encode_frame_into(mut tx, true, 10, payload.view_of(), .None)
+            }
+            .Pong => hub.heard_from(key, now_ms)
+            .Close(why) => code = .Some(why)
+        }
+        if code is .Some(_) { break }
+    }
+    if hub.index(key) is .Some(i) {
+        for message in hub.peers[i].out {
+            http.ws_encode_frame_into(mut tx, true, 1, std.bytes.of_str(message), .None)
+        }
+        hub.peers[i].out = []
+        if code is .None { code = hub.peers[i].ending }
+    }
+    if code is .Some(why) { close_frame(mut tx, why) }
+    if tx.len() > SOCKET_QUEUE_BYTES { lost = true }
+    if !lost && tx.len() > 0 {
+        let (next, flow) = http.Duplex.write(move stream, tx.view_range(0, tx.len()))
+        stream = next
+        match flow {
+            .Moved { n } => tx.consume(n)
+            .Blocked => {}
+            .Ended | .Failed { .. } => lost = true
+        }
+    }
+    if lost || code is .Some(_) {
+        http.Duplex.close(move stream)
+        return .None
+    }
+    .Some(Wire { key, user, stream, rx, tx, part })
+}
+
+/// Tells a connection to go, with `code`, and closes it.
+fn dismiss(move stream: http.Duplex, code: u16) needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.new()
+    close_frame(mut tx, code)
+    let (told, _) = http.Duplex.write(move stream, tx.view_range(0, tx.len()))
+    http.Duplex.close(move told)
+}
+
+/// Holds every WebSocket of the process until the server stops.
+fn socket_thread(arrivals: std.sync.Mutex<Vec<Arrival>>, places: std.sync.Mutex<StreamPlaces>, stop: std.sync.Atomic<bool>, secret: str, most: u64, per_user: u64) needs { sql.Db, Channels, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    try { run_sockets(arrivals, places, stop, secret, most, per_user)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("broadcasting: the socket thread failed: stopping")
+            stop.store(true, std.sync.Ordering.SeqCst)
+        }
+    }
+}
+
+fn run_sockets(arrivals: std.sync.Mutex<Vec<Arrival>>, places: std.sync.Mutex<StreamPlaces>, stop: std.sync.Atomic<bool>, secret: str, most: u64, per_user: u64) needs { sql.Db, Channels, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let wires = Vec.new_linear<Wire>()
+    let hub = Hub { secret: secret.clone() }
+    let events: Vec<std.sys.PollEvent> = []
+    while !stopping(stop) {
+        let new: Vec<Arrival> = arrivals.with { mut held => std.mem.replace(mut held, Vec.new<Arrival>()) }
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        for arrival in new {
+            // Taken here, so that a handshake that never finishes holds none.
+            let admitted = take_place(places, arrival.who.user, most, per_user)
+            let nonce = try { std.bytes.load_u64_be(std.sys.Random.bytes(8)?.view_of(), 0) } catch {
+                std.os.Errno { .. } => now_ms
+            }
+            let fd = std.os.from_raw(arrival.fd)
+            std.sys.Net.set_nonblocking(fd, true) ?? ()
+            let stream = http.Duplex.from_fd(arrival.who.id, move fd, arrival.early.clone())
+            if !admitted {
+                dismiss(move stream, 4004)
+                continue
+            }
+            let key = hub.open(arrival.who, nonce, now_ms)
+            try {
+                std.sys.Poll.register(mut poller, http.Duplex.fd(stream), std.sys.Token { raw: key }, std.sys.Interest.of(.Readable))?
+                let rx = std.bytes.Bytes.new()
+                let tx = std.bytes.Bytes.new()
+                let early = http.Duplex.buffered_len(stream)
+                let (stream, _) = http.Duplex.read(move stream, mut rx, early)
+                wires.push_linear(Wire { key, user: arrival.who.user, stream, rx, tx, part: Fragments {} })
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("broadcasting: cannot watch a connection: $e")
+                    hub.drop_peer(key)
+                    free_place(places, arrival.who.user)
+                    dismiss(move stream, 1011)
+                }
+            }
+        }
+        events.clear()
+        let waited = try {
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(SOCKET_WAIT_NS))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !waited {
+            std.sys.Stdio.eprintln("broadcasting: cannot wait on the sockets: stopping")
+            stop.store(true, std.sync.Ordering.SeqCst)
+        }
+        let ready: Map<u64, bool> = Map.new<u64, bool>()
+        for event in events { ready.insert(event.token.raw, true) }
+        let now = std.sys.Clock.now() / 1_000_000
+        hub.tick(now)
+        let kept = Vec.new_linear<Wire>()
+        while !wires.is_empty() {
+            let wire = wires.pop_linear() ?? break
+            let key = wire.key
+            let user = wire.user
+            match turn(move wire, mut hub, ready.contains(key), now) {
+                .Some(open) => kept.push_linear(move open)
+                // Closing the descriptor takes it off the poller.
+                .None => {
+                    hub.drop_peer(key)
+                    free_place(places, user)
+                }
+            }
+        }
+        for wire in move kept { wires.push_linear(move wire) }
+    }
+    for wire in move wires {
+        let Wire { key: _, user, stream, rx: _, tx: _, part: _ } = move wire
+        free_place(places, user)
+        dismiss(move stream, 1001)
+    }
+    std.sys.Poll.close(mut poller)?
+}
+"## },
         File { path: "vendor/marrow/broadcast/stream.blood", text: r##"namespace marrow
 
-// The streams of `serve_broadcasting`: `GET /broadcasting?channel=a,private-b`.
+// The streams of `serve_broadcasting`: `GET /broadcasting?channel=a,private-b`,
+// and the layer that answers its WebSocket requests too (socket.blood).
 //
 // A serving thread is a reactor that holds many connections, so an open stream
 // takes a connection and no thread. Each thread reads new broadcasts from the
@@ -4208,30 +5050,43 @@ struct Listening {
 
 fn Listening.private(l: Listening) -> bool {
     for channel in l.channels {
-        if channel.starts_with(PRIVATE_PREFIX) { return true }
+        if guarded(channel) { return true }
     }
     false
 }
 
-/// Whether the stream's user is still signed in and still allowed on each
-/// private channel it listens to. A failed check is a refusal.
-fn Listening.allowed(l: Listening) -> bool needs { sql.Db, Channels, std.sys.Stdio } {
+/// The stream's user, while the sign-in it was opened with stands. A sign-in
+/// with no record could not be ended by signing out, so it counts for nothing.
+fn Listening.signed_in(l: Listening) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    if l.user == 0 || l.sid.is_empty() { return .None }
+    let session = Session.guest()
+    session.data.user = l.user
+    session.data.version = l.version
+    session.record(l.sid)
+    current_user(session)?
+}
+
+/// `channel_grant` for the stream's user as they are now. A failed check is a
+/// refusal.
+fn Listening.grant(l: Listening, wire: str) -> Option<str> needs { sql.Db, Channels, std.sys.Stdio } {
     try {
-        let session = Session.guest()
-        session.data.user = l.user
-        session.data.version = l.version
-        session.record(l.sid)
-        let user = current_user(session)? ?? return false
-        for channel in l.channels {
-            if channel.starts_with(PRIVATE_PREFIX) && !Channels.allows(user, channel[PRIVATE_PREFIX.len()..channel.len()].clone())? { return false }
-        }
-        true
+        let .Some(user) = l.signed_in()? else { return .None }
+        channel_grant(user, wire)?
     } catch {
         e => {
             std.sys.Stdio.eprintln("broadcasting: cannot check a subscriber: $e")
-            false
+            .None
         }
     }
+}
+
+/// Whether the stream's user is still signed in and still allowed on each
+/// private channel it listens to.
+fn Listening.allowed(l: Listening) -> bool needs { sql.Db, Channels, std.sys.Stdio } {
+    for channel in l.channels {
+        if guarded(channel) && l.grant(channel) is .None { return false }
+    }
+    true
 }
 
 /// The stream a request asks for, or the status that refuses it.
@@ -4260,18 +5115,25 @@ fn stream_request(id: http.ConnId, req: http.Request, config: SessionConfig) -> 
         if !channel_name(bare) || channels.len() >= MAX_STREAM_CHANNELS { return .Refused(400) }
         if !channels.contains(name.clone()) { channels.push(name.clone()) }
     }
+    let stream = listener_of(id, req, config)?
+    stream.channels = channels
+    stream.after = last_broadcast()?
+    if stream.private() {
+        // A sign-in with no record could not be ended by signing out.
+        if stream.user == 0 || stream.sid.is_empty() || !stream.allowed() { return .Refused(403) }
+    }
+    .Opened(stream)
+}
+
+/// Who is asking, from the request's session cookie, on no channel yet.
+fn listener_of(id: http.ConnId, req: http.Request, config: SessionConfig) -> Listening needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let session = Session.load(req, config, now) ?? Session.guest()
     let user = match current_user(session)? {
         .Some(found) => found.id
         .None => 0
     }
-    let stream = Listening { id, channels, user, version: session.version(), sid: session.sid(), after: last_broadcast()?, until: now + STREAM_SECONDS }
-    if stream.private() {
-        // A sign-in with no record could not be ended by signing out.
-        if user == 0 || stream.sid.is_empty() || !stream.allowed() { return .Refused(403) }
-    }
-    .Opened(stream)
+    Listening { id, channels: [], user, version: session.version(), sid: session.sid(), after: 0, until: now + STREAM_SECONDS }
 }
 
 /// How far a thread has read the broadcasts.
@@ -4417,24 +5279,69 @@ layer Streams.Here(places: view std.sync.Mutex<StreamPlaces>, most: u64): Stream
     }
 }
 
-/// The app in scope, with `GET /broadcasting` answered by a stream. It logs the
+/// The app in scope, with `GET /broadcasting` answered by a stream, and the
+/// WebSocket handshake and authorization answered for socket.blood. It logs the
 /// request when `options` says to, with the status sent: `RequestLog` below it
 /// saw only the mark.
-layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlaces>, most: u64, per_user: u64, options: ServerOptions): http.Exchange needs { http.App, Streams, Channels, sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlaces>, arrivals: view std.sync.Mutex<Vec<Arrival>>, most: u64, per_user: u64, options: ServerOptions): http.Exchange needs { http.App, Streams, Channels, sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    /// Handshakes answered but not yet handed over, by connection slot.
+    let pending: std.sync.Mutex<Map<u32, Listening>> = std.sync.Mutex.new(Map.new<u32, Listening>())
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let started = std.sys.Clock.now()
         let method = "${req.method().name()}"
         let path = std.text.from_utf8_slice(req.path()) ?? "?"
-        let wanted = req.method() == .Get && path == BROADCAST_PATH
+        let streamed = req.method() == .Get && path == BROADCAST_PATH
+        let socket = req.method() == .Get && path.starts_with(SOCKET_PATH)
+        let authorizes = req.method() == .Post && path == SOCKET_AUTH_PATH
         // The app answers first, so that its host check, logging and global
         // middleware apply. `auth_routes` says 501 to a stream they let by.
         let answer = http.App.handle(mut req)
         if answer.status != 501 || answer.header(BROADCAST_MARK) is .None { return http.Outcome.Reply(answer) }
         let id = answer.header(REQUEST_ID) ?? ""
+        if authorizes {
+            let signed = try { socket_auth(req, config)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("broadcasting: cannot authorize a channel: $e")
+                    refused_stream(500)
+                }
+            }
+            if options.log_requests { log_request(options.log, id, method, path, signed.status, started) }
+            return http.Outcome.Reply(signed.with_header(REQUEST_ID, id))
+        }
+        if socket {
+            let shake = try { socket_handshake(meta.conn_id, req, path, config)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("broadcasting: cannot open a socket: $e")
+                    Handshake.Declined(500)
+                }
+            }
+            let (status, accept): (u16, str) = match shake {
+                .Declined(code) => (code, "")
+                .Accepted { accept, who } => {
+                    let full = places.with { p => p.total >= most }
+                    if full {
+                        (503, "")
+                    } else {
+                        let kept = who.clone()
+                        pending.with { mut held => held.insert(meta.conn_id.slot, kept.clone()) }
+                        (101, accept.clone())
+                    }
+                }
+            }
+            if options.log_requests { log_request(options.log, id, method, path, status, started) }
+            if status != 101 { return http.Outcome.Reply(refused_stream(status).with_header(REQUEST_ID, id)) }
+            let head = try {
+                http.ResponseHead.new(101).with_header("Upgrade", "websocket")?.with_header("Connection", "Upgrade")?.with_header("Sec-WebSocket-Accept", accept)?
+            } catch {
+                http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return http.Outcome.Reply(refused_stream(500))
+            }
+            return http.Outcome.Upgrade { head }
+        }
         // The status that refuses the stream, or `.None` once it is added.
-        let refused: Option<u16> = if !wanted { .Some(501) } else {
+        let refused: Option<u16> = if !streamed { .Some(501) } else {
             match try { stream_request(meta.conn_id, req, config)? } catch {
                 e => {
                     std.sys.Stdio.eprintln("broadcasting: cannot open a stream: $e")
@@ -4451,13 +5358,23 @@ layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlac
             }
         }
         if options.log_requests { log_request(options.log, id, method, path, refused ?? 200, started) }
-        if !wanted { return http.Outcome.Reply(answer) }
+        if !streamed { return http.Outcome.Reply(answer) }
         if refused is .Some(status) { return http.Outcome.Reply(refused_stream(status).with_header(REQUEST_ID, id)) }
         let head = http.ResponseHead.sse()
         http.Outcome.Sse {
             head: try { head.with_header(REQUEST_ID, id)? } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ResponseHead.sse() },
             config: http.SseConfig { max_queue_bytes: STREAM_QUEUE_BYTES, heartbeat_ms: STREAM_HEARTBEAT_MS, write_timeout_ms: STREAM_WRITE_MS },
         }
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let found: Option<Listening> = pending.with { mut held => held.remove(meta.conn_id.slot) }
+        let .Some(who) = found else { return .Some(move detached) }
+        if who.id != meta.conn_id { return .Some(move detached) }
+        let (_, fd, early) = http.DetachedConn.into_raw(move detached)
+        let arrival = Arrival { fd, early, who: who.clone() }
+        arrivals.with { mut held => held.push(arrival.clone()) }
+        .None
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
@@ -16314,7 +17231,9 @@ fn serve_threads(listener: std.os.Fd, options: ServerOptions, started: u64, stop
 }
 
 /// `serve`, with `GET /broadcasting` streaming what `broadcast` and
-/// `broadcast_private` send, to the channels the `Channels` in scope allows.
+/// `broadcast_private` send, to the channels the `Channels` in scope allows,
+/// and WebSockets speaking the Pusher protocol at `/broadcasting/app/marrow`,
+/// with presence channels.
 /// `config` is the one the app's sessions use. Each thread holds its streams
 /// beside its other connections, so they keep no request waiting.
 pub fn serve_broadcasting(options: ServerOptions, config: SessionConfig) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
@@ -16325,36 +17244,46 @@ pub fn serve_broadcasting(options: ServerOptions, config: SessionConfig) needs {
     let stop = std.sync.Atomic.new<bool>(false)
     let places = std.sync.Mutex.new(StreamPlaces {})
     std.sys.Stdio.eprintln("serving on http://localhost:${options.port} with ${options.threads} thread(s), broadcasting")
-    provide { PasswordGate(options.password_hashes) } {
-        provide { RequestLog(options.log_requests, options.log, true) } {
-            broadcast_threads(listener, options, config, 0, stop, places, watcher)
+    // WebSockets are handed from the serving threads to one of their own.
+    let arrivals = std.sync.Mutex.new(Vec.new<Arrival>())
+    scope {
+        let sockets = fork { socket_thread(arrivals, places, stop, socket_secret(config), most_listeners(options), options.broadcast_per_user) }
+        provide { PasswordGate(options.password_hashes) } {
+            provide { RequestLog(options.log_requests, options.log, true) } {
+                broadcast_threads(listener, options, config, 0, stop, places, arrivals, watcher)
+            }
         }
+        std.tasks.Task.join_ok(move sockets)
     }
+    let _ = std.sync.Mutex.into_inner(move arrivals)
     let _ = std.sync.Mutex.into_inner(move places)
     std.sys.Signals.close(move watcher) ?? ()
     std.sys.Stdio.eprintln("stopped")
 }
 
-fn broadcast_threads(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, started: u64, stop: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, watcher: std.sys.SignalWatcher) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+/// The streams and WebSockets that may be open at once.
+fn most_listeners(options: ServerOptions) -> u64 { std.num.min(options.broadcast_connections, std.num.max(options.max_connections / 2, 1)) }
+
+fn broadcast_threads(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, started: u64, stop: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, arrivals: std.sync.Mutex<Vec<Arrival>>, watcher: std.sys.SignalWatcher) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
     if started >= options.threads {
         wait_for_stop(stop, watcher)
         return
     }
     scope {
-        let thread = fork { broadcast_thread(listener, options, config, stop, places) }
-        broadcast_threads(listener, options, config, started + 1, stop, places, watcher)
+        let thread = fork { broadcast_thread(listener, options, config, stop, places, arrivals) }
+        broadcast_threads(listener, options, config, started + 1, stop, places, arrivals, watcher)
         std.tasks.Task.join_ok(move thread)
     }
 }
 
-fn broadcast_thread(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, stop: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
-    let most = std.num.min(options.broadcast_connections, std.num.max(options.max_connections / 2, 1))
+fn broadcast_thread(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, stop: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, arrivals: std.sync.Mutex<Vec<Arrival>>) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+    let most = most_listeners(options)
     // Never all of a thread's connections: it would stop accepting requests.
     let here = std.num.min(most, std.num.max(options.per_thread() / 2, 1))
     try {
         provide {
             Streams.Here(places, here),
-            Broadcasting(config, places, most, options.broadcast_per_user, options),
+            Broadcasting(config, places, arrivals, most, options.broadcast_per_user, options),
             BroadcastTicks(stop),
             http.SseHub.Memory(http.SseHubConfig {}),
             http.WorkerLane.None,

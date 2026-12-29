@@ -1,0 +1,473 @@
+namespace marrow
+
+// The Pusher protocol (version 7) that Laravel Echo and pusher-js speak, as
+// Reverb does in laravel/rust-framework. Nothing here touches a socket:
+// messages come in as text and go out in each peer's `out`, and socket.blood
+// carries them.
+//
+// Joining a private or presence channel takes two things: the signature
+// `/broadcasting/auth` gave for this connection, and, checked again here and
+// before every message, the sign-in the connection was opened with and the
+// application's own rule. So a signature alone opens nothing, and signing out
+// ends what it opened.
+
+/// The application key clients connect with. It is not a secret.
+pub const BROADCAST_KEY: str = "marrow"
+/// The most channels one connection may be on.
+const MAX_SOCKET_CHANNELS: u64 = 32
+/// The most members one presence channel may have.
+const MAX_PRESENCE_MEMBERS: u64 = 100
+/// The most bytes of one message from a client.
+const MAX_CLIENT_MESSAGE: u64 = 10_240
+/// Messages a connection may send in one `RATE_WINDOW_MS`. Past three times
+/// as many it is closed.
+const RATE_MESSAGES: u64 = 100
+const RATE_WINDOW_MS: u64 = 10_000
+/// How long a connection may be silent before it is pinged, and then before
+/// it is closed.
+const PING_AFTER_MS: u64 = 60_000
+const PONG_WITHIN_MS: u64 = 30_000
+/// The messages that may wait to be written to one connection.
+const MAX_WAITING: u64 = 1024
+
+/// A channel a connection is on.
+struct JoinedChannel {
+    channel: str
+    /// The member's `user_info`, on a presence channel.
+    info: str = ""
+    /// The last broadcast there was when it joined; it gets none older.
+    since: i64
+}
+
+/// One WebSocket connection, as the protocol sees it.
+struct Peer {
+    key: u64
+    /// The sign-in it was opened with. `channels` is not used here.
+    who: Listening
+    socket_id: str
+    joined: Vec<JoinedChannel> = []
+    /// Messages to write.
+    out: Vec<str> = []
+    /// The WebSocket close code, once the connection is to end.
+    ending: Option<u16> = .None
+    seen_ms: u64
+    pinged_ms: u64 = 0
+    window_ms: u64 = 0
+    sent: u64 = 0
+}
+
+fn Peer.find(p: Peer, channel: str) -> Option<u64> {
+    for i in 0..p.joined.len() {
+        if p.joined[i].channel == channel { return .Some(i) }
+    }
+    .None
+}
+
+fn Peer.push(mut p: Peer, message: str) {
+    if p.out.len() < MAX_WAITING { p.out.push(message.clone()) }
+}
+
+/// The connections of one server process.
+struct Hub {
+    /// Derived from the application's key, to check `auth` signatures.
+    secret: str
+    peers: Vec<Peer> = []
+    cursor: BroadcastCursor = BroadcastCursor {}
+    next: u64 = 0
+}
+
+/// The key `auth` signatures are made with.
+fn socket_secret(config: SessionConfig) -> str {
+    std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(config.key), std.bytes.of_str("marrow-broadcasting-channels")))
+}
+
+/// The `auth` value that lets the connection `socket_id` join `channel`, with
+/// `member` as its `channel_data` on a presence channel.
+fn socket_signature(secret: str, socket_id: str, channel: str, member: Option<str>) -> str {
+    let signed = match member {
+        .Some(data) => "$socket_id:$channel:$data"
+        .None => "$socket_id:$channel"
+    }
+    "$BROADCAST_KEY:${std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(signed)))}"
+}
+
+/// Whether `id` has the `digits.digits` form of a socket ID.
+fn socket_id_form(id: str) -> bool {
+    if id.len() > 64 { return false }
+    let parts = id.split(".")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if b < '0' || b > '9' { return false }
+        }
+    }
+    true
+}
+
+/// A presence member as the protocol writes one.
+fn member_json(user: i64, info: str) -> str {
+    "{\"user_id\":${std.json.encode("$user")},\"user_info\":$info}"
+}
+
+/// A message whose `data` is JSON in a string, as Pusher sends its own.
+fn wire_message(event: str, channel: str, data: str) -> str {
+    let on = if channel.is_empty() { "" } else { ",\"channel\":${std.json.encode(channel)}" }
+    "{\"event\":${std.json.encode(event)}$on,\"data\":${std.json.encode(data)}}"
+}
+
+fn error_message(code: u16, message: str) -> str {
+    wire_message("pusher:error", "", "{\"code\":$code,\"message\":${std.json.encode(message)}}")
+}
+
+fn subscription_error(channel: str, kind: str, message: str, status: u16) -> str {
+    wire_message("pusher:subscription_error", channel, "{\"type\":${std.json.encode(kind)},\"error\":${std.json.encode(message)},\"status\":$status}")
+}
+
+/// Adds a connection, told its socket ID, and answers its key.
+fn Hub.open(mut h: Hub, who: Listening, nonce: u64, now_ms: u64) -> u64 {
+    h.next += 1
+    let key = h.next
+    let socket_id = "${nonce % 1_000_000_000 + 1}.$key"
+    let peer = Peer { key, who: who.clone(), socket_id, seen_ms: now_ms }
+    peer.push(wire_message("pusher:connection_established", "", "{\"socket_id\":${std.json.encode(peer.socket_id)},\"activity_timeout\":30}"))
+    h.peers.push(move peer)
+    key
+}
+
+/// Where connection `key` is. Peers are kept in the order of their keys.
+fn Hub.index(h: Hub, key: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = h.peers.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if h.peers[middle].key < key { low = middle + 1 } else { high = middle }
+    }
+    if low < h.peers.len() && h.peers[low].key == key { .Some(low) } else { .None }
+}
+
+/// Forgets a connection that is gone, telling presence channels.
+fn Hub.drop_peer(mut h: Hub, key: u64) needs { sql.Db, Channels, std.sys.Stdio } {
+    let .Some(i) = h.index(key) else { return }
+    h.leave_all(i)
+    let kept: Vec<Peer> = []
+    for peer in h.peers {
+        if peer.key != key { kept.push(peer.clone()) }
+    }
+    h.peers = kept
+}
+
+/// Takes peer `i` off every channel and marks it to be closed with `code`.
+fn Hub.end(mut h: Hub, i: u64, code: u16) needs { sql.Db, Channels, std.sys.Stdio } {
+    if h.peers[i].ending is .Some(_) { return }
+    h.peers[i].ending = .Some(code)
+    h.leave_all(i)
+}
+
+fn Hub.refuse(mut h: Hub, i: u64) needs { sql.Db, Channels, std.sys.Stdio } {
+    h.peers[i].push(error_message(4009, "Connection is unauthorized"))
+    h.end(i, 4009)
+}
+
+fn Hub.leave_all(mut h: Hub, i: u64) needs { sql.Db, Channels, std.sys.Stdio } {
+    while !h.peers[i].joined.is_empty() {
+        let channel = h.peers[i].joined[0].channel.clone()
+        h.leave(i, channel)
+    }
+}
+
+/// Whether a connection other than peer `i` is on `channel` as `user`.
+fn Hub.also_there(h: Hub, i: u64, channel: str, user: i64) -> bool {
+    for j in 0..h.peers.len() {
+        if j != i && h.peers[j].who.user == user && h.peers[j].find(channel) is .Some(_) { return true }
+    }
+    false
+}
+
+fn Hub.leave(mut h: Hub, i: u64, channel: str) needs { sql.Db, Channels, std.sys.Stdio } {
+    let .Some(at) = h.peers[i].find(channel) else { return }
+    let kept: Vec<JoinedChannel> = []
+    for n in 0..h.peers[i].joined.len() {
+        if n != at { kept.push(h.peers[i].joined[n].clone()) }
+    }
+    h.peers[i].joined = kept
+    let user = h.peers[i].who.user
+    if channel.starts_with(PRESENCE_PREFIX) && !h.also_there(i, channel, user) {
+        h.publish(i, channel, wire_message("pusher_internal:member_removed", channel, "{\"user_id\":${std.json.encode("$user")}}"))
+    }
+}
+
+/// Queues `message` for every connection on `channel` except peer `except`.
+/// On a guarded channel each one is asked about again first, and one no longer
+/// allowed is closed instead.
+fn Hub.publish(mut h: Hub, except: u64, channel: str, message: str) needs { sql.Db, Channels, std.sys.Stdio } {
+    for j in 0..h.peers.len() {
+        if j == except || h.peers[j].ending is .Some(_) || h.peers[j].find(channel) is .None { continue }
+        if guarded(channel) && h.peers[j].who.grant(channel) is .None {
+            h.refuse(j)
+            continue
+        }
+        h.peers[j].push(message)
+    }
+}
+
+fn commas(parts: Vec<str>) -> str {
+    let all = ""
+    for part in parts {
+        if !all.is_empty() { all.push(",") }
+        all.push(part)
+    }
+    all
+}
+
+/// The `data` of `subscription_succeeded` on a presence channel: each user
+/// once, however many connections they have.
+fn Hub.roster(h: Hub, channel: str) -> str {
+    let ids: Vec<str> = []
+    let hash: Vec<str> = []
+    let seen: Map<i64, bool> = Map.new<i64, bool>()
+    for peer in h.peers {
+        let .Some(at) = peer.find(channel) else { continue }
+        let user = peer.who.user
+        if seen.contains(user) { continue }
+        seen.insert(user, true)
+        ids.push(std.json.encode("$user"))
+        hash.push("${std.json.encode("$user")}:${peer.joined[at].info}")
+    }
+    "{\"presence\":{\"count\":${ids.len()},\"ids\":[${commas(ids)}],\"hash\":{${commas(hash)}}}}"
+}
+
+/// A message from a client, read.
+struct Incoming {
+    event: str
+    channel: str = ""
+    auth: str = ""
+    channel_data: Option<str> = .None
+    /// The `data` of a client event, as sent.
+    payload: str = "null"
+}
+
+/// The string field `key`, empty when it is missing or `null`.
+fn json_text(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(found) = c.get_field(key)? else { return "" }
+    if found.kind()? is .Null { return "" }
+    found.as_str()?
+}
+
+/// `text` as a Pusher message, or `.None` when it is not one. `data` may be an
+/// object or JSON in a string.
+fn read_message(text: str) -> Option<Incoming> {
+    if text.len() > MAX_CLIENT_MESSAGE || !whole_json(text) { return .None }
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        let message = Incoming { event: json_text(c, "event")?, channel: json_text(c, "channel")? }
+        if message.event.is_empty() { return .None }
+        let .Some(data) = c.get_field("data")? else { return .Some(message) }
+        message.payload = std.text.from_utf8_slice(data.raw()?) ?? "null"
+        if !message.event.starts_with("pusher:") { return .Some(message) }
+        let inner = if data.kind()? is .Str { data.as_str()? } else { message.payload.clone() }
+        if !whole_json(inner) { return .Some(message) }
+        let fields = std.json.Cursor.new(std.bytes.of_str(inner))
+        if !(fields.kind()? is .Object) { return .Some(message) }
+        message.channel = json_text(fields, "channel")?
+        message.auth = json_text(fields, "auth")?
+        let member = json_text(fields, "channel_data")?
+        if !member.is_empty() { message.channel_data = .Some(member) }
+        .Some(message)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Whether `data`, the `channel_data` a signature covers, names `user`.
+fn names_user(data: str, user: i64) -> bool {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(data))
+        json_text(c, "user_id")? == "$user"
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// The connection `key` is still there.
+fn Hub.heard_from(mut h: Hub, key: u64, now_ms: u64) {
+    let .Some(i) = h.index(key) else { return }
+    h.peers[i].seen_ms = now_ms
+    h.peers[i].pinged_ms = 0
+}
+
+/// Handles one message from the connection `key`.
+fn Hub.receive(mut h: Hub, key: u64, text: str, now_ms: u64) needs { sql.Db, Channels, std.sys.Stdio } fails { sql.Error } {
+    let .Some(i) = h.index(key) else { return }
+    if h.peers[i].ending is .Some(_) { return }
+    h.heard_from(key, now_ms)
+    if now_ms - h.peers[i].window_ms >= RATE_WINDOW_MS {
+        h.peers[i].window_ms = now_ms
+        h.peers[i].sent = 0
+    }
+    h.peers[i].sent += 1
+    if h.peers[i].sent > RATE_MESSAGES {
+        h.peers[i].push(error_message(4301, "Rate limit exceeded"))
+        if h.peers[i].sent > RATE_MESSAGES * 3 { h.end(i, 4301) }
+        return
+    }
+    let .Some(message) = read_message(text) else {
+        h.peers[i].push(error_message(4200, "Invalid message format"))
+        return
+    }
+    let event = message.event.clone()
+    if event == "pusher:ping" {
+        h.peers[i].push("{\"event\":\"pusher:pong\",\"data\":\"{}\"}")
+    } else if event == "pusher:pong" {
+        return
+    } else if event == "pusher:subscribe" {
+        h.join(i, message)?
+    } else if event == "pusher:unsubscribe" {
+        h.leave(i, message.channel)
+    } else if event.starts_with("client-") {
+        h.whisper(i, message)
+    } else {
+        h.peers[i].push(error_message(4200, "Invalid message format"))
+    }
+}
+
+fn Hub.join(mut h: Hub, i: u64, message: Incoming) needs { sql.Db, Channels, std.sys.Stdio } fails { sql.Error } {
+    let channel = message.channel.clone()
+    if !channel_name(bare_channel(channel)) {
+        h.peers[i].push(subscription_error(channel, "InvalidChannelName", "Channel name is not plain", 400))
+        return
+    }
+    if h.peers[i].find(channel) is .None && h.peers[i].joined.len() >= MAX_SOCKET_CHANNELS {
+        h.peers[i].push(subscription_error(channel, "LimitReached", "Connection is over channel quota", 429))
+        return
+    }
+    let presence = channel.starts_with(PRESENCE_PREFIX)
+    let info = ""
+    if guarded(channel) {
+        // The signature first: an unsigned request reaches no rule.
+        let member: Option<str> = if presence { message.channel_data.clone() } else { .None }
+        let user = h.peers[i].who.user
+        let signed = std.crypto.ct_eq(message.auth, socket_signature(h.secret, h.peers[i].socket_id, channel, member)) && match member {
+            .Some(data) => names_user(data, user)
+            .None => !presence
+        }
+        let granted: Option<str> = if signed { h.peers[i].who.grant(channel) } else { .None }
+        let .Some(found) = granted else {
+            h.leave(i, channel)
+            h.peers[i].push(subscription_error(channel, "AuthError", "Connection is unauthorized", 403))
+            return
+        }
+        info = found
+    }
+    let user = h.peers[i].who.user
+    let already = h.peers[i].find(channel) is .Some(_)
+    let there = presence && h.also_there(i, channel, user)
+    if presence && !already && !there && h.member_count(channel) >= MAX_PRESENCE_MEMBERS {
+        h.peers[i].push(subscription_error(channel, "LimitReached", "Channel is over member quota", 429))
+        return
+    }
+    if !already {
+        let since = last_broadcast()?
+        h.peers[i].joined.push(JoinedChannel { channel: channel.clone(), info: info.clone(), since })
+    }
+    let data = if presence { h.roster(channel) } else { "{}" }
+    h.peers[i].push(wire_message("pusher_internal:subscription_succeeded", channel, data))
+    if presence && !already && !there {
+        h.publish(i, channel, wire_message("pusher_internal:member_added", channel, member_json(user, info)))
+    }
+}
+
+fn Hub.member_count(h: Hub, channel: str) -> u64 {
+    let seen: Map<i64, bool> = Map.new<i64, bool>()
+    for peer in h.peers {
+        if peer.find(channel) is .Some(_) { seen.insert(peer.who.user, true) }
+    }
+    seen.len()
+}
+
+/// Relays a client event to the others on a guarded channel the sender is on.
+/// The event is rebuilt, so a sender cannot claim another's `user_id`.
+fn Hub.whisper(mut h: Hub, i: u64, message: Incoming) needs { sql.Db, Channels, std.sys.Stdio } {
+    let channel = message.channel.clone()
+    if !guarded(channel) || h.peers[i].find(channel) is .None || !plain_channel(message.event) {
+        h.peers[i].push(error_message(4009, "The client is not a member of the specified channel."))
+        return
+    }
+    if h.peers[i].who.grant(channel) is .None {
+        h.refuse(i)
+        return
+    }
+    let from = if channel.starts_with(PRESENCE_PREFIX) { ",\"user_id\":${std.json.encode("${h.peers[i].who.user}")}" } else { "" }
+    h.publish(i, channel, "{\"event\":${std.json.encode(message.event)},\"channel\":${std.json.encode(channel)},\"data\":${message.payload}$from}")
+}
+
+/// What time brings: new broadcasts, rechecks of guarded channels, pings and
+/// the end of old connections.
+fn Hub.tick(mut h: Hub, now_ms: u64) needs { sql.Db, Channels, std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let start: Option<i64> = .None
+    for i in 0..h.peers.len() {
+        if h.peers[i].ending is .Some(_) { continue }
+        // 4200: the client connects again at once, and is checked anew.
+        if now >= h.peers[i].who.until {
+            h.end(i, 4200)
+            continue
+        }
+        if h.peers[i].pinged_ms != 0 && now_ms - h.peers[i].pinged_ms >= PONG_WITHIN_MS {
+            h.peers[i].push(error_message(4201, "Pong reply not received in time"))
+            h.end(i, 4201)
+            continue
+        }
+        if h.peers[i].pinged_ms == 0 && now_ms - h.peers[i].seen_ms >= PING_AFTER_MS {
+            h.peers[i].pinged_ms = now_ms
+            h.peers[i].push("{\"event\":\"pusher:ping\",\"data\":\"{}\"}")
+        }
+        if now_ms - h.peers[i].who.checked_ms >= BROADCAST_CHECK_MS {
+            h.peers[i].who.checked_ms = now_ms
+            let channels: Vec<str> = []
+            for joined in h.peers[i].joined {
+                if guarded(joined.channel) { channels.push(joined.channel.clone()) }
+            }
+            for channel in channels {
+                if h.peers[i].who.grant(channel) is .None {
+                    h.refuse(i)
+                    break
+                }
+            }
+        }
+        for joined in h.peers[i].joined {
+            start = .Some(match start {
+                .Some(low) => std.num.min(low, joined.since)
+                .None => joined.since
+            })
+        }
+    }
+    let .Some(low) = start else {
+        h.cursor = BroadcastCursor {}
+        return
+    }
+    if now_ms - h.cursor.polled_ms < BROADCAST_POLL_MS { return }
+    h.cursor.polled_ms = now_ms
+    let cursor = h.cursor.clone()
+    let rows: Vec<SentBroadcast> = try { cursor.read(low, now_ms)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("broadcasting: cannot read broadcasts: $e")
+            return
+        }
+    }
+    h.cursor = cursor
+    for row in rows {
+        let message = "{\"event\":${std.json.encode(row.event)},\"channel\":${std.json.encode(row.channel)},\"data\":${std.json.encode(row.data)}}"
+        for i in 0..h.peers.len() {
+            if h.peers[i].ending is .Some(_) { continue }
+            let .Some(at) = h.peers[i].find(row.channel) else { continue }
+            if row.id <= h.peers[i].joined[at].since { continue }
+            if guarded(row.channel) && h.peers[i].who.grant(row.channel) is .None {
+                h.refuse(i)
+                continue
+            }
+            h.peers[i].push(message)
+        }
+    }
+}
