@@ -19,7 +19,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Development | Partial | `blood run`, `blood test`; no watcher |
 | Request lifecycle | Partial | one application layer, `app.blood` |
 | Service container | Blood | `provide` and `needs` |
-| Deployment, Upgrading | Partial | [DEPLOY.md](DEPLOY.md); no release tooling |
+| Deployment, Upgrading | Partial | [DEPLOY.md](DEPLOY.md), [UPGRADE.md](UPGRADE.md); no release tooling |
 | Context, The prelude | Blood | `provide` and `needs`; namespaces need no imports |
 
 ## The basics
