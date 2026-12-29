@@ -288,6 +288,19 @@ let total = marrow.cache_remember("posts:total", 3600, || -> i64 { 42 })?
 
 Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `cache_forget`, `cache_flush`, `cache_increment`, and `cache_put_json`/`cache_get_json` for types with `@derive(std.Json)`. The `make` closure of `cache_remember` cannot fail: handle errors inside it, or use `cache_get_json` and `cache_put_json`. As in Laravel Rust there is no forever and there are no tags.
 
+## Notifications
+
+`marrow.notify(user_id, message, url)` stores one for the `/notifications` page; `unread_count`, `mark_read` and `mark_all_read` go with it. To queue it, with mail alongside (needs `queue:work`):
+
+```blood
+marrow.queue_notification(user.id, marrow.Notice {
+    message: "Invoice paid",
+    mail: .Some(marrow.Mail { to: user.email.clone(), subject: "Invoice paid", body: "Thank you." }),
+})?
+```
+
+Apps made before this need the `marrow.NOTIFICATION_JOB` branch in the `queue:work` loop of `main.blood`.
+
 ## Cache headers
 
 Responses are `private, no-store` unless you say otherwise. Let a route be cached in `routes.table`:

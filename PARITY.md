@@ -108,7 +108,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 |---|---|---|
 | Mail and queue fakes | Partial | `queued_mail` and `queued_jobs` read what a test queued; no assertion helpers or faked job handlers |
 | Mail | Partial | queued and sent by `queue:work` to a mail server on the same machine; plain text, HTML in one built-in layout, and attachments from bytes (no inline images, cc, bcc or own templates). Skipped: signing in to a remote provider (needs an account) |
-| Notifications | Partial | stored per user with a `/notifications` page; mail them yourself with `send_mail` |
+| Notifications | Partial | stored per user with a `/notifications` page, unread count and mark one or all read; `queue_notification` sends the stored and mail channels as one delayable job each. No notification types or per-notifiable channel method, no immediate send over both channels, no custom channels or locale; Slack and SMS skipped. (The stored channel is Marrow's own: Laravel Rust has mail, SMS, Slack and package channels) |
 | Slack, SMS, AI SDK | No | skipped: need outside accounts |
 | Dates and time, Strings | Blood | `std.time`, `std.text` |
 | Lottery | Done | `marrow.lottery(wins, out_of)` |
