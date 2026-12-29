@@ -22,6 +22,9 @@ pub struct Select {
     /// Conditions that no later `or_where` reaches: soft deletes and the key
     /// of a relationship.
     priv fixed: Vec<sql.Query>
+    /// Where in `filters` an `or_where` starts to reach: past the conditions
+    /// there before the scope that is being applied.
+    priv reach: u64
     priv orders: Vec<sql.Query>
     priv limit: Option<i64>
     priv offset: i64
@@ -48,7 +51,7 @@ const SOFT_DELETES: str = "soft_deletes"
 enum RowLock { Open, Update, Share }
 
 pub fn query(table: str) -> Select {
-    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], fixed: [], orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false, scoped: [], soft: false }
+    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], fixed: [], reach: 0, orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false, scoped: [], soft: false }
 }
 
 /// The rows of any of these queries, without repeats. What follows applies to
@@ -188,6 +191,29 @@ pub fn Select.select_as(move q: Select, column: str, alias: str) -> Select {
     q.selecting(sql"$name AS $other")
 }
 
+/// An expression under a name, with any values bound:
+///
+///     marrow.query("posts").select(["id"]).select_raw(sql"length(title) + $extra", "size")
+///
+/// Like `select`, it adds to what is read; select `posts.*` first to keep every
+/// column.
+pub fn Select.select_raw(move q: Select, expression: sql.Query, alias: str) -> Select {
+    let value = expression.clone()
+    let other = sql.ident(alias)
+    q.selecting(sql"$value AS $other")
+}
+
+/// What `sub` reads, one column of one row, under a name. Tie it to the query
+/// around it with `where_column`:
+///
+///     let last = marrow.query("comments").select(["body"]).where_column("comments.post_id", "posts.id").order_by_desc("comments.id").take(1)
+///     marrow.query("posts").select(["posts.*"]).select_sub(last, "last_comment")
+pub fn Select.select_sub(move q: Select, sub: Select, alias: str) -> Select {
+    let rows = sub.inner()
+    let other = sql.ident(alias)
+    q.selecting(sql"($rows) AS $other")
+}
+
 /// Leaves out rows that are the same in every selected column. `count`, `sum`,
 /// `min`, `max` and `avg` are then over the rows that remain.
 ///
@@ -295,6 +321,29 @@ pub fn Select.filter(move q: Select, condition: sql.Query) -> Select {
 
 pub fn Select.where_eq<T: sql.ToVal>(move q: Select, column: str, value: T) -> Select {
     q.filter(sql.eq(column_ref(column), value))
+}
+
+/// The row with this key, of one column or several, for a table whose key is not
+/// `id`. With `first`, `update` and `delete` it reads and writes that row:
+///
+///     let seat = marrow.query("enrollments").where_key([("student_id", sql.int(1)), ("course_id", sql.int(2))])
+///
+/// No later `or_where` reaches it. An empty key or a null in it makes the query
+/// fail with `sql.Error.Usage`, so that it never stands for every row.
+pub fn Select.where_key(move q: Select, key: [(str, sql.Val)]) -> Select {
+    let next = q
+    if key.is_empty() { next.fixed.push(unusable()) }
+    for pair in key {
+        let (column, value) = pair
+        if value.is_null() {
+            next.fixed.push(unusable())
+            continue
+        }
+        let name = column_ref(column)
+        let bound = sql.bind(value.clone())
+        next.fixed.push(sql"$name = $bound")
+    }
+    next
 }
 
 /// Rows whose column holds one of `values`; none when the list is empty.
@@ -436,6 +485,7 @@ fn Select.sealed(move q: Select) -> Select {
     let next = q
     for part in next.filters { next.fixed.push(part.clone()) }
     next.filters = []
+    next.reach = 0
     next
 }
 
@@ -463,23 +513,31 @@ pub fn Select.count_by(move q: Select, column: str, ids: [i64]) -> Map<i64, i64>
     counts
 }
 
-/// Applies a scope, or any other change to the query.
+/// Applies a scope, or any other change to the query. An `or_where` inside it
+/// reaches only the conditions it adds itself, so those already there always
+/// hold: `where_eq(a).scope(s)`, where `s` adds `b` or `c`, reads as
+/// `a AND (b OR c)`. The same goes for `when` and `when_some`.
 pub fn Select.scope(move q: Select, apply: (move Select) -> Select from { apply }) -> Select {
-    apply(move q)
+    let outer = q.reach
+    let inner = q
+    inner.reach = inner.filters.len()
+    let done = apply(move inner)
+    done.reach = outer
+    done
 }
 
 /// Applies `apply` only when `condition` holds:
 ///
 ///     marrow.query("posts").when(mine, { move q => q.where_eq("user_id", user.id) })
 pub fn Select.when(move q: Select, condition: bool, apply: (move Select) -> Select from { apply }) -> Select {
-    if condition { return apply(move q) }
+    if condition { return q.scope(apply) }
     q
 }
 
 /// Applies `apply` to the value only when there is one.
 pub fn Select.when_some<V>(move q: Select, value: Option<V>, apply: (move Select, V) -> Select from { apply }) -> Select {
     match value {
-        .Some(found) => apply(move q, found)
+        .Some(found) => q.scope({ move inner => apply(move inner, found) })
         .None => q
     }
 }

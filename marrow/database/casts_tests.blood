@@ -1,0 +1,108 @@
+namespace marrow
+
+@derive(sql.Row, Eq, Show)
+struct Vault {
+    id: i64
+    secret: Encrypted
+    spare: Option<Encrypted>
+    tags: Json<Vec<str>>
+}
+
+test "an encrypted column holds sealed text that opens only for its context" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql"CREATE TABLE vaults(id INTEGER PRIMARY KEY, secret TEXT NOT NULL, spare TEXT, tags TEXT NOT NULL)".exec()?
+        let crypt = SessionConfig { key: "0123456789abcdef0123456789abcdef", secure: false }.encrypter()
+        let sealed = encrypted(crypt, "vaults.secret:1", "open sesame")?
+        let tags: Json<Vec<str>> = Json { value: ["a", "b"] }
+        let _ = sql"INSERT INTO vaults(id, secret, spare, tags) VALUES(1, $sealed, NULL, $tags)".exec()?
+
+        let stored = sql"SELECT secret FROM vaults".scalar<str>()?
+        assert stored.starts_with("v1:") && !stored.contains("sesame")
+        assert sql"SELECT tags FROM vaults".scalar<str>()? == "[\"a\",\"b\"]"
+
+        let found = sql"SELECT * FROM vaults".query_one<Vault>()?
+        assert found.secret == sealed && found.spare is .None
+        assert found.tags.value.len() == 2 && found.tags.value[1] == "b"
+        assert found.secret.reveal(crypt, "vaults.secret:1") is .Some(plain) && plain == "open sesame"
+        assert found.secret.reveal(crypt, "vaults.secret:2") is .None
+        let printed = "${found}"
+        assert printed.contains("[encrypted]") && !printed.contains("v1:")
+    }
+}
+
+test "a JSON column that is not the type fails to decode" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql"CREATE TABLE vaults(tags TEXT NOT NULL)".exec()?
+        let _ = sql"INSERT INTO vaults(tags) VALUES('nonsense')".exec()?
+        assert (try query("vaults").value<Json<Vec<str>>>("tags")).is_err()
+    }
+}
+
+test "a row is found, changed and deleted by a key of two columns" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql"CREATE TABLE seats(room TEXT NOT NULL, number INTEGER NOT NULL, holder TEXT, PRIMARY KEY(room, number))".exec()?
+        let _ = sql"INSERT INTO seats VALUES('a', 1, 'ada'), ('a', 2, 'bob'), ('b', 1, 'cyd')".exec()?
+        let key: Vec<(str, sql.Val)> = [("room", sql.text("a")), ("number", sql.int(2))]
+        assert query("seats").where_key(key).value<str>("holder")? is .Some(held) && held == "bob"
+        // No `or_where` widens a key.
+        assert query("seats").where_key(key).or_where_eq("room", "b").count()? == 0
+        assert query("seats").where_key(key).where_eq("holder", "zed").or_where_eq("holder", "bob").count()? == 1
+        assert query("seats").where_key(key).update([("holder", sql.text("eve"))])? == 1
+        assert query("seats").where_key(key).delete()? == 1
+        assert query("seats").count()? == 2
+        // Neither no key nor a null one stands for every row.
+        let none: Vec<(str, sql.Val)> = []
+        assert (try query("seats").where_key(none).delete()).is_err()
+        assert (try query("seats").where_key([("room", sql.Val.Null)]).delete()).is_err()
+        assert query("seats").count()? == 2
+    }
+}
+
+@derive(sql.Row)
+struct Listed {
+    name: str
+    size: i64
+    last: Option<str>
+}
+
+test "select takes an expression and a subquery under a name" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql"CREATE TABLE posts(id INTEGER PRIMARY KEY, name TEXT NOT NULL)".exec()?
+        let _ = sql"CREATE TABLE notes(id INTEGER PRIMARY KEY, post_id INTEGER, body TEXT)".exec()?
+        let _ = sql"INSERT INTO posts VALUES(1, 'one'), (2, 'three')".exec()?
+        let _ = sql"INSERT INTO notes VALUES(1, 1, 'old'), (2, 1, 'new')".exec()?
+        let more: i64 = 10
+        let last = query("notes").select(["body"]).where_column("notes.post_id", "posts.id").order_by_desc("notes.id").take(1)
+        let rows = query("posts").select(["name"]).select_raw(sql"length(name) + $more", "size").select_sub(last, "last").order_by("id").all<Listed>()?
+        assert rows.len() == 2
+        assert rows[0].size == 13 && (rows[0].last ?? "") == "new"
+        assert rows[1].size == 15 && rows[1].last is .None
+    }
+}
+
+test "PostgreSQL: casts, composite keys and selected expressions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_pkgz_casts")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let _ = sql"CREATE TABLE vaults(id BIGINT PRIMARY KEY, secret TEXT NOT NULL, spare TEXT, tags JSON NOT NULL)".exec()?
+            let crypt = SessionConfig { key: "0123456789abcdef0123456789abcdef", secure: false }.encrypter()
+            let sealed = encrypted(crypt, "vaults.secret:1", "open sesame")?
+            let tags: Json<Vec<str>> = Json { value: ["a"] }
+            let _ = sql"INSERT INTO vaults(id, secret, spare, tags) VALUES(1, $sealed, NULL, $tags)".exec()?
+            let found = sql"SELECT id, secret, spare, CAST(tags AS TEXT) AS tags FROM vaults".query_one<Vault>()?
+            assert found.tags.value[0] == "a"
+            assert found.secret.reveal(crypt, "vaults.secret:1") is .Some(plain) && plain == "open sesame"
+            let key: Vec<(str, sql.Val)> = [("id", sql.int(1))]
+            let last = query("vaults").select(["secret"]).take(1)
+            assert query("vaults").where_key(key).count()? == 1
+            assert query("vaults").select(["id"]).select_raw(sql"id + 1", "size").select_sub(last, "last").where_key(key).value<i64>("id")? is .Some(_)
+            assert query("vaults").where_key(key).delete()? == 1
+            drop_schema("marrow_pkgz_casts")?
+        }
+    } }
+}

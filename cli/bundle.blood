@@ -9282,6 +9282,98 @@ fn record_steps(steps: Vec<Step>, undo: bool) needs { sql.Db } fails { sql.Error
     }
 }
 "## },
+        File { path: "vendor/marrow/database/casts.blood", text: r##"namespace marrow
+
+// Casts: a model's field takes its type from how it is declared, and these types
+// say how a column is read and written. `bool`, `i64`, `str`, `Option<..>` and
+// `marrow.Decimal` need nothing more; your own type needs `impl sql.FromVal`
+// and `impl sql.ToVal`, as these have.
+
+/// A value kept as JSON text in its column: Laravel's `array` and `object`
+/// casts. A column that does not hold a `T` fails with `sql.Error.Decode`.
+///
+///     pub tags: marrow.Json<Vec<str>>        // marrow.Json { value: ["a"] }
+@derive(Eq, Show)
+pub struct Json<T> {
+    pub value: T
+}
+
+impl<T: std.Json> sql.FromVal for Json<T> {
+    fn from_val(v: sql.Val) -> Json<T> fails { sql.Error } {
+        match v {
+            .Text(s) => try { Json { value: std.json.decode<T>(s.clone())? } } catch {
+                std.json.Bad { .. } => fail sql.Error.Decode
+            }
+            _ => fail sql.Error.Decode
+        }
+    }
+}
+
+impl<T: std.Json> sql.ToVal for Json<T> {
+    fn to_val(x: Json<T>) -> sql.Val fails { sql.Error } { sql.text(std.json.encode(x.value)) }
+}
+
+impl<T: std.Json> sql.Param for Json<T> {
+    fn write_sql(x: Json<T>, mut b: sql.QueryBuilder) { b.push_val(sql.text(std.json.encode(x.value))) }
+}
+
+/// An encrypted column: Laravel's `encrypted` cast. It holds the sealed text, as
+/// `Encrypter.encrypt` writes it, so reading a model needs no key and the plain
+/// text is only had by asking for it. It prints as `[encrypted]` and has no
+/// `std.Json`, so it cannot be serialized by accident.
+///
+///     pub secret: marrow.Encrypted                      // in the model, a TEXT column
+///     let sealed = marrow.encrypted(crypt, "users.secret:7", "s3cret")?
+///     let plain = user.secret.reveal(crypt, "users.secret:7")
+///
+/// Two seals of one text differ, so it cannot be searched or compared in SQL.
+@derive(Eq)
+pub struct Encrypted {
+    priv sealed: str
+}
+
+/// `plain` sealed for this column. `context` names where it is kept and is
+/// needed again to read it, as for `Encrypter.encrypt`.
+pub fn encrypted(crypt: Encrypter, context: str, plain: str) -> Encrypted needs { std.sys.Random } fails { std.os.Errno, std.crypto.AeadError } {
+    Encrypted { sealed: crypt.encrypt(context, plain)? }
+}
+
+/// The plain text, or `.None` when the value was altered, has another context or
+/// was sealed with a key that is no longer listed.
+pub fn Encrypted.reveal(value: Encrypted, crypt: Encrypter, context: str) -> Option<str> {
+    crypt.decrypt(context, value.sealed)
+}
+
+impl sql.FromVal for Encrypted {
+    fn from_val(v: sql.Val) -> Encrypted fails { sql.Error } {
+        match v {
+            .Text(s) => Encrypted { sealed: s.clone() }
+            _ => fail sql.Error.Decode
+        }
+    }
+}
+
+impl sql.ToVal for Encrypted {
+    fn to_val(x: Encrypted) -> sql.Val fails { sql.Error } { sql.text(x.sealed) }
+}
+
+impl sql.Param for Encrypted {
+    fn write_sql(x: Encrypted, mut b: sql.QueryBuilder) { b.push_val(sql.text(x.sealed)) }
+}
+
+impl std.Show for Encrypted {
+    fn show(x: Encrypted, mut s: str) { s.push("[encrypted]") }
+}
+
+/// The fields with `value` for `key` when it was not sent or is blank: how the
+/// generated update handlers keep a hidden column that the form does not show.
+pub fn Params.or_kept(move p: Params, key: str, value: str) -> Params {
+    if p.filled(key) { return p }
+    let pairs: Vec<(str, str)> = [(key.clone(), value.clone())]
+    for pair in p.pairs { pairs.push((pair.0.clone(), pair.1.clone())) }
+    Params { pairs }
+}
+"## },
         File { path: "vendor/marrow/database/chunks.blood", text: r##"namespace marrow
 
 // Reading a long list a part at a time, so it is never all in memory.
@@ -9389,32 +9481,32 @@ pub fn Select.where_group(move q: Select, apply: (move Select) -> Select from { 
 /// `a.or_where(b).where_eq(c)` reads as `(a OR b) AND c`. Global scopes, soft
 /// deletes and the key of a relationship (`Relation.of`) stay outside the OR,
 /// in updates and deletes too. Inside `where_group` it reaches only the group.
-/// An `apply` that adds nothing changes nothing.
+/// Inside `scope`, `when` and `when_some` it reaches only what they add. An
+/// `apply` that adds nothing changes nothing.
 ///
 ///     q.where_eq("published", 1i64).or_where({ move o => o.where_eq("user_id", me) })
 pub fn Select.or_where(move q: Select, apply: (move Select) -> Select from { apply }) -> Select {
     let other = q.group_of(apply)
     if other.is_empty() { return q }
-    let next = q
-    if next.filters.is_empty() {
-        next.filters.push(sql.and_all(other))
-        return next
-    }
-    let before = sql.and_all(next.filters)
-    next.filters = [sql.or_all([before, sql.and_all(other)])]
-    next
+    q.either(sql.and_all(other))
 }
 
 /// As `or_where`, for one equal value.
 pub fn Select.or_where_eq<T: sql.ToVal>(move q: Select, column: str, value: T) -> Select {
     let condition = sql.eq(column_ref(column), value)
+    q.either(condition)
+}
+
+/// The conditions within reach, or `other`.
+fn Select.either(move q: Select, other: sql.Query) -> Select {
     let next = q
-    if next.filters.is_empty() {
-        next.filters.push(condition)
-        return next
+    let kept: Vec<sql.Query> = []
+    let before: Vec<sql.Query> = []
+    for i in 0..next.filters.len() {
+        if i < next.reach { kept.push(next.filters[i].clone()) } else { before.push(next.filters[i].clone()) }
     }
-    let before = sql.and_all(next.filters)
-    next.filters = [sql.or_all([before, condition])]
+    kept.push(if before.is_empty() { other.clone() } else { sql.or_all([sql.and_all(before), other.clone()]) })
+    next.filters = kept
     next
 }
 
@@ -9630,6 +9722,8 @@ fn Mark.values(m: Mark) -> Option<Vec<sql.Val>> {
         let kind = m.t.byte(i)
         let text = m.v[i].clone()
         if kind == 's' {
+            // PostgreSQL takes no NUL in text.
+            if text.contains("\0") { return .None }
             out.push(sql.text(text))
         } else if kind == 'i' {
             let number: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { _ => .None }
@@ -9676,7 +9770,8 @@ fn Select.fits(q: Select, m: Mark, names: [str], spec: [str]) -> bool needs { sq
     let filter = sql.where_all(q.conditions())
     let from = q.from_part()
     let found = sql"SELECT id FROM $from $filter LIMIT 1".scalar_opt<i64>()?
-    let .Some(id) = found else { return true }
+    // With no row to compare with, the first page is as good.
+    let .Some(id) = found else { return false }
     let real = q.mark(names, spec, id, false)?.t
     if real.len() != m.t.len() { return false }
     for i in 0..real.len() {
@@ -10708,6 +10803,9 @@ pub struct Select {
     /// Conditions that no later `or_where` reaches: soft deletes and the key
     /// of a relationship.
     priv fixed: Vec<sql.Query>
+    /// Where in `filters` an `or_where` starts to reach: past the conditions
+    /// there before the scope that is being applied.
+    priv reach: u64
     priv orders: Vec<sql.Query>
     priv limit: Option<i64>
     priv offset: i64
@@ -10734,7 +10832,7 @@ const SOFT_DELETES: str = "soft_deletes"
 enum RowLock { Open, Update, Share }
 
 pub fn query(table: str) -> Select {
-    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], fixed: [], orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false, scoped: [], soft: false }
+    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], fixed: [], reach: 0, orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false, scoped: [], soft: false }
 }
 
 /// The rows of any of these queries, without repeats. What follows applies to
@@ -10874,6 +10972,29 @@ pub fn Select.select_as(move q: Select, column: str, alias: str) -> Select {
     q.selecting(sql"$name AS $other")
 }
 
+/// An expression under a name, with any values bound:
+///
+///     marrow.query("posts").select(["id"]).select_raw(sql"length(title) + $extra", "size")
+///
+/// Like `select`, it adds to what is read; select `posts.*` first to keep every
+/// column.
+pub fn Select.select_raw(move q: Select, expression: sql.Query, alias: str) -> Select {
+    let value = expression.clone()
+    let other = sql.ident(alias)
+    q.selecting(sql"$value AS $other")
+}
+
+/// What `sub` reads, one column of one row, under a name. Tie it to the query
+/// around it with `where_column`:
+///
+///     let last = marrow.query("comments").select(["body"]).where_column("comments.post_id", "posts.id").order_by_desc("comments.id").take(1)
+///     marrow.query("posts").select(["posts.*"]).select_sub(last, "last_comment")
+pub fn Select.select_sub(move q: Select, sub: Select, alias: str) -> Select {
+    let rows = sub.inner()
+    let other = sql.ident(alias)
+    q.selecting(sql"($rows) AS $other")
+}
+
 /// Leaves out rows that are the same in every selected column. `count`, `sum`,
 /// `min`, `max` and `avg` are then over the rows that remain.
 ///
@@ -10981,6 +11102,29 @@ pub fn Select.filter(move q: Select, condition: sql.Query) -> Select {
 
 pub fn Select.where_eq<T: sql.ToVal>(move q: Select, column: str, value: T) -> Select {
     q.filter(sql.eq(column_ref(column), value))
+}
+
+/// The row with this key, of one column or several, for a table whose key is not
+/// `id`. With `first`, `update` and `delete` it reads and writes that row:
+///
+///     let seat = marrow.query("enrollments").where_key([("student_id", sql.int(1)), ("course_id", sql.int(2))])
+///
+/// No later `or_where` reaches it. An empty key or a null in it makes the query
+/// fail with `sql.Error.Usage`, so that it never stands for every row.
+pub fn Select.where_key(move q: Select, key: [(str, sql.Val)]) -> Select {
+    let next = q
+    if key.is_empty() { next.fixed.push(unusable()) }
+    for pair in key {
+        let (column, value) = pair
+        if value.is_null() {
+            next.fixed.push(unusable())
+            continue
+        }
+        let name = column_ref(column)
+        let bound = sql.bind(value.clone())
+        next.fixed.push(sql"$name = $bound")
+    }
+    next
 }
 
 /// Rows whose column holds one of `values`; none when the list is empty.
@@ -11122,6 +11266,7 @@ fn Select.sealed(move q: Select) -> Select {
     let next = q
     for part in next.filters { next.fixed.push(part.clone()) }
     next.filters = []
+    next.reach = 0
     next
 }
 
@@ -11149,23 +11294,31 @@ pub fn Select.count_by(move q: Select, column: str, ids: [i64]) -> Map<i64, i64>
     counts
 }
 
-/// Applies a scope, or any other change to the query.
+/// Applies a scope, or any other change to the query. An `or_where` inside it
+/// reaches only the conditions it adds itself, so those already there always
+/// hold: `where_eq(a).scope(s)`, where `s` adds `b` or `c`, reads as
+/// `a AND (b OR c)`. The same goes for `when` and `when_some`.
 pub fn Select.scope(move q: Select, apply: (move Select) -> Select from { apply }) -> Select {
-    apply(move q)
+    let outer = q.reach
+    let inner = q
+    inner.reach = inner.filters.len()
+    let done = apply(move inner)
+    done.reach = outer
+    done
 }
 
 /// Applies `apply` only when `condition` holds:
 ///
 ///     marrow.query("posts").when(mine, { move q => q.where_eq("user_id", user.id) })
 pub fn Select.when(move q: Select, condition: bool, apply: (move Select) -> Select from { apply }) -> Select {
-    if condition { return apply(move q) }
+    if condition { return q.scope(apply) }
     q
 }
 
 /// Applies `apply` to the value only when there is one.
 pub fn Select.when_some<V>(move q: Select, value: Option<V>, apply: (move Select, V) -> Select from { apply }) -> Select {
     match value {
-        .Some(found) => apply(move q, found)
+        .Some(found) => q.scope({ move inner => apply(move inner, found) })
         .None => q
     }
 }
@@ -27536,13 +27689,17 @@ pub fn prune_workflows(hours: i64 = 168) -> i64 needs { sql.Db, std.sys.Clock } 
     sql.tx_write(|mut tx: sql.Tx| -> i64 {
         provide { sql.InTx(tx.id()) } {
             let ids = sql"SELECT id AS number FROM workflow_runs WHERE status IN ('completed', 'failed', 'cancelled') AND finished_at <= $before".query_as<CachedNumber>()?
+            let count: i64 = 0
             for one in ids {
                 let id = one.number
+                // The run goes first, and only if it is still ended: a retry may
+                // have revived it since it was listed (PostgreSQL).
+                if sql"DELETE FROM workflow_runs WHERE id = $id AND status IN ('completed', 'failed', 'cancelled') AND finished_at <= $before".exec()? != 1 { continue() }
                 forget_run(run_key(id))?
                 let _ = sql"DELETE FROM workflow_signals WHERE run_id = $id".exec()?
-                let _ = sql"DELETE FROM workflow_runs WHERE id = $id".exec()?
+                count += 1
             }
-            ids.len().to_i64()
+            count
         }
     })?
 }
