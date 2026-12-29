@@ -530,7 +530,7 @@ Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting 
 
 ## Two-factor and notifications
 
-- Signed-in users turn on two-factor sign-in at `/two-factor`. Recovery codes are shown once. Turning it off signs out the account's other sessions.
+- Signed-in users turn on two-factor sign-in at `/two-factor`. The setup page shows a QR code, drawn by Marrow itself, and the key to type instead. Recovery codes are shown once; the same page makes new ones after asking for the password. Turning it off signs out the account's other sessions.
 - Secrets are stored encrypted under a key derived from `APP_KEY`, so set it to something permanent. After it changes, codes from the app are refused (the second step is still asked for): sign in with a recovery code, turn two-factor off and set it up again.
 - A secret saved by an earlier version still works and is encrypted the first time it is used.
 - `marrow.notify(user_id, message, url)` adds to the user's `/notifications` page.
