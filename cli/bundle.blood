@@ -1475,7 +1475,7 @@ fn save_profile(user: User, name: str, email: str, config: SessionConfig) -> boo
         // A reset link mailed to the old address must not outlive it.
         let _ = sql"DELETE FROM password_resets WHERE email = $old".exec()?
         let _ = sql"UPDATE users SET verified_at = 0, verify_sent = 0 WHERE id = $id".exec()?
-        send_mail_with(Mail { to: old.clone(), subject: "Your email address was changed", body: "If this was not you, contact the site's owner." }, config.queue_mail, config.key)?
+        send_account_mail(Mail { to: old.clone(), subject: "Your email address was changed", body: "If this was not you, contact the site's owner." }, config.queue_mail, config.key)?
         send_verification(User { id, name: name.clone(), email: email.clone(), role: user.role.clone() }, config)?
     }
     true
@@ -1560,12 +1560,14 @@ pub fn stored_email(email: str) -> Option<str> needs { sql.Db } fails { sql.Erro
 }
 
 /// A one-hour reset token for the account with this email. `.None` when there
-/// is no such account, or one was made less than a minute ago.
+/// is no such account, its stored address is not a bare email address, or one
+/// was made less than a minute ago.
 pub fn create_reset(email: str) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let stored = match stored_email(email)? {
         .Some(found) => found
         .None => return .None
     }
+    if !email_address(stored) { return .None }
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let recent = now + RESET_SECONDS - RESET_PAUSE_SECONDS
     if sql"SELECT COUNT(*) FROM password_resets WHERE email = $stored AND expires > $recent".scalar<i64>()? > 0 { return .None }
@@ -2264,7 +2266,7 @@ fn forgot(req: http.Request, mut session: Session, config: SessionConfig) -> htt
     let email = stored_email(params(req).text("email"))? ?? ""
     if create_reset(email)? is .Some(token) {
         let link = "${config.url}/reset?token=$token&email=${escape_segment(email)}"
-        send_mail_with(Mail { to: email.clone(), subject: "Reset your password", body: "Open this link within an hour: $link" }, config.queue_mail, config.key)?
+        send_account_mail(Mail { to: email.clone(), subject: "Reset your password", body: "Open this link within an hour: $link" }, config.queue_mail, config.key)?
         if user_by_email(email)? is .Some(user) { session.events.push(AuthEvent.PasswordResetLinkSent { user: user.id }) }
     }
     // The same answer either way, so it does not tell who has an account.
@@ -3587,7 +3589,7 @@ fn store_verification(user: User, config: SessionConfig) needs { sql.Db, std.sys
     let expires = now + VERIFY_SECONDS
     let signature = verify_signature(config.key, id, user.email, expires)
     let link = "${config.url}/verify?id=$id&expires=$expires&signature=$signature"
-    send_mail_with(Mail { to: user.email.clone(), subject: "Verify your email address", body: "Open this link within a day: $link" }, config.queue_mail, config.key)?
+    send_account_mail(Mail { to: user.email.clone(), subject: "Verify your email address", body: "Open this link within a day: $link" }, config.queue_mail, config.key)?
 }
 
 /// Marks the account verified if the link is genuine and still in time.
@@ -11905,8 +11907,10 @@ pub fn Routes.patch(mut r: Routes, name: str, pattern: str, id: u32) { r.add(.Pa
 pub fn Routes.options(mut r: Routes, name: str, pattern: str, id: u32) { r.add(.Options, name, pattern, id) }
 
 /// One route for `GET` (and `HEAD`), `POST`, `PUT`, `PATCH`, `DELETE` and
-/// `OPTIONS`. Writes need the CSRF token as on any route, but `GET` does not,
-/// so **a handler that changes data must first check `req.method()`**. It is
+/// `OPTIONS`. `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS` need the CSRF token
+/// as on any route, but `GET` and `HEAD` do not, so **a handler that changes
+/// data must write only when `req.method()` is `POST`, `PUT`, `PATCH` or
+/// `DELETE`**. It is
 /// never a public page, and takes no optional parameters. `id` must be below
 /// 1,000,000.
 pub fn Routes.any(mut r: Routes, name: str, pattern: str, id: u32) {
@@ -14662,6 +14666,16 @@ fn send_mail_with(mail: Mail, queued: bool, key: str) needs { sql.Db, std.sys.Cl
             std.sys.Stdio.eprintln("attached: ${file.name}")
         }
     }
+}
+
+/// Mail about an account goes to one bare address only: a stored address such as
+/// `a<b@c.d>` would otherwise be delivered to the one in the brackets.
+fn send_account_mail(mail: Mail, queued: bool, key: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if !email_address(mail.to) {
+        std.sys.Stdio.eprintln("account mail not sent: the stored address is not a bare email address")
+        return
+    }
+    send_mail_with(mail, queued, key)?
 }
 
 /// Delivers a queued message. `.None` means it was accepted. A permanent
@@ -20091,23 +20105,12 @@ pub fn Errors.min_length(mut e: Errors, field: str, value: str, min: u64) {
     if std.text.char_count(value) < min { e.reject_with(field, "min_length", "is too short (at least $min characters)", [("min", "$min")]) }
 }
 
-/// Rejects text that is not shaped like `name@host.tld`. It does not prove the
-/// address exists.
+/// Rejects anything but one bare `name@host.tld` address in ASCII that mail can
+/// be sent to: no `Name <address>`, spaces, or any of `<>()[]:"\,;`. It does not
+/// prove the address exists.
 pub fn Errors.email(mut e: Errors, field: str, value: str) {
-    let at: u64 = value.len()
-    let ats: u64 = 0
-    let dot = false
-    let space = false
-    for i in 0..value.len() {
-        let c = value.byte(i)
-        if c == '@' {
-            at = i
-            ats += 1
-        }
-        if c == '.' && ats == 1 && i > at + 1 && i + 1 < value.len() { dot = true }
-        if c == ' ' { space = true }
-    }
-    if ats != 1 || at == 0 || !dot || space { e.reject(field, "email", "is not an email address") }
+    let dotted = email_address(value) && value.clone().split("@")[1].contains(".")
+    if !dotted { e.reject(field, "email", "is not an email address") }
 }
 
 /// Rejects a value that was not repeated exactly.
