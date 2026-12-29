@@ -1063,7 +1063,20 @@ let replies = marrow.query("replies").load_by<models.Reply>("comment_id", below,
 let of_one = comments.lookup(story.id) ?? []
 ```
 
-**Has-many-through** reaches the records of a story's comments: `marrow.query("replies").through("comments", "comment_id").where_eq("comments.story_id", story.id)` for one, and `load_through<models.Reply>("comments", "comment_id", "story_id", ids, { r => r.comment_id })` for a whole list, in two queries. These are queries, not fields of the model: a Blood struct cannot gain a field per query and has no reflection to find a relationship by. They do not apply policies or, unless you filter, soft deletes.
+**Has-many-through** reaches the records of a story's comments: `marrow.query("replies").through("comments", "comment_id").where_eq("comments.story_id", story.id)` for one, and `load_through<models.Reply>("comments", "comment_id", "story_id", ids, { r => r.comment_id })` for a whole list, in two queries. These are queries, not fields of the model: a Blood struct cannot gain a field per query and has no reflection to find a relationship by. They do not apply policies or, unless you filter, soft deletes; `marrow.has_many_through` below applies the middle query's.
+
+**Relationship queries.** A relationship is a value built from the related model's `query()`, so its soft deletes and global scopes apply: `has_many`, `has_one`, `belongs_to`, `belongs_to_many(related, "story_tag", "story_id", "tag_id")`, `has_many_through` and `has_one_through(related, middle, far_key, near_key)`, each under `marrow.`.
+
+```
+let replies = marrow.has_many(models.Reply.query(), "comment_id")
+models.Comment.query().has(replies).all<models.Comment>()?
+models.Comment.query().where_has(replies, { move r => r.where_eq("body", "yes") }).count()?
+models.Comment.query().has_count(replies, ">=", 3)
+```
+
+`doesnt_have` and `where_doesnt_have` are the opposites. `with_count`, `with_exists`, `with_sum`, `with_min`, `with_max` and `with_avg` add a column under the name you give: `with_count(replies, "replies_count")`, read into a struct of your own that has it. `replies.of(comment.id)` is one parent's query and `replies.load<models.Reply>(ids, { r => r.comment_id })` loads many parents' at once. `.latest_of_many()` and `.oldest_of_many()`, on a column if you give one, keep one row per parent. A relationship applies no policy. SQLite here lets a subquery of your own (`where_exists`, `sql"..."`) read the outer query only when it reads one table and is not nested deeper; the methods above stay within that.
+
+**Saving through a relationship.** A generated child model has `comment.save_reply(record)` and `comment.save_replies(records)`, which set the reference and create (id 0) or update through the model, hooks and all, the list in one transaction. `record.associate_comment(comment)` only sets the reference, and `dissociate_comment()` clears a nullable one. To touch a parent, call `.touch()` on its query from the child's `created`, `updated` and `deleted` hooks; the table needs `updated_at`.
 
 `marrow make:pivot post tag` links two resources many-to-many: `post.attach_tag(id)`, `post.detach_tag(id)`, `post.tags()` and `tag.posts()`. `post.sync_tags(ids)` links exactly those, and `post.toggle_tags(ids)` flips each; both run in a transaction and return the ids `attached` and `detached`. With extra columns (below), `post.sync_tags_with([(tag_id, [("note", sql.text("x"))])])` also sets them, on new and existing links, and returns the `updated` ids too. Forms for choosing are yours to write.
 
@@ -1279,7 +1292,7 @@ assert marrow.database_count("posts")? == 3
 
 `marrow.assert_database_has`, `assert_database_missing` and `assert_database_count` do the same and say what was found when they fail. `sql.null()` matches NULL, and a column the table does not have is an error rather than a missing row. For one record, `assert models.Post.find(id)? is .None`.
 
-**Upgrading.** Models made earlier keep their code, without `saving`, `change`, `find_many`, `create_many` or `prune`; copy those from a newly generated model if you want them. `make:resource` and `make:pivot` now write code that needs the current framework: in an app made earlier, copy the new `vendor/marrow/` first. Models made earlier keep their derived `find`, `update` and `delete`, and have no hooks. A list made before keeps its Previous and Next handler code and gets the numbered links by itself; `Paging.links` now gives nothing for a single page. A child list added to a parent page made before is not paged.
+**Upgrading.** Models made earlier keep their code, without `save_reply` and the like, `saving`, `change`, `find_many`, `create_many` or `prune`; copy those from a newly generated model if you want them. `make:resource` and `make:pivot` now write code that needs the current framework: in an app made earlier, copy the new `vendor/marrow/` first. Models made earlier keep their derived `find`, `update` and `delete`, and have no hooks. A list made before keeps its Previous and Next handler code and gets the numbered links by itself; `Paging.links` now gives nothing for a single page. A child list added to a parent page made before is not paged.
 
 ## Sessions and CSRF
 
