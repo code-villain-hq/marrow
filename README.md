@@ -158,7 +158,7 @@ Apps made earlier keep working without it. To add it, copy `after` into your mid
 
 ### Optional parameters
 
-A `?` makes the last segments of a `get`, `post` or `delete` route optional:
+A `?` makes the last segments of a `get`, `post`, `put`, `patch` or `delete` route optional:
 
 ```blood
 r.get("archive", "/archive/{year?}/{month?}", ARCHIVE)
@@ -215,6 +215,22 @@ r.fallback("missing", MISSING)                                       // in dispa
 
 - A redirect answers every method and drops the query. It is named after its path, so `protect` can add middleware, and writes still need the CSRF token. The destination may use the path's parameters; naming another one, or taking the host from a parameter, stops the app from starting. Give it an id below 30000000.
 - A fallback handles a `GET` or `HEAD` that no route and no file in `public/` answers, with its session and middleware. Other methods, and a path that takes other methods, keep their 404 or 405. In a group it covers the group's prefix (the longest wins); under `/api/` only one declared under `/api` applies. It is never cached as a public page. A 404 from it gets your own 404 page unless it came from `abort` with a message.
+
+### PATCH, OPTIONS, any method, constraints and exclusions
+
+```blood
+r.patch("posts.rename", "/posts/{id}/name", RENAME)                  // also `options`
+r.any("hook", "/hook", HOOK)                                         // GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS
+r.where_number("posts.rename", "id")                                 // also where_alpha, where_alpha_numeric, where_uuid, where_ulid
+r.where_in("tags.show", "tag", ["a", "b"])                           // and r.constrain("files.show", "name", r"[a-z]+")
+r.without_middleware("admin.status", "auth")                         // after the group that added it
+```
+
+- `any` and `options` routes need the CSRF token like any other. A request with `OPTIONS` needs it too when it carries a session cookie or `Authorization`; a browser's preflight carries neither. `GET` needs none, so **an `any` handler that changes data checks `req.method()` first**. An `any` route is never a public page.
+- A parameter that breaks a constraint is a 404, which a fallback may take. The pattern must match the whole value, and an unsupported one stops the app starting. `spoof_method`, `fall_back` and `restore` apply constraints, so a hand-written app calls one before reading the route.
+- `without_middleware` takes the exact name and fails at startup when the route does not have it. CSRF is not middleware: only `without_csrf` turns it off.
+
+**Global middleware** is in `http/middleware/app.blood`: add names to `global()`, and handle them in `run_global` and, for the response, `after_global`. They run on every request, public pages, the API, sign-in, files and 404s included, but not on CORS preflights under `/api/`, which are answered first. There is no session yet; put anything about who is asking on a route or group. An app made earlier needs `through_global` from `starter/app.blood`.
 
 ### Listing routes
 
