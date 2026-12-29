@@ -578,7 +578,8 @@ Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting 
 - A request over a limit gets 429 (JSON for an API client) with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0` and `X-RateLimit-Reset`. Other responses of a throttled route, and of one behind `token`, carry `X-RateLimit-Limit` and `X-RateLimit-Remaining`, when `middleware.after` returns `marrow.route_after(name, mut session, response)`, as a new app's does. Apps made earlier are limited without it, but need that line for the headers.
 - Behind your own proxy, set `APP_TRUST_PROXY=true` to also limit each client address: 20 sign-ins, 5 registrations and 5 reset requests a minute. The address is the last one in `X-Forwarded-For`, so the proxy must append or set that header. The server cannot see the connection's own address, so without the setting there is no per-client limit. Never set it if visitors can reach the server directly: they would choose their own address. Apps made earlier add `trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true"` to the `SessionConfig` in `main.blood`.
 - `token:create <email> <name> <days>` makes a token that expires.
-- In `console/schedule.blood`: `marrow.due(n)`, `hourly_at`, `daily_at`, `weekly_on`, all UTC.
+- In `console/schedule.blood`: `marrow.due(n)`, `hourly_at`, `daily_at`, `twice_daily_at`, `weekly_on`, `monthly_on`, `last_day_of_month_at`, `quarterly_on`, `yearly_on`, and `marrow.cron("*/15 8-17 * * 1-5")`, all UTC. An expression that cannot be read is never due; `marrow.cron_valid` checks one in a test.
+- Narrow a task with `&&`: `marrow.weekdays()`, `weekends()`, `between("08:00", "17:00")`, `unless_between(..)`, or any condition of your own.
 - To stop a task overlapping its last run, hold a lock in it: `if marrow.lock("report", 86400)? is .Some(owner) { defer try { let _ = marrow.release_lock("report", owner)? } catch { _ => () }  ... }`. `marrow.block_lock(name, seconds, wait)` waits for it.
 - With cron on several servers, `if marrow.on_one_server("report")? { ... }` runs a task on one of them each minute.
 - A new app's `scheduled.run` needs `std.sys.Random` added to its `needs` to take locks.
@@ -590,7 +591,7 @@ Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting 
 - Add your own commands in `console/commands.blood`.
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`.
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
-- Set `SessionConfig { .., languages: marrow.languages(["en", "pl"]) }` and rejected forms and flash messages follow `Accept-Language`. In `lang/pl.txt`, a rule's line is `validation.min_length=:Attribute: co najmniej :min` (or `validation.field.rule`), a name is `validation.attributes.email=adres`, and any other message is keyed by its English text (`Signed out.=Wylogowano.`). Start translated messages with a capital. `session.t(key, values)` and `session.t_choice(key, count)` (`plik|pliki|plików`, `{0}`, `[5,*]`) translate your own pages. Headings and labels of the built-in pages stay English.
+- Set `SessionConfig { .., languages: marrow.languages(["en", "pl"]) }` and rejected forms and flash messages follow `Accept-Language`. In `lang/pl.txt`, a rule's line is `validation.min_length=:Attribute: co najmniej :min` (or `validation.field.rule`), an upload's rules are `file_type` (`:values`) and `file_size` (`:max`, in bytes), a name is `validation.attributes.email=adres`, and any other message is keyed by its English text (`Signed out.=Wylogowano.`). Start translated messages with a capital. `session.t(key, values)` and `session.t_choice(key, count)` (`plik|pliki|plików`, `{0}`, `[5,*]`) translate your own pages. Headings and labels of the built-in pages stay English.
 
 ## Authentication events
 
@@ -833,7 +834,9 @@ let page = marrow.query("posts").cursor_page(marrow.query_value(req, "cursor"), 
 page.items; page.next; page.previous; page.links("/posts")
 ```
 
-`cursor_page` orders by `id`, newest first (pass `true` last for oldest first), and replaces the query's own `order_by`, `take` and `skip`. A cursor is `n` or `p` and an id. It comes from the visitor, so anything not written exactly that way reads as the first page, and the id is only ever bound as a number. It is not signed: a visitor can start at any id, which shows nothing they could not page to, as the query's filters still apply.
+`cursor_page` orders by `id`, newest first (pass `true` last for oldest first), and replaces the query's own `order_by`, `take` and `skip`. A cursor is `n` or `p` and an id. It comes from the visitor, so anything not written exactly that way reads as the first page, and the id is only ever bound as a number. It is not signed (nor is Laravel's): a visitor can start at any id, which shows nothing they could not page to, as the query's filters still apply.
+
+**APIs.** A generated API list takes `?per_page=` (20, at most 100) and answers in the shape of Laravel's paginator: `data`, `current_page`, `last_page`, `per_page`, `total`, `from`, `to`, `path`, the first, last, previous and next page URLs and `links`; a cursor list has `data`, `path`, `per_page`, `next_cursor`, `next_page_url`, `prev_cursor` and `prev_page_url`. In your own handlers use `marrow.per_page(req, 20, 100)`, `paging.json(data, path)` and `page.json(data, path, size)`.
 
 **Public pages.** The page number or cursor is part of the stored page's key: `public_live("posts.index", ["q", "page"])`, and `r.also_vary("posts.show", "replies_page")` for a child list, both written by `make:resource`. A value you read but do not list there is always empty on a public page. A page asked for with a number it does not have, or a cursor naming no record of the list, is shown and not stored (`PublicPage.keep`; set it from `paging.exact(asked)` or `page.exact`).
 
@@ -859,6 +862,17 @@ pub fn Post.closed(move post: Post) -> Post {
 ```
 
 A required reference the state leaves alone gets a new parent from the parent's factory, one for the whole call, or one each when the reference is `:unique`. A nullable reference stays empty. `Model.fake(user_id, n)` builds one record without saving it; edit it to change what every factory makes.
+
+For a sequence, `factory_each` also gives the state the number of the record, from 0. A model with a reference gives its parent a way to make children, and `factory_created` in the model is run for each record a factory saves (Laravel's `afterCreating`):
+
+```blood
+let posts = models.Post.factory_each(3, user.id, { move post, n =>
+    let next = post
+    next.title = "Post ${n + 1}"
+    next
+})?
+let replies = posts[0].has_replies(3)?
+```
 
 `database/seeders.blood` lists seeders by name, one per resource, each saving ten records. `db:seed` runs all of them in order and `db:seed comments` just one, in one transaction. Add your own name to `seeders` and a branch to `seed`. Apps made earlier keep their `seed()` and its lines.
 
