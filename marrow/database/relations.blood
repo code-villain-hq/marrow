@@ -1,0 +1,393 @@
+namespace marrow
+
+// Relationships as values, to filter, count, total and load by. The related
+// side is a query, so give a model's `query()`: its soft deletes and global
+// scopes then apply.
+//
+//     let comments = marrow.has_many(models.Comment.query(), "story_id")
+//     models.Story.query().where_has(comments, { move c => c.where_eq("rating", 5) }).all<models.Story>()?
+//
+// Names are checked and quoted and values bound. A relationship of a table to
+// itself works too; there, name columns in `where_has` without the table.
+
+enum Link {
+    Has { foreign_key: str, local_key: str }
+    Owner { foreign_key: str, owner_key: str }
+    Pivot { table: str, own_key: str, related_key: str }
+    Through { middle: Select, far_key: str, near_key: str }
+}
+
+/// Which row of many a one-of-many relationship takes.
+struct Pick {
+    column: str
+    newest: bool
+}
+
+pub struct Relation {
+    priv related: Select
+    priv link: Link
+    priv pick: Option<Pick>
+}
+
+fn relation(related: Select, move link: Link) -> Relation {
+    Relation { related: related.clone(), link, pick: .None }
+}
+
+/// Rows of `related` whose `foreign_key` holds the parent's `local_key`.
+pub fn has_many(related: Select, foreign_key: str, local_key: str = "id") -> Relation {
+    relation(related, .Has { foreign_key: foreign_key.clone(), local_key: local_key.clone() })
+}
+
+/// As `has_many`, where there is one row at most.
+pub fn has_one(related: Select, foreign_key: str, local_key: str = "id") -> Relation {
+    has_many(related, foreign_key, local_key)
+}
+
+/// The row of `related` whose `owner_key` the parent's `foreign_key` holds.
+pub fn belongs_to(related: Select, foreign_key: str, owner_key: str = "id") -> Relation {
+    relation(related, .Owner { foreign_key: foreign_key.clone(), owner_key: owner_key.clone() })
+}
+
+/// Rows of `related` linked through the join table `pivot`, whose `own_key`
+/// holds the parent's id and `related_key` the related row's.
+pub fn belongs_to_many(related: Select, pivot: str, own_key: str, related_key: str) -> Relation {
+    relation(related, .Pivot { table: pivot.clone(), own_key: own_key.clone(), related_key: related_key.clone() })
+}
+
+/// Rows of `related` reached through `middle`: `far_key` of `related` holds a
+/// `middle` id, and `near_key` of `middle` the parent's id. What `middle` leaves
+/// out, soft-deleted rows say, leads nowhere.
+///
+///     marrow.has_many_through(models.Reply.query(), models.Comment.query(), "comment_id", "story_id")
+pub fn has_many_through(related: Select, middle: Select, far_key: str, near_key: str) -> Relation {
+    relation(related, .Through { middle: middle.clone(), far_key: far_key.clone(), near_key: near_key.clone() })
+}
+
+/// As `has_many_through`, where there is one row at most.
+pub fn has_one_through(related: Select, middle: Select, far_key: str, near_key: str) -> Relation {
+    has_many_through(related, middle, far_key, near_key)
+}
+
+fn Relation.picking(move r: Relation, column: str, newest: bool) -> Relation {
+    let next = r
+    next.pick = .Some(Pick { column: column.clone(), newest })
+    next
+}
+
+/// Of each parent's rows, only the one with the largest `column`, ties going to
+/// the largest id; rows where it is null are never taken. For `has_one`,
+/// `has_many` and the through relationships. Conditions of the related query
+/// apply before the choice, those of `where_has` to the row chosen.
+///
+///     marrow.has_one(models.Comment.query(), "story_id").latest_of_many()
+pub fn Relation.latest_of_many(move r: Relation, column: str = "id") -> Relation { r.picking(column, true) }
+
+/// As `latest_of_many`, with the smallest value and id.
+pub fn Relation.oldest_of_many(move r: Relation, column: str = "id") -> Relation { r.picking(column, false) }
+
+/// The `middle` rows under names of their own, joined to `related`, so that a
+/// column of theirs never gets in the way of one of `related`.
+fn Select.joined_through(move q: Select, middle: Select, far_key: str, near_key: str) -> Select {
+    let rows = middle.clone()
+    let id = column_ref("${middle.table}.id")
+    let near = column_ref("${middle.table}.$near_key")
+    rows.selects = [sql"$id AS marrow_middle", sql"$near AS marrow_near"]
+    let inner = rows.inner()
+    let far = column_ref("${q.table}.$far_key")
+    let next = q
+    next.joins.push(sql"INNER JOIN ($inner) AS marrow_through ON marrow_through.marrow_middle = $far")
+    next
+}
+
+/// The join table's rows, joined to `related` as `joined_through` does.
+fn Select.joined_links(move q: Select, table: str, own_key: str, related_key: str) -> Select {
+    let own = column_ref("$table.$own_key")
+    let other = column_ref("$table.$related_key")
+    let from = sql.ident(table)
+    let id = column_ref("${q.table}.id")
+    let next = q
+    next.joins.push(sql"INNER JOIN (SELECT $other AS marrow_other, $own AS marrow_near FROM $from) AS marrow_through ON marrow_through.marrow_other = $id")
+    next
+}
+
+/// Keeps the picked row of each parent among the rows of `q`.
+fn Relation.picked(r: Relation, move q: Select) -> Select {
+    let .Some(pick) = r.pick else { return q }
+    let candidates = q.clone()
+    let partition = match r.link {
+        .Has { foreign_key, .. } => column_ref("${q.table}.$foreign_key")
+        .Through { middle, far_key, near_key } => {
+            candidates = candidates.joined_through(middle, far_key, near_key)
+            column_ref("marrow_through.marrow_near")
+        }
+        _ => unusable()
+    }
+    let id = column_ref("${q.table}.id")
+    let by = column_ref("${q.table}.${pick.column}")
+    let way = sql.frag(if pick.newest { "DESC" } else { "ASC" })
+    candidates.filters.push(sql"$by IS NOT NULL")
+    candidates.selects = [sql"$id AS marrow_id", sql"ROW_NUMBER() OVER (PARTITION BY $partition ORDER BY $by $way, $id $way) AS marrow_row"]
+    candidates.distinct = false
+    candidates.orders = []
+    candidates.limit = .None
+    candidates.offset = 0
+    let head = candidates.head()
+    let source = candidates.source()
+    q.filter(sql"$id IN (SELECT marrow_id FROM ($head $source) AS marrow_ranked WHERE marrow_row = 1)")
+}
+
+/// Every parent's related rows that `apply` keeps: the query, the column of it
+/// that names a parent, and the parent's column that it matches. Nothing in it
+/// reads the query around, which SQLite here allows only for one table.
+fn Relation.keyed(r: Relation, parent: str, apply: (move Select) -> Select from { apply }) -> (Select, str, str) {
+    let q = apply(r.picked(r.related.clone()))
+    let name = q.table.clone()
+    let (rows, near, own) = match r.link {
+        .Has { foreign_key, local_key } => (q, "$name.$foreign_key", "$parent.$local_key")
+        .Owner { foreign_key, owner_key } => (q, "$name.$owner_key", "$parent.$foreign_key")
+        .Pivot { table, own_key, related_key } => (q.joined_links(table, own_key, related_key), "marrow_through.marrow_near", "$parent.id")
+        .Through { middle, far_key, near_key } => (q.joined_through(middle, far_key, near_key), "marrow_through.marrow_near", "$parent.id")
+    }
+    let kept = column_ref(near)
+    let next = rows.filter(sql"$kept IS NOT NULL")
+    next.orders = []
+    next.limit = .None
+    next.offset = 0
+    (next, near, own)
+}
+
+/// The related rows of one parent, to read, total or narrow further, as
+/// `$story->comments()`. `key` is the parent's id (its `local_key`); for
+/// `belongs_to` the foreign key the record holds.
+///
+///     marrow.has_many(models.Comment.query(), "story_id").of(story.id).latest().take(3)
+pub fn Relation.of(r: Relation, key: i64) -> Select {
+    let q = r.related.clone()
+    let name = q.table.clone()
+    match r.link {
+        .Has { foreign_key, .. } => r.picked(q.where_eq("$name.$foreign_key", key))
+        .Owner { owner_key, .. } => q.where_eq("$name.$owner_key", key)
+        .Pivot { table, own_key, related_key } => {
+            let links = query(table).where_eq("$table.$own_key", key).select(["$table.$related_key"])
+            r.picked(q.where_in_query("$name.id", links))
+        }
+        .Through { middle, far_key, near_key } => {
+            let rows = middle.clone().where_eq("${middle.table}.$near_key", key)
+            rows.selects = [column_ref("${middle.table}.id")]
+            r.picked(q.where_in_query("$name.$far_key", rows))
+        }
+    }
+}
+
+/// Loads the relationship of many parents at once, by parent id, in one query,
+/// two for the through and many-to-many ones. `key` gives what ties a row to its
+/// parent: the foreign key for `has_many`, the owner key for `belongs_to` (whose
+/// `ids` are the foreign keys), the middle row's id for the through ones, and
+/// the row's own id for `belongs_to_many`. `take` and `skip` apply to each
+/// parent on its own. It gives a one-of-many relationship one row each.
+pub fn Relation.load<T: sql.Row + Clone>(r: Relation, ids: [i64], key: (T) -> i64) -> Map<i64, Vec<T>> needs { sql.Db } fails { sql.Error } {
+    let found: Map<i64, Vec<T>> = Map.new()
+    if ids.is_empty() { return found }
+    let q = r.related.clone()
+    let name = q.table.clone()
+    if r.pick is .Some(pick) {
+        let by = column_ref("$name.${pick.column}")
+        let id = column_ref("$name.id")
+        q = q.filter(sql"$by IS NOT NULL")
+        q.orders = if pick.newest { [sql.desc(column_ref("$name.${pick.column}")), sql.desc(id)] } else { [sql.asc(column_ref("$name.${pick.column}")), sql.asc(id)] }
+        q.limit = .Some(1)
+        q.offset = 0
+    }
+    match r.link {
+        .Has { foreign_key, .. } => q.load_by<T>("$name.$foreign_key", ids, key)?
+        .Owner { owner_key, .. } => q.load_by<T>("$name.$owner_key", ids, key)?
+        .Through { middle, far_key, near_key } => {
+            let parents: Map<i64, i64> = Map.new()
+            let rows = middle.clone().where_in("${middle.table}.$near_key", ids)
+            let id = column_ref("${middle.table}.id")
+            let near = column_ref("${middle.table}.$near_key")
+            rows.selects = [sql"$id AS parent", sql"$near AS total"]
+            for row in rows.all<Counted>()? { parents.insert(row.parent, row.total) }
+            q.joined_through(middle, far_key, near_key).load_by<T>("marrow_through.marrow_near", ids, { row => parents.lookup(key(row)) ?? 0 })?
+        }
+        .Pivot { table, own_key, related_key } => {
+            let links = query(table).where_in("$table.$own_key", ids)
+            let own = column_ref("$table.$own_key")
+            let other = column_ref("$table.$related_key")
+            links.selects = [sql"$own AS parent", sql"$other AS total"]
+            let pairs = links.all<Counted>()?
+            if pairs.is_empty() { return found }
+            let wanted: Vec<i64> = []
+            for pair in pairs { wanted.push(pair.total) }
+            let skipped = q.offset
+            let most = q.limit ?? std.i64.MAX
+            q.limit = .None
+            q.offset = 0
+            let id = column_ref("$name.id")
+            q.orders.push(sql.asc(id))
+            let rows = q.where_in("$name.id", wanted).all<T>()?
+            for parent in ids {
+                let linked: Set<i64> = Set.new()
+                for pair in pairs {
+                    if pair.parent == parent { let _ = linked.insert(pair.total) }
+                }
+                let held: Vec<T> = []
+                let passed: i64 = 0
+                for row in rows {
+                    if !linked.contains(key(row.clone())) { continue }
+                    if passed < skipped {
+                        passed += 1
+                    } else if held.len().to_i64() < most {
+                        held.push(row.clone())
+                    }
+                }
+                if !held.is_empty() { found.insert(parent, held) }
+            }
+            found
+        }
+    }
+}
+
+fn unchanged(move q: Select) -> Select { q }
+
+fn Select.matching(move q: Select, rel: Relation, wanted: bool, apply: (move Select) -> Select from { apply }) -> Select {
+    let (rows, near, own) = rel.keyed(q.table, apply)
+    rows.selects = [column_ref(near)]
+    let keys = rows.inner()
+    let mine = column_ref(own)
+    if wanted { return q.filter(sql"$mine IN ($keys)") }
+    let again = column_ref(own)
+    q.filter(sql"($mine IS NULL OR $again NOT IN ($keys))")
+}
+
+/// Keeps the rows that have a related one.
+pub fn Select.has(move q: Select, rel: Relation) -> Select { q.matching(rel, true, unchanged) }
+
+/// Keeps the rows without a related one.
+pub fn Select.doesnt_have(move q: Select, rel: Relation) -> Select { q.matching(rel, false, unchanged) }
+
+/// Keeps the rows that have a related one that `apply` keeps. `apply` may use
+/// `where_has` in turn.
+pub fn Select.where_has(move q: Select, rel: Relation, apply: (move Select) -> Select from { apply }) -> Select {
+    q.matching(rel, true, apply)
+}
+
+/// Keeps the rows without a related one that `apply` keeps.
+pub fn Select.where_doesnt_have(move q: Select, rel: Relation, apply: (move Select) -> Select from { apply }) -> Select {
+    q.matching(rel, false, apply)
+}
+
+/// Keeps the rows whose number of related ones compares so to `count`;
+/// `comparison` is `=`, `!=`, `<`, `<=`, `>` or `>=`, anything else fails.
+///
+///     models.Story.query().has_count(comments, ">=", 3)
+pub fn Select.has_count(move q: Select, rel: Relation, comparison: str, count: i64) -> Select {
+    // Whether a parent with no related row at all is among those wanted.
+    let none = match comparison {
+        "=" => 0i64 == count
+        "!=" => 0i64 != count
+        "<" => 0i64 < count
+        "<=" => 0i64 <= count
+        ">" => 0i64 > count
+        ">=" => 0i64 >= count
+        _ => return q.filter(unusable())
+    }
+    let (rows, near, own) = rel.keyed(q.table, unchanged)
+    if !rows.groups.is_empty() || !rows.havings.is_empty() || rows.distinct { return q.filter(unusable()) }
+    rows.selects = [column_ref(near)]
+    rows.groups = [column_ref(near)]
+    let how = sql.frag(comparison)
+    let holds = sql"COUNT(*) $how $count"
+    rows.havings = [if none { sql"NOT ($holds)" } else { holds }]
+    let keys = rows.inner()
+    let mine = column_ref(own)
+    if !none { return q.filter(sql"$mine IN ($keys)") }
+    let again = column_ref(own)
+    q.filter(sql"($mine IS NULL OR $again NOT IN ($keys))")
+}
+
+/// `SELECT` over the related rows of the row of `parent` around: `open`, the
+/// column or `*`, `close`. Their order and `take` do not count.
+fn Relation.totalled(r: Relation, parent: str, open: str, column: str, close: str) -> sql.Query {
+    let (rows, near, own) = r.keyed(parent, unchanged)
+    if !rows.groups.is_empty() || !rows.havings.is_empty() || rows.distinct || !(rows.lock is .Open) { return unusable() }
+    let name = rows.table.clone()
+    let key = near
+    // A table related to itself goes under another name, to tell it from the
+    // one around.
+    if name == parent {
+        let kept = column_ref(near)
+        let every = column_ref("$name.*")
+        rows.selects = [sql"$kept AS marrow_key", every]
+        rows = from_sub(rows, "marrow_related")
+        name = "marrow_related"
+        key = "marrow_related.marrow_key"
+    }
+    // A name only: `ident` refuses anything else.
+    let what = if column.is_empty() { sql.frag("*") } else {
+        let table = sql.ident(name)
+        let field = sql.ident(column)
+        sql"$table.$field"
+    }
+    let left = column_ref(key)
+    let right = column_ref(own)
+    let narrowed = rows.filter(sql"$left = $right")
+    let source = narrowed.source()
+    let before = sql.frag(open)
+    let after = sql.frag(close)
+    sql"(SELECT $before$what$after $source)"
+}
+
+/// One more column, beside those already read, or all of them.
+fn Select.beside(move q: Select, value: sql.Query, alias: str) -> Select {
+    let next = q
+    if next.selects.is_empty() && next.groups.is_empty() { next.selects.push(column_ref("${next.table}.*")) }
+    let name = sql.ident(alias)
+    next.selects.push(sql"$value AS $name")
+    next
+}
+
+/// Reads the number of related rows as the column `alias`, which `order_by`
+/// takes too. Read the rows into a struct of your own that has it:
+///
+///     @derive(sql.Row)
+///     struct Listed { id: i64, title: str, comments_count: i64 }
+///     models.Story.query().with_count(comments, "comments_count").order_by_desc("comments_count").all<Listed>()?
+pub fn Select.with_count(move q: Select, rel: Relation, alias: str) -> Select {
+    let total = rel.totalled(q.table, "COUNT(", "", ")")
+    q.beside(total, alias)
+}
+
+/// Reads whether there is a related row, a `bool`, as `alias`.
+pub fn Select.with_exists(move q: Select, rel: Relation, alias: str) -> Select {
+    let total = rel.totalled(q.table, "COUNT(", "", ")")
+    q.beside(sql"$total > 0", alias)
+}
+
+fn Select.with_total(move q: Select, rel: Relation, column: str, alias: str, open: str, close: str) -> Select {
+    // No column would total every one.
+    if column.is_empty() { return q.beside(unusable(), alias) }
+    let total = rel.totalled(q.table, open, column, close)
+    q.beside(total, alias)
+}
+
+/// Reads the total of a column of the related rows, 0 when there are none. Read
+/// it into a `marrow.Decimal`: PostgreSQL adds whole numbers up into a decimal.
+pub fn Select.with_sum(move q: Select, rel: Relation, column: str, alias: str) -> Select {
+    q.with_total(rel, column, alias, "COALESCE(SUM(", "), 0)")
+}
+
+/// The smallest value among the related rows, or null.
+pub fn Select.with_min(move q: Select, rel: Relation, column: str, alias: str) -> Select {
+    q.with_total(rel, column, alias, "MIN(", ")")
+}
+
+/// The largest value among the related rows, or null.
+pub fn Select.with_max(move q: Select, rel: Relation, column: str, alias: str) -> Select {
+    q.with_total(rel, column, alias, "MAX(", ")")
+}
+
+/// The average, an `f64`, or null.
+pub fn Select.with_avg(move q: Select, rel: Relation, column: str, alias: str) -> Select {
+    q.with_total(rel, column, alias, "CAST(AVG(", ") AS DOUBLE PRECISION)")
+}
