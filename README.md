@@ -161,13 +161,19 @@ r.get("archive", "/archive/{year?}/{month?}", ARCHIVE)
 
 ### Route model binding
 
-Laravel Rust hands a handler the model its route names. Blood cannot read a handler's arguments to do that, so generated models have the lookup to call first:
+The handlers `make:resource` writes for one record are given it, for web and API routes: `show(record: models.Comment, ..)`, `edit`, `update`, `destroy` and their `api_` forms. The dispatch in `routes/web.blood` and `api.blood` loads it by id, answers 404 when there is none, asks the policy (403 or 404, as above) and only then calls the handler. So a handler you add beside them that takes a record must be given one the same way.
+
+Blood cannot read a handler's arguments at run time, so a route you write yourself does the loading in its dispatch:
 
 ```blood
 let comment = models.Comment.viewable(id, user)?     // also changeable, deletable
 ```
 
-It answers 404 when there is no such record, and the policy's 403 or 404 when `user` may not. For your own models, `find_or_fail` then `can_view(user).authorize()?` does the same. A nested route still has to check that the record belongs to its parent.
+For your own models, `find_or_fail` then `can_view(user).authorize()?` does the same.
+
+A `@derive` on a handler could generate that line, since Blood lets a deriver read a function's signature and write another function. Marrow has none: you still write the route and its dispatch, so it would only move `viewable` from that line into an attribute.
+
+Apps made earlier keep their handlers as they are. `make:resource` needs the current `vendor/marrow`, and says so if it is older.
 
 ### Typed URL functions
 
@@ -188,7 +194,9 @@ r.shallow_resource("posts.likes", "/posts/{post}/likes", LIKES)
 - An action left out has no route and no URL. A name no resource has stops the app from starting, so a typo cannot leave a route open.
 - A nested resource takes the parent's parameter in its path, and `url("posts.comments.show", ["4", "9"])` needs both. `marrow.action(req, COMMENTS)` gives the comment's id and `marrow.route_number(req, 0)` the post's.
 - `shallow_resource` drops the parent for one existing record: `/likes/{id}`, named `likes.show`, `likes.edit` and so on. There `route_number(req, 0)` is the record itself.
-- **Nothing checks that the child belongs to the parent.** Compare them in the handler, and check the [policy](#policies) as for any record. `make:resource` does not generate nested resources.
+- **A child is reached only under its own parent** by the handlers `make:resource` writes. Mount one as `r.resource("posts.comments", "/posts/{post}/comments", COMMENTS)`, where `post` is a `references` column of the comment (or `{user}`, its owner): `/posts/5/comments/9` answers 404 unless comment 9 is post 5's, before the policy is asked. Any other `{..}` in the path, such as a grandparent or a locale, is refused the same way. The generated list and create handlers answer 404 under a parent, since they would not keep to it, and the generated views link to the flat routes. Unlike Laravel Rust, which scopes a nested binding only when asked to or given a custom key, this is always on.
+- In a handler you write, say so, before the policy: `marrow.child_of(comment.post_id, marrow.route_number(req, 0))?`, or for a generated model `models.Comment.placed(id, table().parents(req, true))?`.
+- `make:resource` does not generate the nested routes or views themselves.
 
 ### Redirect and fallback routes
 
