@@ -1,0 +1,142 @@
+namespace marrow
+
+priv fn request_table() -> Routes {
+    let r = Routes.new()
+    r.get("open", "/open", 10)
+    r.get("personal", "/personal", 11)
+    r.get("own", "/own", 12)
+    r.cache_headers("open", CacheHeaders { public: true, max_age: .Some(300), etag: true })
+    r.cache_headers("personal", CacheHeaders { public: true, max_age: .Some(300) })
+    r.cache_headers("own", CacheHeaders { public: true })
+    r
+}
+
+layer Requested: http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        request_table().register(mut b)?
+        b.add(.Get, "/api/thing", 20)?
+        b.add(.Post, "/api/thing", 21)?
+        b.add(.Get, "/file/*path", 22)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let routes = request_table()
+        let id = req.route_id()
+        if id == 21 {
+            let status: u16 = try { let _ = json_body<Note>(req)?
+                200
+            } catch { Abort { status, .. } => status }
+            return http.Response.empty(status)
+        }
+        if id == 22 { return secure(download_file(req, "marrow/http", req.param(0) ?? "")) }
+        let answer = if id == 11 {
+            http.Response.text(200, "<input name=\"_token\">")
+        } else if id == 12 {
+            http.Response.text(200, "mine").with_header("Cache-Control", "private, max-age=5")
+        } else {
+            http.Response.text(200, "hello ${query_params(req).text("q")}")
+        }
+        secure(routes.cached(req, answer))
+    }
+}
+
+fn header_of(response: http.Response, name: str) -> str { response.header(name) ?? "" }
+
+test "query values are decoded and read by type" {
+    let q = Params { pairs: [("n", "7"), ("on", "on"), ("t", "1"), ("t", "2"), ("empty", ""), ("q", "a b")] }
+    assert q.number("n") == .Some(7)
+    assert q.number("q") is .None
+    assert q.boolean("on")
+    assert q.has("empty") && !q.filled("empty") && !q.has("none")
+    assert q.text_or("empty", "d") == "d"
+    assert q.all("t").len() == 2
+    provide { std.sys.Host, Requested } {
+        assert (std.text.from_utf8_slice(http.call(.Get, "/api/thing?q=+a%20b+&x=1").body.as_bytes()) ?? "") == "hello a b"
+    }
+}
+
+test "cache headers apply only to a response for anyone" {
+    provide { std.sys.Host, Requested } {
+        let open = http.call(.Get, "/open")
+        assert header_of(open, "Cache-Control") == "public, max-age=300"
+        assert header_of(open, "Vary") == "Cookie, Authorization"
+        let tag = header_of(open, "ETag")
+        assert !tag.is_empty()
+        let again = http.call(.Get, "/open", "If-None-Match: $tag\r\n")
+        assert again.status == 304
+        assert again.body.as_bytes().len() == 0
+        for name in ["Cookie", "Authorization"] {
+            let value = if name == "Cookie" { "marrow_session=x" } else { "Bearer x" }
+            let signed = http.call(.Get, "/open", "$name: $value\r\nIf-None-Match: $tag\r\n")
+            assert signed.status == 200
+            assert header_of(signed, "Cache-Control") == "private, no-store"
+            assert header_of(signed, "ETag") == ""
+        }
+        assert header_of(http.call(.Get, "/personal"), "Cache-Control") == "private, no-store"
+        assert header_of(http.call(.Get, "/own"), "Cache-Control") == "private, max-age=5"
+        assert header_of(http.call(.Get, "/api/thing"), "Cache-Control") == "private, no-store"
+    }
+}
+
+test "any origin may call the api, without cookies" {
+    provide { std.sys.Host, Requested } {
+        provide { CrossOrigin(Cors {}) } {
+            let read = http.call(.Get, "/api/thing", "Origin: https://other.example\r\n")
+            assert header_of(read, "Access-Control-Allow-Origin") == "*"
+            assert header_of(read, "Access-Control-Allow-Credentials") == ""
+            let web = http.call(.Get, "/open", "Origin: https://other.example\r\n")
+            assert header_of(web, "Access-Control-Allow-Origin") == ""
+            let asked = http.call(.Options, "/api/thing", "Origin: https://other.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization\r\n")
+            assert asked.status == 204
+            assert header_of(asked, "Access-Control-Allow-Methods") == "POST"
+            assert header_of(asked, "Access-Control-Allow-Headers") == "authorization"
+        }
+    }
+}
+
+test "cookies cross origins only for a listed origin" {
+    let origins: Vec<str> = ["*", "https://app.example", "https://*.trusted.example"]
+    provide { std.sys.Host, Requested } {
+        provide { CrossOrigin(Cors { origins, credentials: true }) } {
+            for good in ["https://app.example", "https://a.trusted.example"] {
+                let read = http.call(.Get, "/api/thing", "Origin: $good\r\n")
+                assert header_of(read, "Access-Control-Allow-Origin") == good
+                assert header_of(read, "Access-Control-Allow-Credentials") == "true"
+                assert header_of(read, "Vary") == "Origin"
+            }
+            for bad in ["null", "https://evil.example", "https://trusted.example", "https://a.trusted.example.evil.example", "https://evil.example/.trusted.example", "http://app.example"] {
+                let read = http.call(.Get, "/api/thing", "Origin: $bad\r\n")
+                assert header_of(read, "Access-Control-Allow-Origin") == "*"
+                assert header_of(read, "Access-Control-Allow-Credentials") == ""
+            }
+        }
+    }
+}
+
+test "downloads stay inside their folder and their header" {
+    assert content_disposition("a.csv") == "attachment; filename=\"a.csv\""
+    assert content_disposition("é \"x\"\r\n.pdf") == "attachment; filename=\"_ _x___.pdf\"; filename*=UTF-8''%C3%A9%20%22x%22%0D%0A.pdf"
+    provide { std.sys.Host, Requested } {
+        let got = http.call(.Get, "/file/cors.blood")
+        assert got.status == 200
+        assert header_of(got, "Content-Disposition") == "attachment; filename=\"cors.blood\""
+        assert header_of(got, "Cache-Control") == "private, no-store"
+        for bad in ["/file/../package.blood", "/file/%2e%2e/package.blood", "/file/%2e%2e%2fpackage.blood", "/file/..%5cpackage.blood", "/file/%2fetc%2fpasswd", "/file/.gitignore", "/file/nothing", "/file/cors.blood/"] {
+            assert http.call(.Get, bad).status != 200
+        }
+    }
+}
+
+@derive(std.Json)
+struct Note {
+    pub title: str
+}
+
+test "a JSON body is read into a type" {
+    provide { std.sys.Host, Requested } {
+        assert http.call(.Post, "/api/thing", "", "{\"title\":\"hi\"}").status == 200
+        assert http.call(.Post, "/api/thing", "", "{").status == 400
+        assert http.call(.Post, "/api/thing", "", "{\"title\":1}").status == 422
+    }
+}

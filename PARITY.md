@@ -29,9 +29,9 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Routing | Partial | named resource and plain routes, partial, nested and shallow resources, redirect and fallback routes, groups, `_method` spoofing, `route:list`; a terminal `*name` wildcard; no optional parameters, no route model binding (a nested route does not check the child belongs to the parent), no single resources, redirects do not carry the query |
 | Handlers | Partial | plain functions; arguments are not injected |
 | Middleware | Partial | per-route and per-group, on web and `/api/` routes, run before the handler and again on the response before it is sent, with text parameters (`role:admin`); no typed parameters, no excluding a group's middleware beyond CSRF, no global middleware; CSRF, security headers and log are fixed |
-| Requests | Partial | urlencoded and multipart forms, trimmed except passwords, one or several files per field |
+| Requests | Partial | urlencoded and multipart forms, trimmed except passwords, one or several files per field; query string and typed JSON bodies; no content negotiation beyond asking for JSON, no typed input structs |
 | Validation | Partial | presence, length, email, url, date, alpha-dash, accepted, confirmed, same, different, one of, integer, boolean, timestamp, numeric bounds, uuid, exists, required if/with, unique (generated); custom messages; written as calls, no nested or array rules |
-| Responses | Partial | pages, redirects (back and to the intended page), error pages, JSON under `/api/` and for clients that ask, `created` and `no_content` |
+| Responses | Partial | pages, redirects (back and to the intended page), error pages, JSON under `/api/` and for clients that ask, `created` and `no_content`; downloads of files and generated content; CORS as Laravel (any origin on `/api/`, without cookies); no streamed responses or inline file responses beyond stored uploads |
 | URL generation | Partial | `routes.url(name, args)` and `url_with` for a query string, `absolute_url`; `signed_url`, `temporary_signed_url` and `signed` middleware on web routes only; no typed URL functions, so mistakes show up at run time |
 | Session | Partial | signed cookie (readable, about 1.8 KB) with text values and flash; sign-ins are recorded on the server and can be ended at `/sessions` |
 | Cookies | Blood | `http.Cookie` |
@@ -46,7 +46,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 |---|---|---|
 | Views, Templates | Partial | `html"..."` functions, escaped; `public/app.css` restyles every page; the built-in pages' markup is fixed |
 | Head metadata | Partial | title, description and canonical link with `marrow.page_with`; prefetch and preload hints are added by themselves |
-| Cache headers middleware | Partial | no per-route directives; everything is `private, no-store` except assets and public pages |
+| Cache headers middleware | Done | `cache_headers` per route with ETag; stricter than Laravel: never for a request with a session cookie or token |
 | Islands (not in Laravel Rust) | Partial | `marrow make:island`, Blood compiled to WebAssembly |
 | Inertia | No | skipped: needs your decision on a JavaScript framework and build tool |
 

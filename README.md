@@ -226,6 +226,50 @@ HTML forms send only GET and POST. Add `marrow.method_field("DELETE")` (or `"PUT
 
 **Apps made earlier** get none of the following until edited, as in `starter/`: the middleware loop in `api.blood` (**without it, route middleware is silently not applied to `/api/`**), and `marrow.spoof_method` and the `csrf_exempt` branch in `app.blood` (without them `_method` and `without_csrf` do nothing).
 
+## Query strings and JSON bodies
+
+`marrow.query_params(req)` reads the query string, trimmed like form fields. It and `marrow.params(req)` share `text`, `text_or`, `has`, `filled`, `number`, `boolean` and `all` (for a repeated field):
+
+```blood
+let filters = marrow.query_params(req)
+let page = filters.number("page") ?? 1
+```
+
+`marrow.json_body<NewNote>(req)?` decodes a JSON body into a `@derive(std.Json)` struct. A body that is not JSON answers 400, and one that does not fit the struct 422, naming the field. It trims nothing.
+
+## Downloads
+
+```blood
+marrow.download("users.csv", csv)                                // text made here
+marrow.download_bytes("photo.png", bytes)
+marrow.download_file(req, "storage/reports", name, "Report.pdf")  // a file on disk
+```
+
+Check first that the visitor may have the file. `download_file`'s path may come from a visitor: `..`, a leading `/`, a backslash, control characters, names starting with a dot and symbolic links all answer 404. The download name is safe in the header whatever it holds. Downloads are `private, no-store`.
+
+## Cache headers
+
+Responses are `private, no-store` unless you say otherwise. Let a route be cached in `routes.table`:
+
+```blood
+r.cache_headers("pricing", marrow.CacheHeaders { public: true, max_age: .Some(300), etag: true })
+```
+
+The fields are Laravel's directives: `public`, `no_cache`, `no_store`, `must_revalidate`, `immutable`, `max_age`, `s_maxage` and `etag` (a `304` to a browser that has the page). Only a `200` to a `GET` or `HEAD` changes, and a `Cache-Control` the handler sets wins. Unlike Laravel, a request with a session cookie or an `Authorization` header, and a response with a cookie or a CSRF token, stays `private, no-store`; a handler's own `public` is taken back for them too. If your app tells visitors apart some other way (another cookie, their address), do not make those routes `public`.
+
+The app applies them with `table.cached(req, response)` in `app.blood`, after the session is saved. **Apps made before this** need that call to use `cache_headers`; `starter/app.blood` shows where.
+
+## CORS
+
+A new app lets pages on any origin call `/api/`, without cookies, as Laravel does: `main.blood` wraps it in `marrow.CrossOrigin(marrow.Cors {})`, which also answers preflight requests. To narrow it:
+
+```blood
+let origins: Vec<str> = ["https://app.example.com", "https://*.example.dev"]
+provide { marrow.CrossOrigin(marrow.Cors { origins, max_age: .Some(600) }) } { .. }
+```
+
+`paths` are prefixes, `methods` and `headers` allow what is asked when empty, and `exposed` names response headers a script may read. `credentials: true` lets cookies through only for origins you listed or matched with `https://*.domain`, never for `*` (Laravel echoes any origin there; Marrow does not). Paths outside `/api/` use the session cookie, so add them only with care. **Apps made before this** send no CORS headers until they add the wrapper.
+
 ## Caching and public pages
 
 Nothing is cached unless you say so. Every response is `Cache-Control: private, no-store` except files in `public/` and public pages.
