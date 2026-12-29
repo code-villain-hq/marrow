@@ -54,7 +54,7 @@ Compared with Laravel Rust (https://laravel.com/rust/docs/) on 2026-12-28. Work 
 - [x] Password confirmation; intended redirect after sign-in
 - [x] Rate limit middleware with `Retry-After` and `X-RateLimit` headers
 - [ ] Recovery codes can be regenerated; QR code for two-factor
-- [ ] Account deletion; rehash passwords on sign-in; check a reset link before showing the form
+- [x] Account deletion; rehash passwords on sign-in; check a reset link before showing the form
 - [ ] Authentication events
 - [ ] Generator can create API routes for a resource
 
@@ -69,13 +69,13 @@ Take along when building the items above: an `Access` result for policies, one p
 
 ## 6. More missing features found there
 
-- [ ] Trusted proxies and hosts; body size limits and timeouts per route
+- [ ] Trusted proxies and hosts; body size limits and timeouts per route -- trusted hosts and body limits done; per-route timeouts and a proxy address list: Blood cannot (no such route policy, no peer address)
 - [ ] App key rotation, encrypted columns, encrypted session cookie
-- [ ] Jobs sent after commit; retries with backoff, unique jobs, chains and batches
-- [ ] Scheduler overlap protection and cache locks
+- [x] Jobs sent after commit; retries with backoff, unique jobs, chains and batches
+- [x] Scheduler overlap protection and cache locks
 - [ ] Request IDs, structured logging, debug error page, graceful shutdown
-- [ ] Mail and queue fakes for tests; typed console arguments and prompts
-- [ ] HTML mail layouts and attachments
+- [x] Mail and queue fakes for tests; typed console arguments and prompts
+- [x] HTML mail layouts and attachments
 
 ## 7. Caching, prebuilding and islands (asked for on 2026-12-28)
 
