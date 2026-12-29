@@ -113,7 +113,10 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
         let _ = routes.table().fall_back(mut req)
         // Signing an app in (`POST /api/tokens`) comes first: it has no
         // token yet.
-        let answer = match marrow.auth_api(req, config) {
+        let signing: Vec<marrow.AuthEvent> = []
+        let signed = marrow.auth_api_heard(req, config, mut signing)
+        events.heard(config, signing)
+        let answer = match signed {
             .Some(found) => found
             .None => api.handle(req, config)
         }
@@ -169,7 +172,9 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
         }
     }
     if !exempt && !session.allows(req) { return marrow.secure(errors.respond(req, config, marrow.forbidden())) }
-    let response = match marrow.auth(req, mut session, config) {
+    let signed = marrow.auth(req, mut session, config)
+    events.heard(config, session.auth_events())
+    let response = match signed {
         .Some(answer) => answer
         .None => try { routes.dispatch(req, mut session)? } catch {
             marrow.Abort { status, message, errors, failure } => session.failed_page(req, status, message, errors, failure)
@@ -293,6 +298,8 @@ pub fn seed(name: str) needs { sql.Db } fails { sql.Error } {
 @derive(std.Json)
 pub enum Event {
     Noted { message: str }
+    /// What the sign-in pages or a sign-in by API did: see `heard`.
+    Auth { happened: marrow.AuthEvent }
 }
 
 /// Each event's listeners, in the order they run. `marrow.queued_listener`
@@ -300,6 +307,8 @@ pub enum Event {
 fn listeners(event: Event) -> Vec<marrow.Listener> {
     match event {
         .Noted { .. } => [marrow.listener("log")]
+        // Name your listeners of sign-ins here, as `marrow.listener("audit")`.
+        .Auth { .. } => []
     }
 }
 
@@ -314,6 +323,19 @@ fn listen(name: str, event: Event) needs { std.sys.Stdio } fails { marrow.Abort 
 
 pub fn dispatch(event: Event) needs { marrow.Events, sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
     marrow.emit(event, listeners(event), { name, heard => listen(name, heard)? })?
+}
+
+/// Gives what happened at sign-in to its listeners. A listener that fails is
+/// reported and does not change the answer. Fakes of `marrow.Events` leave
+/// these alone, so a test sees what the listeners do.
+pub fn heard(config: marrow.SessionConfig, happened: Vec<marrow.AuthEvent>) needs { marrow.ErrorReporter, sql.Db, std.sys.Clock, std.sys.Stdio } {
+    for one in happened {
+        let event = Event.Auth(one.clone())
+        try { marrow.deliver_event(event, listeners(event), { name, heard => listen(name, heard)? })? } catch {
+            marrow.Abort { message } => marrow.report_error(config, "a listener of a sign-in event failed: $message")
+            _ => marrow.report_error(config, "a listener of a sign-in event could not be queued")
+        }
+    }
 }
 
 /// Runs a queued listener for `jobs.handle`.
@@ -415,7 +437,7 @@ pub fn up() -> http.Response needs { sql.Db } fails { sql.Error } {
 /// The application's middleware, by the name routes use. Add your own names
 /// above the last line; it handles "auth", "admin", "verified", "guest",
 /// "password.confirm", "throttle:<max>[,<minutes>]", "role:<names>" and, under
-/// /api/, "token". "can:<names>" asks http/abilities.blood. The rest are refused.
+/// /api/, "token", "stateful" and "auth.basic". "can:<names>" asks http/abilities.blood. The rest are refused.
 ///
 /// A name may carry parameters, as "role:editor,admin":
 /// `if marrow.parameters(name, "role") is .Some(roles) { .. }`.
@@ -870,6 +892,8 @@ fn dispatch(req: http.Request, config: marrow.SessionConfig) -> http.Response ne
         if refused is .Some(_) { break }
         passed += 1
     }
+    // What "auth.basic" did: see events/listeners.blood.
+    events.heard(config, session.auth_events())
     let response = match refused {
         .Some(refusal) => refusal
         .None => try { answer(req, session)? } catch {
@@ -1326,18 +1350,33 @@ pub fn Gate.middleware(g: Gate, req: http.Request, names: [str], mut session: Se
         }
     }
     let user = current_user(session)?
-    if user is .None {
+    if user is .None { return access_middleware(req, .Allow, mut session)? }
+    for name in names {
+        if access_middleware(req, g.check(user, name), mut session)? is .Some(refused) { return .Some(refused) }
+    }
+    .None
+}
+
+/// Turns a decision made in the application's middleware into its answer, which
+/// is how a route asks about one record:
+///
+///     if name == "can:update-post" {
+///         let id = std.num.parse_i64(req.param("id")) ?? 0
+///         let post = models.Post.find(id)?
+///         return marrow.access_middleware(req, post.can_change(marrow.current_user(session)?), mut session)?
+///     }
+///
+/// A guest is refused as by "auth", whatever was decided.
+pub fn access_middleware(req: http.Request, access: Access, mut session: Session) -> Option<http.Response> needs { sql.Db } fails { sql.Error } {
+    if current_user(session)? is .None {
         session.flash("Sign in first.")
         return .Some(refusal(req, mut session, redirect("/login")))
     }
-    for name in names {
-        match g.check(user, name) {
-            .Allow => {}
-            .Deny(message) => return .Some(abort_response(req, 403, message, []))
-            .NotFound => return .Some(abort_response(req, 404, "", []))
-        }
+    match access {
+        .Allow => .None
+        .Deny(message) => .Some(abort_response(req, 403, message, []))
+        .NotFound => .Some(abort_response(req, 404, "", []))
     }
-    .None
 }
 "## },
         File { path: "vendor/marrow/auth/access.blood", text: r##"namespace marrow
@@ -1540,7 +1579,7 @@ fn update_password(req: http.Request, mut session: Session, user: User, config: 
         }
     }
     if !errors.is_empty() { return account_page(user, session, "", errors) }
-    let hashed = hash_password(password)?
+    let hashed = hash_password(password, config.hashing)?
     let email = user.email
     let version = sql.tx_write(|mut tx: sql.Tx| -> i64 {
         provide { sql.InTx(tx.id()) } { save_password(id, email, hashed)? }
@@ -1638,7 +1677,7 @@ pub fn reset_link_stands(email: str, token: str) -> bool needs { sql.Db, std.sys
 /// is used up, every session of the account ends and its API tokens are removed.
 /// An account that never verified its address also loses two-factor sign-in:
 /// whoever registered with someone else's address must not keep them out.
-pub fn reset_password(email: str, token: str, password: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+pub fn reset_password(email: str, token: str, password: str, cost: HashCost = HashCost {}) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let stored = match stored_email(email)? {
         .Some(found) => found
@@ -1646,7 +1685,7 @@ pub fn reset_password(email: str, token: str, password: str) -> bool needs { sql
     }
     let hash = token_digest(token)
     if !reset_link_stands(email, token)? { return false }
-    let hashed = hash_password(password)?
+    let hashed = hash_password(password, cost)?
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } { use_reset(stored, hash, now, hashed)? }
     })?
@@ -1695,8 +1734,6 @@ const WINDOW_SECONDS: i64 = 60
 const CLIENT_LOGINS: i64 = 20
 const CLIENT_REGISTERS: i64 = 5
 const CLIENT_FORGOTS: i64 = 5
-/// Checked when no account matches, so that both answers take the same time.
-const NO_ACCOUNT: str = "argon2id:00000000000000000000000000000000:0000000000000000000000000000000000000000000000000000000000000000"
 
 /// The signed-in kind of visitor.
 pub struct User {
@@ -1844,7 +1881,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
     // Only `serve_broadcasting` turns this into a stream. An app's error pages
     // replace a 403 or 404, so the answer is neither.
     if route == AUTH + 33 { return .Some(http.Response.empty(501).with_header(BROADCAST_MARK, "ready")) }
-    if route == AUTH { return .Some(register_form(mut session)) }
+    if route == AUTH { return .Some(register_form(mut session, config)) }
     if route == AUTH + 1 {
         if client_limited(req, config, "register", CLIENT_REGISTERS)? { return .Some(too_many_attempts(session)) }
         return .Some(register(req, mut session, config)?)
@@ -1855,7 +1892,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
             session.events.push(AuthEvent.LoginThrottled { login: params(req).text("email").clone() })
             return .Some(too_many_attempts(session))
         }
-        return .Some(login(req, mut session)?)
+        return .Some(login(req, mut session, config)?)
     }
     if route == AUTH + 11 || route == AUTH + 12 {
         let user = match current_user(session)? {
@@ -1970,7 +2007,7 @@ pub fn current_user(session: Session) -> Option<User> needs { sql.Db } fails { s
     }
 }
 
-fn register_form(mut session: Session) -> http.Response {
+fn register_form(mut session: Session, config: SessionConfig) -> http.Response {
     let old = session.old("/register")
     let errors = error_list(old.errors)
     let csrf = csrf_field(session.token())
@@ -1979,10 +2016,12 @@ fn register_form(mut session: Session) -> http.Response {
     let email = text_field("email", session.t("Email"), old.text("email", ""))
     let password = password_field("password", session.t("Password"))
     let confirmation = password_field("password_confirmation", session.t("Confirm password"))
+    let more: Vec<html.Html> = []
+    for field in config.register_fields { more.push(text_field(field.name, session.t(field.label), old.text(field.name, ""))) }
     let title = session.t("Register")
     let other = session.t("Sign in instead")
     let body = html"""
-        <h1>$title</h1>$errors<form method="post" action="/register">$csrf$name$email$password$confirmation<button>$title</button></form>
+        <h1>$title</h1>$errors<form method="post" action="/register">$csrf$name$email$more$password$confirmation<button>$title</button></form>
         <p><a href="/login">$other</a></p>
         """
     session.screen(200, "Register", shown, body, old.errors)
@@ -2009,6 +2048,12 @@ fn login_form(mut session: Session) -> http.Response {
 }
 
 fn register(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    for field in config.register_fields {
+        if !register_column(field.name) {
+            std.sys.Stdio.eprintln("`${field.name}` cannot be a registration field")
+            return server_error()
+        }
+    }
     let form = params(req)
     let name = form.text("name")
     let email = normalize_email(form.text("email"))
@@ -2020,15 +2065,32 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
     errors.max_length("email", email, 200)
     errors.password("password", password, config.passwords)
     errors.confirmed("password", password, form.text("password_confirmation"))
+    // Only the fields the app listed are read: a form cannot set any other column.
+    let kept: Vec<str> = ["name", "email"]
+    for field in config.register_fields {
+        let value = form.text(field.name).trim()
+        if field.required { errors.presence(field.name, value) }
+        errors.max_length(field.name, value, field.max)
+        kept.push(field.name.clone())
+    }
     if errors.is_empty() && stored_email(email)? is .Some {
         errors.add("email", "is already registered")
     }
-    if !errors.is_empty() { return back(req, mut session, "/register", ["name", "email"], errors) }
-    let hashed = hash_password(password)?
+    if !errors.is_empty() { return back(req, mut session, "/register", kept.view_of(), errors) }
+    let hashed = hash_password(password, config.hashing)?
     // Another request may have taken the address since it was checked.
-    if sql"INSERT INTO users(name, email, password) VALUES($name, $email, $hashed) ON CONFLICT(email) DO NOTHING".exec()? == 0 {
+    let columns: Vec<sql.Query> = [sql.ident("name"), sql.ident("email"), sql.ident("password")]
+    let values: Vec<sql.Query> = [sql"$name", sql"$email", sql"$hashed"]
+    for field in config.register_fields {
+        columns.push(sql.ident(field.name))
+        let value = form.text(field.name).trim()
+        values.push(sql"$value")
+    }
+    let into = sql.join_queries(columns, ", ")
+    let bound = sql.join_queries(values, ", ")
+    if sql"INSERT INTO users($into) VALUES($bound) ON CONFLICT(email) DO NOTHING".exec()? == 0 {
         errors.add("email", "is already registered")
-        return back(req, mut session, "/register", ["name", "email"], errors)
+        return back(req, mut session, "/register", kept.view_of(), errors)
     }
     let id = sql"SELECT id FROM users WHERE email = $email".scalar<i64>()?
     session.events.push(AuthEvent.Registered { user: id })
@@ -2039,10 +2101,10 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
     redirect(session.take_intended("/"))
 }
 
-fn login(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+fn login(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let form = params(req)
     let remember = form.text("remember") == "on"
-    match check_password(form.text("email"), form.text("password"), remember, mut session.events)? {
+    match check_password(form.text("email"), form.text("password"), remember, config.hashing, mut session.events)? {
         .Limited => too_many_attempts(session)
         .Wrong => {
             let errors = Errors.new()
@@ -2072,8 +2134,20 @@ enum Attempt {
 }
 
 /// Checks a password, for the sign-in page and for API token sign-in alike, so
-/// both count against the same limit.
-fn check_password(typed: str, password: str, remember: bool, mut heard: Vec<AuthEvent>) -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+/// both count against the same limit. A right one replaces a weaker hash.
+fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut heard: Vec<AuthEvent>) -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let found = verify_credentials(typed, password, remember, cost, true, mut heard)?
+    if found is .Right(account) {
+        if needs_rehash(account.password, cost) { rehash_password(account.id, password, account.password, cost)? }
+    }
+    found
+}
+
+/// The limited check itself. `forget` removes the address's earlier tries after
+/// a right password; without it only this try is taken back. "auth.basic" sends
+/// the password with every request, and must not clear the count of someone
+/// else's guesses each time.
+priv fn verify_credentials(typed: str, password: str, remember: bool, cost: HashCost, forget: bool, mut heard: Vec<AuthEvent>) -> Attempt needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
     let email = normalize_email(typed)
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let since = now - WINDOW_SECONDS
@@ -2089,9 +2163,9 @@ fn check_password(typed: str, password: str, remember: bool, mut heard: Vec<Auth
     let account = sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $known".query_opt<Account>()?
     let stored = match account {
         .Some(found) => found.password.clone()
-        .None => NO_ACCOUNT.clone()
+        .None => absent_hash(cost)
     }
-    if !verify_password(password, stored)? {
+    if !verify_evenly(password, stored, cost)? {
         let user: Option<i64> = match account {
             .Some(found) => .Some(found.id)
             .None => .None
@@ -2101,8 +2175,7 @@ fn check_password(typed: str, password: str, remember: bool, mut heard: Vec<Auth
     }
     match account {
         .Some(found) => {
-            sql"DELETE FROM login_attempts WHERE email = $email".exec()?
-            if needs_rehash(stored) { rehash_password(found.id, password, stored)? }
+            if forget { sql"DELETE FROM login_attempts WHERE email = $email".exec()? } else { take_back_attempt(email, now)? }
             heard.push(AuthEvent.CredentialsValidated { user: found.id })
             .Right(found)
         }
@@ -2110,10 +2183,20 @@ fn check_password(typed: str, password: str, remember: bool, mut heard: Vec<Auth
     }
 }
 
+/// Removes one try made at `now`, and only one.
+fn take_back_attempt(email: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let delete = if on_postgres() {
+        sql"DELETE FROM login_attempts WHERE ctid = (SELECT ctid FROM login_attempts WHERE email = $email AND at = $now LIMIT 1)"
+    } else {
+        sql"DELETE FROM login_attempts WHERE rowid = (SELECT rowid FROM login_attempts WHERE email = $email AND at = $now LIMIT 1)"
+    }
+    let _ = delete.exec()?
+}
+
 /// Stores the password that was just checked at today's cost, unless it has
 /// been changed meanwhile. Sessions and tokens stay: the password is the same.
-fn rehash_password(id: i64, password: str, old: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
-    let hashed = hash_password(password)?
+fn rehash_password(id: i64, password: str, old: str, cost: HashCost) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let hashed = hash_password(password, no_weaker(cost, old))?
     let _ = sql"UPDATE users SET password = $hashed WHERE id = $id AND password = $old".exec()?
 }
 
@@ -2366,7 +2449,7 @@ fn reset(req: http.Request, mut session: Session, config: SessionConfig) -> http
     errors.password("password", password, config.passwords)
     errors.confirmed("password", password, form.text("password_confirmation"))
     if !errors.is_empty() { return back(req, mut session, reset_path(token, email), [], errors) }
-    if !reset_password(email, token, password)? {
+    if !reset_password(email, token, password, config.hashing)? {
         session.flash("That reset link is invalid or has expired.")
         return redirect("/forgot")
     }
@@ -2498,6 +2581,159 @@ fn codes_limited(mut heard: Vec<AuthEvent>, user: i64) -> bool needs { sql.Db, s
     let limited = too_many("2fa:$user", 5, 60)?
     if limited { heard.push(AuthEvent.TwoFactorThrottled { user }) }
     limited
+}
+
+/// `emit` for an app's event that wraps an `AuthEvent`, without `Events`, so the
+/// web layer needs no more than it did: listeners run in order, or are queued.
+pub fn deliver_event<T: std.Json>(event: T, listeners: Vec<Listener>, run: (str, T) -> () fails E) needs { sql.Db, std.sys.Clock } fails { sql.Error, E } {
+    let payload = std.json.encode(event)
+    for listener in listeners {
+        match listener.queued {
+            .None => run(listener.name, event)?
+            .Some(options) => {
+                let job = ListenerJob { listener: listener.name.clone(), event: payload.clone() }
+                push_job(LISTENER_JOB, std.json.encode(job), options, "", "", 0)?
+            }
+        }
+    }
+}
+"## },
+        File { path: "vendor/marrow/auth/guards.blood", text: r##"namespace marrow
+
+// Ways for a route under `/api/` to know who is asking besides "token":
+// "stateful", for your own pages' scripts, and "auth.basic".
+
+/// Lets in a bearer token, as "token", or the session cookie of a signed-in
+/// visitor, whose writes need the CSRF token.
+const STATEFUL: str = "stateful"
+/// Lets in an email and password sent with the request, and signs nobody in.
+const BASIC: str = "auth.basic"
+
+fn api_path(req: http.Request) -> bool {
+    (std.text.from_utf8_slice(req.path()) ?? "").starts_with("/api/")
+}
+
+/// Whether a browser says a page of another site made this request. Such a
+/// request carries what the browser remembers, so none of it is trusted.
+fn another_site(req: http.Request) -> bool {
+    (req.header("sec-fetch-site") ?? "") == "cross-site" || cross_site(req)
+}
+
+/// As Laravel's `statefulApi` with `auth:sanctum`. A request with an
+/// `Authorization` header is judged by its token alone and no cookie is read.
+/// The session is never saved from here.
+fn stateful_middleware(req: http.Request, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if req.header("authorization") is .Some(_) { return token_middleware(req, mut session)? }
+    if !api_path(req) {
+        std.sys.Stdio.eprintln("the stateful middleware only works on routes under /api/")
+        return .Some(server_error())
+    }
+    if another_site(req) { return .Some(api_error(401, "unauthenticated")) }
+    let .Some(links) = session.links else { return .Some(server_error()) }
+    let config = SessionConfig { key: links.key.clone(), previous_keys: links.previous.clone() }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let .Some(cookie) = Session.load(req, config, now) else { return .Some(api_error(401, "unauthenticated")) }
+    // Checked before anything of it is taken: a sign-in that was ended, or
+    // whose account changed, is nobody's.
+    let .Some(user) = current_user(cookie)? else { return .Some(api_error(401, "unauthenticated")) }
+    if !cookie.allows(req) { return .Some(api_error(403, "the CSRF token is missing or wrong")) }
+    let key = "api:${user.id}"
+    if limit_request(req, TOKEN, key, API_PER_MINUTE, 60, mut session)? is .Some(refused) { return .Some(refused) }
+    session.data = cookie.data
+    session.scopes = .None
+    .None
+}
+
+/// What `once` found.
+pub enum Once {
+    /// The limit on tries stopped the password from being checked.
+    Limited
+    /// Wrong, or the account needs a second factor.
+    Refused
+    Right { user: User }
+}
+
+/// Laravel's `Auth::once`: whether an email and password are an account's,
+/// without signing anyone in. Limited as the sign-in page is, per address. An
+/// account with two-factor sign-in is always refused, as a password alone does
+/// not sign it in.
+pub fn once(email: str, password: str, cost: HashCost = HashCost {}) -> Once needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    let heard: Vec<AuthEvent> = []
+    once_heard(email, password, cost, mut heard)?
+}
+
+fn once_heard(email: str, password: str, cost: HashCost, mut heard: Vec<AuthEvent>) -> Once needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    match verify_credentials(email, password, false, cost, false, mut heard)? {
+        .Limited => .Limited
+        .Wrong => .Refused
+        .Right(account) => if two_factor_enabled(account.id)? { .Refused } else { .Right(account.user()) }
+    }
+}
+
+/// The email and password of an `Authorization: Basic` header. The password may
+/// hold colons; the email ends at the first one.
+fn basic_credentials(req: http.Request) -> Option<Credentials> {
+    let header = req.header("authorization") ?? ""
+    if header.len() <= 6 || header.len() > 2000 { return .None }
+    if !std.text.ascii_lower_str(header).starts_with("basic ") { return .None }
+    let rest: view str = header[6..]
+    let encoded = rest.to_owned()
+    let bytes = try { std.enc.base64_decode_vec(encoded.trim(), .Standard)? } catch { std.Malformed { .. } => return .None }
+    let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => return .None }
+    let at = match try text.find(":") {
+        .Ok(found) => found
+        .Err(_) => return .None
+    }
+    if at == 0 || at + 1 == text.len() { return .None }
+    let email: view str = text[0..at]
+    let address = email.to_owned()
+    let password: view str = text[at + 1..]
+    .Some(Credentials { email: address, password: password.to_owned() })
+}
+
+struct Credentials {
+    email: str
+    password: str
+}
+
+fn basic_challenge() -> http.Response {
+    api_error(401, "unauthenticated").with_header("WWW-Authenticate", "Basic realm=\"api\", charset=\"UTF-8\"")
+}
+
+/// HTTP Basic authentication for one request, as Laravel's `auth.basic.once`.
+/// Behind a trusted proxy it also shares the sign-in page's limit per client.
+fn basic_middleware(req: http.Request, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if !api_path(req) {
+        std.sys.Stdio.eprintln("the auth.basic middleware only works on routes under /api/")
+        return .Some(server_error())
+    }
+    // A browser sends a password it has remembered to any page's form.
+    if another_site(req) { return .Some(api_error(403, "Forbidden")) }
+    let .Some(given) = basic_credentials(req) else { return .Some(basic_challenge()) }
+    let .Some(links) = session.links else { return .Some(server_error()) }
+    let config = SessionConfig { key: "", trust_proxy: links.trust_proxy }
+    if client_limited(req, config, "login", CLIENT_LOGINS)? {
+        session.events.push(AuthEvent.LoginThrottled { login: given.email.clone() })
+        return .Some(too_many_basic())
+    }
+    let found = try { once_heard(given.email, given.password, links.hashing, mut session.events)? } catch {
+        std.crypto.Argon2Error.InvalidParallelism | std.crypto.Argon2Error.InvalidIterations | std.crypto.Argon2Error.MemoryTooSmall | std.crypto.Argon2Error.PasswordTooLong | std.crypto.Argon2Error.SaltTooShort | std.crypto.Argon2Error.SaltTooLong | std.crypto.Argon2Error.SecretTooLong | std.crypto.Argon2Error.AssociatedDataTooLong | std.crypto.Argon2Error.TagTooShort | std.crypto.Argon2Error.TagTooLong => return .Some(server_error())
+        _ => ?
+    }
+    match found {
+        .Limited => .Some(too_many_basic())
+        .Refused => .Some(basic_challenge())
+        .Right(user) => {
+            let key = "api:${user.id}"
+            if limit_request(req, BASIC, key, API_PER_MINUTE, 60, mut session)? is .Some(refused) { return .Some(refused) }
+            session.adopt(user, ALL_SCOPES)?
+            .None
+        }
+    }
+}
+
+fn too_many_basic() -> http.Response {
+    api_error(429, "too many attempts").with_header("Retry-After", "60")
 }
 "## },
         File { path: "vendor/marrow/auth/qr.blood", text: r##"namespace marrow
@@ -2839,6 +3075,34 @@ pub fn qr_svg(text: str, label: str) -> html.Html {
         """
 }
 "## },
+        File { path: "vendor/marrow/auth/registration.blood", text: r##"namespace marrow
+
+/// A field the register page asks for besides name, email and password, listed
+/// in `SessionConfig.register_fields`. It is saved to the column of `users`
+/// named `name`, which a migration of yours adds:
+///
+///     marrow.RegisterField { name: "company", label: "Company" }
+pub struct RegisterField {
+    /// Lowercase letters, digits and `_`, and none of the columns Marrow keeps.
+    pub name: str
+    pub label: str
+    pub required: bool = true
+    pub max: u64 = 200
+}
+
+/// Whether a registration field may be written. What decides who someone is or
+/// may do never is.
+fn register_column(name: str) -> bool {
+    if name.is_empty() || name.starts_with("_") { return false }
+    for c in name.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    for taken in ["id", "name", "email", "password", "password_confirmation", "role", "session_version", "verified_at", "verify_sent", "totp_secret", "totp_enabled", "totp_last", "locale"] {
+        if name == taken { return false }
+    }
+    true
+}
+"## },
         File { path: "vendor/marrow/auth/sign_ins.blood", text: r##"namespace marrow
 
 /// The longest a sign-in can last, however often it is used: 90 days.
@@ -3176,7 +3440,7 @@ fn token_sign_in(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEv
         days = asked
     }
     if !errors.is_empty() { return invalid(errors) }
-    let account = match check_password(input.email, input.password, false, mut heard)? {
+    let account = match check_password(input.email, input.password, false, config.hashing, mut heard)? {
         .Limited => return api_error(429, "too many attempts")
         .Wrong => {
             errors.add("email", "and password do not match")
@@ -6005,9 +6269,38 @@ fn digest(password: str, salt: str, mem: u32, rounds: u32) -> str fails { std.cr
     std.enc.hex_str(tag.view_of())
 }
 
+/// What a new password hash costs: memory in KiB and passes over it. Nothing
+/// below the default is used, whatever is asked, nor above what a stored hash
+/// may ask for.
+pub struct HashCost {
+    pub mem_kib: u32 = 19456
+    pub rounds: u32 = 2
+}
+
+fn HashCost.memory(c: HashCost) -> u32 {
+    if c.mem_kib < MEM_KIB { MEM_KIB } else if c.mem_kib.to_i64() > MAX_MEM_KIB { MAX_MEM_KIB.to_u32() } else { c.mem_kib }
+}
+
+fn HashCost.passes(c: HashCost) -> u32 {
+    if c.rounds < ROUNDS { ROUNDS } else if c.rounds.to_i64() > MAX_ROUNDS { MAX_ROUNDS.to_u32() } else { c.rounds }
+}
+
+/// The cost `ARGON_MEMORY` (KiB) and `ARGON_TIME` ask for, from the environment
+/// or `.env`, for `SessionConfig.hashing`. A value that is unset, not a number
+/// or below the default gives the default.
+pub fn hash_cost() -> HashCost needs { std.sys.Env, std.sys.Fs } {
+    let memory = std.num.parse_i64(setting("ARGON_MEMORY", "")) ?? 0
+    let passes = std.num.parse_i64(setting("ARGON_TIME", "")) ?? 0
+    let asked = HashCost {
+        mem_kib: if memory < 0 || memory > MAX_MEM_KIB { MAX_MEM_KIB.to_u32() } else { memory.to_u32() },
+        rounds: if passes < 0 || passes > MAX_ROUNDS { MAX_ROUNDS.to_u32() } else { passes.to_u32() },
+    }
+    HashCost { mem_kib: asked.memory(), rounds: asked.passes() }
+}
+
 /// A salted hash to store in place of the password.
-pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.Argon2Error } {
-    hash_at(password, MEM_KIB, ROUNDS)?
+pub fn hash_password(password: str, cost: HashCost = HashCost {}) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.Argon2Error } {
+    hash_at(password, cost.memory(), cost.passes())?
 }
 
 fn hash_at(password: str, mem: u32, rounds: u32) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.Argon2Error } {
@@ -6050,10 +6343,70 @@ pub fn verify_password(password: str, stored: str) -> bool fails { std.crypto.Ar
 
 /// Whether `stored` was made at a lower cost than new hashes are. A costlier
 /// one is left alone: rehashing never weakens a hash.
-pub fn needs_rehash(stored: str) -> bool {
+pub fn needs_rehash(stored: str, cost: HashCost = HashCost {}) -> bool {
     match read_hash(stored) {
-        .Some(found) => found.mem < MEM_KIB || found.rounds < ROUNDS
+        .Some(found) => found.mem < cost.memory() || found.rounds < cost.passes()
         .None => false
+    }
+}
+
+/// `cost`, raised to whatever `stored` already had, so that a new hash in its
+/// place is weaker in nothing.
+fn no_weaker(cost: HashCost, stored: str) -> HashCost {
+    match read_hash(stored) {
+        .Some(found) => HashCost {
+            mem_kib: if found.mem > cost.memory() { found.mem } else { cost.memory() },
+            rounds: if found.rounds > cost.passes() { found.rounds } else { cost.passes() },
+        }
+        .None => HashCost { mem_kib: cost.memory(), rounds: cost.passes() }
+    }
+}
+
+/// What a sign-in checks the password against when no account matches: a hash
+/// of nothing, which costs as much to check as a new one.
+fn absent_hash(cost: HashCost) -> str {
+    "argon2id:${cost.memory()}:${cost.passes()}:00000000000000000000000000000000:0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+/// The memory for one more run at `cost.passes()` that makes up what checking
+/// `stored` fell short of checking a new hash, or 0.
+fn shortfall(stored: str, cost: HashCost) -> u32 {
+    let .Some(found) = read_hash(stored) else { return 0 }
+    let wanted = cost.memory().to_i64() * cost.passes().to_i64()
+    let done = found.mem.to_i64() * found.rounds.to_i64()
+    if wanted <= done { return 0 }
+    let memory = (wanted - done) / cost.passes().to_i64()
+    if memory < 8 { 8 } else { memory.to_u32() }
+}
+
+/// `verify_password` for a sign-in form. A wrong password against a hash from
+/// before the cost was raised takes about as long as one against no account.
+fn verify_evenly(password: str, stored: str, cost: HashCost) -> bool fails { std.crypto.Argon2Error } {
+    let right = verify_password(password, stored)?
+    if !right {
+        let memory = shortfall(stored, cost)
+        if memory > 0 { let _ = digest(password, "00000000000000000000000000000000", memory, cost.passes())? }
+    }
+    right
+}
+
+test "a cost can be raised and never lowered" {
+    provide { std.sys.Random.Fixed } {
+        let low = HashCost { mem_kib: 8, rounds: 1 }
+        let asked = hash_password("secret", low)?
+        assert asked.starts_with("argon2id:") && !needs_rehash(asked) && asked.split(":").len() == 3
+        let costly = HashCost { mem_kib: 20000, rounds: 3 }
+        let stronger = hash_password("secret", costly)?
+        assert stronger.starts_with("argon2id:20000:3:")
+        assert verify_password("secret", stronger)? && !needs_rehash(stronger, costly)
+        assert needs_rehash(asked, costly) && !needs_rehash(stronger, low)
+        assert !needs_rehash(absent_hash(costly), costly) && !verify_password("secret", absent_hash(costly))?
+        assert shortfall(asked, costly) == 7_029 && shortfall(stronger, costly) == 0 && shortfall(asked, low) == 0
+        // More memory than asked stays when the passes are raised.
+        let wide = no_weaker(HashCost { rounds: 3 }, stronger)
+        assert wide.mem_kib == 20000 && wide.rounds == 3
+        assert HashCost { mem_kib: 4000000000, rounds: 99 }.memory() == 1048576
+        assert HashCost { rounds: 99 }.passes() == 16
     }
 }
 
@@ -10664,6 +11017,8 @@ fn invalid_response(status: u16, errors: Vec<FieldError>) -> http.Response {
 /// or 403 as JSON instead of being sent to a page.
 pub fn route_middleware(req: http.Request, name: str, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if name == TOKEN { return token_middleware(req, mut session)? }
+    if name == STATEFUL { return stateful_middleware(req, mut session)? }
+    if name == BASIC { return basic_middleware(req, mut session)? }
     if name == SIGNED || name.starts_with(SIGNED_IGNORING) { return signed_middleware(req, name, session) }
     if name.starts_with("$THROTTLE:") { return throttle_middleware(req, name, mut session)? }
     let gate = name.clone()
@@ -14696,6 +15051,12 @@ pub struct SessionConfig {
     pub token_scopes: Vec<str> = []
     /// What the register, reset and account pages ask of a new password.
     pub passwords: PasswordRule = PasswordRule {}
+    /// What new password hashes cost: see `marrow.hash_cost`. Raise it, never
+    /// lower it again.
+    pub hashing: HashCost = HashCost {}
+    /// More fields of the register page, saved to columns of `users` that your
+    /// own migration adds.
+    pub register_fields: Vec<RegisterField> = []
     /// What new API tokens start with, so a secret scanner can recognize them.
     /// Letters, digits and `-._~+/`; anything else means "mt_".
     pub token_prefix: str = "mt_"
@@ -14827,7 +15188,7 @@ pub fn token_session(user: User, scopes: str = "") -> Session needs { sql.Db } f
 
 /// Lets the "signed" middleware check this request's URL.
 fn Session.trust_links(mut s: Session, config: SessionConfig) {
-    s.links = .Some(Links { key: config.key.clone(), previous: config.previous_keys.clone(), url: config.url.clone(), trust_proxy: config.trust_proxy })
+    s.links = .Some(Links { key: config.key.clone(), previous: config.previous_keys.clone(), url: config.url.clone(), trust_proxy: config.trust_proxy, hashing: HashCost { mem_kib: config.hashing.mem_kib, rounds: config.hashing.rounds } })
 }
 
 /// Signs this request in as `token`, a `token_session`, holds.
@@ -15811,6 +16172,8 @@ struct Links {
     url: str
     /// Also read by the "throttle" middleware, to tell guests apart.
     trust_proxy: bool
+    /// What "auth.basic" checks an unknown address's password at.
+    hashing: HashCost
 }
 
 /// `path` with `query` added to its query string, percent-encoded.

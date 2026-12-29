@@ -1,0 +1,191 @@
+namespace marrow
+
+fn costly_config() -> SessionConfig {
+    let config = testing_config()
+    config.hashing = HashCost { rounds: 3 }
+    config.register_fields = [RegisterField { name: "company", label: "Company", max: 20 }]
+    config
+}
+
+/// The register and sign-in pages, and under `/api/` one route for each guard.
+layer GuardPages: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth_routes(mut b)?
+        b.add(.Get, "/api/stateful", 1)?
+        b.add(.Post, "/api/stateful", 2)?
+        b.add(.Get, "/api/basic", 3)?
+        b.add(.Post, "/api/basic", 4)?
+        b.add(.Get, "/posts/1", 5)?
+        b.add(.Get, "/posts/2", 6)?
+        b.add(.Get, "/posts/3", 7)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = costly_config()
+        if (std.text.from_utf8_slice(req.path()) ?? "").starts_with("/api/") {
+            let session = api_session(config)
+            let name = if req.route_id() <= 2 { "stateful" } else { "auth.basic" }
+            return try {
+                if route_middleware(req, name, mut session)? is .Some(refused) { return refused }
+                created(ApiError { message: signed_in(session)?.name })
+            } catch {
+                Abort { status, message, errors } => abort_response(req, status, message, errors)
+                e => server_error()
+            }
+        }
+        let session = try { Session.open(req, config)? } catch {
+            e => return server_error()
+        }
+        if !session.allows(req) { return forbidden() }
+        if req.route_id() >= 5 && req.route_id() <= 7 {
+            let decided = if req.route_id() == 5 { Access.Allow } else if req.route_id() == 6 { access_if(false) } else { Access.NotFound }
+            return try {
+                if access_middleware(req, decided, mut session)? is .Some(refused) { return refused }
+                created(ApiError { message: "allowed" })
+            } catch { e => server_error() }
+        }
+        match auth(req, mut session, config) {
+            .Some(answer) => session.save(answer, config)
+            .None => not_found()
+        }
+    }
+}
+
+fn guard_migrations() -> Vec<sql.Migration> {
+    let all = token_setup_migrations()
+    all.append_move(token_migrations(20))
+    all.push(sql.Migration { version: 30, name: "add_company", up: "ALTER TABLE users ADD COLUMN company TEXT NOT NULL DEFAULT ''" })
+    all
+}
+
+/// Two accounts, 1 and 2, whose password is "long enough pass".
+priv fn guard_setup() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let _ = sql.migrate(guard_migrations())?
+    guard_accounts()?
+}
+
+/// The database numbers them, so that a registration after them does too.
+priv fn guard_accounts() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let hashed = hash_password("long enough pass")?
+    let _ = sql"INSERT INTO users(name, email, password) VALUES('Ada', 'ada@example.com', $hashed), ('Bob', 'bob@example.com', $hashed)".exec()?
+}
+
+/// `email:password` as an `Authorization: Basic` header.
+fn basic_header(pair: str) -> str {
+    let bytes: [u8] = pair
+    "authorization: Basic ${std.enc.base64_str(bytes, .Standard)}\r\n"
+}
+
+fn register_body(extra: str) -> str {
+    "_token=t&name=Cy&email=cy%40example.com&password=long+enough+pass&password_confirmation=long+enough+pass$extra"
+}
+
+test "registration asks for the listed fields and writes no other column" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, GuardPages } {
+        guard_setup()?
+        assert body_text(http.call(.Get, "/register")).contains("name=\"company\"")
+        let guest = headers_for(test_cookie(Session.new("t", TEST_EXPIRY)))
+        assert http.call(.Post, "/register", guest, register_body("")).status == 303
+        assert http.call(.Post, "/register", guest, register_body("&company=far+too+long+for+twenty+letters")).status == 303
+        assert sql"SELECT COUNT(*) FROM users".scalar<i64>()? == 2
+        assert http.call(.Post, "/register", guest, register_body("&company=+Acme+&role=admin&verified_at=1")).status == 303
+        assert sql"SELECT company FROM users WHERE email = 'cy@example.com'".scalar<str>()? == "Acme"
+        assert sql"SELECT role FROM users WHERE email = 'cy@example.com'".scalar<str>()? == "user"
+        assert sql"SELECT password FROM users WHERE email = 'cy@example.com'".scalar<str>()?.starts_with("argon2id:19456:3:")
+        for name in ["role", "password", "session_version", "totp_enabled", "a b", "x\"", "_token", ""] { assert !register_column(name) }
+        assert register_column("company_2")
+    }
+}
+
+test "signing in replaces a hash made below the configured cost" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, GuardPages } {
+        guard_setup()?
+        let guest = headers_for(test_cookie(Session.new("t", TEST_EXPIRY)))
+        assert http.call(.Post, "/login", guest, "_token=t&email=ada%40example.com&password=long+enough+pass").status == 303
+        assert sql"SELECT password FROM users WHERE id = 1".scalar<str>()?.starts_with("argon2id:19456:3:")
+    }
+}
+
+test "stateful routes take the session cookie with its CSRF token, or a bearer token" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, GuardPages } {
+        guard_setup()?
+        let got = http.call(.Get, "/api/stateful", acting_as(1))
+        assert got.status == 201 && got.header("Set-Cookie") is .None
+        assert http.call(.Get, "/api/stateful").status == 401
+        assert http.call(.Get, "/api/stateful", "${acting_as(1)}sec-fetch-site: cross-site\r\n").status == 401
+        // A write needs the token, from this site.
+        assert http.call(.Post, "/api/stateful", acting_as(1)).status == 403
+        assert http.call(.Post, "/api/stateful", "${acting_as(1)}x-csrf-token: wrong\r\n").status == 403
+        assert http.call(.Post, "/api/stateful", "${acting_as(1)}x-csrf-token: t\r\n").status == 201
+        assert http.call(.Post, "/api/stateful", "${acting_as(1)}x-csrf-token: t\r\nsec-fetch-site: same-site\r\n").status == 401
+        // A token is judged alone: a bad one does not fall back to the cookie.
+        assert http.call(.Get, "/api/stateful", "${acting_as(1)}authorization: Bearer mt_none\r\n").status == 401
+        let token = create_token(2, "cli")?
+        assert body_text(http.call(.Post, "/api/stateful", "authorization: Bearer $token\r\n")).contains("Bob")
+        // An ended sign-in is nobody's.
+        let _ = sql"UPDATE users SET session_version = 1 WHERE id = 1".exec()?
+        assert http.call(.Get, "/api/stateful", acting_as(1)).status == 401
+    }
+}
+
+test "basic authentication signs nobody in and is limited like sign-in" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, GuardPages } {
+        guard_setup()?
+        let ada = basic_header("ada@example.com:long enough pass")
+        let got = http.call(.Get, "/api/basic", ada)
+        assert got.status == 201 && got.header("Set-Cookie") is .None && body_text(got).contains("Ada")
+        let none = http.call(.Get, "/api/basic")
+        assert none.status == 401 && (none.header("WWW-Authenticate") ?? "").starts_with("Basic ")
+        assert http.call(.Get, "/api/basic", "authorization: Basic !!!\r\n").status == 401
+        assert http.call(.Get, "/api/basic", basic_header("ada@example.com:")).status == 401
+        // A browser's remembered password cannot be used by another site.
+        assert http.call(.Post, "/api/basic", "${ada}sec-fetch-site: cross-site\r\n").status == 403
+        assert http.call(.Post, "/api/basic", "${ada}origin: https://evil.example\r\nhost: shop.example\r\n").status == 403
+        assert http.call(.Post, "/api/basic", ada).status == 201
+        let wrong = basic_header("ada@example.com:guess")
+        for _ in 0..4 { assert http.call(.Get, "/api/basic", wrong).status == 401 }
+        // A right password between guesses does not clear their count.
+        assert http.call(.Get, "/api/basic", ada).status == 201
+        assert http.call(.Get, "/api/basic", wrong).status == 401
+        assert http.call(.Get, "/api/basic", wrong).status == 429
+        assert http.call(.Get, "/api/basic", ada).status == 429
+        assert once("ada@example.com", "long enough pass")? is .Limited
+        assert once("bob@example.com", "long enough pass")? is .Right(_)
+        assert once("bob@example.com", "guess")? is .Refused
+        assert once("eve@example.com", "guess")? is .Refused
+        let _ = sql"UPDATE users SET totp_enabled = 1, totp_secret = 'x' WHERE id = 2".exec()?
+        assert once("bob@example.com", "long enough pass")? is .Refused
+        assert http.call(.Get, "/api/basic", basic_header("bob@example.com:long enough pass")).status == 401
+    }
+}
+
+test "a route turns a decision about a record into its answer" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, GuardPages } {
+        guard_setup()?
+        assert http.call(.Get, "/posts/1", acting_as(1)).status == 201
+        assert http.call(.Get, "/posts/2", acting_as(1)).status == 403
+        assert http.call(.Get, "/posts/3", acting_as(1)).status == 404
+        assert http.call(.Get, "/posts/1").status == 303
+    }
+}
+
+test "PostgreSQL: registration fields and basic authentication's own tries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pkg_auth_guards")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres, GuardPages } {
+            let _ = migrate(guard_migrations())?
+            guard_accounts()?
+            let guest = headers_for(test_cookie(Session.new("t", TEST_EXPIRY)))
+            assert http.call(.Post, "/register", guest, register_body("&company=Acme")).status == 303
+            assert sql"SELECT company FROM users WHERE email = 'cy@example.com'".scalar<str>()? == "Acme"
+            assert once("ada@example.com", "guess")? is .Refused
+            assert once("ada@example.com", "long enough pass")? is .Right(_)
+            assert sql"SELECT COUNT(*) FROM login_attempts WHERE email = 'ada@example.com'".scalar<i64>()? == 1
+        }
+    } }
+}
