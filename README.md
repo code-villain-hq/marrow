@@ -224,7 +224,7 @@ let soon = marrow.temporary_signed_url(config, path, now + 1800)?          // an
 - The host comes from `APP_URL` alone, never from the `Host` header. The key is derived from `APP_KEY` and is not the one that signs sessions. Changing `APP_KEY` or `APP_URL` ends every link.
 - A signed URL can be used any number of times by anyone who has it.
 - `signed_url` fails with `marrow.UnsignableUrl` when the path does not start with `/`, has a `#` or already has an `expires` or `signature` parameter.
-- `signed` works on web routes. Under `/api/` it refuses every request.
+- Under `/api/`, `signed` needs the configuration: `routes/api.blood` starts from `marrow.api_session(config)`. An app made earlier has `marrow.Session.guest()` there, with which `signed` refuses every request; pass `config` from `app.blood` to `api.handle` to change it.
 
 ### Webhooks and other writes without a CSRF token
 
