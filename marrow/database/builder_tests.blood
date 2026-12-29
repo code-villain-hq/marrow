@@ -9,6 +9,12 @@ struct Stocked {
     score: i64
 }
 
+@derive(sql.Row)
+struct Unscored {
+    id: i64
+    name: str
+}
+
 fn stock() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("CREATE TABLE stock(id INTEGER PRIMARY KEY, name TEXT NOT NULL, score INTEGER)")?
     let _ = sql"INSERT INTO stock(id, name, score) VALUES(1, 'a', 1), (2, 'b', 2), (3, 'c', 2)".exec()?
@@ -45,4 +51,70 @@ test "increment changes the version the page cache keeps pages by" {
         let _ = query("stock").decrement("score")?
         assert cache.data_version()? != between
     }
+}
+
+test "first_or_create inserts once, and update_or_create changes what it finds" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        stock()?
+        let made = first_or_create<Stocked>("stock", [("name", sql.text("d"))], [("score", sql.int(7))])?
+        assert made.created && made.record.score == 7 && made.record.name == "d"
+        let again = first_or_create<Stocked>("stock", [("name", sql.text("d"))], [("score", sql.int(9))])?
+        assert !again.created && again.record.id == made.record.id && again.record.score == 7
+
+        let changed = update_or_create<Stocked>("stock", [("name", sql.text("d"))], [("score", sql.int(9))])?
+        assert !changed.created && changed.record.id == made.record.id && changed.record.score == 9
+        let added = update_or_create<Stocked>("stock", [("name", sql.text("e"))], [("score", sql.int(1))])?
+        assert added.created && added.record.score == 1
+        // Of several that match, the first is changed.
+        let _ = update_or_create<Stocked>("stock", [("score", sql.int(2))], [("name", sql.text("z"))])?
+        assert query("stock").where_eq("name", "z").count()? == 1 && query("stock").where_eq("name", "z").where_eq("id", 2i64).exists()?
+
+        // A null is looked for as a null.
+        let blank = first_or_create<Unscored>("stock", [("name", sql.text("n")), ("score", sql.null())])?
+        assert blank.created
+        assert !first_or_create<Unscored>("stock", [("name", sql.text("n")), ("score", sql.null())])?.created
+
+        // A clash with a row that does not match is not taken for it.
+        assert (try first_or_create<Stocked>("stock", [("name", sql.text("q"))], [("id", sql.int(1)), ("score", sql.int(1))])).is_err()
+        assert (try first_or_create<Stocked>("stock", [])).is_err()
+        assert (try first_or_create<Stocked>("stock", [("name = '' OR 1", sql.int(1))])).is_err()
+        assert (try update_or_create<Stocked>("stock; --", [("name", sql.text("a"))])).is_err()
+        assert query("stock").count()? == 6
+    }
+}
+
+test "first_or_create from several threads at once makes one row, with or without a unique index" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-first")?
+        defer dir.close() ?? ()
+        let file = "${dir.path()}/app.db"
+        provide { sql.sqlite.Open(file, .{}) } {
+            sql.exec_script("CREATE TABLE stock(id INTEGER PRIMARY KEY, name TEXT NOT NULL, score INTEGER); CREATE TABLE tags(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, score INTEGER)")?
+        }
+        provide { sql.sqlite.Open(file, .{ readers: 4 }) } {
+            for round in 0..25u64 {
+                for table in ["stock", "tags"] {
+                    let name = "n$round"
+                    scope {
+                        let a = fork { try claim(table, name) }
+                        let b = fork { try claim(table, name) }
+                        let c = fork { try claim(table, name) }
+                        let d = fork { try claim(table, name) }
+                        let made: u64 = 0
+                        for answer in [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move d)] {
+                            assert answer.is_ok()
+                            if answer.ok() ?? false { made += 1 }
+                        }
+                        assert made == 1
+                    }
+                    assert query(table).where_eq("name", name).count()? == 1
+                }
+            }
+        }
+    } }
+}
+
+/// Whether this call was the one that made the row.
+fn claim(table: str, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    first_or_create<Stocked>(table, [("name", sql.text(name))], [("score", sql.int(1))])?.created
 }

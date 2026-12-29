@@ -1,0 +1,143 @@
+namespace marrow
+
+// Find a row by some of its values, or make it: Laravel's `firstOrCreate` and
+// `updateOrCreate`. Two requests at once get one row between them: the search
+// and the insert are one transaction, which SQLite runs one at a time and
+// which takes a lock on the table's name on PostgreSQL. A unique index on the
+// columns searched also holds against writes that do not come through here.
+
+/// The row, and whether this call inserted it.
+pub struct Found<T> {
+    pub record: T
+    pub created: bool
+}
+
+/// The row of `table` whose columns hold `matching`; when there is none, a new
+/// one with `matching` and `values`. A row that exists is left as it is. It runs
+/// no model hook.
+///
+///     let tag = marrow.first_or_create<models.Tag>("tags", [("name", sql.text("blood"))])?
+///
+/// It fails with `sql.Error.UniqueViolation` when the new row clashes with a
+/// different one, and with `sql.Error.Usage` when `matching` is empty or
+/// `values` names one of its columns.
+pub fn first_or_create<T: sql.Row>(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)] = []) -> Found<T> needs { sql.Db } fails { sql.Error } {
+    searchable(matching, values)?
+    // Most calls find the row, and need no write transaction for that.
+    if matching_row<T>(table, matching)? is .Some(record) { return Found { record, created: false } }
+    let created = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } { insert_unless_found(table, matching, values)? }
+    })?
+    let .Some(record) = matching_row<T>(table, matching)? else { fail sql.Error.NotFound }
+    Found { record, created }
+}
+
+/// As `first_or_create`, but a row that exists takes `values` first. `table`
+/// needs an `id`: of several rows that match, the lowest is changed.
+pub fn update_or_create<T: sql.Row>(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)] = []) -> Found<T> needs { sql.Db } fails { sql.Error } {
+    searchable(matching, values)?
+    // Above 0 the id of the row changed, below it that of the row inserted.
+    let marked = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } { update_or_insert(table, matching, values)? }
+    })?
+    let created = marked < 0
+    let id = if created { -marked } else { marked }
+    let from = sql.ident(table)
+    let .Some(record) = sql"SELECT * FROM $from WHERE id = $id".query_opt<T>()? else { fail sql.Error.NotFound }
+    Found { record, created }
+}
+
+/// A value for a searched column would insert a row the search cannot find.
+fn searchable(matching: [(str, sql.Val)], values: [(str, sql.Val)]) fails { sql.Error } {
+    if matching.is_empty() { fail sql.Error.Usage }
+    for pair in matching {
+        let (column, _) = pair
+        for other in values {
+            let (name, _) = other
+            if name == column { fail sql.Error.Usage }
+        }
+    }
+}
+
+/// Whether a row was inserted.
+fn insert_unless_found(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)]) -> bool needs { sql.Db } fails { sql.Error } {
+    lock_for_transaction("first_or_create:$table")?
+    if rows_holding(table, matching)? > 0 { return false }
+    if insert_row(table, matching, values)? { return true }
+    // Another writer got there between the two, without the lock.
+    if rows_holding(table, matching)? > 0 { return false }
+    fail sql.Error.UniqueViolation
+}
+
+fn update_or_insert(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    lock_for_transaction("first_or_create:$table")?
+    let held = lowest_id(table, matching)?
+    if held is .None && insert_row(table, matching, values)? {
+        let .Some(made) = lowest_id(table, matching)? else { fail sql.Error.NotFound }
+        return -made
+    }
+    let .Some(id) = lowest_id(table, matching)? else { fail sql.Error.UniqueViolation }
+    if !values.is_empty() {
+        let target = sql.ident(table)
+        let changes: Vec<sql.Query> = []
+        for pair in values {
+            let (column, value) = pair
+            let name = sql.ident(column)
+            let bound = sql.bind(value.clone())
+            changes.push(sql"$name = $bound")
+        }
+        let assigned = sql.join_queries(changes, ", ")
+        let _ = sql"UPDATE $target SET $assigned WHERE id = $id".exec()?
+    }
+    id
+}
+
+fn rows_holding(table: str, matching: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let from = sql.ident(table)
+    let filter = holding(matching)
+    sql"SELECT COUNT(*) FROM $from $filter".scalar<i64>()?
+}
+
+fn lowest_id(table: str, matching: [(str, sql.Val)]) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let from = sql.ident(table)
+    let filter = holding(matching)
+    sql"SELECT MIN(id) FROM $from $filter".scalar_opt<i64>()?
+}
+
+fn holding(matching: [(str, sql.Val)]) -> sql.Query {
+    let conditions: Vec<sql.Query> = []
+    for pair in matching {
+        let (column, value) = pair
+        let name = sql.ident(column)
+        if value.is_null() {
+            conditions.push(sql"$name IS NULL")
+        } else {
+            let bound = sql.bind(value.clone())
+            conditions.push(sql"$name = $bound")
+        }
+    }
+    sql.where_all(conditions)
+}
+
+fn matching_row<T: sql.Row>(table: str, matching: [(str, sql.Val)]) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    let from = sql.ident(table)
+    let filter = holding(matching)
+    sql"SELECT * FROM $from $filter LIMIT 1".query_opt<T>()?
+}
+
+/// Whether the row went in: false when a unique index already holds it.
+fn insert_row(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)]) -> bool needs { sql.Db } fails { sql.Error } {
+    let names: Vec<sql.Query> = []
+    let bound: Vec<sql.Query> = []
+    for list in [matching, values] {
+        for pair in list {
+            let (column, value) = pair
+            names.push(sql.ident(column))
+            bound.push(sql.bind(value.clone()))
+        }
+    }
+    let target = sql.ident(table)
+    let columns = sql.join_queries(names, ", ")
+    let listed = sql.join_queries(bound, ", ")
+    sql"INSERT INTO $target($columns) VALUES($listed) ON CONFLICT DO NOTHING".exec()? > 0
+}

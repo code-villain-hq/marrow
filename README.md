@@ -668,6 +668,15 @@ marrow.query("products").where_eq("id", id).filter(sql.ge(sql.ident("stock"), 1i
 
 They take conditions only: a query with a join, group, sort, `take` or `skip` fails. No hook runs, `updated_at` is left alone and a null stays null. The page cache sees them like any other write.
 
+**Find or make.** `first_or_create` returns the row whose columns hold the first list, or inserts one with both lists. `update_or_create` also writes the second list to a row it finds (the lowest `id` of several). Both give `.record` and `.created`.
+
+```blood
+let tag = marrow.first_or_create<models.Tag>("tags", [("name", sql.text("blood"))])?
+let seat = marrow.update_or_create<models.Seat>("seats", [("user_id", sql.int(id))], [("row", sql.int(4))])?
+```
+
+Calls that arrive at once make one row: the search and insert share a write transaction, with a lock on the table's name on PostgreSQL. Add a unique index on the columns you search too, which also holds against inserts made any other way. They run no model hooks and set no `updated_at`.
+
 A scope is a function that narrows a query:
 
 ```blood
