@@ -48,9 +48,10 @@ The blog listens on http://localhost:3000 and keeps its data in `blog.db` in the
 
 ```bash
 blood run                        # serve
-blood run -- migrate             # also: migrate:status, migrate:rollback
+blood run -- migrate             # also: migrate:status, migrate:rollback [--step=N]
 blood run -- db:seed             # or db:seed posts, one seeder
 blood run -- migrate:fresh --force   # delete every table and migrate again
+blood run -- migrate:refresh --force # undo every migration (or --step=N) and run them again
 blood run -- queue:work          # or queue:drain
 blood run -- queue:restart       # after a deploy: workers stop, to be started again
 blood run -- schedule:run        # from cron, once a minute
@@ -877,7 +878,8 @@ marrow.query("posts").select(["user_id"]).select_count("total").select_sum("view
 
 ## Migrations and failed jobs
 
-- `blood run -- migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**. It can reverse creating a table or index, adding a column and renaming; a migration that drops or changes anything else is left for you.
+- `blood run -- migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**. It can reverse creating a table or index, adding a column, a named constraint (`foreign`, `check`) and renaming; a migration that drops or changes anything else is left for you.
+- `migrate:rollback --step=3` undoes the last three, `migrate:reset --force` all of them, and `migrate:refresh [--step=N] --force` undoes and runs them again. All of them **delete data**. Unless every migration in range can be reversed, nothing changes and the command fails. Apps made earlier copy this branch from `starter/main.blood`.
 - `blood run -- migrate:fresh --force` **drops every table and view, with all their data**, and runs every migration again. Without `--force` it refuses and exits with a failure. Apps made earlier copy that branch, and `Unconfirmed`, from `starter/main.blood`.
 - `marrow make:migration <name> [column...]` adds a numbered file to `database/migrations/` and lists it. `create_tags name:string:unique` makes a table; `add_slug_to_posts slug:string:nullable:unique` adds columns, each of which must be nullable or have a default. Without columns, any other name gives a blank file whose line in `database/migrations.blood` is commented out until you have written it. It does not change your models: add the fields yourself.
 - `queue:failed` lists jobs that used up their tries. `queue:retry` queues all of them again, `queue:retry 4 9` those two. `queue:forget 4` deletes one for good and `queue:flush` all of them; `queue:flush --hours=48` only those that failed at least 48 hours ago, and `queue:prune-failed` (for cron) those older than a day, or `--hours=N`. A job on its last try that a worker still has is left out of all of these. Going by age needs `all.append_move(marrow.failed_time_migrations(n))` (one version); jobs that failed before it count as old. Apps made earlier copy the failed-jobs branch of `starter/main.blood`.
@@ -915,11 +917,11 @@ marrow.create_table("notes").id().string("title").date("due").nullable().boolean
 marrow.alter_table("notes").string("state").default_text("open").rename_column("title", "heading").index("due").build()
 ```
 
-- Columns: `id`, `string`, `text`, `integer`, `boolean` (`false` unless told otherwise), `date`, `timestamp`, `references`, `timestamps` for `created_at` and `updated_at`, and `soft_deletes` for a nullable `deleted_at`.
+- Columns: `id`, `string`, `text`, `long_text`, `char(name, n)`, `integer`, `big_integer`, `float`, `binary`, `boolean` (`false` unless told otherwise), `date`, `time`, `year`, `timestamp`, `ulid`, `ip_address`, `references`, `timestamps` for `created_at` and `updated_at`, and `soft_deletes` for a nullable `deleted_at`.
 - `api` also adds a JSON API at `/api/<names>`: `GET` and `POST` on the list, `GET`, `PUT` and `DELETE` on one record, behind the `token` middleware, with the same validation and policies as the pages, and a test of it. `PUT` replaces the whole record. The API has no `deleted_at` or timestamp fields. Apps made earlier need a `// marrow:api` line in `routes/api.blood`, above its final 404.
 - Change the column just added with `nullable`, `default_text`, `default_int`, `default_bool` or `default_now`. A nullable reference is emptied, not deleted, when its parent goes.
 - Table: `unique`, `index`, `drop_index`, `rename_column`, `drop_column`, `rename`. Indexes are named `<table>_<columns>_index` or `_unique`. Drop a column's index before the column.
-- On an existing table an added column must be `nullable` or have a default (SQLite refuses `default_now` there), and `timestamps` adds two nullable columns. SQLite cannot change a column's type.
+- On an existing table an added column must be `nullable` or have a default (SQLite refuses `default_now` there), and `timestamps` adds two nullable columns.
 - Do not edit a migration once it has run. `marrow.nullable(name, kind)` is gone: use `.string(name).nullable()`.
 
 - `marrow.step_result` and `marrow.finish_step` let a retried job skip finished steps. Needs `marrow.workflow_migrations(n)`.
@@ -928,7 +930,19 @@ marrow.alter_table("notes").string("state").default_text("open").rename_column("
 
 Besides `string`, `text`, `integer`, `boolean`, `date` and `timestamp` there are `decimal(name, total, places)`, `json`, `jsonb`, `uuid` and `enumeration(name, ["draft", "live"])`. Read a decimal into `marrow.Decimal` (its `text` holds the digits; Blood has no decimal number to compute with) and the others into `str`. SQLite holds a decimal as a number that is exact to about 15 digits.
 
-`change()` replaces a column: `marrow.alter_table("notes").integer("rank").nullable().change()`. It needs `nullable` or a default. The values are copied, so the column moves to the end; drop its indexes first and add them again. SQLite keeps a value the new type cannot hold, PostgreSQL refuses. It cannot be rolled back by `migrate:rollback`.
+`change()` replaces a column's definition: `marrow.alter_table("notes").integer("rank").nullable().change()`. It needs `nullable` or a default, and a check on the column goes unless given again. The column keeps its place, indexes, unique constraint and foreign key. SQLite keeps a value the new type cannot hold, PostgreSQL refuses. It cannot be rolled back.
+
+### Constraints and inspection
+
+```blood
+marrow.alter_table("posts").foreign("user_id", "users").cascade_on_delete().check("posts_rank_positive", "rank >= 0").unique("slug").build()
+marrow.alter_table("posts").drop_foreign("user_id").drop_check("posts_rank_positive").drop_unique("slug").build()
+```
+
+- Also `primary(columns)`, `drop_primary`, `index`, `drop_index(name)`. After `references` or `foreign`: `cascade_on_delete`, `restrict_on_delete`, `null_on_delete`, `no_action_on_delete`, and the `_on_update` four.
+- These, and `change`, need `marrow.migrate` (also in your tests); `sql.migrate` refuses them. On SQLite the table is made again from its definition, keeping rows, ids, indexes, triggers and views, in one transaction; a row that breaks a new constraint fails the migration and changes nothing. Foreign keys are off during such a migration and checked at its end, so a `DELETE` in it does not cascade and fails it instead.
+- `drop_column` refuses while an index or unique constraint covers the column: drop that first.
+- To read the schema: `marrow.tables()`, `has_table`, `has_column`, `columns`, `indexes`, `has_index` and `foreign_keys`.
 
 ## Account page and styles
 
