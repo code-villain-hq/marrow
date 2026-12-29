@@ -8,19 +8,19 @@ const MAX_TOKEN_NAME: u64 = 100
 fn tokens_route(req: http.Request, mut session: Session, user: User, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let route = req.route_id()
     if route == AUTH + 23 {
-        let flash = notice(session.take_notice())
-        return tokens_page(200, user.id, session.token(), config, flash, "")?
+        let said = session.take_notice()
+        return tokens_page(200, user.id, session, config, Errors.new(), "", said, "")?
     }
     let id = user.id
     let form = params(req)
     let errors = Errors.new()
     let right = match guess_password(id, form.text("current_password"))? {
         .Some(answer) => answer
-        .None => return too_many_attempts()
+        .None => return too_many_attempts(session)
     }
     if !right {
         errors.add("current_password", "is not right")
-        return tokens_page(422, id, session.token(), config, error_list(errors), form.text("name"))?
+        return tokens_page(422, id, session, config, errors, form.text("name"))?
     }
     if route == AUTH + 25 {
         let token = std.num.parse_i64(form.text("id")) ?? 0
@@ -34,7 +34,7 @@ fn tokens_route(req: http.Request, mut session: Session, user: User, config: Ses
     let typed = form.text("expires_in_days")
     let days = std.num.parse_i64(typed) ?? 0
     if !typed.is_empty() && (days < 1 || days > MAX_TOKEN_DAYS) { errors.add("expires_in_days", "is not a number of days from 1 to $MAX_TOKEN_DAYS") }
-    if !errors.is_empty() { return tokens_page(422, id, session.token(), config, error_list(errors), name)? }
+    if !errors.is_empty() { return tokens_page(422, id, session, config, errors, name)? }
     // Only scopes the application declares can be picked.
     let picked: Vec<str> = []
     for scope in config.token_scopes {
@@ -48,45 +48,79 @@ fn tokens_route(req: http.Request, mut session: Session, user: User, config: Ses
     }
     // Shown in this answer and nowhere else: the session is a cookie the
     // browser can read, so the token is never kept in it.
-    let shown = html"""
-        <p class="notice">Copy your new token now. It is not shown again.</p><p><code>$token</code></p>
-        """
-    tokens_page(200, id, session.token(), config, shown, "")?
+    tokens_page(200, id, session, config, Errors.new(), "", "", token)?
 }
 
-/// The list of tokens and the form for a new one, under `note`.
-fn tokens_page(status: u16, user: i64, csrf_token: str, config: SessionConfig, note: html.Html, name: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let csrf = csrf_field(csrf_token)
-    let password = password_field("current_password", "Current password")
+/// The list of tokens and the form for a new one, under what there is to say:
+/// errors, a notice, or the token just made.
+fn tokens_page(status: u16, user: i64, session: Session, config: SessionConfig, found: Errors, name: str, said: str = "", made: str = "") -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let csrf = csrf_field(session.token())
+    let told = session.translated(found)
+    let note = if !told.is_empty() {
+        error_list(told)
+    } else if !made.is_empty() {
+        let copy = session.t("Copy your new token now. It is not shown again.")
+        html"""
+            <p class="notice">$copy</p><p><code>$made</code></p>
+            """
+    } else {
+        notice(said)
+    }
+    let password = password_field("current_password", session.t("Current password"))
+    let revoke = session.t("Revoke")
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let items: Vec<html.Html> = []
+    let list_shown: Vec<ShownToken> = []
     for t in tokens_of(user)? {
         let id = "${t.id}"
-        let may = if t.scopes == ALL_SCOPES { "full access" } else if t.scopes.is_empty() { "no scopes" } else { "scopes: ${t.scopes}" }
-        let created = moment(t.created_at, "at an unknown time")
-        let used = moment(t.last_used_at, "never")
-        let expires = if t.expires == 0 { "" } else if t.expires <= now { ", expired" } else { ", expires ${moment(t.expires, "")}" }
+        let may = if t.scopes == ALL_SCOPES { session.t("full access") } else if t.scopes.is_empty() { session.t("no scopes") } else { session.t("scopes: :scopes", [("scopes", t.scopes.clone())]) }
+        let created = moment(t.created_at, session.t("at an unknown time"))
+        let used = moment(t.last_used_at, session.t("never"))
+        let history = session.t("Created :created, last used :used", [("created", created), ("used", used)])
+        let expires = if t.expires == 0 { "" } else if t.expires <= now { session.t(", expired") } else { session.t(", expires :date", [("date", moment(t.expires, ""))]) }
         items.push(html"""
-            <li><strong>${t.name}</strong> ($may). Created $created, last used $used$expires.
-            <form method="post" action="/tokens/revoke">$csrf<input type="hidden" name="id" value="$id">$password<button>Revoke</button></form></li>
+            <li><strong>${t.name}</strong> ($may). $history$expires.
+            <form method="post" action="/tokens/revoke">$csrf<input type="hidden" name="id" value="$id">$password<button>$revoke</button></form></li>
             """)
+        list_shown.push(ShownToken { id: t.id, name: t.name.clone(), scopes: t.scopes.clone(), created_at: t.created_at, last_used_at: t.last_used_at, expires: t.expires })
     }
-    let list = if items.is_empty() { html"<p>You have no API tokens.</p>" } else { html"""
+    let none = session.t("You have no API tokens.")
+    let list = if items.is_empty() { html"<p>$none</p>" } else { html"""
         <ul>$items</ul>
         """ }
     let choices: Vec<html.Html> = []
+    let scopes: Vec<str> = []
     for scope in config.token_scopes {
         choices.push(check_field("scope:$scope", scope))
+        scopes.push(scope.clone())
     }
-    if !choices.is_empty() { choices.push(check_field("full_access", "Full access")) }
-    let name_field = text_field("name", "Name", name)
-    // Constant markup: `html"..."` leaves it out of a `<select>`.
-    let expiry = html.Html.raw_trusted("<label>Expires<select name=\"expires_in_days\"><option value=\"\">Never</option><option value=\"7\">In 7 days</option><option value=\"30\">In 30 days</option><option value=\"90\">In 90 days</option><option value=\"365\">In a year</option></select></label>")
+    if !choices.is_empty() { choices.push(check_field("full_access", session.t("Full access"))) }
+    let name_field = text_field("name", session.t("Name"), name)
+    let expiry = expiry_field(session)
+    let title = session.t("API tokens")
+    let fresh = session.t("New token")
+    let create = session.t("Create token")
+    let home = session.t("Home")
     let body = html"""
-        $note<h1>API tokens</h1>$list<h2>New token</h2><form method="post" action="/tokens">$csrf$name_field$expiry$choices$password<button>Create token</button></form>
-        <p><a href="/">Home</a></p>
+        $note<h1>$title</h1>$list<h2>$fresh</h2><form method="post" action="/tokens">$csrf$name_field$expiry$choices$password<button>$create</button></form>
+        <p><a href="/">$home</a></p>
         """
-    page(status, "API tokens", body)
+    let shown = ScreenData.Tokens { list: list_shown, scopes, name: name.clone(), made: made.clone() }
+    session.screen(status, "API tokens", shown, body, told, said)
+}
+
+/// The drop-down of how long a new token lasts. `html"..."` leaves markup out of
+/// a `<select>`, so it is put together from parts that are already escaped.
+fn expiry_field(session: Session) -> html.Html {
+    let label = session.t("Expires")
+    let shown = html"$label".into_str()
+    let options = ""
+    for (value, text) in [("", "Never"), ("7", "In 7 days"), ("30", "In 30 days"), ("90", "In 90 days"), ("365", "In a year")] {
+        let said = session.t(text)
+        let safe = html"$said".into_str()
+        options.push("<option value=\"$value\">$safe</option>")
+    }
+    html.Html.raw_trusted("<label>$shown<select name=\"expires_in_days\">$options</select></label>")
 }
 
 /// A Unix time to the minute, or `never` for 0.
