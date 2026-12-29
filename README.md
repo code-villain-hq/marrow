@@ -906,7 +906,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 ## Accounts and API
 
 - The register page can ask for more: list `marrow.RegisterField { name: "company", label: "Company" }` in `SessionConfig.register_fields` and add the column to `users` in a migration. Only listed fields are read, and never a column Marrow keeps (`role` among them). Pages of your own read them with `session.old("/register")`; editing them later is up to your app.
-- Passwords are Argon2id (19 MiB, 2 passes), the only algorithm. `SessionConfig { hashing: marrow.hash_cost(), .. }` reads `ARGON_MEMORY` (KiB) and `ARGON_TIME`; less than the default is ignored. Raise a cost and keep it raised: a hash costlier than new ones are tells by its timing that the account exists.
+- Passwords are Argon2id (19 MiB, 2 passes), the only algorithm. `SessionConfig { hashing: marrow.hash_cost(), .. }` reads `ARGON_MEMORY` (KiB) and `ARGON_TIME` (new apps have it; earlier ones add it to `main.blood`); less than the default is ignored. Raise a cost and keep it raised: a hash costlier than new ones are tells by its timing that the account exists.
 
 - "Remember me" keeps a visitor signed in for 30 days. Signing out ends that device's sign-in; `/sessions` lists them and signs out the others. A sign-in lasts at most 90 days. Apps made earlier need `marrow.sign_in_migrations(n)`.
 - `/account/delete`, linked from `/account`, asks for the password again and then removes the account, its sign-ins, API tokens, reset link and recovery codes. Your own tables lose its rows where their foreign key cascades. `marrow.delete_account(id)` does the same from code.
@@ -1260,10 +1260,11 @@ pub fn order(mut flow: marrow.Flow) -> str needs { sql.Db, std.sys.Clock } {
 ```
 
 - Opt in: add `all.append_move(marrow.workflow_run_migrations(n))` (two versions; also `workflow_migrations` and `queue_migrations`) and, in `jobs/handle.blood`, `if job.name == marrow.WORKFLOW_JOB { return marrow.run_workflow(job, { flow => if flow.name == "order" { workflows.order(mut flow) } else { flow.unknown() } }) }`, adding `sql.Db` and `std.sys.Clock` to `handle`'s `needs`. A queue worker moves runs along.
-- `marrow.start_workflow("order", input, marrow.WorkflowOptions { tries: 3, lease: 300 })` returns the run's id. `find_workflow`, `list_workflows`, `cancel_workflow`, `signal_workflow(id, "approval", payload)`, `retry_workflow`, `recover_workflows` and `prune_workflows` manage runs. For commands, call `marrow.workflow_command(std.os.args())` for `workflow:list [status]`, `show`, `cancel`, `retry`, `signal <id> <name> [payload]`, `recover` and `prune [hours]`.
+- `marrow.start_workflow("order", input, marrow.WorkflowOptions { tries: 3, lease: 300 })` returns the run's id. `find_workflow`, `list_workflows`, `cancel_workflow`, `signal_workflow(id, "approval", payload)`, `retry_workflow`, `recover_workflows` and `prune_workflows` manage runs. Once those migrations are added, new apps have the commands `workflow:list [status]`, `show`, `cancel`, `retry`, `signal <id> <name> [payload]`, `recover` and `prune [hours]`; an app made earlier calls `marrow.workflow_command(std.os.args())` for them from `main.blood`.
 - A step returns `.Ok(result)` or `.Err(reason)`. `.Err` is tried again after 10 seconds, then 20 and so on; after `tries` the run is `failed`, and `retry_workflow` carries on from that step.
 - What runs more than once: the code between steps runs on every pass, so keep effects inside steps. A `step` runs at least once: if its worker stops after it acted and before it was recorded, or it takes longer than `lease` seconds and another worker takes over, it runs again, so give outside services a key such as `"${flow.id}:charge"`. A `transaction` step's database writes are committed with its record, so they happen exactly once.
 - A signal sent before the run waits for it is kept; one that arrives after a wait timed out goes to the next wait of that name. A cancelled run finishes the step in hand without recording it.
+- In tests, see [workflow helpers](#database-time-and-fakes).
 - State is in the database and survives restarts. A lost worker's run is taken up again after its lease. Schedule `recover_workflows` to queue runs again whose job was deleted, as by `queue:flush`.
 
 ### Column types and changes
@@ -1499,6 +1500,29 @@ let replies = posts[0].has_replies(3)?
 
 `database/seeders.blood` lists seeders by name, one per resource, each saving ten records. `db:seed` runs all of them in order and `db:seed comments` just one, in one transaction. Add your own name to `seeders` and a branch to `seed`. Apps made earlier keep their `seed()` and its lines.
 
+## Helpers
+
+```blood
+marrow.Str.slug("Hello, World")                   // hello-world
+marrow.Str.plural("BlogPost")                     // BlogPosts
+marrow.Moment.parse("2026-01-31")?.add_months(1)  // 28 February
+marrow.Moment.now().add_days(14).for_humans()     // in 2 weeks
+```
+
+- `marrow.Str`: `slug`, `snake`, `kebab`, `camel`, `studly`, `title`, `headline`, `upper_first`, `lower_first`, `plural`, `singular`, `limit`, `words`, `squish`, `mask`, `after`, `after_last`, `before`, `before_last`, `between`, `matches` (with `*`), `random`, `uuid`, `ordered_uuid`, `is_uuid`, `ulid`, `is_ulid`.
+- `marrow.Moment` (UTC, whole seconds): `now`, `at`, `date`, `parse`; `add_` seconds to years; start and end of a day or month; `diff_in_` seconds to days; comparisons; `format`, `to_date_string`, `to_datetime_string`, `to_rfc3339`; `for_humans`, in English. No named time zones.
+
+### HTTP requests and programs
+
+```blood
+let response = marrow.Http.new().base_url("https://api.example.com").with_token(key).retry(3, 200).get("/posts")?
+let result = marrow.Process.new("git", ["log", "-1"]).in_dir(repo).timeout(30).run()?
+```
+
+- `marrow.Http` returns Blood's `http.ClientResponse` (`is_ok`, `text`, `json<T>`, `header`, `filter_status_ok`). It times out after 30 seconds, follows redirects, and retries only methods safe to repeat unless told otherwise. No multipart, pools or response streaming; use `http.Client` itself for those.
+- Calls need `http.Client` and `std.sys.Clock`. New apps provide the client at their root (earlier ones add it): `provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live }`. `http.Client.Live` refuses `http://` and private addresses; for a service on your own network use `http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })`, and never for addresses users supply.
+- `marrow.Process` passes each argument as it is, with no shell. It stops a program after 60 seconds. `environment(pairs)` replaces the whole environment; without it the program inherits yours, secrets included. No input pipe, pools or background processes.
+
 ## Testing requests, responses, jobs and mail
 
 `marrow.tested(response)` wraps what `http.call` returned. Its assertions chain, and a failure says what was expected and what the response held instead: the status, `Location`, session errors and the start of the body.
@@ -1541,6 +1565,16 @@ let _ = marrow.client().acting_as(1)
 - What: `field`, `attach` (sends `multipart/form-data`), `json`, `json_value`, `body`, `header`, `accept_json`, `from`, `cookie`, `with_cookies_from(response)`.
 - Send: `get`, `head`, `post`, `put`, `patch`, `delete`, `send(method, path)`. `follow_redirects` follows up to ten within the app and keeps their cookies.
 
+### Database, time and fakes
+
+- Rows: `database_has`, `database_missing`, `database_count` and `assert_database_has`, `assert_database_missing`, `assert_database_count`, `assert_database_empty`, `assert_model_exists(table, id)`, `assert_model_missing`, `assert_soft_deleted(table, row)`, `assert_not_soft_deleted` (each needs `?`).
+- Time: `provide { marrow.TestTime(start), .. }` is a clock that stands still at `start` (seconds since 1970). `marrow.TimeControl.travel(seconds)` and `travel_to(seconds)` move it, sleeps pass at once, and `assert_slept(seconds)` and `assert_never_slept` check them. SQL's `CURRENT_TIMESTAMP` does not move.
+- Programs: `provide { marrow.FakeProcess }`, then `marrow.ProcessFake.respond("git log *", 0, "output", "")`, `refuse_strays()`, `assert_ran("git", ["log"])`, `assert_ran_times`, `assert_ran_matching`, `assert_not_ran`, `assert_nothing_ran`.
+- Outgoing HTTP: `provide { http.Client.Stub(http.ClientStubConfig.empty()), .. }`, answer with `http.ClientStubCtrl.on_get(path, status, body)` and friends, and check with `assert_http_sent(method, url)`, `assert_http_not_sent`, `assert_http_sent_where`, `assert_http_sent_count`, `assert_nothing_sent_over_http`. `*` in a URL stands for any text.
+- Workflows: `marrow.work_workflows({ flow => workflows(mut flow) })?` works the due workflow jobs; `fake_step(id, name, result)?` answers a step without running it; `assert_workflow_started`, `assert_workflow_started_times`, `assert_no_workflows_started`, `assert_workflow_status`, `assert_workflow_completed(id, .Some(result))`, `assert_workflow_failed`, `assert_workflow_waiting_for`, `assert_step_ran`, `assert_step_not_ran`.
+
+There are no view-data assertions: a handler calls a typed view function and the response holds only the page, so assert on what the page shows.
+
 ### One job, commands and notifications
 
 ```blood
@@ -1550,7 +1584,7 @@ let outcome = jobs.handle(job)
 marrow.record_job(job, outcome)?.assert_succeeded()
 ```
 
-`take_job` counts a try and `record_job` finishes or fails the job as a worker does; then `assert_succeeded`, `assert_released` or `assert_failed("reason")`. `marrow.test_job(name, payload, attempt)` makes a job to hand straight to a handler.
+`marrow.run_job("report", { job => jobs.handle(job) })?` does all three. `take_job` counts a try and `record_job` finishes or fails the job as a worker does; then `assert_succeeded`, `assert_released` or `assert_failed("reason")`. `marrow.test_job(name, payload, attempt)` makes a job to hand straight to a handler.
 
 ```blood
 provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory } {
