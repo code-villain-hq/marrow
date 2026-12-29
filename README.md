@@ -133,6 +133,26 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 - Middleware runs on `/api/` routes too, where a refusal is 401 or 403 as JSON. The `token` middleware signs the request in (see [API](#api)); the ones after it see that account. The session there is thrown away, so `flash` and `put` do nothing lasting.
 - `r.get`, `r.post` and `r.delete` add one route.
 
+### Singletons
+
+A record there is only one of has no id in its path:
+
+```blood
+r.singleton("profile", "/profile", PROFILE)            // profile.show, .edit, .update
+r.creatable_singleton("posts.image", "/posts/{post}/image", IMAGE)  // and .create, .store, .destroy
+r.destroyable_singleton("avatar", "/avatar", AVATAR)   // and .destroy
+```
+
+Ids are `base` to `base + 9`, writes get `auth`, and `only`/`except` work. The handler asks `marrow.singleton_action(req, PROFILE)`, which gives a `marrow.ResourceAction`, and **decides itself whose record it is** (usually the signed-in user's). A creatable one stores on POST, so its update takes PUT or PATCH only (`marrow.method_field("PUT")` in the form).
+
+### Middleware groups
+
+`r.middleware_group("staff", ["auth", "verified", "role:editor"])` names a list; `r.protect("reports", "staff")` or `r.group(.., ["staff"], ..)` then runs each in order, once. A group may hold groups, and one named like a middleware adds to it (`"auth", ["auth", "verified"]`). Define each name once. `without_middleware` takes the group's name, not one of its members.
+
+### Precognition
+
+To validate a form while it is being filled in, mark its route with `r.precognitive("signup.store")` and read its input with `marrow.validated` or `validated_with`. A POST, PUT or PATCH with `Precognition: true` (and the CSRF token) then gets 204 with `Precognition-Success: true`, or a 422 of the errors, and the handler goes no further. `Precognition-Validate-Only: email,items.*.name` limits the answer to those fields. A route that is not marked answers such a request 400. **A marked handler that validates some other way would act on it.** `marrow.is_precognitive(req)` lets rules skip costly work. Apps made earlier copy the two `precognition_refusal` calls from `starter/app.blood`.
+
 ### Middleware parameters and after-middleware
 
 A middleware name may carry parameters. Built in are `role:<names>`, `scope:<name>`, `signed:<names>`, `throttle:<max>` and `password.confirm:<seconds>`; read your own in `http/middleware/app.blood`:
@@ -522,13 +542,15 @@ provide { marrow.CrossOrigin(marrow.Cors { origins, max_age: .Some(600) }) } { .
 
 ## Trusted hosts
 
-With `APP_URL` set, only requests for its host or a subdomain of it are answered; others get a 400, as Laravel's `TrustHosts` does. Without `APP_URL` any host is served, which stands in for Laravel's `local` environment. Name hosts yourself with `marrow.TrustHosts(["example.com", "*.example.com"])`. `X-Forwarded-Host` is never read, so a proxy must pass `Host` through. **Apps made before this** check nothing until they add the wrapper in `serve_app`.
+With `APP_URL` set, only requests for its host or a subdomain of it are answered; others get a 400, as Laravel's `TrustHosts` does. Without `APP_URL` any host is served, which stands in for Laravel's `local` environment. Name hosts yourself with `marrow.TrustHosts(["example.com", "*.example.com"])`. `X-Forwarded-Host` is read only as under [Body limits and proxies](#body-limits-and-proxies), so otherwise a proxy must pass `Host` through. **Apps made before this** check nothing until they add the wrapper in `serve_app`.
 
 ## Body limits and proxies
 
 `r.max_body("hook", 4096)` sets the largest body, in bytes, a named route takes, instead of 1 MB (6 MB with uploads). A larger one gets a 413 before the application runs. Timeouts are for the whole server (`WEB_REQUEST_SECONDS`, `WEB_STALL_SECONDS`): Blood's `http.RoutePolicy` has no timeout.
 
-`APP_TRUST_PROXY=true` is the only way a forwarded header is read, and only `X-Forwarded-For`. There is no list of proxy addresses, since Blood's `http.Request` does not carry the peer's; the server listens on `127.0.0.1` only, so the peer is on the same machine.
+No forwarded header is read unless you ask: `APP_TRUST_PROXY=true` reads `X-Forwarded-For`. There is no list of proxy addresses, since Blood's `http.Request` does not carry the peer's; the server listens on `127.0.0.1` only, so the peer is on the same machine.
+
+Behind a proxy that ends HTTPS or sends its own `Host`, `APP_TRUST_FORWARDED=proto,host` names the other headers to believe (none by default). `marrow.request_scheme`, `request_host` and `request_root` take `marrow.trusted_forwarded()` and answer with them; the last value wins, the one your proxy wrote. To check the forwarded host against `APP_URL`, use `marrow.TrustForwardedHosts(marrow.app_hosts(), marrow.trusted_forwarded())` in place of `marrow.TrustHosts(..)` in `main.blood`. Turn this on only when your proxy sets these headers on every request. Signed URLs and links in mail still come from `APP_URL`.
 
 ## Caching and public pages
 
@@ -537,6 +559,8 @@ Nothing is cached unless you say so. Every response is `Cache-Control: private, 
 The home page of a new app and the list and record pages of generated resources are public pages.
 
 **Assets.** `href="/file"` and `src="/file"` links to files in `public/` get `?v=<content hash>`. The server remembers each hash and reads a file again only when its size, times or inode change. That address is kept for a year (`immutable`); any other address is revalidated with its `ETag` (`304`).
+
+**Vite.** `marrow.vite_tags(["resources/js/app.js"])` anywhere in a page, public ones too, puts the entry's tags in the head: from `public/build/manifest.json` (its stylesheets, module script and preloads of its imports), or, while `public/hot` names a dev server on this machine, from that server, with hot reload. Configure Vite with `build: { outDir: "public/build", manifest: "manifest.json" }` and have the dev server write its address to `public/hot`, as `laravel-vite-plugin` does. The content security policy allows the dev server only when `APP_DEBUG` is on and `APP_HTTPS` is off (the `marrow.allow_vite` line in `app.blood`; apps made earlier copy it). Inline scripts, such as React's refresh preamble, stay blocked. Files under `public/build/assets/` are named after their content, so they get no `?v=`; they are revalidated, and `ASSET_URL` moves them too. Marrow does not install Node or Vite.
 
 **Asset host.** Set `ASSET_URL=https://cdn.example.com` (a path may follow) and pages' fingerprinted links point there; the content security policy then allows that host (only the path, when there is one) for styles, scripts, images, fonts, media and manifests. Framed documents stay on the app. The host must serve your `public/`, for example as a CDN that pulls from the app; it needs to send CORS headers for fonts and module scripts, which browsers otherwise refuse from another host. Pages with islands are left on the app's own host. `marrow.asset_url(base, "/logo.png")` builds one address, for example for mail. Apps made earlier add `marrow.AssetHost(marrow.setting("ASSET_URL", ""))` to the `provide` of `TrustHosts` in `main.blood`, and `asset_url: marrow.setting("ASSET_URL", "")` to their `SessionConfig`, so that public pages' `ETag`s change with it.
 

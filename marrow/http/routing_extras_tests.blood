@@ -1,0 +1,180 @@
+namespace marrow
+
+test "a singleton has no id in its paths and its writes need sign-in" {
+    let r = Routes.new()
+    r.singleton("profile", "/profile", 10)
+    r.creatable_singleton("posts.image", "/posts/{post}/image", 20)
+    r.destroyable_singleton("avatar", "/avatar", 30)
+    assert r.url("profile.show", []) == "/profile" && r.url("profile.edit", []) == "/profile/edit"
+    assert r.url("profile.update", []) == "/profile"
+    assert r.url("profile.destroy", []) == "/missing-route/profile.destroy"
+    assert r.url("posts.image.create", ["5"]) == "/posts/5/image/create"
+    assert r.url("posts.image.store", ["5"]) == "/posts/5/image"
+    assert r.middleware(13).is_empty()
+    for id in [14u32, 15, 16, 17, 21, 22, 24, 26, 27, 28, 29, 38, 39] { assert r.middleware(id).len() == 1 }
+    let b = http.RouterBuilder.new()
+    r.register(mut b)?
+    let _ = b.compile()?
+    r.except("avatar", [.Edit, .Update])
+    assert r.url("avatar.edit", []) == "/missing-route/avatar.edit"
+}
+
+test "a middleware group stands for its members, each once" {
+    let r = Routes.new()
+    r.get("a", "/a", 1)
+    r.protect("a", "staff")
+    r.protect("a", "auth")
+    r.middleware_group("staff", ["auth", "throttle:9", "editors"])
+    r.middleware_group("editors", ["role:editor", "staff"])
+    let chain = r.middleware(1)
+    assert chain.len() == 4 && chain[0] == "auth" && chain[1] == "throttle:9" && chain[2] == "role:editor" && chain[3] == "staff"
+    let added = Routes.new()
+    added.get("b", "/b", 2)
+    added.protect("b", "auth")
+    added.middleware_group("auth", ["auth", "verified"])
+    let outer = Routes.new()
+    outer.group("/in", "in.", [], added)
+    let more = outer.middleware(2)
+    assert more.len() == 2 && more[0] == "auth" && more[1] == "verified"
+    outer.middleware_group("auth", [])
+    assert outer.refused.len() == 2
+}
+
+@derive(Input)
+struct Signup {
+    name: str
+    email: str
+}
+
+impl FormRequest for Signup {
+    fn authorize(user: Option<User>) -> bool { true }
+}
+
+fn signup_routes() -> Routes {
+    let r = Routes.new()
+    r.post("signup", "/signup", 1)
+    r.post("other", "/other", 2)
+    r.precognitive("signup")
+    r
+}
+
+layer Signups: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { signup_routes().register(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if precognition_refusal(req, signup_routes()) is .Some(refused) { return refused }
+        try {
+            let session = Session.open(req, testing_config())?
+            let result: Result<Signup, http.Response> = validated(req, mut session, "/signup/new")?
+            match result {
+                .Ok(_) => http.Response.text(201, "made")
+                .Err(response) => response
+            }
+        } catch {
+            Abort { status, .. } => http.Response.empty(status)
+            _ => server_error()
+        }
+    }
+}
+
+test "precognition validates and never lets the handler act" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Signups } {
+        let asked = "${acting_as(0)}precognition: true\r\naccept: application/json\r\n"
+        let good = http.call(.Post, "/signup", asked, "_token=t&name=a&email=a%40b.test")
+        assert good.status == 204
+        assert good.header("Precognition-Success") is .Some(yes) && yes == "true"
+        assert good.header("Vary") is .Some(vary) && vary == "Precognition"
+        let bad = http.call(.Post, "/signup", asked, "_token=t")
+        assert bad.status == 422
+        let said = std.text.from_utf8_slice(bad.body.as_bytes()) ?? ""
+        assert said.contains("\"name\"") && said.contains("\"email\"")
+        let one = http.call(.Post, "/signup", "${asked}precognition-validate-only: email\r\n", "_token=t")
+        let only = std.text.from_utf8_slice(one.body.as_bytes()) ?? ""
+        assert one.status == 422 && only.contains("\"email\"") && !only.contains("\"name\"")
+        // The field asked about is right, though another is not yet.
+        assert http.call(.Post, "/signup", "${asked}precognition-validate-only: name\r\n", "_token=t&name=a").status == 204
+        // A route not marked would do the real thing, so it is refused.
+        assert http.call(.Post, "/other", asked, "_token=t&name=a&email=a%40b.test").status == 400
+        assert http.call(.Post, "/signup", acting_as(0), "_token=t&name=a&email=a%40b.test").status == 201
+    }
+    assert field_matches("items.*.name", "items.0.name") && !field_matches("items.*", "items.0.name")
+}
+
+/// Answers with what it takes the request's root to be.
+layer Rooted(trust: Forwarded): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 1)? }
+
+    fn handle(mut req: http.Request) -> http.Response { http.Response.text(200, request_root(req, trust, false)) }
+}
+
+fn rooted(headers: str) -> str needs { http.App } {
+    std.text.from_utf8_slice(http.call(.Get, "/", headers).body.as_bytes()) ?? ""
+}
+
+test "forwarded headers count only when asked for, and the last value wins" {
+    let sent = "host: app:3000\r\nx-forwarded-proto: http\r\nX-Forwarded-Proto: https\r\nx-forwarded-host: evil.test, Shop.test\r\n"
+    provide { Rooted(Forwarded {}) } { assert rooted(sent) == "http://app:3000" }
+    provide { Rooted(forwarded_headers("proto")) } { assert rooted(sent) == "https://app:3000" }
+    provide { Rooted(forwarded_headers("Proto, host")) } {
+        assert rooted(sent) == "https://shop.test"
+        assert rooted("host: app\r\nx-forwarded-host: a\"b\r\nx-forwarded-proto: ftp\r\n") == "http://app"
+    }
+    provide { Rooted(Forwarded {}), TrustHosts(["shop.test"]) } {
+        assert http.call(.Get, "/", sent).status == 400
+    }
+    provide { Rooted(Forwarded {}), TrustForwardedHosts(["shop.test"], Forwarded {}) } {
+        assert http.call(.Get, "/", sent).status == 400
+    }
+    provide { Rooted(Forwarded {}), TrustForwardedHosts(["shop.test"], forwarded_headers("host")) } {
+        assert http.call(.Get, "/", sent).status == 200
+        assert http.call(.Get, "/", "host: shop.test\r\nx-forwarded-host: evil.test\r\n").status == 400
+    }
+}
+
+fn vite_page() -> http.Response {
+    let tags = vite_tags(["resources/js/app.js", "resources/css/site.css", "gone.js"])
+    page(200, "Vite", html"""
+        <main>$tags</main>
+        """)
+}
+
+test "a build's manifest gives the tags of an entry and what it imports" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("public/build/assets")?
+        std.sys.write_text("public/build/assets/app-1.js", "x")?
+        std.sys.write_text("public/build/manifest.json", r#"{"resources/js/app.js":{"file":"assets/app-1.js","css":["assets/app-2.css"],"imports":["_shared.js"]},"_shared.js":{"file":"assets/shared-3.js","css":["assets/shared-4.css"],"imports":["_shared.js"]},"resources/css/site.css":{"file":"assets/site-5.css"}}"#)?
+        let made = stamped(vite_page())
+        let text = std.text.from_utf8_slice(made.body.as_bytes()) ?? ""
+        assert !text.contains("marrow-vite") && text.contains("<main></main>")
+        assert text.contains("<!-- vite: gone.js is not in public/build/manifest.json -->")
+        for tag in ["<link rel=\"stylesheet\" href=\"/build/assets/app-2.css\">", "<link rel=\"stylesheet\" href=\"/build/assets/shared-4.css\">", "<link rel=\"stylesheet\" href=\"/build/assets/site-5.css\">", "<script type=\"module\" src=\"/build/assets/app-1.js\"></script>", "<link rel=\"modulepreload\" href=\"/build/assets/shared-3.js\">"] {
+            assert text.split(tag).len() == 2
+        }
+        assert (text.split("</head>").get_cloned(0) ?? "").contains("app-1.js")
+        let moved = on_asset_host("https://cdn.example.com", secure(made))
+        assert (std.text.from_utf8_slice(moved.body.as_bytes()) ?? "").contains("src=\"https://cdn.example.com/build/assets/app-1.js\"")
+    }
+}
+
+test "the dev server's tags are allowed by the policy only while debugging" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("public")?
+        std.sys.write_text("public/hot", "http://localhost:5173\n")?
+        let made = secure(stamped(vite_page()))
+        let text = std.text.from_utf8_slice(made.body.as_bytes()) ?? ""
+        assert text.contains("<script type=\"module\" src=\"http://localhost:5173/@vite/client\"></script>")
+        assert text.contains("src=\"http://localhost:5173/resources/js/app.js\"")
+        assert text.contains("href=\"http://localhost:5173/resources/css/site.css\"")
+        let strict = allow_vite(false, secure(stamped(vite_page())))
+        assert !(strict.header("Content-Security-Policy") ?? "").contains("5173")
+        let policy = allow_vite(true, made).header("Content-Security-Policy") ?? ""
+        assert policy.contains("script-src 'self' http://localhost:5173")
+        assert policy.contains("connect-src 'self' http://localhost:5173 ws://localhost:5173")
+        let other = allow_vite(true, secure(page(200, "x", html.Html.empty())))
+        assert !(other.header("Content-Security-Policy") ?? "").contains("5173")
+    }
+    assert vite_origin("http://[::1]:5173/") is .Some(_)
+    for bad in ["http://evil.test:5173", "http://localhost.evil.test", "http://localhost:5173/x", "http://localhost:1@evil.test", "localhost:5173", "http://localhost:\"><script>"] {
+        assert vite_origin(bad) is .None
+    }
+}

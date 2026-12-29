@@ -79,7 +79,8 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
         let response = provide { marrow.Logger(config.log, context), marrow.Context.Logged, marrow.Context.Live(""), errors.Reporter } {
             through_global(mut req, config, pages)
         }
-        response.with_header(marrow.REQUEST_ID, id)
+        // The Vite dev server, while it runs and `APP_DEBUG` is on.
+        marrow.allow_vite(config.debug && !config.secure, response).with_header(marrow.REQUEST_ID, id)
     }
 }
 
@@ -113,9 +114,12 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
         let _ = routes.table().fall_back(mut req)
         // Signing an app in (`POST /api/tokens`) comes first: it has no
         // token yet.
-        let answer = match marrow.auth_api(req, config) {
-            .Some(found) => found
-            .None => api.handle(req, config)
+        let answer = match marrow.precognition_refusal(req, routes.table()) {
+            .Some(refused) => refused
+            .None => match marrow.auth_api(req, config) {
+                .Some(found) => found
+                .None => api.handle(req, config)
+            }
         }
         return marrow.secure(routes.table().cached(req, answer))
     }
@@ -143,6 +147,8 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
         // session and middleware like any route. Otherwise it is a 404.
         if !table.fall_back(mut req) { return marrow.secure(pages.stamped(errors.respond(req, config, answer))) }
     }
+    // Only a `precognitive` route may be asked what it would say.
+    if marrow.precognition_refusal(req, table) is .Some(refused) { return marrow.secure(refused) }
     if table.visit(req) is .Some(visit) {
         let kind = table.kind(visit.route)
         let answer = provide { App.Pages } {
@@ -11600,6 +11606,9 @@ const FOREVER: str = "public, max-age=31536000, immutable"
 /// Keep a copy, but ask whether it is still current before every use.
 const REVALIDATE: str = "public, max-age=0, must-revalidate"
 
+/// Where `vite build` writes the files it names after their content.
+const VITE_BUILT: str = "build/assets/"
+
 /// A short hash of some content.
 pub fn fingerprint(bytes: [u8]) -> str {
     let digest = std.crypto.sha256(bytes)
@@ -11708,7 +11717,9 @@ fn stamp_links(assets: Assets, text: str) -> str needs { std.sys.Fs } {
         let linked = (at >= 4 && named(text, at - 4, at, "href")) || (at >= 3 && named(text, at - 3, at, "src"))
         let inner: view str = text[start..end]
         let path = inner.to_owned()
-        if linked && !path.is_empty() && !path.contains("?") && !path.contains("#") {
+        // Vite's files are named after their content already, and a module
+        // loaded under two addresses would run twice.
+        if linked && !path.is_empty() && !path.contains("?") && !path.contains("#") && !path.starts_with(VITE_BUILT) {
             let version = assets.version(path)
             if !version.is_empty() {
                 let before: view str = text[copied..end]
@@ -11742,7 +11753,7 @@ fn stamp_page(assets: Assets, move response: http.Response) -> http.Response nee
     if !is_html(response) { return response }
     let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
     if text.is_empty() { return response }
-    response.body = .Text(stamp_links(assets, load_islands(text)))
+    response.body = .Text(stamp_links(assets, load_vite(load_islands(text))))
     response
 }
 
@@ -11817,7 +11828,8 @@ fn moved_links(base: str, text: str) -> str {
         let linked = (at >= 4 && named(text, at - 4, at, "href")) || (at >= 3 && named(text, at - 3, at, "src"))
         let inner: view str = text[start..end]
         let value = inner.to_owned()
-        if linked && !value.starts_with("//") && fingerprinted(value) && !framed(text, at) {
+        let named_by_content = fingerprinted(value) || value.starts_with("/$VITE_BUILT")
+        if linked && !value.starts_with("//") && named_by_content && !framed(text, at) {
             let before: view str = text[copied..start]
             out.push(before.to_owned())
             out.push(base)
@@ -12508,6 +12520,8 @@ priv fn read_request<T: Input + FormRequest>(req: http.Request, session: Session
 }
 
 priv fn finish<T>(req: http.Request, mut session: Session, form: str, move read: Read<T>) -> Result<T, http.Response> {
+    // Answered whatever the outcome, so the handler never acts on it.
+    if is_precognitive(req) { return .Err(precognition_response(req, session.translated(read.errors))) }
     if read.errors.is_empty() { return .Ok(read.made) }
     .Err(back(req, mut session, form, kept_fields(read.input), read.errors))
 }
@@ -12634,7 +12648,8 @@ pub fn hinted(req: http.Request, r: Routes, move response: http.Response) -> htt
 
 // Trusted hosts, as Laravel's `TrustHosts`: a request whose `Host` is not one
 // of the application's is refused, so a made-up name never reaches it.
-// `X-Forwarded-Host` is never read, so a proxy must pass `Host` through.
+// The forwarded headers are read only when the application says so; otherwise a
+// proxy must pass `Host` through.
 
 /// Refuses other hosts for the app in scope. Wrap the app with it:
 /// `provide { marrow.TrustHosts(marrow.app_hosts()) } { .. }`. Each entry is a
@@ -12692,6 +12707,111 @@ pub fn trusted_host(header: str, hosts: Vec<str>) -> bool {
         }
     }
     false
+}
+
+// A proxy that ends HTTPS, or does not pass `Host` through, says what the
+// visitor asked for in headers anyone can also send. Turn these on only behind
+// a proxy of your own that sets them on every request.
+
+/// Which `X-Forwarded-*` headers are believed. None unless asked for.
+pub struct Forwarded {
+    /// `X-Forwarded-Proto`.
+    pub proto: bool = false
+    /// `X-Forwarded-Host`.
+    pub host: bool = false
+}
+
+/// The headers named in `value`, as `proto,host`. Anything else is ignored.
+pub fn forwarded_headers(value: str) -> Forwarded {
+    let found = Forwarded {}
+    for part in value.split(",") {
+        let name = std.text.ascii_lower_str(part.trim())
+        if name == "proto" { found.proto = true }
+        if name == "host" { found.host = true }
+    }
+    found
+}
+
+/// What `APP_TRUST_FORWARDED` names.
+pub fn trusted_forwarded() -> Forwarded needs { std.sys.Env, std.sys.Fs } { forwarded_headers(setting("APP_TRUST_FORWARDED", "")) }
+
+/// "https" or "http", as the visitor asked. `secure` (`APP_HTTPS`) is the answer
+/// when the proxy's header is not believed, or says neither.
+pub fn request_scheme(req: http.Request, trust: Forwarded, secure: bool) -> str {
+    if trust.proto && forwarded_header(req, "x-forwarded-proto") is .Some(said) {
+        if said == "https" || said == "http" { return said.clone() }
+    }
+    if secure { "https" } else { "http" }
+}
+
+/// The host the visitor asked for, with its port if one was named. A forwarded
+/// host that is not a plain name is passed over for `Host`. **It is only what a
+/// request says**: check it with `TrustForwardedHosts` or `TrustHosts`, and
+/// build links that leave the site from `APP_URL` (`absolute_url`).
+pub fn request_host(req: http.Request, trust: Forwarded) -> str {
+    if trust.host && forwarded_header(req, "x-forwarded-host") is .Some(said) {
+        if plain_host(said) { return said.clone() }
+    }
+    req.header("host") ?? ""
+}
+
+/// `scheme://host` of the request.
+pub fn request_root(req: http.Request, trust: Forwarded, secure: bool) -> str {
+    "${request_scheme(req, trust, secure)}://${request_host(req, trust)}"
+}
+
+/// `TrustHosts` behind a proxy: what is checked is `request_host`, so a proxy
+/// that sends its own `Host` still has the visitor's checked. Use it in place of
+/// `TrustHosts`.
+pub layer TrustForwardedHosts(hosts: Vec<str>, trust: Forwarded): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !trusted_host(request_host(req, trust), hosts) {
+            return secure(http.Response.text(400, "Bad request."))
+        }
+        http.App.handle(mut req)
+    }
+}
+
+/// Whether `host` holds only what a name or address with a port is made of.
+fn plain_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 255 { return false }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == ':' || c == '[' || c == ']'
+        if !plain { return false }
+    }
+    true
+}
+
+/// The last value of the header `name`, in lower case: the one the nearest
+/// proxy added. Anything before it may come from the visitor.
+fn forwarded_header(req: http.Request, name: str) -> Option<str> {
+    let raw = req.rx.view_of()
+    let total = raw.len()
+    let at = req.head.target.off.to_u64()
+    // Past the request line, then header by header: `header` only reads the
+    // first of several.
+    while at < total && raw[at] != '\n' { at += 1 }
+    at += 1
+    let start = "$name:"
+    let found = ""
+    while at < total {
+        let end = at
+        while end < total && raw[end] != '\n' { end += 1 }
+        let line = try { std.text.from_utf8_slice(raw[at..end])? } catch { std.Malformed { .. } => "-" }
+        at = end + 1
+        let header = line.trim()
+        if header.is_empty() { break }
+        let lower = std.text.ascii_lower_str(header)
+        if !lower.starts_with(start) { continue }
+        let value: view str = lower[start.len()..]
+        let parts = value.to_owned().split(",")
+        let last = parts.get_cloned(parts.len() - 1) ?? ""
+        found = last.trim()
+    }
+    if found.is_empty() { .None } else { .Some(found) }
 }
 "## },
         File { path: "vendor/marrow/http/input.blood", text: r##"namespace marrow
@@ -13344,6 +13464,81 @@ pub fn Params.text(p: Params, key: str) -> str {
         if pair.0 == key { return pair.1.clone() }
     }
     ""
+}
+"## },
+        File { path: "vendor/marrow/http/precognition.blood", text: r##"namespace marrow
+
+// Precognition, as Laravel's: a browser asks whether a form would be accepted,
+// while it is being filled in, and nothing is done with it.
+
+const PRECOGNITION: str = "Precognition"
+
+/// Lets the route with this name answer precognition requests: a POST, PUT or
+/// PATCH with `Precognition: true` gets 204 when the input is accepted and 422
+/// when it is not. Call it after `group` and `resource`, with the full name.
+///
+/// **The route's handler must read its input with `validated` or
+/// `validated_with`**, which answer such a request before the handler goes on.
+/// A handler that checks its input some other way would act on it.
+pub fn Routes.precognitive(mut r: Routes, name: str) {
+    let found = false
+    for i in 0..r.list.len() {
+        if r.list[i].name != name { continue }
+        r.list[i].precognitive = true
+        found = true
+    }
+    if !found { r.refused.push("`precognitive` found no route named $name") }
+}
+
+/// Whether the request only asks what validation would say. Use it to skip work
+/// that should wait for the real submission.
+pub fn is_precognitive(req: http.Request) -> bool { (req.header("precognition") ?? "") == "true" }
+
+/// The 400 for a precognition request that no `precognitive` route takes, so
+/// that it cannot do what the real submission would. Call it before handling.
+pub fn precognition_refusal(req: http.Request, routes: Routes) -> Option<http.Response> {
+    if !is_precognitive(req) { return .None }
+    let method = req.method()
+    if method == .Post || method == .Put || method == .Patch {
+        for route in routes.list {
+            if route.id == req.route_id() && route.precognitive { return .None }
+        }
+    }
+    .Some(api_error(400, "This route does not support Precognition."))
+}
+
+/// What a precognition request with these errors is answered. A
+/// `Precognition-Validate-Only` header, as `email,items.*.name`, limits the
+/// errors to those fields.
+pub fn precognition_response(req: http.Request, errors: Errors) -> http.Response {
+    let only = req.header("precognition-validate-only") ?? ""
+    let asked = only.split(",")
+    let wanted = Errors.new()
+    for error in errors.list {
+        let listed = only.is_empty()
+        for field in asked {
+            if field_matches(field.trim(), error.field) { listed = true }
+        }
+        if listed { wanted.add(error.field, error.message) }
+    }
+    let answer = if wanted.is_empty() {
+        http.Response.empty(204).with_header("Precognition-Success", "true")
+    } else {
+        invalid(wanted)
+    }
+    answer.with_header(PRECOGNITION, "true").with_header("Vary", PRECOGNITION)
+}
+
+/// Whether the dotted `field` is the one `pattern` names, where a `*` part
+/// stands for any one part.
+fn field_matches(pattern: str, field: str) -> bool {
+    let wanted = pattern.split(".")
+    let parts = field.split(".")
+    if wanted.len() != parts.len() { return false }
+    for i in 0..parts.len() {
+        if wanted[i] != "*" && wanted[i] != parts[i] { return false }
+    }
+    true
 }
 "## },
         File { path: "vendor/marrow/http/public.blood", text: r##"namespace marrow
@@ -14406,6 +14601,8 @@ pub struct Route {
     pub any_method: bool = false
     /// Set with `constrain` and the `where_` functions.
     pub constraints: Vec<Constraint> = []
+    /// Set with `precognitive`.
+    pub precognitive: bool = false
 }
 
 /// An application's routes: registered with the router, and used to build URLs.
@@ -14416,6 +14613,8 @@ pub struct Routes {
     pub unknown: Vec<str> = []
     /// Other mistakes in the table, which `register` refuses it for.
     pub refused: Vec<str> = []
+    /// Lists of middleware under one name, from `middleware_group`.
+    pub groups: Vec<(str, Vec<str>)> = []
 }
 
 pub fn Routes.new() -> Routes { Routes { list: [] } }
@@ -14577,6 +14776,67 @@ fn Routes.add_resource(mut r: Routes, name: str, member_name: str, member: str, 
     for i in start..r.list.len() { r.list[i].resource = name.clone() }
 }
 
+/// The routes of a record there is only one of, such as the visitor's profile:
+/// `name.show` at `path`, `name.edit` at `path/edit` and `name.update`. No id is
+/// in the path, so **the handler decides whose record it is**, usually by the
+/// signed-in user. A nested one is at `/posts/{post}/image`. Writes require
+/// sign-in, ids are `base` to `base + 9` as for `resource`, and handlers ask
+/// `singleton_action`.
+pub fn Routes.singleton(mut r: Routes, name: str, path: str, base: u32, uploads: bool = false) {
+    r.add_singleton(name, path, base, uploads, false, false)
+}
+
+/// A `singleton` that can also be made and removed: `name.create` at
+/// `path/create`, `name.store` (POST `path`) and `name.destroy`. Its update
+/// takes PUT and PATCH only, so an edit form needs `method_field("PUT")`.
+pub fn Routes.creatable_singleton(mut r: Routes, name: str, path: str, base: u32, uploads: bool = false) {
+    r.add_singleton(name, path, base, uploads, true, true)
+}
+
+/// A `singleton` that can also be removed: `name.destroy`, on DELETE `path`
+/// and POST `path/delete`.
+pub fn Routes.destroyable_singleton(mut r: Routes, name: str, path: str, base: u32, uploads: bool = false) {
+    r.add_singleton(name, path, base, uploads, false, true)
+}
+
+fn Routes.add_singleton(mut r: Routes, name: str, path: str, base: u32, uploads: bool, creatable: bool, destroyable: bool) {
+    let start = r.list.len()
+    r.add(.Get, "$name.show", path, base + 3)
+    let writes = r.list.len()
+    r.add(.Get, "$name.edit", "$path/edit", base + 4)
+    if creatable {
+        r.add(.Get, "$name.create", "$path/create", base + 1)
+        r.add(.Post, "$name.store", path, base + 2, uploads)
+    } else {
+        r.add(.Post, "$name.update", path, base + 5, uploads)
+    }
+    r.add(.Put, "$name.update", path, base + 6)
+    r.add(.Patch, "$name.update", path, base + 7)
+    if destroyable {
+        r.add(.Post, "$name.destroy", "$path/delete", base + 8)
+        r.add(.Delete, "$name.destroy", path, base + 9)
+    }
+    for i in writes..r.list.len() { r.list[i].middleware.push("auth") }
+    for i in start..r.list.len() { r.list[i].resource = name.clone() }
+}
+
+/// The action a request asks of the singleton registered at `base`, or `.None`
+/// when the request belongs to another route.
+pub fn singleton_action(req: http.Request, base: u32) -> Option<ResourceAction> {
+    let route = req.route_id()
+    if route <= base || route > base + 9 { return .None }
+    let offset = route - base
+    if offset == 1 { return .Some(.Create) }
+    if offset == 2 { return .Some(.Store) }
+    if offset == 3 { .Some(.Show) } else if offset == 4 {
+        .Some(.Edit)
+    } else if offset <= 7 {
+        .Some(.Update)
+    } else {
+        .Some(.Destroy)
+    }
+}
+
 /// Keeps only these actions of the resource `name`. The others have no route
 /// and no URL.
 pub fn Routes.only(mut r: Routes, name: str, actions: [ResourceAction]) { r.trim(name, actions, true) }
@@ -14672,6 +14932,7 @@ pub fn Routes.csrf_exempt(r: Routes, id: u32) -> bool {
 pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inner: Routes) {
     for missing in inner.unknown { r.unknown.push(missing.clone()) }
     for why in inner.refused { r.refused.push(why.clone()) }
+    for one in inner.groups { r.middleware_group(one.0, one.1.view_of()) }
     let prefix = encode_literal(path)
     for route in inner.list {
         let chain: Vec<str> = []
@@ -14680,7 +14941,7 @@ pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inne
         let constraints: Vec<Constraint> = []
         for c in route.constraints { constraints.push(c.duplicate()) }
         let pattern = if route.pattern == "/" && !prefix.is_empty() { prefix.clone() } else { "$prefix${route.pattern}" }
-        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, max_body: route.max_body, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone(), target: route.target.clone(), status: route.status, fallback: route.fallback, cache: route.cache, declared: if route.declared.is_empty() { "" } else { "$path${route.declared}" }, alias_of: route.alias_of, resource: if route.resource.is_empty() { "" } else { "$name${route.resource}" }, any_method: route.any_method, constraints })
+        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, max_body: route.max_body, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone(), target: route.target.clone(), status: route.status, fallback: route.fallback, cache: route.cache, declared: if route.declared.is_empty() { "" } else { "$path${route.declared}" }, alias_of: route.alias_of, resource: if route.resource.is_empty() { "" } else { "$name${route.resource}" }, any_method: route.any_method, constraints, precognitive: route.precognitive })
     }
 }
 
@@ -14720,14 +14981,41 @@ pub fn Routes.middleware(r: Routes, id: u32) -> Vec<str> {
     for route in r.list {
         if route.id != id { continue }
         for m in route.middleware {
-            let seen = false
-            for have in names {
-                if have == m { seen = true }
-            }
-            if !seen { names.push(m.clone()) }
+            let open: Vec<str> = []
+            r.expand(m, mut open, mut names)
         }
     }
     names
+}
+
+/// Names a list of middleware, as Laravel's middleware groups: a route or
+/// group given `name` runs `members` in order, each with its own parameters. A
+/// member may be another group, and the group's own name stands for the
+/// middleware so called, so `("auth", ["auth", "verified"])` adds to "auth".
+/// Define a name once, anywhere in the table. `register` refuses an empty list.
+pub fn Routes.middleware_group(mut r: Routes, name: str, members: [str]) {
+    if members.len() == 0 { r.refused.push("the middleware group $name is empty") }
+    for one in r.groups {
+        if one.0 == name { r.refused.push("the middleware group $name is defined twice") }
+    }
+    let kept: Vec<str> = []
+    for one in members { kept.push(one.clone()) }
+    r.groups.push((name.clone(), kept))
+}
+
+/// Adds what `name` stands for to `names`, each once. `open` holds the groups
+/// being expanded, so one that leads back to itself is left as a plain name.
+fn Routes.expand(r: Routes, name: str, mut open: Vec<str>, mut names: Vec<str>) {
+    if !open.contains(name) {
+        for one in r.groups {
+            if one.0 != name { continue }
+            open.push(name.clone())
+            for member in one.1 { r.expand(member, mut open, mut names) }
+            try { let _ = open.pop()? } catch { std.NotFound { .. } => {} }
+            return
+        }
+    }
+    if !names.contains(name) { names.push(name.clone()) }
 }
 
 /// The name of the route with this id, as `posts.show`.
@@ -17249,6 +17537,224 @@ pub fn select_field(name: str, label: str, value: str, choices: Vec<Choice>) -> 
     let field = html"$name".into_str()
     let list = html.Html.concat(options.view_of()).into_str()
     html.Html.raw_trusted("<label>$shown<select name=\"$field\"><option value=\"\">Choose one</option>$list</select></label>")
+}
+"## },
+        File { path: "vendor/marrow/http/vite.blood", text: r##"namespace marrow
+
+// Vite, as Laravel's `@vite`: tags for entry points, from the manifest of a
+// build or from the dev server while it runs.
+
+/// What Vite's plugin writes while its dev server runs: the server's address.
+const HOT_FILE: str = "public/hot"
+const VITE_MARK: str = "<meta name=\"marrow-vite\" content=\""
+/// The most chunks one page's imports are followed through.
+const MAX_CHUNKS: u64 = 200
+
+/// The scripts and styles of these entry points, as
+/// `vite_tags(["resources/css/app.css", "resources/js/app.js"])`. It may go
+/// anywhere in a page, public ones too: `stamped` moves the tags to the head.
+pub fn vite_tags(entries: [str]) -> html.Html {
+    let names = ""
+    for one in entries {
+        if !names.is_empty() { names.push(",") }
+        names.push(one)
+    }
+    html"""
+        <meta name="marrow-vite" content="$names">
+        """
+}
+
+/// Letters, digits and what else a path in a tag needs. Nothing that could end
+/// an attribute.
+fn tag_safe(path: str) -> bool {
+    if path.is_empty() || path.contains("..") { return false }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '/' || c == '@'
+        if !plain { return false }
+    }
+    true
+}
+
+/// The origin of a dev server on this machine, or `.None`: no other may be put
+/// in a page or its policy.
+pub fn vite_origin(text: str) -> Option<str> {
+    let url = trim_slashes(text.trim())
+    let rest = if url.starts_with("http://") {
+        url.replace("http://", "")
+    } else if url.starts_with("https://") {
+        url.replace("https://", "")
+    } else {
+        return .None
+    }
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        if rest == name { return .Some(url) }
+        let start = "$name:"
+        if !rest.starts_with(start) { continue }
+        let port: view str = rest[start.len()..]
+        let number = std.num.parse_u64(port.to_owned()) ?? 0
+        if number > 0 && number <= 65535 { return .Some(url) }
+    }
+    .None
+}
+
+/// The running dev server, from `public/hot`.
+fn vite_server() -> Option<str> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(HOT_FILE)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    vite_origin(std.text.from_utf8_slice(bytes.view_of()) ?? "")
+}
+
+fn vite_manifest() -> Option<std.json.Value> needs { std.sys.Fs } {
+    for path in ["public/build/manifest.json", "public/build/.vite/manifest.json"] {
+        let bytes = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { .. } => continue
+        }
+        return try { .Some(std.json.Value.parse_bytes(bytes.view_of())?) } catch {
+            std.json.Bad { .. } => .None
+        }
+    }
+    .None
+}
+
+fn member(value: std.json.Value, name: str) -> Option<std.json.Value> {
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == name { return .Some(values[i].clone()) }
+        }
+    }
+    .None
+}
+
+fn member_text(value: std.json.Value, name: str) -> str {
+    if member(value, name) is .Some(found) && found is .Str { value: text } { return text.clone() }
+    ""
+}
+
+fn member_list(value: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if member(value, name) is .Some(found) && found is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { value: text } { out.push(text.clone()) }
+        }
+    }
+    out
+}
+
+/// A built file as a stylesheet or a module script.
+fn built_tag(file: str) -> str {
+    if file.ends_with(".css") { return "<link rel=\"stylesheet\" href=\"/build/$file\">\n" }
+    "<script type=\"module\" src=\"/build/$file\"></script>\n"
+}
+
+fn add_once(mut tags: Vec<str>, tag: str) {
+    if !tags.contains(tag) { tags.push(tag.clone()) }
+}
+
+/// Adds the tags for `entry` out of a build's manifest: the styles of the
+/// chunks it imports and its own, the entry, and a preload of each import.
+/// `false` when the manifest does not have it.
+fn chunk_tags(manifest: std.json.Value, entry: str, mut styles: Vec<str>, mut scripts: Vec<str>, mut preloads: Vec<str>) -> bool {
+    let .Some(chunk) = member(manifest, entry) else { return false }
+    let file = member_text(chunk, "file")
+    if !tag_safe(file) { return false }
+    let queue: Vec<str> = [entry.clone()]
+    let at: u64 = 0
+    while at < queue.len() && at < MAX_CHUNKS {
+        let key = queue[at].clone()
+        at += 1
+        let .Some(one) = member(manifest, key) else { continue }
+        for style in member_list(one, "css") {
+            if tag_safe(style) { add_once(mut styles, built_tag(style)) }
+        }
+        for next in member_list(one, "imports") {
+            if queue.contains(next) { continue }
+            queue.push(next.clone())
+            let .Some(imported) = member(manifest, next) else { continue }
+            let script = member_text(imported, "file")
+            if tag_safe(script) { add_once(mut preloads, "<link rel=\"modulepreload\" href=\"/build/$script\">\n") }
+        }
+    }
+    if file.ends_with(".css") { add_once(mut styles, built_tag(file)) } else { add_once(mut scripts, built_tag(file)) }
+    true
+}
+
+/// The tags for the entry points of a page. An entry the build lacks leaves a
+/// comment that says so; a name that cannot be used leaves nothing.
+fn entry_tags(entries: [str]) -> str needs { std.sys.Fs } {
+    let styles: Vec<str> = []
+    let scripts: Vec<str> = []
+    let preloads: Vec<str> = []
+    let out = ""
+    if vite_server() is .Some(origin) {
+        add_once(mut scripts, "<script type=\"module\" src=\"$origin/@vite/client\"></script>\n")
+        for entry in entries {
+            if !tag_safe(entry) { continue }
+            if entry.ends_with(".css") {
+                add_once(mut styles, "<link rel=\"stylesheet\" href=\"$origin/$entry\">\n")
+            } else {
+                add_once(mut scripts, "<script type=\"module\" src=\"$origin/$entry\"></script>\n")
+            }
+        }
+    } else {
+        let manifest = vite_manifest()
+        for entry in entries {
+            if !tag_safe(entry) { continue }
+            let found = match manifest {
+                .Some(listed) => chunk_tags(listed, entry, mut styles, mut scripts, mut preloads)
+                .None => false
+            }
+            if !found { out.push("<!-- vite: $entry is not in public/build/manifest.json -->\n") }
+        }
+    }
+    for tag in styles { out.push(tag.clone()) }
+    for tag in scripts { out.push(tag.clone()) }
+    for tag in preloads { out.push(tag.clone()) }
+    out
+}
+
+/// `text` with each `vite_tags` mark taken out and its tags put in the head.
+fn load_vite(text: str) -> str needs { std.sys.Fs } {
+    if !text.contains(VITE_MARK) { return text.clone() }
+    let out = ""
+    let entries: Vec<str> = []
+    let first = true
+    for part in text.split(VITE_MARK) {
+        if first {
+            out.push(part.clone())
+            first = false
+            continue
+        }
+        // `content` is escaped, so the first quote ends it.
+        let pieces = part.split("\">")
+        let names = pieces.get_cloned(0) ?? ""
+        for name in names.split(",") {
+            if !entries.contains(name) { entries.push(name.clone()) }
+        }
+        let rest: view str = part[std.num.min(names.len() + 2, part.len())..]
+        out.push(rest.to_owned())
+    }
+    let tags = entry_tags(entries.view_of())
+    if out.contains("</head>") { return out.replace("</head>", "$tags</head>") }
+    "$tags$out"
+}
+
+/// Lets a page that loads from the running Vite dev server do so: its content
+/// security policy allows that server and its hot-reload socket. Only while
+/// `debug` is on, so a `public/hot` left on a server widens nothing. Call it on
+/// the finished response, after `secure`.
+pub fn allow_vite(debug: bool, move response: http.Response) -> http.Response needs { std.sys.Fs } {
+    if !debug || !is_html(response) { return response }
+    let .Some(origin) = vite_server() else { return response }
+    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+    if !text.contains("src=\"$origin/@vite/client\"") { return response }
+    let policy = response.header("Content-Security-Policy") ?? ""
+    if policy.is_empty() { return response }
+    let socket = origin.replace("http://", "ws://").replace("https://", "wss://")
+    let scripts = if policy.contains("script-src ") { policy.replace("script-src 'self'", "script-src 'self' $origin") } else { "$policy; script-src 'self' $origin" }
+    let allowed = scripts.replace("style-src 'self'", "style-src 'self' $origin")
+    response.with_header("Content-Security-Policy", "$allowed; connect-src 'self' $origin $socket; img-src 'self' $origin; font-src 'self' $origin")
 }
 "## },
         File { path: "vendor/marrow/notifications/composing.blood", text: r##"namespace marrow
