@@ -1,0 +1,121 @@
+namespace marrow
+
+// Testing workflows. Nothing is faked unless you fake it: runs and their jobs
+// are rows in the test's database, and `work_workflows` moves them as a worker
+// does. Under `marrow.TestTime`, travel past a sleep, a retry's wait or a
+// timeout and work them again:
+//
+//     let id = marrow.start_workflow("order", "42")?
+//     marrow.fake_step(id, "charge", "receipt-1")?          // charges nobody
+//     marrow.work_workflows({ flow => workflows(mut flow) })?
+//     marrow.assert_workflow_waiting_for(id, "approval")?
+//     marrow.signal_workflow(id, "approval", "ann")?
+//     marrow.work_workflows({ flow => workflows(mut flow) })?
+//     marrow.assert_workflow_completed(id)?
+
+/// Far more than a test's runs need; reaching it means a workflow never stops.
+const MOST_WORKFLOW_JOBS: u64 = 1000
+
+/// Works the workflow jobs that are due until none is, and returns how many
+/// there were. `body` is the one `jobs/handle.blood` gives `run_workflow`.
+pub fn work_workflows(body: (mut Flow) -> str) -> u64 needs { sql.Db, std.sys.Clock, std.test.Asserts } fails { sql.Error } {
+    let worked: u64 = 0
+    while worked < MOST_WORKFLOW_JOBS {
+        let name = WORKFLOW_JOB
+        let now = now_seconds()
+        let id = sql"SELECT COALESCE(MIN(id), 0) FROM jobs WHERE name = $name AND available <= $now AND attempts < max_tries".scalar<i64>()?
+        if id == 0 { return worked }
+        let until = now + RESERVE_SECONDS
+        let _ = sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = $id".exec()?
+        for job in queued_jobs(name)? {
+            if job.id != id { continue }
+            let taken = job.clone()
+            let outcome = run_workflow(taken, body)
+            let _ = settle_job(taken, outcome)?
+        }
+        worked += 1
+    }
+    std.test.fail_msg("worked $MOST_WORKFLOW_JOBS workflow jobs and more are due")
+    worked
+}
+
+/// Records the step `name` of run `id` as already done with `result`, so the
+/// body is given that and the step does not run. `nth` picks among the steps of
+/// one name, as in a loop.
+pub fn fake_step(id: i64, name: str, result: str = "", nth: u64 = 1) needs { sql.Db } fails { sql.Error } {
+    finish_step(run_key(id), step_record(name, nth), result)?
+}
+
+fn step_record(name: str, nth: u64) -> str {
+    if nth <= 1 { "step:$name" } else { "step$nth:$name" }
+}
+
+fn found_run(id: i64) -> WorkflowRun needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    match find_workflow(id)? {
+        .Some(run) => run.clone()
+        .None => {
+            std.test.fail_msg("there is no workflow run $id")
+            WorkflowRun { id, name: "", input: "", status: "none", result: "", error: "", attempts: 0, waiting_for: "", wake_at: 0, created_at: 0, finished_at: 0 }
+        }
+    }
+}
+
+fn described_run(run: WorkflowRun) -> str {
+    let out = "run ${run.id} of `${run.name}` is ${run.status}"
+    if !run.waiting_for.is_empty() { out.push(", waiting for `${run.waiting_for}`") }
+    if !run.error.is_empty() { out.push(": ${run.error}") }
+    out
+}
+
+pub fn assert_workflow_status(id: i64, status: str) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let run = found_run(id)?
+    report(if run.status == status { .None } else { .Some("expected the workflow to be $status, but ${described_run(run)}") })
+}
+
+/// Completed, and with `result` when one is given.
+pub fn assert_workflow_completed(id: i64, result: Option<str> = .None) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let run = found_run(id)?
+    if run.status != "completed" {
+        std.test.fail_msg("expected the workflow to be completed, but ${described_run(run)}")
+    } else if result is .Some(wanted) && run.result != wanted {
+        std.test.fail_msg("expected the workflow's result `$wanted`, got `${run.result}`")
+    }
+}
+
+/// Failed for good, its error containing `error`.
+pub fn assert_workflow_failed(id: i64, error: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let run = found_run(id)?
+    report(if run.status == "failed" && run.error.contains(error) { .None } else { .Some("expected the workflow to fail with `$error`, but ${described_run(run)}") })
+}
+
+pub fn assert_workflow_waiting_for(id: i64, signal: str) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let run = found_run(id)?
+    report(if run.status == "waiting" && run.waiting_for == signal { .None } else { .Some("expected the workflow to wait for `$signal`, but ${described_run(run)}") })
+}
+
+/// The step `name` has finished, or was faked.
+pub fn assert_step_ran(id: i64, name: str, nth: u64 = 1) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    if step_result(run_key(id), step_record(name, nth))?.is_none() { std.test.fail_msg("expected the step `$name` of run $id to have finished") }
+}
+
+pub fn assert_step_not_ran(id: i64, name: str, nth: u64 = 1) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    if step_result(run_key(id), step_record(name, nth))?.is_some() { std.test.fail_msg("expected the step `$name` of run $id not to have finished") }
+}
+
+fn started_runs(name: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM workflow_runs WHERE $name = '' OR name = $name".scalar<i64>()?
+}
+
+pub fn assert_workflow_started(name: str) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    if started_runs(name)? == 0 { std.test.fail_msg("expected the workflow `$name` to be started") }
+}
+
+pub fn assert_workflow_started_times(name: str, times: i64) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let found = started_runs(name)?
+    if found != times { std.test.fail_msg("expected the workflow `$name` to be started $times times, found $found") }
+}
+
+pub fn assert_no_workflows_started() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let found = started_runs("")?
+    if found != 0 { std.test.fail_msg("expected no workflow to be started, found $found runs") }
+}
