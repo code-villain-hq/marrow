@@ -1129,6 +1129,46 @@ Needs Blood 0.0.26 (`blood toolchain install 0.0.26`, then `blood toolchain defa
 
 See [DEPLOY.md](DEPLOY.md) to put an app online.
 
+### Typed, encrypted, debounced, immediate and background jobs
+
+- **Typed data.** `marrow.dispatch_data("report", Report { user: 7 })` queues a `@derive(std.Json)` value; in the handler, `marrow.with_data(job, { report: Report => build(report) })`. `marrow.queued_data` makes one for a chain or batch.
+- **Encrypted payloads.** `marrow.dispatch_encrypted(marrow.queue_encrypter(), "charge", text)` stores the payload under AES-256-GCM with `APP_KEY` (and fails, queuing nothing, without a key of 32 bytes); `seal_payload` does the same for chains and batches. The handler reads it with `marrow.job_payload(job, marrow.queue_encrypter())`, which also reads keys in `APP_PREVIOUS_KEYS` and takes a payload queued unencrypted as it is.
+- **Debounced.** `marrow.dispatch_debounced("index", id, id, marrow.JobOptions { delay: 30 }, 300)` replaces a waiting job of the same name and id, so only the last of a burst runs; the last argument bounds how long a burst can put it off. Needs `queue_migrations`.
+- **At once.** `marrow.dispatch_sync("report", "7", { job => jobs.handle(job) })` runs the handler in the caller and records nothing.
+- **Batches.** `marrow.add_to_batch(id, jobs)` adds to a batch that has not ended or been cancelled; `batch.progress()`, `processed()`, `is_finished()`, `is_cancelled()`.
+- **Background (after the response).** Dispatch with `marrow.JobOptions { queue: marrow.BACKGROUND_QUEUE }` and let `serve` work that queue on a thread of its own. In `main.blood`, around `marrow.serve(options)?` in `serve_app`:
+
+```
+let stop = std.sync.Atomic.new<bool>(false)
+scope {
+    let worker = fork { work_background(stop) }
+    defer {
+        stop.store(true, std.sync.Ordering.SeqCst)
+        std.tasks.Task.join_ok(move worker)
+    }
+    marrow.serve(options)?
+}
+```
+
+with
+
+```
+fn work_background(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Stdio, std.sys.Clock } {
+    while marrow.next_background_job(stop) is .Some(job) {
+        let recorded: Option<()> = try record_background(job)
+        if recorded is .None { std.sys.Stdio.eprintln("background job ${job.id} could not be recorded") }
+    }
+}
+
+fn record_background(job: marrow.Job) needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    let _ = marrow.settle_job(job, jobs.handle(job))?
+}
+```
+
+The jobs stay in the table until they run. Blood cannot hand `std.sys.Env` to a thread, so a handler run here cannot read settings (`queue_encrypter` among them); a job's `timeout` is not enforced, and mail is not queued there.
+
+There is one database: no Redis or SQS driver, and no connection chosen by name.
+
 ### Job control: release, middleware, limits, events, pruning
 
 Needs `marrow.job_control_migrations(n)` (two versions, after `queue_name_migrations` and `job_timeout_migrations`) for `retry_for`, `max_exceptions` and batch ages; the rest works without it.
@@ -1137,6 +1177,8 @@ Needs `marrow.job_control_migrations(n)` (two versions, after `queue_name_migrat
 - Middleware is a list around the handler: `return marrow.through(job, [marrow.rate_limited("api", 60, 60), marrow.without_overlapping("report")], || build(job.payload))?`. A job over the limit is released until there is room (needs `limit_migrations`). One that finds another running under the same key is released for 10 seconds, or deleted: `without_overlapping(key, release_after, expire_after, delete)`. The claim lapses after `expire_after` seconds (3600), so a job that runs longer can be overlapped; a worker that is killed keeps it until then. `handle` then lists `sql.Db` and `std.sys.Clock` in its `needs`, and `fails { sql.Error }`, or catches it.
 - `JobOptions { retry_for: 3600 }` tries for an hour from dispatch in place of `tries`; `max_exceptions: 3` fails the job on its third failed run, releases not counted, runs lost with their worker counted. `queue:retry` starts both afresh.
 - `jobs.processed(event)` in `jobs/handle.blood` is called after each run with the outcome (`.Succeeded`, `.Released`, `.Deleted`, `.Retrying`, `.Failed`), attempt and error. A job failed without running (lost, expired, killed for its timeout) calls nothing; `queue:failed` lists it. Apps made earlier use `marrow.settle_job` as `run_job` in `starter/main.blood` does.
+- `marrow.throttles_exceptions("api", 5, 600)` releases jobs without running them once 5 runs have failed in 10 minutes (needs `limit_migrations`; releases count toward tries, so use `retry_for`). `marrow.skip_when(condition)` and `marrow.skip_if_batch_cancelled()` remove the job; a batch with skipped jobs queues no `then_job`. Your own middleware is a function that calls, or does not call, what you pass it as `run`.
+- `jobs.processing(job)` before each run, and `marrow.unrun_failures()` for runs that failed without answering (worker lost, `retry_for` passed, killed for its timeout), need these lines in `main.blood`: `jobs.processing(job)` before `let outcome` in `run_job`, and in `work`, `let next = marrow.reserve_from(..)?`, then `for event in marrow.unrun_failures()? { jobs.processed(event) }`, then `if next is .Some(job)`.
 - `queue:prune-batches` (for cron) deletes batches that ended over 24 hours ago (`--hours=N`); `--unfinished=N` and `--cancelled=N` also those made that long ago.
 
 ## Schema and workflows

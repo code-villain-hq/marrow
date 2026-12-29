@@ -1,0 +1,70 @@
+namespace marrow
+
+// Typed job data, encrypted job payloads and running a job at once.
+
+/// `dispatch_with` for data of a type with `@derive(std.Json)`. `with_data`
+/// reads it back.
+pub fn dispatch_data<T: std.Json>(name: str, data: T, move options: JobOptions = JobOptions {}) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    push_job(name, std.json.encode(data), options, "", "", 0)?
+}
+
+/// One job of a chain or a batch that holds typed data.
+pub fn queued_data<T: std.Json>(name: str, data: T) -> QueuedJob {
+    QueuedJob { name: name.clone(), payload: std.json.encode(data) }
+}
+
+/// Runs `run` with the job's payload read as a `T`. A payload that is not one
+/// fails the run, and `run` is not called:
+///
+///     marrow.with_data(job, { report: Report => build(report) })
+pub fn with_data<T: std.Json>(job: Job, run: (T) -> Option<str>) -> Option<str> {
+    let data = try { std.json.decode<T>(job.payload.clone())? } catch {
+        std.json.Bad { .. } => return .Some("the payload of ${job.name} cannot be read")
+    }
+    run(data)
+}
+
+/// Runs a job now, in the caller's own process, as Laravel's `dispatch_sync`
+/// does: nothing is queued, tried again or recorded as failed, and no queue
+/// event is called. Returns what `run` answered.
+pub fn dispatch_sync(name: str, payload: str, run: (Job) -> Option<str>) -> Option<str> {
+    run(Job { id: 0, name: name.clone(), payload: payload.clone(), attempts: 1, max_tries: 1, backoff: "", unique_key: "", chain: "", batch: 0 })
+}
+
+/// Marks a job payload that `seal_payload` encrypted.
+const SEALED_PAYLOAD: str = "marrow:sealed:"
+/// The key label of encrypted job payloads.
+const PAYLOAD_LABEL: str = "marrow/job/v1"
+
+/// A payload was to be encrypted and `APP_KEY` is unset or shorter than 32
+/// bytes. Nothing was queued.
+@derive(Copy, Show)
+pub struct NoAppKey {}
+
+/// The `Encrypter` of `APP_KEY` and `APP_PREVIOUS_KEYS`, for a job handler or
+/// anything else that has no `SessionConfig`.
+pub fn queue_encrypter() -> Encrypter needs { std.sys.Env, std.sys.Fs } {
+    Encrypter { key: setting("APP_KEY", ""), previous: parse_keys(setting("APP_PREVIOUS_KEYS", "")) }
+}
+
+/// `payload` encrypted for a job called `name`, for `dispatch_chain`,
+/// `dispatch_batch` and the like. It does not open for a job of another name.
+pub fn seal_payload(e: Encrypter, name: str, payload: str) -> str needs { std.sys.Random } fails { NoAppKey, std.os.Errno, std.crypto.AeadError } {
+    if e.key.len() < 32 { fail NoAppKey {} }
+    "$SEALED_PAYLOAD${seal_value(PAYLOAD_LABEL, e.key, name, payload)?}"
+}
+
+/// `dispatch_with` with the payload encrypted in the `jobs` table. The handler
+/// reads it with `job_payload`.
+pub fn dispatch_encrypted(e: Encrypter, name: str, payload: str, move options: JobOptions = JobOptions {}) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, NoAppKey, std.os.Errno, std.crypto.AeadError } {
+    push_job(name, seal_payload(e, name, payload)?, options, "", "", 0)?
+}
+
+/// The job's payload, decrypted if it was encrypted; a job queued without
+/// encryption is taken as it is. `.None` when it was altered, belongs to a job
+/// of another name, or its key is no longer listed.
+pub fn job_payload(job: Job, e: Encrypter) -> Option<str> {
+    if !job.payload.starts_with(SEALED_PAYLOAD) { return .Some(job.payload.clone()) }
+    let parts = job.payload.clone().split(SEALED_PAYLOAD)
+    open_with_keys(PAYLOAD_LABEL, e.key, e.previous.clone(), job.name, parts.get_cloned(1) ?? "")
+}
