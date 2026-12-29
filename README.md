@@ -981,9 +981,23 @@ let _ = marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabl
 ```
 
 - Narrow: `where_eq`, `where_in`, and `filter` with any `sql` condition (`sql.gt`, `sql.like`, `sql.is_null`, `sql.or_all`, `sql"..."`). Typed column names work: `.filter(sql.eq(models.Post.c().title, "Hello"))`.
+- Group and combine: `or_where`, `or_where_eq`, `where_group` (below).
 - Sort and cut: `order_by`, `order_by_desc`, `latest`, `take`, `skip`.
 - Run: `all`, `first`, `count`, `exists`, `sum`, `min`, `max`, `avg`. Aggregates ignore `take` and `skip`; all but `count` and `exists` are `.None` over no values.
 - `marrow.upsert` needs a unique index or primary key on the columns it matches, and every required column in the row.
+
+**Grouping.** Conditions all have to hold. `or_where` keeps the rows that the conditions so far keep and also those its own conditions keep, and `where_group` adds several as one:
+
+```blood
+marrow.query("posts").where_eq("published", 1i64).or_where({ move o => o.where_eq("user_id", me).where_eq("draft", 1i64) })
+models.Post.query().where_eq("user_id", me).where_group({ move g => g.where_eq("title", q).or_where_eq("body", q) })
+```
+
+What follows an `or_where` holds for both sides, so `a.or_where(b).where_eq(c)` is `(a OR b) AND c`, unlike Laravel's `a OR (b AND c)`. Global scopes, soft deletes and the key of a relationship (`rel.of(id)`) are never inside the OR, in bulk updates and deletes too. A scope written with `where_eq` or `filter` rather than `global_scope` is an ordinary condition. A group takes conditions only; anything else in it fails the query.
+
+**Dates.** `where_date(column, "2026-03-04")`, `where_year`, `where_month` and `where_day` take an optional comparison (`"<="`); `where_past`, `where_future` and `where_today` compare with now. They read date and timestamp columns, held as text in UTC.
+
+**JSON.** `where_json("meta->tags->0", "news")` matches a value inside a `json` or `jsonb` column, of the same type: the number 1 is neither `true` nor `"1"`. It takes `!=`, and `<`, `<=`, `>`, `>=` for numbers and text. `where_json_null` (missing or `null`) and `where_json_not_null` go with it. Keys are letters, digits, `_` and `-`; all digits are a place in a list.
 
 **Counters.** `increment` and `decrement` change a column of every matching row in one statement, so two requests at once both count. They return how many rows matched.
 
@@ -1079,7 +1093,7 @@ marrow.query("posts").select(["user_id"]).select_count("total").select_sum("view
     .group_by(["user_id"]).having(sql"COUNT(*) > $least").all<Totals>()?
 ```
 
-`left_join`, `right_join`, `cross_join`, the `_on` forms, `select_as` and `select_min`, `_max` and `_avg` are there too. Unlike Laravel, a join without a `select` returns only the query's own table. Read counts as `i64` and sums as `marrow.Decimal`. `count()` of a grouped query counts the groups. `right_join` has to be the first join (Blood's SQLite has none, so it runs as a left join from the other side). `cursor_page` takes no joins or groups.
+`left_join`, `right_join`, `cross_join`, the `_on` forms, `select_as` and `select_min`, `_max` and `_avg` are there too. Unlike Laravel, a join without a `select` returns only the query's own table. Read counts as `i64` and sums as `marrow.Decimal`. `count()` of a grouped query counts the groups. `right_join` has to be the first join (Blood's SQLite has none, so it runs as a left join from the other side). `cursor_page` and `cursor_page_by` take no joins or groups.
 
 ## Migrations and failed jobs
 
@@ -1331,6 +1345,14 @@ page.items; page.next; page.previous; page.links("/posts")
 ```
 
 `cursor_page` orders by `id`, newest first (pass `true` last for oldest first), and replaces the query's own `order_by`, `take` and `skip`. A cursor is `n` or `p` and an id. It comes from the visitor, so anything not written exactly that way reads as the first page, and the id is only ever bound as a number. It is not signed (nor is Laravel's): a visitor can start at any id, which shows nothing they could not page to, as the query's filters still apply.
+
+`cursor_page_by` pages in the order of other columns, `-` for downwards, with `id` settling ties:
+
+```blood
+let page = marrow.query("posts").cursor_page_by(["-published_at"], marrow.query_value(req, "cursor"), 20, { post => post.id })?
+```
+
+The columns must not be null (a null fails the query). The cursor holds those values of a row, readable by the visitor, so do not order by what they may not see; a forged one only moves within the query's conditions. It outlives its row. A cursor made for another order reads as the first page.
 
 **APIs.** A generated API list takes `?per_page=` (20, at most 100) and answers in the shape of Laravel's paginator: `data`, `current_page`, `last_page`, `per_page`, `total`, `from`, `to`, `path`, the first, last, previous and next page URLs and `links`; a cursor list has `data`, `path`, `per_page`, `next_cursor`, `next_page_url`, `prev_cursor` and `prev_page_url`. In your own handlers use `marrow.per_page(req, 20, 100)`, `paging.json(data, path)` and `page.json(data, path, size)`.
 

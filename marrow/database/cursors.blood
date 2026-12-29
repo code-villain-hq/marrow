@@ -1,0 +1,189 @@
+namespace marrow
+
+// Cursor pagination in the order of any columns.
+
+/// What a cursor of `cursor_page_by` says: the order it was made for, the values
+/// of the ordered columns in one row, its id, and whether to read back from it.
+/// `t` gives the type of each value.
+@derive(std.Json)
+struct Mark {
+    b: bool
+    o: Vec<str>
+    t: str
+    v: Vec<str>
+    id: i64
+}
+
+/// The longest cursor read.
+const MARK_LIMIT: u64 = 8192u64
+
+fn Mark.text(m: Mark) -> str { std.enc.base64_str(std.bytes.of_str(std.json.encode(m.clone())), .UrlNoPad) }
+
+fn Mark.parse(text: str) -> Option<Mark> {
+    if text.is_empty() || text.len() > MARK_LIMIT { return .None }
+    let held: Option<Mark> = try {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text), .UrlNoPad)?
+        .Some(std.json.decode_bytes<Mark>(bytes)?)
+    } catch { _ => .None }
+    held
+}
+
+/// The bound values of a mark's columns, or `.None` when one is not as written.
+fn Mark.values(m: Mark) -> Option<Vec<sql.Val>> {
+    if m.t.len() != m.v.len() { return .None }
+    let out: Vec<sql.Val> = []
+    for i in 0..m.v.len() {
+        let kind = m.t.byte(i)
+        let text = m.v[i].clone()
+        if kind == 's' {
+            out.push(sql.text(text))
+        } else if kind == 'i' {
+            let number: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { _ => .None }
+            let .Some(n) = number else { return .None }
+            out.push(sql.int(n))
+        } else if kind == 'r' {
+            let number: Option<f64> = try { .Some(std.num.parse_f64(text)?) } catch { _ => .None }
+            let .Some(f) = number else { return .None }
+            out.push(.Real(f))
+        } else if kind == 'b' {
+            out.push(sql.bool(text == "true"))
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// The mark of the row `id`, read from the database. A null there fails.
+fn Select.mark(q: Select, names: [str], spec: [str], id: i64, back: bool) -> Mark needs { sql.Db } fails { sql.Error } {
+    let from = q.from_part()
+    let kinds = ""
+    let values: Vec<str> = []
+    for name in names {
+        let column = column_ref(name)
+        let found = sql"SELECT $column AS marrow_value FROM $from WHERE id = $id".query_as<Plucked>()?
+        if found.is_empty() { fail sql.Error.NotFound }
+        match found[0].marrow_value.held.clone() {
+            .Int(n) => { kinds.push("i"); values.push("$n") }
+            .Real(f) => { kinds.push("r"); values.push("$f") }
+            .Text(s) => { kinds.push("s"); values.push(s.clone()) }
+            .Bool(b) => { kinds.push("b"); values.push("$b") }
+            _ => fail sql.Error.Usage
+        }
+    }
+    let order: Vec<str> = []
+    for part in spec { order.push(part.clone()) }
+    Mark { b: back, o: order, t: kinds, v: values, id }
+}
+
+/// Whether the mark's values are of the kinds the columns hold, as PostgreSQL
+/// fails a query that compares a number with other text.
+fn Select.fits(q: Select, m: Mark, names: [str], spec: [str]) -> bool needs { sql.Db } fails { sql.Error } {
+    let filter = sql.where_all(q.conditions())
+    let from = q.from_part()
+    let found = sql"SELECT id FROM $from $filter LIMIT 1".scalar_opt<i64>()?
+    let .Some(id) = found else { return true }
+    let real = q.mark(names, spec, id, false)?.t
+    if real.len() != m.t.len() { return false }
+    for i in 0..real.len() {
+        if number_kind(real.byte(i)) != number_kind(m.t.byte(i)) { return false }
+    }
+    true
+}
+
+fn number_kind(kind: u8) -> u8 { if kind == 'r' { 'i' } else { kind } }
+
+/// As `cursor_page`, in the order of `columns`, each going up, or down with a
+/// `-` in front, and of `id` after them to settle ties, in the direction of the
+/// last. It replaces any sort, `take` and `skip`, and takes no joins or groups.
+/// A column with a null among the rows fails, as a cursor cannot place it.
+///
+/// The cursor holds the ordered values of a row, readable by whoever has it, so
+/// do not order by what a visitor may not see. A cursor made for another order,
+/// or not written by this, gives the first page.
+///
+///     let page = marrow.query("posts").cursor_page_by(["-published_at"], marrow.query_value(req, "cursor"), 20, { p => p.id })?
+pub fn Select.cursor_page_by<T: sql.Row + Clone>(move q: Select, columns: [str], asked: str, per_page: i64, id_of: (T) -> i64) -> CursorPage<T> needs { sql.Db } fails { sql.Error } {
+    if columns.is_empty() || !q.joins.is_empty() || !q.groups.is_empty() || !q.havings.is_empty() { fail sql.Error.Usage }
+    let size = if per_page < 1 { 1 } else if per_page > 1000 { 1000 } else { per_page }
+    // The columns without `id`, which always comes last.
+    let names: Vec<str> = []
+    let falls: Vec<bool> = []
+    let spec: Vec<str> = []
+    let id_falls: Option<bool> = .None
+    for column in columns {
+        if id_falls is .Some(_) { fail sql.Error.Usage }
+        let down = column.starts_with("-")
+        let from: u64 = if down { 1 } else { 0 }
+        let rest: view str = column[from..column.len()]
+        let name = rest.to_owned()
+        spec.push(column.clone())
+        if name == "id" || name == "${q.table}.id" {
+            id_falls = .Some(down)
+        } else {
+            names.push(name)
+            falls.push(down)
+        }
+    }
+    let last_falls = id_falls ?? (falls.len() > 0 && falls[falls.len() - 1])
+
+    let narrowed = q
+    narrowed.orders = []
+    narrowed.offset = 0
+    if !names.is_empty() {
+        let nulls: Vec<sql.Query> = []
+        for name in names { nulls.push(sql.is_null(column_ref(name))) }
+        let filters = narrowed.conditions()
+        filters.push(sql.or_all(nulls))
+        let filter = sql.where_all(filters)
+        let from = narrowed.from_part()
+        if sql"SELECT COUNT(*) FROM $from $filter".scalar<i64>()? > 0 { fail sql.Error.Usage }
+    }
+
+    let back = false
+    let started = false
+    let exact = asked.is_empty()
+    if Mark.parse(asked) is .Some(m) && m.v.len() == names.len() && std.text.join(m.o.clone(), ",") == std.text.join(spec.clone(), ",") && m.values() is .Some(values) && narrowed.fits(m, names, spec)? {
+        started = true
+        back = m.b
+        let id = m.id
+        // Only a cursor naming a row of this list as it is now is worth
+        // keeping a page for.
+        let filters = narrowed.conditions()
+        filters.push(sql"id = $id")
+        let filter = sql.where_all(filters)
+        let from = narrowed.from_part()
+        if sql"SELECT COUNT(*) FROM $from $filter".scalar<i64>()? > 0 { exact = narrowed.mark(names, spec, id, back)?.text() == asked }
+        // Past the first column, or level with it and past the next, and so on.
+        let ways: Vec<sql.Query> = []
+        for i in 0..names.len() + 1 {
+            let parts: Vec<sql.Query> = []
+            for j in 0..i { parts.push(sql.eq(column_ref(names[j]), values[j].clone())) }
+            if i < names.len() {
+                let column = column_ref(names[i])
+                parts.push(if falls[i] == back { sql.gt(column, values[i].clone()) } else { sql.lt(column, values[i].clone()) })
+            } else {
+                parts.push(if last_falls == back { sql"id > $id" } else { sql"id < $id" })
+            }
+            ways.push(sql.and_all(parts))
+        }
+        narrowed = narrowed.filter(sql.or_all(ways))
+    }
+    for i in 0..names.len() {
+        narrowed = if falls[i] == back { narrowed.order_by(names[i]) } else { narrowed.order_by_desc(names[i]) }
+    }
+    narrowed = if last_falls == back { narrowed.order_by("id") } else { narrowed.order_by_desc("id") }
+    // One more than the page holds tells whether another page follows.
+    let rows = narrowed.locked(narrowed.rows(.Some(size + 1))).query_as<T>()?
+    let more = rows.len().to_i64() > size
+    let count = if more { size.to_u64() } else { rows.len() }
+    let shown: Vec<T> = []
+    for i in 0..count { shown.push(rows[if back { count - 1 - i } else { i }].clone()) }
+    let previous = ""
+    let next = ""
+    if !shown.is_empty() {
+        if (back && more) || (!back && started) { previous = narrowed.mark(names, spec, id_of(shown[0]), true)?.text() }
+        if back || more { next = narrowed.mark(names, spec, id_of(shown[shown.len() - 1]), false)?.text() }
+    }
+    CursorPage { items: shown, previous, next, started, exact }
+}

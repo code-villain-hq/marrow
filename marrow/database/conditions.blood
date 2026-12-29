@@ -1,0 +1,237 @@
+namespace marrow
+
+// Grouped conditions, parts of dates and values inside JSON.
+
+/// The conditions `apply` adds to an empty query. A group takes conditions
+/// only: anything else it sets makes the query fail with `sql.Error.Usage`.
+fn Select.group_of(q: Select, apply: (move Select) -> Select from { apply }) -> Vec<sql.Query> {
+    let g = apply(query(q.table))
+    let plain = g.from is .None && g.lock is .Open && !g.distinct && g.joins.is_empty() && g.selects.is_empty() && g.groups.is_empty() && g.havings.is_empty() && g.orders.is_empty() && g.limit is .None && g.offset == 0 && g.fixed.is_empty() && g.scoped.is_empty() && !g.soft
+    let found: Vec<sql.Query> = []
+    if !plain {
+        found.push(unusable())
+        return found
+    }
+    for part in g.filters { found.push(part.clone()) }
+    found
+}
+
+/// Keeps the rows for which the conditions `apply` adds hold together, as one
+/// condition. It is where an `or_where` of its own goes:
+///
+///     q.where_eq("user_id", id).where_group({ move g =>
+///         g.where_eq("status", "draft").or_where({ move o => o.where_year("created_at", 2026) })
+///     })
+pub fn Select.where_group(move q: Select, apply: (move Select) -> Select from { apply }) -> Select {
+    let group = q.group_of(apply)
+    if group.is_empty() { return q }
+    q.filter(sql.and_all(group))
+}
+
+/// Keeps the rows that the conditions so far keep, and those that the
+/// conditions `apply` adds keep. A condition added after it holds for both:
+/// `a.or_where(b).where_eq(c)` reads as `(a OR b) AND c`. Global scopes, soft
+/// deletes and the key of a relationship (`Relation.of`) stay outside the OR,
+/// in updates and deletes too. Inside `where_group` it reaches only the group.
+/// An `apply` that adds nothing changes nothing.
+///
+///     q.where_eq("published", 1i64).or_where({ move o => o.where_eq("user_id", me) })
+pub fn Select.or_where(move q: Select, apply: (move Select) -> Select from { apply }) -> Select {
+    let other = q.group_of(apply)
+    if other.is_empty() { return q }
+    let next = q
+    if next.filters.is_empty() {
+        next.filters.push(sql.and_all(other))
+        return next
+    }
+    let before = sql.and_all(next.filters)
+    next.filters = [sql.or_all([before, sql.and_all(other)])]
+    next
+}
+
+/// As `or_where`, for one equal value.
+pub fn Select.or_where_eq<T: sql.ToVal>(move q: Select, column: str, value: T) -> Select {
+    let condition = sql.eq(column_ref(column), value)
+    let next = q
+    if next.filters.is_empty() {
+        next.filters.push(condition)
+        return next
+    }
+    let before = sql.and_all(next.filters)
+    next.filters = [sql.or_all([before, condition])]
+    next
+}
+
+/// `left` compared so to `right`; `=`, `!=`, `<`, `<=`, `>` or `>=`, anything
+/// else fails.
+fn comparing(left: sql.Query, comparison: str, right: sql.Query) -> sql.Query {
+    match comparison {
+        "=" | "!=" | "<" | "<=" | ">" | ">=" => {}
+        _ => return unusable()
+    }
+    let how = sql.frag(comparison)
+    sql"$left $how $right"
+}
+
+/// `length` characters of a date or timestamp column, from the `from`th. Both
+/// are held as `YYYY-MM-DD HH:MM:SS` text.
+fn column_part(column: str, from: str, length: str) -> sql.Query {
+    let name = column_ref(column)
+    let at = sql.frag(from)
+    let count = sql.frag(length)
+    sql"substr(CAST($name AS TEXT), $at, $count)"
+}
+
+/// `number` with zeros in front up to `width` digits.
+fn zero_padded(number: i64, width: u64) -> str {
+    let text = "$number"
+    while text.len() < width { text = "0$text" }
+    text
+}
+
+fn is_day(text: str) -> bool {
+    if text.len() != 10 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if i == 4 || i == 7 {
+            if c != '-' { return false }
+        } else if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Rows whose date or timestamp column falls on the day `date`, written
+/// `YYYY-MM-DD` (anything else fails), or compares so to it. Days are in UTC, as
+/// the columns are. No null matches, here or in the other date filters.
+///
+///     q.where_date("created_at", "2026-03-04")
+///     q.where_date("due", "2026-03-04", "<=")
+pub fn Select.where_date(move q: Select, column: str, date: str, comparison: str = "=") -> Select {
+    if !is_day(date) { return q.filter(unusable()) }
+    q.filter(comparing(column_part(column, "1", "10"), comparison, sql.bind(date.clone())))
+}
+
+fn Select.where_number(move q: Select, part: sql.Query, number: i64, least: i64, most: i64, width: u64, comparison: str) -> Select {
+    if number < least || number > most { return q.filter(unusable()) }
+    q.filter(comparing(part, comparison, sql.bind(zero_padded(number, width))))
+}
+
+/// As `where_date`, by the year alone.
+pub fn Select.where_year(move q: Select, column: str, year: i64, comparison: str = "=") -> Select {
+    q.where_number(column_part(column, "1", "4"), year, 0, 9999, 4, comparison)
+}
+
+/// As `where_date`, by the month, 1 to 12.
+pub fn Select.where_month(move q: Select, column: str, month: i64, comparison: str = "=") -> Select {
+    q.where_number(column_part(column, "6", "2"), month, 1, 12, 2, comparison)
+}
+
+/// As `where_date`, by the day of the month, 1 to 31.
+pub fn Select.where_day(move q: Select, column: str, day: i64, comparison: str = "=") -> Select {
+    q.where_number(column_part(column, "9", "2"), day, 1, 31, 2, comparison)
+}
+
+/// Rows whose moment is before now, in UTC. A day with no time counts from its
+/// start, so today is past.
+pub fn Select.where_past(move q: Select, column: str) -> Select {
+    let name = column_ref(column)
+    q.filter(sql"$name < CURRENT_TIMESTAMP")
+}
+
+/// Rows whose moment is after now.
+pub fn Select.where_future(move q: Select, column: str) -> Select {
+    let name = column_ref(column)
+    q.filter(sql"$name > CURRENT_TIMESTAMP")
+}
+
+/// Rows whose date or timestamp falls today, in UTC.
+pub fn Select.where_today(move q: Select, column: str) -> Select {
+    let day = column_part(column, "1", "10")
+    q.filter(sql"$day = CURRENT_DATE")
+}
+
+/// The JSON value at `column->key->0`, as SQL, or `.None` when it is not written
+/// so. A key is letters, digits, `_` and `-`; all digits are a place in a list.
+fn json_value(path: str) -> Option<sql.Query> {
+    let parts = path.split("->")
+    if parts.len() < 2 { return .None }
+    let steps = ""
+    for i in 1..parts.len() {
+        let key = parts[i].clone()
+        if key.is_empty() || key.len() > 64 { return .None }
+        let number = true
+        for at in 0..key.len() {
+            let c = key.byte(at)
+            let digit = c >= '0' && c <= '9'
+            if !digit {
+                number = false
+                if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-') { return .None }
+            }
+        }
+        if number && key.len() > 9 { return .None }
+        steps.push(if number { " -> $key" } else { " -> '$key'" })
+    }
+    let name = column_ref(parts[0])
+    let walk = sql.frag(steps)
+    .Some(sql"($name$walk)")
+}
+
+/// Rows whose JSON column holds `value` at `path`, written `column->key` with a
+/// further `->key` for each step down, and a number for a place in a list. The
+/// types have to match: the number 1 is neither `true` nor `"1"`. `!=` leaves
+/// out rows without the value. `<`, `<=`, `>` and `>=` compare a number with
+/// numbers and text with text. PostgreSQL needs a `json` or `jsonb` column.
+///
+///     q.where_json("meta->theme", "dark")
+///     q.where_json("meta->tags->0", "news")
+///     q.where_json("meta->seats", 3i64, ">=")
+pub fn Select.where_json<T: sql.ToVal>(move q: Select, path: str, value: T, comparison: str = "=") -> Select {
+    let .Some(found) = json_value(path) else { return q.filter(unusable()) }
+    let held: Option<sql.Val> = try { .Some(value.to_val()?) } catch { _ => .None }
+    let .Some(wanted) = held else { return q.filter(unusable()) }
+    // A JSON `null` is no value, as in SQL.
+    let text = sql"NULLIF(CAST($found AS TEXT), 'null')"
+    let exact = comparison == "=" || comparison == "!="
+    let condition = match wanted {
+        .Bool(b) => if exact { comparing(text, comparison, sql.bind(if b { "true" } else { "false" })) } else { unusable() }
+        .Int(n) => if exact { comparing(text, comparison, sql.bind("$n")) } else { comparing(numeric(found), comparison, sql.bind(n)) }
+        .Real(f) => if exact { comparing(text, comparison, sql.bind(std.json.encode(f))) } else { comparing(numeric(found), comparison, sql.bind(f)) }
+        .Text(s) => if exact { comparing(text, comparison, sql.bind(std.json.encode(s.clone()))) } else { comparing(unquoted(path, found), comparison, sql.bind(s.clone())) }
+        _ => unusable()
+    }
+    q.filter(condition)
+}
+
+/// The value as a number, or null when it is something else.
+fn numeric(found: sql.Query) -> sql.Query {
+    let kind = sql"substr(CAST($found AS TEXT), 1, 1)"
+    let text = sql"CAST($found AS TEXT)"
+    sql"CASE WHEN $kind IN ('-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9') THEN CAST($text AS NUMERIC) END"
+}
+
+/// The text a JSON string holds, or null when the value is something else.
+fn unquoted(path: str, found: sql.Query) -> sql.Query {
+    let parts = path.split("->")
+    let last = parts[parts.len() - 1].clone()
+    let above: Vec<str> = []
+    for i in 0..parts.len() - 1 { above.push(parts[i].clone()) }
+    let number = std.num.parse_i64(last) ?? -1
+    let step = sql.frag(if number >= 0 { "$last" } else { "'$last'" })
+    let holder = if above.len() == 1 { column_ref(above[0]) } else { json_value(std.text.join(above, "->")) ?? unusable() }
+    let kind = sql"substr(CAST($found AS TEXT), 1, 1)"
+    sql"CASE WHEN $kind = '\"' THEN $holder ->> $step END"
+}
+
+/// Rows whose JSON column has no value at `path`, or `null` there.
+pub fn Select.where_json_null(move q: Select, path: str) -> Select {
+    let .Some(found) = json_value(path) else { return q.filter(unusable()) }
+    q.filter(sql"COALESCE(CAST($found AS TEXT), 'null') = 'null'")
+}
+
+/// Rows whose JSON column has a value at `path` other than `null`.
+pub fn Select.where_json_not_null(move q: Select, path: str) -> Select {
+    let .Some(found) = json_value(path) else { return q.filter(unusable()) }
+    q.filter(sql"COALESCE(CAST($found AS TEXT), 'null') <> 'null'")
+}
