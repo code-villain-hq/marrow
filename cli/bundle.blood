@@ -4214,9 +4214,19 @@ pub fn pick_locale(header: str, supported: [str]) -> str {
     if supported.len() > 0 { supported[0].clone() } else { "en" }
 }
 
+/// Whether `locale` can only name a file in `lang/`: letters, digits, `-` and
+/// `_`, so that one taken from a request cannot lead elsewhere.
+fn locale_name(locale: str) -> bool {
+    for c in locale.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { return false }
+    }
+    !locale.is_empty()
+}
+
 /// A line of `lang/<locale>.txt`, which holds `key=text` lines. A missing file
 /// or key gives the key back, so nothing is ever blank.
 pub fn translate(locale: str, key: str) -> str needs { std.sys.Fs } {
+    if !locale_name(locale) { return key.clone() }
     let text = try { std.sys.Fs.read_text("lang/$locale.txt")? } catch {
         std.sys.IoError { .. } => return key.clone()
         std.Malformed { .. } => return key.clone()
@@ -4255,6 +4265,7 @@ pub fn languages(locales: [str]) -> Languages needs { std.sys.Fs } {
 /// The `key=text` lines of a language. `#` starts a comment line.
 fn language_lines(locale: str) -> Vec<(str, str)> needs { std.sys.Fs } {
     let found: Vec<(str, str)> = []
+    if !locale_name(locale) { return found }
     let text = try { std.sys.Fs.read_text("lang/$locale.txt")? } catch {
         std.sys.IoError { .. } => return found
         std.Malformed { .. } => return found
@@ -5558,19 +5569,23 @@ fn words(text: str) -> Vec<str> {
     out
 }
 
-/// The statements of a script, split on `;` outside quotes.
+/// The statements of a script, split on `;` outside quotes and comments.
 fn statements(script: str) -> Vec<str> {
     let out: Vec<str> = []
-    let inside = false
     let from: u64 = 0
-    for i in 0..script.len() {
-        let c = script.byte(i)
-        if c == '\'' { inside = !inside }
-        if c == ';' && !inside {
+    let i: u64 = 0
+    while i < script.len() {
+        let past = skipped(script, i)
+        if past > i {
+            i = past
+            continue
+        }
+        if script.byte(i) == ';' {
             let part: view str = script[from..i]
             if !part.trim_view().is_empty() { out.push(part.trim_view().to_owned()) }
             from = i + 1
         }
+        i += 1
     }
     let rest: view str = script[from..script.len()]
     if !rest.trim_view().is_empty() { out.push(rest.trim_view().to_owned()) }
@@ -10942,8 +10957,13 @@ pub fn fail_job(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { s
 
 fn record_failure(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let id = job.id
-    let available = std.sys.Clock.wall().ns / 1_000_000_000 + retry_delay(job)
-    let _ = sql"UPDATE jobs SET error = $reason, available = $available WHERE id = $id".exec()?
+    // A job with no tries left is marked with 0: a running one holds the time
+    // its reservation ends.
+    let available = if job.attempts < job.max_tries { std.sys.Clock.wall().ns / 1_000_000_000 + retry_delay(job) } else { 0 }
+    // Nothing is recorded by a worker that outlived its reservation: the job has
+    // since been finished, or taken again and counted one attempt more.
+    let attempts = job.attempts
+    if sql"UPDATE jobs SET error = $reason, available = $available WHERE id = $id AND attempts = $attempts".exec()? == 0 { return }
     if job.attempts < job.max_tries { return }
     if !job.unique_key.is_empty() { force_release_lock(job.unique_key)? }
     if job.batch == 0 { return }
@@ -10956,19 +10976,27 @@ fn record_failure(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails {
     }
 }
 
-/// The jobs that used up their tries, one line each.
-pub fn failed_jobs() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+/// The jobs that used up their tries, one line each. One whose worker still
+/// has it is not among them.
+pub fn failed_jobs() -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
     let lines: Vec<str> = []
-    for job in sql"SELECT id, name, error AS payload, attempts, max_tries, backoff, unique_key, chain, batch FROM jobs WHERE attempts >= max_tries ORDER BY id".query_as<Job>()? {
+    for job in sql"SELECT id, name, error AS payload, attempts, max_tries, backoff, unique_key, chain, batch FROM jobs WHERE attempts >= max_tries AND available <= $now ORDER BY id".query_as<Job>()? {
         lines.push("${job.id}  ${job.name}  ${job.payload}")
     }
     lines
 }
 
 /// Gives every failed job its tries again. Returns how many.
-pub fn retry_failed() -> i64 needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE job_batches SET failed = failed - (SELECT COUNT(*) FROM jobs WHERE jobs.batch = job_batches.id AND jobs.attempts >= jobs.max_tries)".exec()?
-    sql"UPDATE jobs SET attempts = 0, available = 0 WHERE attempts >= max_tries".exec()?
+pub fn retry_failed() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            // Only the failures a batch has counted are taken off it.
+            let _ = sql"UPDATE job_batches SET failed = failed - (SELECT COUNT(*) FROM jobs WHERE jobs.batch = job_batches.id AND jobs.attempts >= jobs.max_tries AND jobs.available = 0)".exec()?
+            sql"UPDATE jobs SET attempts = 0, available = 0 WHERE attempts >= max_tries AND available <= $now".exec()?
+        }
+    })?
 }
 "## },
         File { path: "vendor/marrow/schedule/schedule.blood", text: r##"namespace marrow
