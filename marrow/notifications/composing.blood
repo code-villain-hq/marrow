@@ -1,0 +1,313 @@
+namespace marrow
+
+// What an app builds its own mail from: headers and tags, files from disk,
+// components for the HTML, the plain-text version and a preview for local
+// development.
+//
+// A template is a function of the app that returns `html.Html`, so every value
+// in it is escaped:
+//
+//     pub fn shipped(order: str, url: str) -> html.Html {
+//         let track = marrow.mail_button(url, "Track it")
+//         html"<p>Order $order is on its way.</p>$track"
+//     }
+//
+//     marrow.send_mail(marrow.mail_view(user.email, "Shipped", views.mail.shipped(number, url)), config.queue_mail)?
+
+/// A further header of a message.
+@derive(std.Json)
+pub struct MailHeader {
+    pub name: str
+    pub value: str
+}
+
+/// A label of a message.
+@derive(std.Json)
+pub struct MailTag {
+    pub name: str
+    pub value: str
+}
+
+pub fn mail_header(name: str, value: str) -> MailHeader { MailHeader { name: name.clone(), value: value.clone() } }
+
+pub fn mail_tag(name: str, value: str) -> MailTag { MailTag { name: name.clone(), value: value.clone() } }
+
+/// Headers that the message's own fields set.
+const RESERVED_HEADERS: [str; 12] = ["bcc", "cc", "content-transfer-encoding", "content-type", "date", "from", "message-id", "mime-version", "reply-to", "sender", "subject", "to"]
+
+/// Printable ASCII without spaces or colons, and not one the message sets.
+fn header_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 76 { return false }
+    for c in name.chars() {
+        if c <= 32 || c > 126 || c == ':' { return false }
+    }
+    let lower = std.text.lower(name)
+    for taken in RESERVED_HEADERS {
+        if lower == taken { return false }
+    }
+    true
+}
+
+/// 1 to 256 ASCII letters, digits, `_` or `-`, as mail providers take tags.
+fn tag_text(text: str) -> bool {
+    if text.is_empty() || text.len() > 256 { return false }
+    for c in text.chars() {
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !letter && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+/// Why a header, tag or file of the message is not allowed, or `.None`.
+fn extras_fault(mail: Mail) -> Option<str> {
+    for one in mail.headers {
+        if !header_name(one.name) { return .Some("a header's name is not allowed") }
+        // A line of mail holds at most 998 bytes; other text is wrapped.
+        if !subject_text(one.value) || (ascii(one.value) && one.name.len() + one.value.len() > 996) {
+            return .Some("a header's value is not allowed")
+        }
+    }
+    for one in mail.tags {
+        if !tag_text(one.name) || !tag_text(one.value) { return .Some("a tag is not allowed") }
+    }
+    for file in mail.attachments {
+        if !file_name(file.name) || !media_type(file.content_type) { return .Some("an attached file's name or type is not allowed") }
+    }
+    for file in mail.inline {
+        if !file_name(file.name) || !address(file.name) || !media_type(file.content_type) { return .Some("an inline file's name or type is not allowed") }
+    }
+    .None
+}
+
+/// The further headers and tags as lines, for a message `extras_fault` passed.
+fn extra_headers(mail: Mail) -> str {
+    let out = ""
+    for one in mail.headers {
+        let value = if ascii(one.value) { one.value.clone() } else { encoded_words(one.value) }
+        out.push("${one.name}: $value\r\n")
+    }
+    for one in mail.tags { out.push("X-Tag: ${one.name}=${one.value}\r\n") }
+    out
+}
+
+/// A file of `attach_file` or `attach_path` is over the 25 MiB a message holds.
+@derive(Copy, Show)
+pub struct AttachmentTooLarge {}
+
+/// Attaches a file of a disk, read now, so a queued message carries the bytes.
+/// The disk refuses a path that leaves it, so `path` may come from a visitor,
+/// once you have checked that they may have the file. It is sent as `name`, by
+/// default the file's own, with the type its ending suggests.
+pub fn attach_file(from: Disk, path: str, name: str = "", content_type: str = "") -> Attachment needs { std.sys.Fs } fails { BadPath, AttachmentTooLarge, std.sys.IoError } {
+    if from.file_stat(path)?.len > ATTACHMENT_LIMIT { fail AttachmentTooLarge {} }
+    let bytes = std.sys.Fs.read(from.place(path)?)?
+    let own = path.split("/")
+    let sent_as = if name.is_empty() { own[own.len() - 1].clone() } else { name.clone() }
+    let kind = if content_type.is_empty() { bare_type(type_of(sent_as)) } else { content_type.clone() }
+    attach(sent_as, bytes.view_of(), kind)
+}
+
+/// Attaches a file that ships with the app, such as `resources/terms.pdf`,
+/// relative to the folder the app runs in. Absolute paths, `..`, symbolic links
+/// and names starting with a dot (`.env`) are refused. It is still not for a
+/// path a visitor chose: everything else in the folder is within reach. Use
+/// `attach_file` with a disk for those.
+pub fn attach_path(path: str, name: str = "", content_type: str = "") -> Attachment needs { std.sys.Fs } fails { BadPath, AttachmentTooLarge, std.sys.IoError } {
+    for part in path.split("/") {
+        if part.starts_with(".") { fail BadPath {} }
+    }
+    attach_file(disk("."), path, name, content_type)?
+}
+
+/// A media type without its parameters.
+fn bare_type(kind: str) -> str {
+    kind.split(";").get_cloned(0) ?? kind.clone()
+}
+
+/// A message showing `content` in `mail_layout` under its subject, with the
+/// plain-text version made from it. For a frame of your own, set `html` to
+/// your page and `body` to `mail_text` of it.
+pub fn mail_view(to: str, subject: str, content: html.Html, footer: str = "", lang: str = "en") -> Mail {
+    let page = mail_layout(subject, content, footer, lang)
+    Mail { to: to.clone(), subject: subject.clone(), body: mail_text(page), html: page }
+}
+
+/// A link that looks like a button. Only `http`, `https` and `mailto` addresses
+/// become links; anything else shows the label alone.
+pub fn mail_button(url: str, label: str) -> html.Html {
+    if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")) {
+        return html"<p>$label</p>"
+    }
+    html"""
+        <p style="text-align:center;margin:24px 0"><a href="$url" style="display:inline-block;padding:10px 18px;background:#18181b;color:#ffffff;border-radius:6px;text-decoration:none">$label</a></p>
+        """
+}
+
+/// A block set apart from the text around it.
+pub fn mail_panel(content: html.Html) -> html.Html {
+    html"""
+        <div style="margin:16px 0;padding:16px;background:#f4f4f5;border-left:4px solid #18181b">$content</div>
+        """
+}
+
+/// A table of text, such as the lines of an invoice.
+pub fn mail_table(headings: [str], rows: [Vec<str>]) -> html.Html {
+    let head: Vec<html.Html> = []
+    for one in headings { head.push(html"<th align=\"left\">$one</th>") }
+    let body: Vec<html.Html> = []
+    for i in 0..rows.len() {
+        let cells: Vec<html.Html> = []
+        for j in 0..rows[i].len() {
+            let cell = rows[i][j].clone()
+            cells.push(html"<td>$cell</td>")
+        }
+        body.push(html"<tr>$cells</tr>")
+    }
+    html"""
+        <table width="100%" cellpadding="4"><tr>$head</tr>$body</table>
+        """
+}
+
+/// The plain-text version of a page of HTML: blocks on their own lines, list
+/// items dashed, a link's address after its text. `head`, `style` and `script`
+/// are left out. It reads the HTML that `html"..."` writes; it is not a
+/// general HTML parser, and its result is never shown as HTML.
+pub fn mail_text(page: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let kept: u64 = 0
+    let skipping = ""
+    let link = ""
+    while at < page.len() {
+        if page.byte(at) != '<' {
+            at += 1
+            continue
+        }
+        let end = at + 1
+        while end < page.len() && page.byte(end) != '>' { end += 1 }
+        if end == page.len() { break }
+        if skipping.is_empty() {
+            let before: view str = page[kept..at]
+            add_text(mut out, before.to_owned())
+        }
+        let inside: view str = page[at + 1..end]
+        let tag = inside.to_owned()
+        let closing = tag.starts_with("/")
+        let name = tag_name(tag)
+        if !skipping.is_empty() {
+            if closing && name == skipping { skipping = "" }
+        } else if !closing && (name == "head" || name == "style" || name == "script") {
+            skipping = name.clone()
+        } else if name == "a" {
+            if closing {
+                if !link.is_empty() && !out.ends_with(link) {
+                    out.push(": ")
+                    out.push(link)
+                }
+                link = ""
+            } else {
+                link = decoded(tag_attribute(tag, "href"))
+            }
+        } else if name == "br" {
+            out.push("\n")
+        } else if name == "li" {
+            if !closing { new_line(mut out, "- ") }
+        } else if name == "td" || name == "th" {
+            if !closing && !out.is_empty() && !out.ends_with("\n") { out.push(" ") }
+        } else if name == "tr" || name == "table" || name == "ul" || name == "ol" {
+            new_line(mut out, "")
+        } else if name == "p" || name == "div" || name == "h1" || name == "h2" || name == "h3" {
+            new_line(mut out, "")
+            if closing && !out.is_empty() && !out.ends_with("\n\n") { out.push("\n") }
+        }
+        at = end + 1
+        kept = at
+    }
+    if skipping.is_empty() {
+        let rest: view str = page[kept..]
+        add_text(mut out, rest.to_owned())
+    }
+    out.trim().clone()
+}
+
+/// The lower-case name of what is between `<` and `>`.
+fn tag_name(tag: str) -> str {
+    let from: u64 = if tag.starts_with("/") { 1 } else { 0 }
+    let end = from
+    while end < tag.len() && tag.byte(end) != ' ' && tag.byte(end) != '/' && tag.byte(end) != '\n' { end += 1 }
+    let name: view str = tag[from..end]
+    std.text.lower(name.to_owned())
+}
+
+/// The value of a quoted attribute, or empty.
+fn tag_attribute(tag: str, name: str) -> str {
+    let parts = tag.split(" $name=\"")
+    let rest = parts.get_cloned(1) ?? ""
+    rest.split("\"").get_cloned(0) ?? ""
+}
+
+/// Ends the line unless it is ended, then writes `start`.
+fn new_line(mut out: str, start: str) {
+    if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    out.push(start)
+}
+
+/// Text between tags: runs of white space are one space, none at a line's start.
+fn add_text(mut out: str, text: str) {
+    let flat = text.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    let words: Vec<str> = []
+    for word in flat.split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    let open = !out.is_empty() && !out.ends_with("\n") && !out.ends_with(" ")
+    if words.is_empty() {
+        if open && !flat.is_empty() { out.push(" ") }
+        return
+    }
+    if open && flat.starts_with(" ") { out.push(" ") }
+    out.push(decoded(std.text.join(words, " ")))
+    if flat.ends_with(" ") { out.push(" ") }
+}
+
+/// The entities `html"..."` writes, turned back. `&amp;` last, so one is
+/// decoded once only.
+fn decoded(text: str) -> str {
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#34;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&nbsp;", " ").replace("&amp;", "&")
+}
+
+/// A message as a page, for looking at it while you write it:
+///
+///     session.mail_preview(req, marrow.mail_view("ada@example.com", "Shipped", views.mail.shipped("A-1", url)))
+///
+/// It answers only on a developer's machine, as the debug page does: with
+/// `APP_DEBUG=true`, no sign of a deployment and a local address. Anywhere else
+/// it is a 404. `?part=text` shows the plain text, `?part=source` the message as
+/// SMTP would carry it. The page runs no script and loads nothing.
+pub fn Session.mail_preview(s: Session, req: http.Request, mail: Mail) -> http.Response {
+    if !s.local_debug { return not_found() }
+    let part = query_value(req, "part")
+    let shown = if part == "source" {
+        smtp_message(mail, "app@localhost") ?? "not a message that can be sent: ${mail_fault(mail) ?? "see `smtp_message`"}"
+    } else if part == "text" || mail.html.is_empty() {
+        mail.body.clone()
+    } else {
+        with_inline_images(mail)
+    }
+    let kind = if part.is_empty() && !mail.html.is_empty() { "text/html" } else { "text/plain" }
+    http.Response.bytes(200, std.bytes.of_str(shown))
+        .with_header("Content-Type", "$kind; charset=utf-8")
+        .with_header("Content-Security-Policy", PREVIEW_POLICY)
+}
+
+const PREVIEW_POLICY: str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+
+/// The HTML with each `cid:` image in the page itself.
+fn with_inline_images(mail: Mail) -> str {
+    let page = mail.html.clone()
+    for file in mail.inline {
+        if media_type(file.content_type) && base64_text(file.data) {
+            page = page.replace("src=\"cid:${file.name}\"", "src=\"data:${file.content_type};base64,${file.data}\"")
+        }
+    }
+    page
+}
