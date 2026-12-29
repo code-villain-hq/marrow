@@ -679,6 +679,8 @@ Calls that arrive at once make one row: the search and insert share a write tran
 
 **Distinct.** `marrow.query("posts").select(["user_id"]).distinct()` leaves out repeated rows. `count`, `sum`, `min`, `max` and `avg` are then over the rows that remain. `load_by` refuses `distinct` with `take` or `skip`.
 
+**Unions.** `marrow.union([first, second])` gives the rows of any of the queries, without repeats; `union_all` keeps them. Each query keeps its own conditions, order and `take`. What you add afterwards applies to the combined rows, which go by the first query's table name. All must give the same columns in the same order.
+
 A scope is a function that narrows a query:
 
 ```blood
