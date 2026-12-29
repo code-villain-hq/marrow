@@ -5303,13 +5303,23 @@ pub struct Select {
     priv from: Option<sql.Query>
     priv lock: RowLock
     priv skips_locked: bool
+    /// Conditions that hold until the query leaves them out by name.
+    priv scoped: Vec<Scoped>
 }
+
+struct Scoped {
+    name: str
+    condition: sql.Query
+}
+
+/// The global scope of `soft_deleting`.
+const SOFT_DELETES: str = "soft_deletes"
 
 @derive(Copy)
 enum RowLock { Open, Update, Share }
 
 pub fn query(table: str) -> Select {
-    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false }
+    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false, scoped: [] }
 }
 
 /// The rows of any of these queries, without repeats. What follows applies to
@@ -5598,6 +5608,79 @@ pub fn Select.without_trashed(move q: Select) -> Select {
     q.filter(sql"$deleted IS NULL")
 }
 
+/// A condition the query has until `without_global_scope(name)`: what a model
+/// gives all its queries, in its `global` method. A second one of the same name
+/// takes the first one's place.
+///
+///     q.global_scope("published", sql.eq(sql.ident("published"), 1i64))
+pub fn Select.global_scope(move q: Select, name: str, condition: sql.Query) -> Select {
+    let next = q.without_global_scope(name)
+    next.scoped.push(Scoped { name: name.clone(), condition: condition.clone() })
+    next
+}
+
+pub fn Select.without_global_scope(move q: Select, name: str) -> Select {
+    let next = q
+    let kept: Vec<Scoped> = []
+    for scope in next.scoped {
+        if scope.name != name { kept.push(Scoped { name: scope.name.clone(), condition: scope.condition.clone() }) }
+    }
+    next.scoped = kept
+    next
+}
+
+pub fn Select.without_global_scopes(move q: Select) -> Select {
+    let next = q
+    next.scoped = []
+    next
+}
+
+/// Leaves out soft-deleted rows as a global scope, so that `with_trashed` or
+/// `only_trashed` can bring them back.
+pub fn Select.soft_deleting(move q: Select) -> Select {
+    let deleted = column_ref("${q.table}.deleted_at")
+    q.global_scope(SOFT_DELETES, sql"$deleted IS NULL")
+}
+
+/// Soft-deleted rows too, of a query made with `soft_deleting`.
+pub fn Select.with_trashed(move q: Select) -> Select { q.without_global_scope(SOFT_DELETES) }
+
+/// Only the soft-deleted rows.
+pub fn Select.only_trashed(move q: Select) -> Select {
+    let deleted = column_ref("${q.table}.deleted_at")
+    q.with_trashed().filter(sql"$deleted IS NOT NULL")
+}
+
+/// A column read as text, under another name.
+pub fn Select.select_text(move q: Select, column: str, alias: str) -> Select {
+    let name = column_ref(column)
+    let other = sql.ident(alias)
+    q.selecting(sql"CAST($name AS TEXT) AS $other")
+}
+
+/// The query's conditions, those of its global scopes last.
+fn Select.conditions(q: Select) -> Vec<sql.Query> {
+    let every: Vec<sql.Query> = []
+    for part in q.filters { every.push(part.clone()) }
+    for scope in q.scoped { every.push(scope.condition.clone()) }
+    every
+}
+
+/// How many matching rows hold each of `ids` in `column`, in one query. Ids no
+/// row holds are left out, and no ids ask nothing. Group and limit are ignored.
+pub fn Select.count_by(move q: Select, column: str, ids: [i64]) -> Map<i64, i64> needs { sql.Db } fails { sql.Error } {
+    let counts: Map<i64, i64> = Map.new()
+    if ids.is_empty() { return counts }
+    let narrowed = q.where_in(column, ids)
+    let name = column_ref(column)
+    let source = narrowed.source()
+    let group = column_ref(column)
+    for row in sql"SELECT $name AS parent, COUNT(*) AS total $source GROUP BY $group".query_as<Counted>()? {
+        counts.insert(row.parent, row.total)
+    }
+    counts
+}
+
 /// Applies a scope, or any other change to the query.
 pub fn Select.scope(move q: Select, apply: (move Select) -> Select from { apply }) -> Select {
     apply(move q)
@@ -5647,7 +5730,7 @@ fn Select.from_part(q: Select) -> sql.Query {
 fn Select.source(q: Select) -> sql.Query {
     let table = q.from_part()
     let joins = sql.join_queries(q.joins, " ")
-    let filter = sql.where_all(q.filters)
+    let filter = sql.where_all(q.conditions())
     sql"FROM $table $joins $filter"
 }
 
@@ -5772,7 +5855,7 @@ fn Select.change(move q: Select, column: str, value: sql.Query) -> i64 needs { s
     if !q.only_filters() { fail sql.Error.Usage }
     let table = sql.ident(q.table)
     let name = sql.ident(column)
-    let filter = sql.where_all(q.filters)
+    let filter = sql.where_all(q.conditions())
     sql"UPDATE $table SET $name = $value $filter".exec()?
 }
 
@@ -5799,7 +5882,7 @@ pub fn Select.cursor_page<T: sql.Row + Clone>(move q: Select, asked: str, per_pa
         let id = c.id
         // Only a cursor naming a row of this list is worth keeping a page for.
         let filters: Vec<sql.Query> = []
-        for part in narrowed.filters { filters.push(part.clone()) }
+        for part in narrowed.conditions() { filters.push(part.clone()) }
         filters.push(sql"id = $id")
         let filter = sql.where_all(filters)
         let from = narrowed.from_part()

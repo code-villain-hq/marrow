@@ -752,7 +752,17 @@ pub fn Post.titled(move q: marrow.Select) -> marrow.Select { q.filter(sql.ne(mod
 marrow.query("posts").scope(models.Post.titled).scope({ move q => models.Post.by(q, id) }).count()?
 ```
 
-Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no other bulk updates here (write `sql"..."` or use `sql.Update`), no `where_<column>` methods made up from names, and no scopes applied to every query by themselves.
+**Global scopes** are conditions every query of a model has. A generated model starts all its reads at `models.Post.query()` (the pages, lists, counts, relationships, drop-downs and pivot lists), which applies its `global` method:
+
+```blood
+pub fn Post.global(move q: marrow.Select) -> marrow.Select {
+    q.global_scope("published", sql.eq(sql.ident("posts.published"), 1i64))
+}
+```
+
+`without_global_scope("published")` and `without_global_scopes()` leave them out. Name the table in a condition, as pivot lists join another. `update(record)` saves a record whatever the global scopes say; `find`, `delete`, `restore` and `force_delete` keep to them. A `:unique` check looks at every row. There is no automatic scope on `marrow.query("posts")` or SQL of your own: Blood has no reflection to find a table's model by.
+
+Names are checked and quoted and values are bound, so neither can inject SQL; a misspelt column is still found only when the query runs. There are no other bulk updates here (write `sql"..."` or use `sql.Update`) and no `where_<column>` methods made up from names.
 
 Joins and groups:
 
@@ -878,7 +888,7 @@ marrow make:pivot post tag note:string:nullable position:integer:default=0 times
 
 ### Model hooks
 
-Each generated model has `creating`, `created`, `updating`, `updated`, `deleting` and `deleted`, empty until you write them. `create`, `update` and `delete` run them in one transaction with the write.
+Each generated model has `creating`, `created`, `updating`, `updated`, `deleting` and `deleted` (soft-deleted ones also `restoring` and `restored`), empty until you write them. `create`, `update` and `delete` run them in one transaction with the write.
 
 ```blood
 pub fn Post.creating(move record: Post) -> Post fails { sql.Error } {
@@ -904,11 +914,11 @@ marrow make:resource post title:string body:text soft_deletes
 
 `delete` then sets `deleted_at` and keeps the row. A deleted record is gone from `find`, the list, search and counts, its own pages (404), parents' lists and counts, `post()` accessors and drop-downs of parents, pivot lists, and the cached public pages.
 
-- `models.Post.restore(id)` brings it back, `trashed()` and `find_trashed(id)` read deleted records, `force_delete(id)` removes the row. None has a route or page; add your own.
-- **Your own SQL still sees deleted rows.** Start from `models.Post.live()` (or `marrow.query("posts").without_trashed()`), or add `deleted_at IS NULL`. This includes API routes you write.
+- `models.Post.restore(id)` brings it back, running the `restoring` (may refuse) and `restored` hooks. `trashed()` and `find_trashed(id)` read deleted records, `force_delete(id)` removes the row. None has a route or page; add your own.
+- `models.Post.query()` leaves deleted rows out by itself; `.with_trashed()` and `.only_trashed()` bring them back. **`marrow.query("posts")` and your own SQL still see them.** This includes API routes you write. (`marrow.query("posts").without_trashed()` works too.)
 - Records that belong to a deleted one stay, without the link to it. The database's cascade happens only on `force_delete`.
 - A deleted record still holds its `:unique` values.
-- A resource made with `references` or `make:pivot` after this one knows it is soft-deleted. To add soft deletes to an existing resource, edit its model and every query of it by hand.
+- A resource made with `references` or `make:pivot` after this one knows it is soft-deleted. To add soft deletes to an existing model that has `query`, add `.soft_deleting()` there, the `deleted_at` column, and change `delete` to set it.
 
 A list page gets counts from resources added after it, through the `// marrow:tallies` comment in its `index` handler. Resources and pivots made before this keep their code as it was.
 
