@@ -76,7 +76,9 @@ Apps made before roles existed need `marrow.role_migrations(n)` in their migrati
 
 `marrow make:resource reply comment:references body:text` adds a `comment_id` column that must point at an existing comment, and is deleted with it. Its forms offer a drop-down of comments, named by their first column that is not a reference; `?comment_id=3` on the create page selects one.
 
-For uploads, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. Pass `true` as the last argument of `marrow.resources` to accept larger requests.
+For uploads see [Uploads](#uploads); the blog's posts controller has a whole example. Three things are needed in a generated resource: `enctype="multipart/form-data"` on the form (with `marrow.file_field`), `true` as the last argument of its `r.resource(..)` in `routes/web.blood` to accept requests up to 6 MB instead of 1 MB, and a `string:nullable` column for the stored name, which `marrow.params` does not hold, so set it on the record yourself.
+
+**What a handler may do** is what `needs` and `fails` say on it and on `answer` and `dispatch` in `routes/web.blood`: a new app's allow the database, the clock, files and randomness (`store_upload`). `marrow.send_mail` also needs `std.sys.Env`, so send mail from a [job](#generators) (`marrow.dispatch`) or add it up to the `App.Web` layer and the tests that provide it. Apps made earlier copy the two signatures from `starter/routes/web.blood` and the `IoError` and `Errno` arms from `starter/app.blood`.
 
 [PARITY.md](PARITY.md) lists what Laravel Rust has and Marrow does not.
 
@@ -1678,6 +1680,7 @@ Run in the app's folder. None overwrites a file, and a name is lowercase letters
 
 | Command | Makes |
 |---|---|
+| `marrow make:job send_report` | `jobs/send_report.blood` and its line in `jobs/handle.blood`; a job may read the database, send mail (`marrow.user_by_id(record.user_id)` gives the owner's address) and use files |
 | `marrow make:mail welcome` | `mail/welcome.blood`: `mail.welcome(address)` returns a `marrow.Mail` |
 | `marrow make:policy reports.view` | an ability in `policies/`, defined in `http/abilities.blood` |
 | `marrow make:middleware business_hours` | `http/middleware/business_hours.blood` and its branch in `app.blood` |
