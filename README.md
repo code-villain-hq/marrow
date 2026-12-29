@@ -941,10 +941,30 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - An app made earlier keeps working with its old loop, which leaves out tasks with `zone` or `environments` and ignores `every_seconds`, `wanted`, pings and the declared actions: copy `console/schedule.blood` and `run_schedule` of `main.blood` from a new app to get them. `marrow.due(n)`, `daily_at`, `cron` and the other questions still answer for the current minute.
 - Apps made earlier need `marrow.limit_migrations(n)`.
 
+## Settings, packages, ticks and one binary
+
+**Typed settings.** `configuration/app.blood` holds a struct for your own settings, filled by `marrow.required_setting`, `number_setting` (with a range), `flag_setting`, `list_setting` and `choice_setting` from the environment or `.env`. A wrong value fails with `marrow.BadSetting`, which names the setting and never its value; add a file and a struct for each further area.
+
+**Providers.** `bootstrap/providers.blood` is where the app is put together: `register()` runs first for every command (no database: the starter reads its settings there, so a bad one stops the program), and `boot()` after migrations, before `serve`, `queue:work` and `schedule:run`. Services themselves are Blood layers, given with `provide`.
+
+**Packages.** A Blood package exposes plain functions; take them into the app in one place:
+
+- routes and commands: a `marrow.Package { name, path, middleware, routes, commands }` in `bootstrap.packages()`, whose routes are mounted under `path` and named `<name>.<route>` and whose commands `list` shows. The route ids must be free, so let the package take its first one from you.
+- handlers and command bodies: a branch in `bootstrap.answer(req, session)` and in `bootstrap.run(name)`. Blood keeps no functions that use the database, so Marrow cannot call them from the value.
+- migrations: `all.append_move(blog.migrations(120))` in `database/migrations.blood`. Versions are one sequence and `migrate` refuses one below a migration that has run, so number a newly added package after your newest migration. The `make:` commands number from the files in `database/migrations/` and do not see a package's numbers: renumber a later one that would come before them.
+
+**Ticks.** `bootstrap.ticks()` names work the server does every so often on a thread of its own, and the `bootstrap.Ticking` layer does it: `marrow.Tick { name: "flush", every_ms: 10_000, immediately: false, at_shutdown: true }`. Every server process runs its own; for once across servers use the scheduler. An app that serves with `serve_broadcasting` runs no ticks. There is no `defer()`: Blood cannot run code after a response is sent, so queue a job.
+
+**One binary.** Views are compiled in already. `blood run -- embed` writes the files of `public/` and `lang/` into `embedded/files.blood`, so the next `blood build app.main -o app` carries them; hidden files, `.env` files and links are never taken. The program writes them out where it starts, replacing files it wrote itself and leaving ones changed since (recorded in `storage/embedded.txt`). `embed --clear` empties it again; run `build` first if `public/islands/` should be included.
+
+Apps made earlier: copy `bootstrap/`, `configuration/` and `embedded/`, and the lines that use them from `main.blood`, `routes/web.blood` and `console/commands.blood`.
+
 ## Flags, commands, pages and languages
 
 - `marrow.feature_enabled("name")`, switched with `blood run -- feature:on name`. Needs `marrow.feature_migrations(n)`.
 - Per user or other scope: `marrow.feature_value("button", marrow.user_scope(id), || -> str { "blue" })` asks the closure once and keeps the answer (`feature_active` for on/off; `"false"` is inactive). Change it with `activate_feature`, `deactivate_feature`, `forget_feature`, `set_feature_everyone` (stored scopes only) or `feature:purge name`. Needs `marrow.feature_scope_migrations(n)`.
+- Guard a route with flags: `feature:a,b` answers 400 unless all are on, `feature.any:a,b` unless one is, and `feature.redirect:/upgrade,a` sends the visitor to `/upgrade` instead. The signed-in user's stored value (the guests' for a visitor) wins over the global switch; the middleware asks no resolver, so call `feature_active` first where one should decide. Needs both feature migrations.
+- In a test, `marrow.fake_feature("name")`, `fake_feature("name", false)` or `fake_feature_value("button", "red")` pins what every scope gets, without asking resolvers. It writes to the test's database.
 - Add your own commands in `console/commands.blood`, or with `marrow make:command`; `list()` there names them for `blood run -- list`. An app made earlier needs that `list()`, and the `// marrow:commands`, `// marrow:run` and `// marrow:jobs` markers, before the generators work.
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`. `Meta` and `PublicPage` also take `head: marrow.Head { .. }` for Open Graph, Twitter cards, `robots` and JSON-LD; see [head metadata](#head-metadata).
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).

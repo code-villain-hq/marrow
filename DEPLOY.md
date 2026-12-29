@@ -15,7 +15,7 @@ The last two flags made requests about 15% faster than a plain `blood build`.
 
 `./app build` needs no database. It writes fixed public pages to `dist/` and compiles `islands/` into `public/islands/`; for islands it needs `blood` on the `PATH` (or `BLOOD`) and `wasm-ld` (`BLOOD_WASM_LD`) on the build machine. It exits with an error if a page cannot be prebuilt.
 
-Copy `app` to the server together with `public/` and, if you use them, `lang/` and `dist/`. Run it from that folder: paths are relative to where it starts.
+Copy `app` to the server together with `public/` and, if you use them, `lang/` and `dist/`. Or run `blood run -- embed` after `./app build` and build once more: the binary then carries `public/` and `lang/` and writes them out where it starts (see [One binary](README.md#settings-packages-ticks-and-one-binary)). Run it from that folder: paths are relative to where it starts.
 
 ## Settings
 
