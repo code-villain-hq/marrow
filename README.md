@@ -699,6 +699,8 @@ let _ = marrow.query("posts").where_eq("draft", 1).chunk_by_id<models.Post>(100,
 
 Use `chunk_by_id` when the function changes or deletes what the query reads: `chunk` counts its way along the sort, so rows that leave make it skip others. `chunk` needs an `order_by`; `chunk_by_id` sorts by `id` (pass `true` last for newest first) and takes no joins or groups. The function's failures come out of the call.
 
+**Row locks.** `lock_for_update` and `shared_lock` hold the rows a query reads until the transaction ends, and `skip_locked` leaves out rows someone else holds. Use them inside `sql.tx_write` or `sql.tx`; outside a transaction they hold nothing. SQLite has no row locks and leaves them out, where `sql.tx_write` already runs one transaction at a time. A lock in a subquery or union fails rather than being dropped.
+
 A scope is a function that narrows a query:
 
 ```blood

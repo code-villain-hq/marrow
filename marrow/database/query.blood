@@ -25,10 +25,14 @@ pub struct Select {
     priv distinct: bool
     /// What is read instead of the table, under the table's name.
     priv from: Option<sql.Query>
+    priv lock: RowLock
+    priv skips_locked: bool
 }
 
+enum RowLock { Open, Update, Share }
+
 pub fn query(table: str) -> Select {
-    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], orders: [], limit: .None, offset: 0, distinct: false, from: .None }
+    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false }
 }
 
 /// The rows of any of these queries, without repeats. What follows applies to
@@ -143,6 +147,44 @@ pub fn Select.distinct(move q: Select) -> Select {
     let next = q
     next.distinct = true
     next
+}
+
+/// Holds the rows read until the transaction ends, so that no one else changes
+/// or locks them meanwhile. It applies to `all`, `first`, `chunk`,
+/// `chunk_by_id`, `cursor_page` and `load_by`, and means nothing outside a
+/// transaction. SQLite has no row locks and leaves it out: read and write in
+/// `sql.tx_write` there, which runs one at a time.
+///
+///     let seat = marrow.query("seats").where_eq("id", id).lock_for_update().first<models.Seat>()?
+pub fn Select.lock_for_update(move q: Select) -> Select {
+    let next = q
+    next.lock = .Update
+    next
+}
+
+/// As `lock_for_update`, but others may still read the rows with a shared lock.
+pub fn Select.shared_lock(move q: Select) -> Select {
+    let next = q
+    next.lock = .Share
+    next
+}
+
+/// Leaves out rows another transaction holds instead of waiting for them, so
+/// that workers each take different ones. It locks for update unless the query
+/// has a shared lock.
+pub fn Select.skip_locked(move q: Select) -> Select {
+    let next = q
+    next.skips_locked = true
+    if next.lock is .Open { next.lock = .Update }
+    next
+}
+
+/// The query with its lock, where the database has one.
+fn Select.locked(q: Select, move rows: sql.Query) -> sql.Query needs { sql.Db } {
+    if q.lock is .Open || !on_postgres() { return rows }
+    let how = sql.frag(if q.lock is .Share { "FOR SHARE" } else { "FOR UPDATE" })
+    let wait = sql.frag(if q.skips_locked { "SKIP LOCKED" } else { "" })
+    sql"$rows $how $wait"
 }
 
 /// The number of rows, of each group when grouped.
@@ -267,7 +309,11 @@ pub fn from_sub(sub: Select, name: str) -> Select {
 }
 
 /// This query as part of another.
-fn Select.inner(q: Select) -> sql.Query { q.rows(q.limit) }
+fn Select.inner(q: Select) -> sql.Query {
+    // A lock inside another query would not be taken.
+    if !(q.lock is .Open) { return unusable() }
+    q.rows(q.limit)
+}
 
 /// Leaves out soft-deleted rows: those with a `deleted_at`.
 pub fn Select.without_trashed(move q: Select) -> Select {
@@ -375,11 +421,11 @@ fn Select.rows(q: Select, limit: Option<i64>) -> sql.Query {
 }
 
 pub fn Select.all<T: sql.Row>(move q: Select) -> Vec<T> needs { sql.Db } fails { sql.Error } {
-    q.rows(q.limit).query_as<T>()?
+    q.locked(q.rows(q.limit)).query_as<T>()?
 }
 
 pub fn Select.first<T: sql.Row>(move q: Select) -> Option<T> needs { sql.Db } fails { sql.Error } {
-    q.rows(.Some(1)).query_opt<T>()?
+    q.locked(q.rows(.Some(1))).query_opt<T>()?
 }
 
 pub fn Select.count(move q: Select) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -454,7 +500,7 @@ fn Select.change(move q: Select, column: str, value: sql.Query) -> i64 needs { s
 }
 
 fn Select.only_filters(q: Select) -> bool {
-    q.from is .None && !q.distinct && q.joins.is_empty() && q.selects.is_empty() && q.groups.is_empty() && q.havings.is_empty() && q.orders.is_empty() && q.limit is .None && q.offset == 0
+    q.from is .None && q.lock is .Open && !q.distinct && q.joins.is_empty() && q.selects.is_empty() && q.groups.is_empty() && q.havings.is_empty() && q.orders.is_empty() && q.limit is .None && q.offset == 0
 }
 
 /// A page of `per_page` rows by `id`, newest first unless `oldest_first`,
@@ -489,7 +535,7 @@ pub fn Select.cursor_page<T: sql.Row + Clone>(move q: Select, asked: str, per_pa
     narrowed = if ascending { narrowed.order_by("id") } else { narrowed.order_by_desc("id") }
     narrowed.offset = 0
     // One more than the page holds tells whether another page follows.
-    let rows = narrowed.rows(.Some(size + 1)).query_as<T>()?
+    let rows = narrowed.locked(narrowed.rows(.Some(size + 1))).query_as<T>()?
     let more = rows.len().to_i64() > size
     let shown: Vec<T> = []
     let count = if more { size.to_u64() } else { rows.len() }
@@ -602,6 +648,8 @@ pub fn Select.load_by<T: sql.Row + Clone>(move q: Select, column: str, ids: [i64
     if narrowed.distinct && (narrowed.limit is .Some(_) || narrowed.offset != 0) { fail sql.Error.Usage }
     let tiebreak = column_ref("${narrowed.table}.id")
     narrowed.orders.push(sql.asc(tiebreak))
+    // PostgreSQL cannot lock rows it has numbered.
+    if !(narrowed.lock is .Open) && (narrowed.limit is .Some(_) || narrowed.offset != 0) { fail sql.Error.Usage }
     let columns = narrowed.selection()
     let source = narrowed.source()
     let parent = column_ref(column)
@@ -611,7 +659,7 @@ pub fn Select.load_by<T: sql.Row + Clone>(move q: Select, column: str, ids: [i64
     let rows = if narrowed.limit is .None && narrowed.offset == 0 {
         let sorted = sql.order_by(grouped)
         let head = narrowed.head()
-        sql"$head $source $sorted".query_as<T>()?
+        narrowed.locked(sql"$head $source $sorted").query_as<T>()?
     } else {
         let past = narrowed.offset
         let take = narrowed.limit ?? (std.i64.MAX - past)
