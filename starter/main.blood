@@ -115,10 +115,34 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
             // Only `APP_URL`'s host is answered: see README, "Trusted hosts".
             // `ASSET_URL` puts pages' styles, scripts and images on another host.
             provide { marrow.AssetHost(marrow.setting("ASSET_URL", "")), marrow.TrustHosts(marrow.app_hosts()) } {
-                marrow.serve(options)?
+                // Jobs of `marrow.BACKGROUND_QUEUE` run on a thread here.
+                let stop = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let worker = fork { work_background(stop) }
+                    defer {
+                        stop.store(true, std.sync.Ordering.SeqCst)
+                        std.tasks.Task.join_ok(move worker)
+                    }
+                    marrow.serve(options)?
+                }
             }
         }
     }
+}
+
+/// Blood cannot hand `std.sys.Env` to a thread, so a job run here cannot read
+/// settings, mail is not queued here and a job's `timeout` is not enforced.
+fn work_background(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Stdio, std.sys.Clock } {
+    while marrow.next_background_job(stop) is .Some(job) {
+        let recorded: Option<()> = try record_background(job)
+        if recorded is .None { std.sys.Stdio.eprintln("background job ${job.id} could not be recorded") }
+    }
+}
+
+fn record_background(job: marrow.Job) needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    jobs.processing(job)
+    let done = marrow.settle_job(job, jobs.handle(job))?
+    jobs.processed(done)
 }
 
 /// Every command but `serve` and `build`.
@@ -300,7 +324,10 @@ fn work(mut worker: marrow.Worker) needs { sql.Db, std.sys.Env, std.sys.Fs, std.
     loop {
         if std.sys.Signals.try_recv(signals)? is .Some(_) { break }
         if worker.is_spent() || marrow.restart_signal()? != restarts { break }
-        if marrow.reserve_from(worker.queues.clone())? is .Some(job) {
+        let next = marrow.reserve_from(worker.queues.clone())?
+        // Runs that failed without answering: a lost worker, a timeout.
+        for event in marrow.unrun_failures()? { jobs.processed(event) }
+        if next is .Some(job) {
             // A job with a timeout runs as `queue:run`, so it can be killed.
             let timeout = worker.timeout_of(job)
             if timeout > 0 { marrow.run_isolated(job, timeout)? } else { run_job(job)? }
@@ -319,6 +346,7 @@ fn run_job(job: marrow.Job) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Std
     // The context the job was queued with: see `marrow.dispatch_in_context`.
     let carried = marrow.job_context(job.id)
     provide { marrow.Logger(log, marrow.LogContext { id: "job-${job.id}" }), marrow.Context.Logged, marrow.Context.Live(carried), errors.Reporter } {
+        jobs.processing(job)
         let outcome = if job.name == marrow.MAIL_JOB {
             marrow.deliver_job(job, marrow.mail_config()?)
         } else if job.name == marrow.NOTIFICATION_JOB {
