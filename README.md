@@ -366,6 +366,28 @@ Apps made before this need `marrow.require_mail_settings()?` at the start of `se
 
 `marrow.Mail` also takes `cc`, `bcc`, `reply_to` and `inline`: `inline: [marrow.attach("logo.png", bytes, "image/png")]` shows as `<img src="cid:logo.png">`. For display names write `Name <address>`, which `marrow.mail_to(name, address)` does, and `and_to: [..]` adds recipients to the `To` header. An address holding spaces, line breaks, commas or angle brackets, or a name holding line breaks or angle brackets, stops the message.
 
+**Your own templates.** A template is a function in your app that returns `html.Html`, so every value in it is escaped. `marrow.mail_button(url, label)` (links only `http`, `https` and `mailto`), `marrow.mail_panel(content)` and `marrow.mail_table(headings, rows)` are ready-made pieces.
+
+```blood
+// resources/views/mail/shipped.blood
+namespace views.mail.shipped
+
+pub fn show(number: str, url: str) -> html.Html {
+    let track = marrow.mail_button(url, "Track it")
+    html"<p>Order $number is on its way.</p>$track"
+}
+```
+
+`marrow.mail_view(to, subject, views.mail.shipped.show(number, url), footer)` puts it in `mail_layout` and writes the plain-text `body` from it. For your own frame, set `html` to your page and `body` to `marrow.mail_text` of it.
+
+**Headers and tags.** `headers: [marrow.mail_header("List-Unsubscribe", "<https://..>")]` and `tags: [marrow.mail_tag("kind", "invoice")]`. A header the message's own fields set (`To`, `Subject`, `Content-Type`, ..) or one with a line break is refused. Tags are ASCII letters, digits, `_` and `-`, and travel as `X-Tag: kind=invoice`.
+
+**Files.** `marrow.attach_file(marrow.disk("storage/app"), path)?` reads a file of a disk, which refuses a path that leaves it. `marrow.attach_path("resources/terms.pdf")?` reads a file that ships with the app and refuses absolute paths, `..`, links and dot files; never give it a path a visitor chose. Both read at once, so a queued message carries the bytes.
+
+**Preview.** Route a handler to `session.mail_preview(req, mail)` to see a message in the browser (`?part=text`, `?part=source`). It answers only with `APP_DEBUG=true` on a local address, like the debug page, and is a 404 anywhere else.
+
+**Languages.** `config.languages.t(locale, key, values)` and `t_choice` translate a line for any locale, such as one stored on the user; `session.t` uses the visitor's. The sign-in pages' emails follow the visitor: their keys are `Reset your password`, `Open this link within an hour: :link`, `Verify your email address`, `Open this link within a day: :link`, `Your email address was changed` and `If this was not you, contact the site's owner.`. `mail_view(.., lang: "pl")` sets the page's `lang`.
+
 ## Application cache
 
 Needs `marrow.service_migrations(n)`. Every entry has a lifetime in seconds.
@@ -850,7 +872,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - Add your own commands in `console/commands.blood`, or with `marrow make:command`; `list()` there names them for `blood run -- list`. An app made earlier needs that `list()`, and the `// marrow:commands`, `// marrow:run` and `// marrow:jobs` markers, before the generators work.
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`. `Meta` and `PublicPage` also take `head: marrow.Head { .. }` for Open Graph, Twitter cards, `robots` and JSON-LD; see [head metadata](#head-metadata).
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
-- Set `SessionConfig { .., languages: marrow.languages(["en", "pl"]) }` and rejected forms and flash messages follow `Accept-Language`. In `lang/pl.txt`, a rule's line is `validation.min_length=:Attribute: co najmniej :min` (or `validation.field.rule`), an upload's rules are `file_type` (`:values`) and `file_size` (`:max`, in bytes), a name is `validation.attributes.email=adres`, and any other message is keyed by its English text (`Signed out.=Wylogowano.`). Start translated messages with a capital. `session.t(key, values)` and `session.t_choice(key, count)` (`plik|pliki|plików`, `{0}`, `[5,*]`) translate your own pages. The built-in pages' headings and labels are keyed by their English text too (`Sign in=Zaloguj się`), as are an `abort`'s message and status name on `marrow.abort_page`. Emails stay English, as do `marrow.account_links`, the plain 403, 404 and 500 pages (yours are in `http/errors.blood`), and token scope names.
+- Set `SessionConfig { .., languages: marrow.languages(["en", "pl"]) }` and rejected forms and flash messages follow `Accept-Language`. In `lang/pl.txt`, a rule's line is `validation.min_length=:Attribute: co najmniej :min` (or `validation.field.rule`), an upload's rules are `file_type` (`:values`) and `file_size` (`:max`, in bytes), a name is `validation.attributes.email=adres`, and any other message is keyed by its English text (`Signed out.=Wylogowano.`). Start translated messages with a capital. `session.t(key, values)` and `session.t_choice(key, count)` (`plik|pliki|plików`, `{0}`, `[5,*]`) translate your own pages. The built-in pages' headings and labels are keyed by their English text too (`Sign in=Zaloguj się`), as are an `abort`'s message and status name on `marrow.abort_page`. The sign-in pages' emails are translated too (see [Mail extras](#mail-extras)); `marrow.account_links`, the plain 403, 404 and 500 pages (yours are in `http/errors.blood`), and token scope names stay English.
 
 ## Your own markup for the built-in pages
 
@@ -1333,7 +1355,7 @@ let _ = marrow.tested(http.call(.Get, "/api/posts"))
 - Validation, from the session or a JSON 422: `assert_invalid`, `assert_invalid_message`, `assert_valid`. A 422 HTML page has no list to read: use `assert_see`.
 - JSON: `assert_json_path`, `assert_json_missing_path`, `assert_json_count`, `assert_json`, `assert_exact_json`, `assert_json_fragment`, `assert_json_missing`, `assert_json_structure`. Documents are JSON text; a number given to `assert_json_path` needs its type (`1i64`).
 
-Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed and cannot be asserted, so set `queue_mail: true` in tests, and give each `assert_mail_*` the key the mail was queued with as its last argument (arguments are positional, so pass `""` for a filter you skip).
+Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed: provide `std.sys.Stdio.Capture` and use `assert_mail_sent(to, subject, containing)`, `assert_mail_sent_times(times, to, subject)` or `assert_mail_not_sent(to, subject)`, which see the printed text (not the HTML); `marrow.sent_mail()` lists it. For queued mail set `queue_mail: true`, and give each `assert_mail_*` the key the mail was queued with as its last argument (arguments are positional, so pass `""` for a filter you skip).
 
 ### Building requests
 

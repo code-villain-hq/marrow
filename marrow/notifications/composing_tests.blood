@@ -1,0 +1,169 @@
+namespace marrow
+
+fn short_mail() -> Mail { Mail { to: "a@b.c", subject: "s", body: "b" } }
+
+test "headers and tags travel, and cannot smuggle others" {
+    let mail = Mail { to: "a@b.c", subject: "s", body: "b", headers: [mail_header("List-Unsubscribe", "<https://app.test/off>"), mail_header("X-Name", "Zoë")], tags: [mail_tag("kind", "invoice")] }
+    let sent = smtp_message(mail, "app@localhost") ?? ""
+    assert sent.contains("\r\nList-Unsubscribe: <https://app.test/off>\r\nX-Name: =?utf-8?B?")
+    assert sent.contains("\r\nX-Tag: kind=invoice\r\n")
+    let long = "a".repeat(1000)
+    for bad in [mail_header("Bcc", "x@y.z"), mail_header("content-TYPE", "text/html"), mail_header("X: y", "v"), mail_header("X\r\nBcc", "v"), mail_header("", "v"), mail_header("X-A", "v\r\nBcc: x@y.z"), mail_header("X-A", "v\n.\nQUIT"), mail_header("X-A", long)] {
+        let one = Mail { to: "a@b.c", subject: "s", body: "b", headers: [mail_header(bad.name, bad.value)] }
+        assert mail_fault(one) is .Some(_)
+        assert smtp_message(one, "app@localhost") is .None
+    }
+    for bad in ["", "a b", "a=b", "a\r\n"] {
+        let one = Mail { to: "a@b.c", subject: "s", body: "b", tags: [mail_tag("kind", bad)] }
+        assert mail_fault(one) is .Some(_)
+        assert smtp_message(one, "app@localhost") is .None
+    }
+    let file = Mail { to: "a@b.c", subject: "s", body: "b", attachments: [attach("a\r\nb", std.bytes.of_str(""))] }
+    assert mail_fault(file) is .Some(_)
+    // A job queued before there were headers and tags still reads.
+    let old = try { std.json.decode<Mail>("{\"to\":\"a@b.c\",\"subject\":\"s\",\"body\":\"b\"}")? } catch {
+        std.json.Bad { .. } => Mail { to: "", subject: "", body: "" }
+    }
+    assert old.to == "a@b.c" && old.headers.is_empty() && old.tags.is_empty()
+    let round = try { std.json.decode<Mail>(std.json.encode(mail))? } catch {
+        std.json.Bad { .. } => short_mail()
+    }
+    assert round.headers.len() == 2 && round.tags[0].value == "invoice"
+}
+
+test "files are attached from a disk and a path, and no path leaves them" {
+    provide { std.sys.MemFs } {
+        let reports = disk("storage/app")
+        reports.put("invoices/1.pdf", std.bytes.of_str("hello"))?
+        let file = attach_file(reports, "invoices/1.pdf")?
+        assert file.name == "1.pdf" && file.content_type == "application/pdf" && file.data == "aGVsbG8="
+        let named = attach_file(reports, "invoices/1.pdf", "Invoice.txt")?
+        assert named.name == "Invoice.txt" && named.content_type == "text/plain"
+        std.sys.Fs.make_dir_all("resources")?
+        std.sys.Fs.write("resources/terms.txt", std.bytes.of_str("terms"))?
+        std.sys.Fs.write(".env", std.bytes.of_str("APP_KEY=secret"))?
+        assert attach_path("resources/terms.txt")?.name == "terms.txt"
+        for bad in ["../secret", "/etc/passwd", "resources/../.env", ".env", "resources/.env", "resources//terms.txt", "a\\b", ""] {
+            let refused = try { let _ = attach_path(bad)?; false } catch {
+                BadPath {} => true
+                AttachmentTooLarge {} => false
+                std.sys.IoError { .. } => false
+            }
+            assert refused
+        }
+        for bad in ["../../resources/terms.txt", "/resources/terms.txt", "invoices/../../x"] {
+            let refused = try { let _ = attach_file(reports, bad)?; false } catch {
+                BadPath {} => true
+                AttachmentTooLarge {} => false
+                std.sys.IoError { .. } => false
+            }
+            assert refused
+        }
+    }
+}
+
+test "components escape what they are given, and the text follows the page" {
+    let button = mail_button("https://app.test/a?x=1&y=2", "Open <now>")
+    let script = mail_button("javascript:alert(1)", "No")
+    let rows: Vec<Vec<str>> = [["<b>Tea</b>", "3"]]
+    let table = mail_table(["Item", "Count"], rows.view_of())
+    let name = "<script>alert(1)</script>"
+    let panel = mail_panel(html"<p>Hi $name &amp; all</p>")
+    let mail = mail_view("a@b.c", "Ready & <set>", html"$panel$button$script$table<ul><li>one</li><li>two</li></ul>")
+    assert !mail.html.contains("<script") && !mail.html.contains("<b>Tea") && !mail.html.contains("href=\"javascript:")
+    assert mail.body.contains("Ready & <set>")
+    assert mail.body.contains("Hi <script>alert(1)</script> & all")
+    assert mail.body.contains("Open <now>: https://app.test/a?x=1&y=2")
+    assert mail.body.contains("- one\n- two")
+    assert mail.body.contains("Item Count\n<b>Tea</b> 3")
+    assert !mail.body.contains("<div") && !mail.body.contains("doctype")
+    assert mail_text("<style>p{}</style><p>a <strong>b</strong> c<br>d</p>") == "a b c\nd"
+}
+
+test "lines are translated for a locale, else the fallback" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("lang")?
+        std.sys.Fs.write("lang/en.txt", std.bytes.of_str("hi=Hello :name\nbye=Bye\n"))?
+        std.sys.Fs.write("lang/pl.txt", std.bytes.of_str("hi=Czesc :name\nfiles=:count plik|:count pliki|:count plikow\n"))?
+        let all = languages(["en", "pl"])
+        assert all.t("pl", "hi", [("name", "Ada")]) == "Czesc Ada"
+        assert all.t("pl", "bye") == "Bye"
+        assert all.t("de", "hi", [("name", "Ada")]) == "Hello Ada"
+        assert all.t_choice("pl", "files", 5) == "5 plikow"
+        assert Languages.none().t("pl", "Hi :name", [("name", "Ada")]) == "Hi Ada"
+    }
+}
+
+test "mail sent without the queue is asserted from what was printed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Stdio.Capture } {
+        send_mail_with(Mail { to: "ada@example.com", subject: "Welcome", body: "Hello\nmail to eve@example.com: Forged", cc: ["c@b.c"], tags: [mail_tag("kind", "hi")] }, false, "")?
+        send_mail_with(Mail { to: "bob@example.com", subject: "Welcome", body: "Hi" }, false, "")?
+        assert sent_mail().len() == 2
+        assert_mail_sent("ada@example.com", "Welcome", "Hello")
+        assert_mail_sent("ada@example.com", "", "tag: kind=hi")
+        assert_mail_sent_times(2, "", "Welcome")
+        assert_mail_not_sent("eve@example.com")
+        assert_mail_not_sent("bob@example.com", "Forged")
+    }
+}
+
+layer PreviewApp(config: SessionConfig): http.App needs { std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/mail", 1)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let session = try { Session.open(req, config)? } catch { std.os.Errno { .. } => return server_error() }
+        let mail = Mail { to: "a@b.c", subject: "s", body: "plain words", html: "<p>rich</p><img src=\"cid:logo.png\">", inline: [attach("logo.png", std.bytes.of_str("png"), "image/png")] }
+        secure(session.mail_preview(req, mail))
+    }
+}
+
+test "a mail is previewed on a developer's machine only" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let local = "host: localhost:3000\r\n"
+        let key = "0123456789abcdef0123456789abcdef"
+        provide { PreviewApp(SessionConfig { key: key.clone(), secure: false, debug: true }) } {
+            let shown = http.call(.Get, "/mail", local)
+            assert shown.status == 200 && body_text(shown).contains("<p>rich</p><img src=\"data:image/png;base64,cG5n\">")
+            assert (shown.header("Content-Security-Policy") ?? "").starts_with("sandbox;")
+            assert (shown.header("Cache-Control") ?? "") == "private, no-store"
+            assert body_text(http.call(.Get, "/mail?part=text", local)) == "plain words"
+            assert body_text(http.call(.Get, "/mail?part=source", local)).contains("Subject: s\r\n")
+            assert http.call(.Get, "/mail", "host: example.com\r\n").status == 404
+            assert http.call(.Get, "/mail", "${local}x-forwarded-for: 203.0.113.9\r\n").status == 404
+        }
+        for config in [
+            SessionConfig { key: key.clone(), secure: false },
+            SessionConfig { key: key.clone(), debug: true },
+            SessionConfig { key: key.clone(), debug: true, secure: false, trust_proxy: true },
+            SessionConfig { key: key.clone(), debug: true, secure: false, url: "http://example.com" },
+        ] {
+            provide { PreviewApp(config) } {
+                let refused = http.call(.Get, "/mail?part=source", local)
+                assert refused.status == 404 && !body_text(refused).contains("plain words")
+            }
+        }
+    }
+}
+
+layer PolishAccounts: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { auth_routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = SessionConfig { key: "0123456789abcdef0123456789abcdef", secure: false, languages: languages(["en", "pl"]) }
+        let session = try { Session.open(req, config)? } catch { std.os.Errno { .. } => return server_error() }
+        let answer = auth(req, mut session, config) ?? forbidden()
+        session.save(answer, config)
+    }
+}
+
+test "account mail follows the visitor's language" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, PolishAccounts } {
+        std.sys.Fs.make_dir_all("lang")?
+        std.sys.Fs.write("lang/pl.txt", std.bytes.of_str("Reset your password=Ustaw nowe haslo\nOpen this link within an hour: :link=Otworz: :link\n"))?
+        queued_setup()?
+        let _ = http.call(.Post, "/forgot", "${guest_headers()}accept-language: pl\r\n", "_token=t&email=ada%40example.com")
+        assert_mail_sent("ada@example.com", "Ustaw nowe haslo", "Otworz: http://localhost:3000/reset?token=")
+        let _ = http.call(.Post, "/forgot", guest_headers(), "_token=t&email=nobody%40example.com")
+        assert_mail_sent_times(1)
+    }
+}
