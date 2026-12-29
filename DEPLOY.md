@@ -30,7 +30,7 @@ Set these in the environment or in `.env` (never commit it):
 | `APP_PORT` | the local port, 3000 unless set |
 | `DB_PATH` | where the SQLite file lives |
 | `DB_CONNECTION`, `DB_URL` | `pgsql` and `postgres://user:password@host:5432/database` to use [PostgreSQL](README.md#postgresql) instead. The URL holds the password: keep it out of the repository |
-| `MAIL_PORT`, `MAIL_FROM` | a mail relay on the same machine, and the sender |
+| `MAIL_HOST`, `MAIL_PORT`, `MAIL_ENCRYPTION`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_FROM`, `MAIL_FROM_NAME`, `MAIL_CA_FILE` | the mail server and sender, see [Sending mail](README.md#sending-mail). Keep the password out of the repository. Outgoing TLS is 1.3 only |
 | `LOG_REQUESTS` | `false` if the proxy already logs requests |
 | `LOG_LEVEL`, `LOG_CHANNEL` | `info` and `stderr` suit a process manager that collects output; `daily` also writes files to `LOG_PATH` (`storage/logs`), kept `LOG_DAILY_DAYS` days |
 | `WEB_THREADS`, `DB_READERS`, `PASSWORD_HASHES`, `WEB_MAX_CONNECTIONS` and the time limits | see [Serving](README.md#serving) |
@@ -77,5 +77,7 @@ Back up the database (the SQLite file, or `pg_dump` for PostgreSQL) and `storage
 Keep `APP_KEY` too, apart from the database. If it is lost, or changed without listing the old one in `APP_PREVIOUS_KEYS`, encrypted values cannot be read and users with two-factor on can only sign in with a recovery code, and must set it up again.
 
 ## Upgrading
+
+Apps made before mail had TLS need two edits to build: remove the `["http", "tls"]` and `["http", "tls.io"]` grants from `workspace.blood` (then `blood pkg lock`); and in `main.blood` call `marrow.deliver_job(job, marrow.mail_config()?)`, add `std.sys.TlsRoots` to the `needs` of the functions that run jobs, and use `marrow.mail_config()?.port != 0` for `queue_mail`.
 
 Back up, replace the binary, restart. Two-factor secrets saved unencrypted are encrypted as they are next used, so have the permanent `APP_KEY` set first. Check `./app migrate:status`. `migrate:rollback` deletes data, so restore the backup instead.
