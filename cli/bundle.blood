@@ -81,7 +81,6 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
                 .Some(found) => found
                 .None => api.handle(req, config)
             }
-            if config.log_requests { std.sys.Stdio.eprintln("${req.method().name()} $requested ${answer.status}") }
             return marrow.secure(routes.table().cached(req, answer))
         }
         let table = routes.table()
@@ -118,7 +117,6 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
                     }
                 }
             }
-            if config.log_requests { std.sys.Stdio.eprintln("${req.method().name()} $requested ${answer.status}") }
             return marrow.secure(marrow.hinted(req, table, pages.stamped(errors.respond(req, answer))))
         }
         // A route that opted out of CSRF has no session: its cookie is neither
@@ -145,8 +143,6 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
                 }
             }
         }
-        let route = std.text.from_utf8_slice(req.path()) ?? "?"
-        if config.log_requests { std.sys.Stdio.eprintln("${req.method().name()} $route ${response.status}") }
         if exempt { return marrow.secure(table.cached(req, marrow.hinted(req, table, pages.stamped(errors.respond(req, response))))) }
         let saved = session.save(marrow.hinted(req, table, pages.stamped(errors.respond(req, response))), config)
         marrow.secure(table.cached(req, saved))
@@ -5804,6 +5800,89 @@ fn escape_byte(c: u8) -> str {
     "%${first.to_owned()}${second.to_owned()}"
 }
 "## },
+        File { path: "vendor/marrow/http/request_log.blood", text: r##"namespace marrow
+
+// Request IDs and the request's log line, as in laravel/rust-framework: each
+// response carries `X-Request-Id`, and the line written for the request names
+// it. The line has no query string, header, cookie or body.
+
+const REQUEST_ID: str = "X-Request-Id"
+
+/// Whether a client's ID is safe to keep: 1 to 128 ASCII letters, digits, `-`,
+/// `_`, `.` or `:`, so it cannot forge a log line.
+pub fn is_request_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    let at: u64 = 0
+    while at < id.len() {
+        let b = id.byte(at)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !plain && b != '-' && b != '_' && b != '.' && b != ':' { return false }
+        at += 1
+    }
+    true
+}
+
+/// The ID a request arrived with, as a load balancer sets one, when it is safe
+/// to keep; otherwise a new one of 32 hex digits.
+fn request_id_for(incoming: str) -> str needs { std.sys.Random, std.sys.Clock } {
+    if is_request_id(incoming) { return incoming.clone() }
+    try { std.text.to_hex(std.sys.Random.bytes(16)?) } catch {
+        std.os.Errno { .. } => std.text.fmt_hex_u64(std.sys.Clock.now(), 32)
+    }
+}
+
+@derive(std.Json)
+struct LoggedRequest {
+    id: str
+    method: str
+    path: str
+}
+
+@derive(std.Json)
+struct LogLine {
+    time: str
+    level: str
+    message: str
+    request: LoggedRequest
+    status: u64
+    duration_ms: u64
+}
+
+/// A finished request as one line of text, or of JSON. A server error is
+/// written at the `error` level.
+pub fn request_line(json: bool, time: str, id: str, method: str, path: str, status: u16, ms: u64) -> str {
+    let level = if status >= 500 { "error" } else { "info" }
+    if !json { return "$time $level $method $path $status ${ms}ms id=$id" }
+    std.json.encode(LogLine {
+        time: time.clone(),
+        level,
+        message: "request finished",
+        request: LoggedRequest { id: id.clone(), method: method.clone(), path: path.clone() },
+        status: status.to_u64(),
+        duration_ms: ms,
+    })
+}
+
+/// The app in scope, giving each response its request's ID and, when `write`,
+/// logging a line for it on stderr.
+pub layer RequestLog(write: bool, json: bool): http.App needs { http.App, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let started = std.sys.Clock.now()
+        let id = request_id_for(req.header("x-request-id") ?? "")
+        let method = req.method().name()
+        let path = std.text.from_utf8_slice(req.path()) ?? "?"
+        let answer = http.App.handle(mut req)
+        if write {
+            let time = std.time.format_rfc3339(std.sys.Clock.wall())
+            let ms = (std.sys.Clock.now() - started) / 1_000_000
+            std.sys.Stdio.eprintln(request_line(json, time, id, method, path, answer.status, ms))
+        }
+        answer.with_header(REQUEST_ID, id)
+    }
+}
+"## },
         File { path: "vendor/marrow/http/responses.blood", text: r##"namespace marrow
 
 /// An HTML page inside the shared layout.
@@ -6603,6 +6682,9 @@ pub struct ServerOptions {
     pub stall_seconds: u64 = 10
     /// How long requests in progress may take to finish when stopping.
     pub drain_seconds: u64 = 10
+    /// Whether a line is logged for each request, and whether as JSON.
+    pub log_requests: bool = true
+    pub log_json: bool = false
 }
 
 /// The connections each thread may hold, at least one.
@@ -6651,7 +6733,8 @@ layer PasswordGate(permits: u64): http.App needs { http.App } {
 }
 
 /// The options from `WEB_THREADS`, `DB_READERS`, `PASSWORD_HASHES`,
-/// `WEB_MAX_CONNECTIONS`, `WEB_REQUEST_SECONDS`, `WEB_STALL_SECONDS` and `WEB_DRAIN_SECONDS`.
+/// `WEB_MAX_CONNECTIONS`, `WEB_REQUEST_SECONDS`, `WEB_STALL_SECONDS`,
+/// `WEB_DRAIN_SECONDS`, `LOG_REQUESTS` and `LOG_FORMAT`.
 pub fn server_options(port: u16) -> ServerOptions needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.Overflow } {
     let cpus = std.tasks.Tasks.width()
     let threads = std.num.clamp(count_setting("WEB_THREADS", default_threads(cpus))?, 1, MAX_THREADS)
@@ -6666,13 +6749,15 @@ pub fn server_options(port: u16) -> ServerOptions needs { std.sys.Env, std.sys.F
         request_seconds: std.num.clamp(count_setting("WEB_REQUEST_SECONDS", 30)?, 1, 3600),
         stall_seconds: std.num.min(count_setting("WEB_STALL_SECONDS", 10)?, 3600),
         drain_seconds: std.num.min(count_setting("WEB_DRAIN_SECONDS", 10)?, 3600),
+        log_requests: setting("LOG_REQUESTS", "true") == "true",
+        log_json: setting("LOG_FORMAT", "text") == "json",
     }
 }
 
 /// Serves the `http.App` in scope on `127.0.0.1` with `options.threads`
 /// threads, until SIGINT or SIGTERM. Requests in progress are then finished.
 /// The `sql.Db` behind the app is shared by the threads.
-pub fn serve(options: ServerOptions) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+pub fn serve(options: ServerOptions) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
     // A bad route table is reported once, before any thread starts.
     let _ = http.compile_app()?
     let listener = http.listen(options.port)?
@@ -6682,14 +6767,16 @@ pub fn serve(options: ServerOptions) needs { http.App, std.sys.Net, std.sys.Poll
     let stop = std.sync.Atomic.new<bool>(false)
     std.sys.Stdio.eprintln("serving on http://localhost:${options.port} with ${options.threads} thread(s)")
     provide { PasswordGate(options.password_hashes) } {
-        serve_threads(listener, options, 0, stop, watcher)
+        provide { RequestLog(options.log_requests, options.log_json) } {
+            serve_threads(listener, options, 0, stop, watcher)
+        }
     }
     std.sys.Signals.close(move watcher) ?? ()
     std.sys.Stdio.eprintln("stopped")
 }
 
 /// Starts one thread for each step down, and waits for a signal at the bottom.
-fn serve_threads(listener: std.os.Fd, options: ServerOptions, started: u64, stop: std.sync.Atomic<bool>, watcher: std.sys.SignalWatcher) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+fn serve_threads(listener: std.os.Fd, options: ServerOptions, started: u64, stop: std.sync.Atomic<bool>, watcher: std.sys.SignalWatcher) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
     if started >= options.threads {
         wait_for_stop(stop, watcher)
         return
@@ -6715,7 +6802,7 @@ fn wait_for_stop(stop: std.sync.Atomic<bool>, watcher: std.sys.SignalWatcher) ne
     stop.store(true, std.sync.Ordering.SeqCst)
 }
 
-fn serve_thread(listener: std.os.Fd, options: ServerOptions, stop: std.sync.Atomic<bool>) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+fn serve_thread(listener: std.os.Fd, options: ServerOptions, stop: std.sync.Atomic<bool>) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let server = http.ServeOptions {
         config: http.Config {
             idle_ms: options.request_seconds * 1000,
