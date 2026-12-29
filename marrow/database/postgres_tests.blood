@@ -467,3 +467,46 @@ test "PostgreSQL: uuids and ulids come from the server" {
         }
     } }
 }
+
+test "PostgreSQL: releases, job limits, middleware and batch pruning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_control")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let all = all_migrations()
+            all.append_move(queue_name_migrations(27))
+            all.append_move(job_timeout_migrations(28))
+            all.append_move(failed_time_migrations(29))
+            all.append_move(job_control_migrations(30))
+            let _ = migrate(all)?
+            dispatch_with("poll", "", JobOptions { tries: 2 })?
+            if reserve_job()? is .Some(job) {
+                release_job(job)?
+                assert settle_job(job, .None)?.outcome == .Released
+            }
+            assert reserve_job()? is .Some(second) && second.attempts == 2
+            let _ = sql"DELETE FROM jobs".exec()?
+            dispatch_with("flaky", "", JobOptions { retry_for: 600, max_exceptions: 1 })?
+            if reserve_from(["default"])? is .Some(job) { assert settle_job(job, .Some("no"))?.outcome == .Failed }
+            assert failed_jobs()?.len() == 1
+            assert retry_failed()? == 1
+            assert reserve_job()? is .Some(again) && again.name == "flaky"
+            let _ = sql"DELETE FROM jobs".exec()?
+            let id = dispatch_batch([QueuedJob { name: "a", payload: "" }], BatchOptions {})?
+            if reserve_job()? is .Some(job) {
+                assert through(job, [rate_limited("api", 1, 60), without_overlapping("a")], || { .Some("ran") })? is .Some(_)
+                assert through(job, [rate_limited("api", 1, 60)], || { .Some("ran") })? is .None
+                finish_job(job)?
+            }
+            // Released by the rate limit, so it is still there and the batch open.
+            assert find_batch(id)? is .Some(open) && open.pending == 1
+            assert prune_batches(24, 0)? == 1
+            assert find_batch(id)?.is_none()
+            drop_schema("marrow_t_control")?
+        }
+    } }
+}

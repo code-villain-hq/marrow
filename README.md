@@ -1001,6 +1001,16 @@ Needs Blood 0.0.26 (`blood toolchain install 0.0.26`, then `blood toolchain defa
 
 See [DEPLOY.md](DEPLOY.md) to put an app online.
 
+### Job control: release, middleware, limits, events, pruning
+
+Needs `marrow.job_control_migrations(n)` (two versions, after `queue_name_migrations` and `job_timeout_migrations`) for `retry_for`, `max_exceptions` and batch ages; the rest works without it.
+
+- From inside a handler: `marrow.release_job(job, 30)` puts the job back for later, `marrow.delete_job(job)` removes it (its chain goes on, its batch counts it done), `marrow.fail_job_now(job, reason)` fails it for good. Each is written down and applied when the run is recorded, so the job is never given out while it still runs; the last one counts, and a failing run drops a release or delete. A release uses up one try: released on its last, the job fails.
+- Middleware is a list around the handler: `return marrow.through(job, [marrow.rate_limited("api", 60, 60), marrow.without_overlapping("report")], || build(job.payload))?`. A job over the limit is released until there is room (needs `limit_migrations`). One that finds another running under the same key is released for 10 seconds, or deleted: `without_overlapping(key, release_after, expire_after, delete)`. The claim lapses after `expire_after` seconds (3600), so a job that runs longer can be overlapped; a worker that is killed keeps it until then. `handle` then lists `sql.Db` and `std.sys.Clock` in its `needs`, and `fails { sql.Error }`, or catches it.
+- `JobOptions { retry_for: 3600 }` tries for an hour from dispatch in place of `tries`; `max_exceptions: 3` fails the job on its third failed run, releases not counted, runs lost with their worker counted. `queue:retry` starts both afresh.
+- `jobs.processed(event)` in `jobs/handle.blood` is called after each run with the outcome (`.Succeeded`, `.Released`, `.Deleted`, `.Retrying`, `.Failed`), attempt and error. A job failed without running (lost, expired, killed for its timeout) calls nothing; `queue:failed` lists it. Apps made earlier use `marrow.settle_job` as `run_job` in `starter/main.blood` does.
+- `queue:prune-batches` (for cron) deletes batches that ended over 24 hours ago (`--hours=N`); `--unfinished=N` and `--cancelled=N` also those made that long ago.
+
 ## Schema and workflows
 
 ```blood
