@@ -53,48 +53,36 @@ pub fn base32(bytes: [u8]) -> str {
     out
 }
 
-/// Marks an encrypted secret. Without it, a stored secret is one saved before
-/// secrets were encrypted: 40 hex digits.
-const SEALED: str = "v1:"
+/// The key label secrets are encrypted under, so that their key is never the one
+/// that encrypts cookies.
+const TOTP_LABEL: str = "marrow/totp-secret/v1"
 
-/// The key that secrets are encrypted with, derived from the app key so that it
-/// is never the key that signs cookies.
-fn totp_cipher_key(config: SessionConfig) -> [u8; 32] {
-    std.crypto.hkdf_sha256_extract("marrow/totp-secret/v1", config.key)
-}
-
-/// `secret` encrypted with AES-256-GCM under a random nonce. The account's id is
-/// authenticated too, so one account's value does not open for another.
+/// `secret` sealed for one account: its id is authenticated too, so one
+/// account's value does not open for another.
 fn seal_secret(user: i64, secret: str, config: SessionConfig) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.AeadError } {
-    let key = totp_cipher_key(config)
-    let nonce = std.sys.Random.bytes(std.crypto.AEAD_NONCE_LEN)?
-    let out = std.bytes.Bytes.new()
-    std.crypto.aes_gcm_seal(key, nonce.view_of(), "totp:$user", secret, mut out)?
-    "$SEALED${std.enc.hex_str(nonce.view_of())}${std.enc.hex_str(out.view_of())}"
+    seal_value(TOTP_LABEL, config.key, "totp:$user", secret)?
 }
 
 /// The secret inside `stored`, or `.None` when it was altered, belongs to
-/// another account or was encrypted under another app key.
+/// another account or was encrypted under a key that is no longer listed.
 fn open_secret(user: i64, stored: str, config: SessionConfig) -> Option<str> {
-    // "v1:" then 24 hex digits of nonce and the sealed bytes.
-    if stored.len() <= 27 || !stored.starts_with(SEALED) { return .None }
-    let nonce_hex: view str = stored[3..27]
-    let body_hex: view str = stored[27..]
-    let nonce = try { std.enc.hex_decode_vec(nonce_hex.to_owned())? } catch { std.Malformed { .. } => return .None }
-    let body = try { std.enc.hex_decode_vec(body_hex.to_owned())? } catch { std.Malformed { .. } => return .None }
-    let key = totp_cipher_key(config)
-    let out = std.bytes.Bytes.new()
-    try { std.crypto.aes_gcm_open(key, nonce.view_of(), "totp:$user", body.view_of(), mut out)? } catch { std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => return .None }
-    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+    open_with_keys(TOTP_LABEL, config.key, config.previous_keys, "totp:$user", stored)
 }
 
-/// The account's stored secret in the clear. One saved unencrypted is encrypted
-/// as it is read.
+/// The account's stored secret in the clear. One saved unencrypted, or under a
+/// previous key, is encrypted with the current key as it is read.
 fn read_secret(user: i64, stored: str, config: SessionConfig) -> Option<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
-    if stored.len() != 40 || !std.enc.is_lower_hex(stored) { return open_secret(user, stored, config) }
-    let sealed = seal_secret(user, stored, config)?
+    let plain = stored.len() == 40 && std.enc.is_lower_hex(stored)
+    if !plain && open_value(TOTP_LABEL, config.key, "totp:$user", stored) is .Some(current) { return .Some(current) }
+    let secret = if plain { stored.clone() } else {
+        match open_secret(user, stored, config) {
+            .Some(found) => found
+            .None => return .None
+        }
+    }
+    let sealed = seal_secret(user, secret, config)?
     let _ = sql"UPDATE users SET totp_secret = $sealed WHERE id = $user AND totp_secret = $stored".exec()?
-    .Some(stored.clone())
+    .Some(secret)
 }
 
 @derive(sql.Row)

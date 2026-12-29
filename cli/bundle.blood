@@ -338,7 +338,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
             return
         }
         if command == "serve" {
-            let config = marrow.SessionConfig { key: app_key()?, secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: mail_port()? != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", log_requests: marrow.setting("LOG_REQUESTS", "true") == "true" }
+            let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: mail_port()? != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", log_requests: marrow.setting("LOG_REQUESTS", "true") == "true" }
             let options = marrow.server_options(port.to_u16())?
             // `DB_CONNECTION=pgsql` and `DB_URL` pick PostgreSQL. Its pool holds
             // up to ten connections.
@@ -1653,7 +1653,7 @@ fn verify(req: http.Request, mut session: Session, config: SessionConfig) -> htt
             session.flash("That verification link is for another account.")
             return redirect("/verify")
         }
-        if verify_email(config.key, id, expires, signature)? {
+        if verify_email(config.key, id, expires, signature)? || verify_earlier(config.previous_keys, id, expires, signature)? {
             session.flash("Email address verified.")
             return redirect(session.take_intended("/"))
         }
@@ -2295,48 +2295,36 @@ pub fn base32(bytes: [u8]) -> str {
     out
 }
 
-/// Marks an encrypted secret. Without it, a stored secret is one saved before
-/// secrets were encrypted: 40 hex digits.
-const SEALED: str = "v1:"
+/// The key label secrets are encrypted under, so that their key is never the one
+/// that encrypts cookies.
+const TOTP_LABEL: str = "marrow/totp-secret/v1"
 
-/// The key that secrets are encrypted with, derived from the app key so that it
-/// is never the key that signs cookies.
-fn totp_cipher_key(config: SessionConfig) -> [u8; 32] {
-    std.crypto.hkdf_sha256_extract("marrow/totp-secret/v1", config.key)
-}
-
-/// `secret` encrypted with AES-256-GCM under a random nonce. The account's id is
-/// authenticated too, so one account's value does not open for another.
+/// `secret` sealed for one account: its id is authenticated too, so one
+/// account's value does not open for another.
 fn seal_secret(user: i64, secret: str, config: SessionConfig) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.AeadError } {
-    let key = totp_cipher_key(config)
-    let nonce = std.sys.Random.bytes(std.crypto.AEAD_NONCE_LEN)?
-    let out = std.bytes.Bytes.new()
-    std.crypto.aes_gcm_seal(key, nonce.view_of(), "totp:$user", secret, mut out)?
-    "$SEALED${std.enc.hex_str(nonce.view_of())}${std.enc.hex_str(out.view_of())}"
+    seal_value(TOTP_LABEL, config.key, "totp:$user", secret)?
 }
 
 /// The secret inside `stored`, or `.None` when it was altered, belongs to
-/// another account or was encrypted under another app key.
+/// another account or was encrypted under a key that is no longer listed.
 fn open_secret(user: i64, stored: str, config: SessionConfig) -> Option<str> {
-    // "v1:" then 24 hex digits of nonce and the sealed bytes.
-    if stored.len() <= 27 || !stored.starts_with(SEALED) { return .None }
-    let nonce_hex: view str = stored[3..27]
-    let body_hex: view str = stored[27..]
-    let nonce = try { std.enc.hex_decode_vec(nonce_hex.to_owned())? } catch { std.Malformed { .. } => return .None }
-    let body = try { std.enc.hex_decode_vec(body_hex.to_owned())? } catch { std.Malformed { .. } => return .None }
-    let key = totp_cipher_key(config)
-    let out = std.bytes.Bytes.new()
-    try { std.crypto.aes_gcm_open(key, nonce.view_of(), "totp:$user", body.view_of(), mut out)? } catch { std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => return .None }
-    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+    open_with_keys(TOTP_LABEL, config.key, config.previous_keys, "totp:$user", stored)
 }
 
-/// The account's stored secret in the clear. One saved unencrypted is encrypted
-/// as it is read.
+/// The account's stored secret in the clear. One saved unencrypted, or under a
+/// previous key, is encrypted with the current key as it is read.
 fn read_secret(user: i64, stored: str, config: SessionConfig) -> Option<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
-    if stored.len() != 40 || !std.enc.is_lower_hex(stored) { return open_secret(user, stored, config) }
-    let sealed = seal_secret(user, stored, config)?
+    let plain = stored.len() == 40 && std.enc.is_lower_hex(stored)
+    if !plain && open_value(TOTP_LABEL, config.key, "totp:$user", stored) is .Some(current) { return .Some(current) }
+    let secret = if plain { stored.clone() } else {
+        match open_secret(user, stored, config) {
+            .Some(found) => found
+            .None => return .None
+        }
+    }
+    let sealed = seal_secret(user, secret, config)?
     let _ = sql"UPDATE users SET totp_secret = $sealed WHERE id = $user AND totp_secret = $stored".exec()?
-    .Some(stored.clone())
+    .Some(secret)
 }
 
 @derive(sql.Row)
@@ -2493,6 +2481,14 @@ pub fn verify_email(key: str, id: i64, expires: i64, signature: str) -> bool nee
     let at = std.num.max(now, 1)
     let _ = sql"UPDATE users SET verified_at = $at WHERE id = $id AND verified_at = 0".exec()?
     true
+}
+
+/// `verify_email` for a link mailed before the app key was replaced.
+fn verify_earlier(previous: Vec<str>, id: i64, expires: i64, signature: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for key in previous {
+        if verify_email(key, id, expires, signature)? { return true }
+    }
+    false
 }
 
 @derive(sql.Row)
@@ -3051,6 +3047,86 @@ pub fn setting(name: str, fallback: str) -> str needs { std.sys.Env, std.sys.Fs 
         std.Malformed { .. } => return fallback.clone()
     }
     dotenv_value(text, name) ?? fallback.clone()
+}
+"## },
+        File { path: "vendor/marrow/core/crypt.blood", text: r##"namespace marrow
+
+// Encryption with the application's keys: AES-256-GCM from `std.crypto` under a
+// random nonce, with a key derived from the app key for each use. New values are
+// always written with `APP_KEY`; the keys it replaced only read.
+
+/// Marks a sealed value: "v1:", 24 hex digits of nonce, then the sealed bytes.
+const SEALED: str = "v1:"
+/// The key label of `Encrypter`'s own values.
+const COLUMN_LABEL: str = "marrow/encrypt/v1"
+
+/// The keys listed in `APP_PREVIOUS_KEYS`, separated by commas. One shorter than
+/// 32 bytes was never a usable key and is left out.
+pub fn parse_keys(list: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    for part in list.split(",") {
+        let key = part.trim_view().to_owned()
+        if key.len() >= 32 { keys.push(key) }
+    }
+    keys
+}
+
+/// `plain` sealed under the key `label` derives from `key`. `context` is
+/// authenticated but not stored: opening needs the same one.
+fn seal_value(label: str, key: str, context: str, plain: str) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.AeadError } {
+    let derived = std.crypto.hkdf_sha256_extract(label, key)
+    let nonce = std.sys.Random.bytes(std.crypto.AEAD_NONCE_LEN)?
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(derived, nonce.view_of(), context, plain, mut out)?
+    "$SEALED${std.enc.hex_str(nonce.view_of())}${std.enc.hex_str(out.view_of())}"
+}
+
+/// What `seal_value` sealed, or `.None` when it was altered or sealed with
+/// another key, label or context.
+fn open_value(label: str, key: str, context: str, stored: str) -> Option<str> {
+    if stored.len() <= 27 || !stored.starts_with(SEALED) { return .None }
+    let nonce_hex: view str = stored[3..27]
+    let body_hex: view str = stored[27..]
+    let nonce = try { std.enc.hex_decode_vec(nonce_hex.to_owned())? } catch { std.Malformed { .. } => return .None }
+    let body = try { std.enc.hex_decode_vec(body_hex.to_owned())? } catch { std.Malformed { .. } => return .None }
+    let derived = std.crypto.hkdf_sha256_extract(label, key)
+    let out = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_open(derived, nonce.view_of(), context, body.view_of(), mut out)? } catch { std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => return .None }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Opens with the current key, then with each previous one.
+fn open_with_keys(label: str, key: str, previous: Vec<str>, context: str, stored: str) -> Option<str> {
+    if open_value(label, key, context, stored) is .Some(found) { return .Some(found) }
+    for old in previous {
+        if open_value(label, old, context, stored) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// Encrypts text to keep in a database column and reads it back, as Laravel's
+/// `encrypt_string` and `decrypt_string` do. From `config.encrypter()`, or
+/// `session.encrypter()` in a route's handler.
+pub struct Encrypter {
+    priv key: str
+    priv previous: Vec<str>
+}
+
+pub fn SessionConfig.encrypter(c: SessionConfig) -> Encrypter {
+    Encrypter { key: c.key.clone(), previous: c.previous_keys.clone() }
+}
+
+/// `plain` encrypted with the current key. `context` names where it is kept, such
+/// as "users.api_secret:7", so that a value copied to another row or column does
+/// not open there.
+pub fn Encrypter.encrypt(e: Encrypter, context: str, plain: str) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.AeadError } {
+    seal_value(COLUMN_LABEL, e.key, context, plain)?
+}
+
+/// The text `encrypt` was given, or `.None` when the value was altered, has
+/// another context or was encrypted with a key that is no longer listed.
+pub fn Encrypter.decrypt(e: Encrypter, context: str, stored: str) -> Option<str> {
+    open_with_keys(COLUMN_LABEL, e.key, e.previous, context, stored)
 }
 "## },
         File { path: "vendor/marrow/core/features.blood", text: r##"namespace marrow
@@ -6865,6 +6941,8 @@ const SESSION_SECONDS: i64 = 7200
 /// How long a "remember me" session lasts: 30 days.
 const REMEMBER_SECONDS: i64 = 2_592_000
 const COOKIE: str = "marrow_session"
+/// The key label and context of the session cookie.
+const SESSION_LABEL: str = "marrow/session-cookie/v1"
 /// The cookie carries the data as hex, and browsers stop at about 4096 bytes.
 const MAX_SESSION_BYTES: u64 = 1800
 
@@ -6872,6 +6950,10 @@ const MAX_SESSION_BYTES: u64 = 1800
 pub struct SessionConfig {
     /// Secret signing key, at least 32 bytes.
     pub key: str
+    /// Keys `key` replaced, from `APP_PREVIOUS_KEYS`. What they signed or
+    /// encrypted is still read; nothing is written with them. Never list a key
+    /// that leaked: its holder could still make sessions.
+    pub previous_keys: Vec<str> = []
     /// Send the cookie only over HTTPS. Turn off for local development.
     pub secure: bool = true
     /// The address visitors use, for links sent by mail. Never taken from a request.
@@ -6923,8 +7005,8 @@ pub struct SessionData {
     pub confirmed_at: i64 = -1
 }
 
-/// The visitor's session. It lives in a signed cookie: the visitor can read it
-/// but cannot change it, so never put a secret in it.
+/// The visitor's session. It lives in an encrypted cookie: the visitor can
+/// neither read nor change it.
 pub struct Session {
     priv data: SessionData
     /// Whether the browser already holds this session in a cookie.
@@ -6982,7 +7064,7 @@ pub fn token_session(user: User, scopes: str = "") -> Session needs { sql.Db } f
 
 /// Lets the "signed" middleware check this request's URL.
 fn Session.trust_links(mut s: Session, config: SessionConfig) {
-    s.links = .Some(Links { key: config.key.clone(), url: config.url.clone(), trust_proxy: config.trust_proxy })
+    s.links = .Some(Links { key: config.key.clone(), previous: config.previous_keys.clone(), url: config.url.clone(), trust_proxy: config.trust_proxy })
 }
 
 /// Signs this request in as `token`, a `token_session`, holds.
@@ -7006,10 +7088,23 @@ pub fn Session.has_scope(s: Session, scope: str) -> bool {
 pub fn Session.load(req: http.Request, config: SessionConfig, now: i64) -> Option<Session> {
     let header = req.header("cookie") ?? ""
     let signed = http.Cookie.get(header, COOKIE) ?? ""
-    let payload = http.Cookie.verify(config.key, signed) ?? ""
+    let payload = session_payload(config, signed)
     let data = try { std.json.decode<SessionData>(payload)? } catch { std.json.Bad { .. } => return .None }
     if data.expires < now { return .None }
     .Some(Session { data, stored: true })
+}
+
+/// What a session cookie holds, or "" when no listed key made it.
+fn session_payload(config: SessionConfig, value: str) -> str {
+    if value.starts_with(SEALED) {
+        return open_with_keys(SESSION_LABEL, config.key, config.previous_keys, COOKIE, value) ?? ""
+    }
+    // Signed and not encrypted, as written by earlier versions.
+    if http.Cookie.verify(config.key, value) is .Some(found) { return found }
+    for old in config.previous_keys {
+        if http.Cookie.verify(old, value) is .Some(found) { return found }
+    }
+    ""
 }
 
 /// The request's session, or a new one with a fresh random token.
@@ -7034,14 +7129,24 @@ pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno }
 }
 
 /// The `Set-Cookie` value for this session, or `.None` when it cannot be written.
-pub fn Session.cookie(s: Session, config: SessionConfig) -> Option<str> {
+pub fn Session.cookie(s: Session, config: SessionConfig) -> Option<str> needs { std.sys.Random } {
+    let sealed = try { seal_value(SESSION_LABEL, config.key, COOKIE, std.json.encode(s.data))? } catch {
+        std.os.Errno { .. } => return .None
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => return .None
+    }
+    http.Cookie.format(COOKIE, sealed, http.CookieOptions { secure: config.secure, max_age: .Some(s.lifetime().to_u64()) })
+}
+
+/// The cookie of earlier versions, for the test helpers. It is read like any
+/// other, and the next save encrypts it.
+fn Session.signed_cookie(s: Session, config: SessionConfig) -> Option<str> {
     let signed = http.Cookie.sign(config.key, std.json.encode(s.data))
     http.Cookie.format(COOKIE, signed, http.CookieOptions { secure: config.secure, max_age: .Some(s.lifetime().to_u64()) })
 }
 
 /// Adds the session cookie to a response, when there is something to keep: a
 /// visitor who only reads gets no cookie.
-pub fn Session.save(s: Session, move response: http.Response, config: SessionConfig) -> http.Response {
+pub fn Session.save(s: Session, move response: http.Response, config: SessionConfig) -> http.Response needs { std.sys.Random } {
     if !s.worth_keeping(response) { return response }
     match s.cookie(config) {
         .Some(cookie) => response.with_added_header("Set-Cookie", cookie)
@@ -7263,6 +7368,15 @@ priv fn Session.forget_form(mut s: Session) {
     s.data.form = ""
     s.data.input = []
     s.data.errors = []
+}
+
+/// Encrypts columns with the application's keys in a route's handler. `.None`
+/// for a session made without the configuration, as a plain `Session.guest`.
+pub fn Session.encrypter(s: Session) -> Option<Encrypter> {
+    match s.links {
+        .Some(links) => .Some(Encrypter { key: links.key.clone(), previous: links.previous.clone() })
+        .None => .None
+    }
 }
 
 /// The hidden field every form that writes must include.
@@ -7624,9 +7738,14 @@ const URL_KEY_PURPOSE: str = "marrow signed url v1"
 @derive(Copy, Show)
 pub struct UnsignableUrl {}
 
+/// Why a signature no listed key made is refused.
+const INCORRECT: str = "Invalid signature."
+
 /// What checking a signed URL needs, from the configuration.
 struct Links {
     key: str
+    /// Replaced keys, which still check.
+    previous: Vec<str>
     url: str
     /// Also read by the "throttle" middleware, to tell guests apart.
     trust_proxy: bool
@@ -7689,7 +7808,7 @@ fn sign_url(config: SessionConfig, path: str, expires: Option<i64>) -> str fails
 /// time. `query` is checked as it arrived. The parameters named in `ignore` may
 /// be added or changed; `expires` is always covered.
 fn signature_refusal(key: str, url: str, path: str, query: str, ignore: str, now: i64) -> Option<str> {
-    let incorrect = "Invalid signature."
+    let incorrect = INCORRECT
     if key.is_empty() { return .Some(incorrect) }
     let ignored = ignore.split(",")
     let kept = ""
@@ -7790,6 +7909,16 @@ fn part_value(part: str) -> str {
     value
 }
 
+/// `signature_refusal` with the current key, then each previous one. A link a
+/// previous key signed is answered as that key's check does: it may have expired.
+fn keys_refusal(key: str, previous: Vec<str>, url: str, path: str, query: str, ignore: str, now: i64) -> Option<str> {
+    let refusal = signature_refusal(key, url, path, query, ignore, now)
+    for old in previous {
+        if refusal is .Some(why) && why == INCORRECT { refusal = signature_refusal(old, url, path, query, ignore, now) }
+    }
+    refusal
+}
+
 /// The "signed" and "signed:<names>" middleware: 403 unless the request's URL
 /// was signed here and has not expired. A request whose session does not have
 /// the configuration, as a plain `Session.guest`, is refused; under `/api/`
@@ -7806,7 +7935,7 @@ fn signed_middleware(req: http.Request, name: str, session: Session) -> Option<h
             let path = std.text.from_utf8_slice(req.path()) ?? ""
             let query = std.text.from_utf8_slice(req.query()) ?? ""
             let now = std.sys.Clock.wall().ns / 1_000_000_000
-            signature_refusal(links.key, links.url, path, query, ignore, now)
+            keys_refusal(links.key, links.previous, links.url, path, query, ignore, now)
         }
         .None => Option<str>.Some("Invalid signature.")
     }
@@ -8236,6 +8365,10 @@ pub fn testing_config() -> SessionConfig {
 const TEST_EXPIRY: i64 = 4_000_000_000
 const FORM_TYPE: str = "content-type: application/x-www-form-urlencoded\r\n"
 
+/// A cookie signed and not encrypted, which the app still reads: these helpers
+/// then need no `std.sys.Random` from the test that calls them.
+fn test_cookie(session: Session) -> str { session.signed_cookie(testing_config()) ?? "" }
+
 fn headers_for(set_cookie: str) -> str {
     let value = http.Cookie.get(set_cookie, "marrow_session") ?? ""
     "${FORM_TYPE}cookie: marrow_session=$value\r\n"
@@ -8243,14 +8376,14 @@ fn headers_for(set_cookie: str) -> str {
 
 /// Form request headers for a guest whose CSRF token is `t`.
 pub fn guest_headers() -> str {
-    headers_for(Session.new("t", TEST_EXPIRY).cookie(testing_config()) ?? "")
+    headers_for(test_cookie(Session.new("t", TEST_EXPIRY)))
 }
 
 /// Form request headers for the signed-in user `id`, with CSRF token `t`.
 pub fn acting_as(id: i64) -> str {
     let session = Session.new("t", TEST_EXPIRY)
     session.assume_user(id)
-    headers_for(session.cookie(testing_config()) ?? "")
+    headers_for(test_cookie(session))
 }
 
 /// The headers a browser would send after receiving `response`.

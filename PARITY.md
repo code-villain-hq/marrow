@@ -33,7 +33,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Validation | Partial | presence, length, email, url, date, alpha-dash, accepted, confirmed, same, different, one of, integer, boolean, timestamp, numeric bounds, uuid, exists, required if/with, unique (generated); custom messages; written as calls, no nested or array rules; `@derive(marrow.Input)` reads a struct of `str`, `i64` and `bool` fields |
 | Responses | Partial | pages, redirects (back and to the intended page), error pages, JSON under `/api/` and for clients that ask, `created` and `no_content`; downloads of files and generated content; CORS as Laravel (any origin on `/api/`, without cookies); no streamed responses or inline file responses beyond stored uploads |
 | URL generation | Partial | `routes.url(name, args)` and `url_with` for a query string, `absolute_url`; `signed_url`, `temporary_signed_url` and `signed` middleware; typed URL functions for generated resources only, other names are checked at run time |
-| Session | Partial | signed cookie (readable, about 1.8 KB) with text values and flash; sign-ins are recorded on the server and can be ended at `/sessions` |
+| Session | Partial | encrypted cookie (AES-256-GCM, about 1.8 KB) with text values and flash; sign-ins are recorded on the server and can be ended at `/sessions` |
 | Cookies | Blood | `http.Cookie` |
 | CSRF | Done | token and same-origin check; a route can opt out, and then has no session |
 | Error handling | Partial | `marrow.abort` with any status, 422 with per-field errors, JSON errors for API clients, your own 403, 404 and 500 pages in `http/errors.blood`; no custom error types |
@@ -98,9 +98,9 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | API authentication | Partial | `token` route middleware for bearer tokens with optional expiry, 60 requests a minute; `scope:` middleware and `has_scope`; a `/tokens` page to make, list and revoke with last use; `POST /api/tokens` for mobile apps, with two-factor; pruning of expired tokens. No way for an app to revoke its own token, no any-of scopes, no token prefix setting or checksum, no expiry choice on the page or for apps |
 | Password reset | Partial | one-hour link, ends other sessions and API tokens, and turns two-factor off for a never-verified address; a dead link shows no form |
 | Email verification | Partial | signed one-day link that only the signed-in account can use, resend once a minute, `verified` middleware; a changed address is verified again |
-| Two-factor | Partial | authenticator app codes and eight recovery codes; secrets encrypted with AES-256-GCM under a key derived from `APP_KEY`; no QR image, and no re-keying when `APP_KEY` changes |
+| Two-factor | Partial | authenticator app codes and eight recovery codes; secrets encrypted with AES-256-GCM under a key derived from `APP_KEY`; re-keyed as used when `APP_KEY` is replaced; no QR image |
 | Social login | No | skipped: needs accounts with the providers |
-| Encryption | Blood | `std.crypto` |
+| Encryption | Partial | `encrypter()` for columns (AES-256-GCM, bound to a context); `APP_PREVIOUS_KEYS`; no encrypted column type or re-encrypt command |
 
 ## Communication, AI, utilities, testing
 
