@@ -1,0 +1,149 @@
+namespace marrow
+
+/// A redirect back to a form that was rejected, as the app would send it.
+priv fn rejected() -> http.Response needs { std.sys.Random } {
+    let session = Session.new("t", 4_000_000_000)
+    session.assume_user(1)
+    session.flash("Post created.")
+    let _ = session.put("plan", "pro")
+    let _ = session.flash_value("once", "yes")
+    session.data.form = "/posts/create"
+    session.data.input.push(Field { name: "body", value: "kept" })
+    session.data.errors.push(FieldError { field: "title", message: "can't be blank" })
+    session.save(redirect("/posts/create"), testing_config())
+}
+
+test "status, redirect, header and cookie assertions pass and chain" {
+    provide { std.sys.Random.Fixed } {
+        let _ = tested(rejected())
+            .assert_status(303)
+            .assert_redirect()
+            .assert_redirect_to("/posts/create")
+            .assert_redirect_to("http://localhost:3000/posts/create")
+            .assert_header("Location", "/posts/create")
+            .assert_header_missing("X-Nothing")
+            .assert_cookie("marrow_session")
+            .assert_cookie_missing("other")
+    }
+}
+
+test "session and validation assertions read the response's cookie" {
+    provide { std.sys.Random.Fixed } {
+        let _ = tested(rejected())
+            .assert_session_has("plan", "pro")
+            .assert_session_has("once", "yes")
+            .assert_session_missing("nothing")
+            .assert_flashed("Post created.")
+            .assert_old_input("body", "kept")
+            .assert_authenticated()
+            .assert_authenticated(1)
+            .assert_invalid(["title"])
+            .assert_invalid_message("title", "blank")
+            .assert_valid(["body"])
+        let _ = tested(redirect("/")).assert_guest().assert_valid()
+    }
+}
+
+test "a JSON 422 gives its errors" {
+    let errors = Errors.new()
+    errors.presence("title", "")
+    let _ = tested(invalid(errors)).assert_unprocessable().assert_invalid(["title"]).assert_valid(["body"])
+}
+
+test "page assertions read markup and text" {
+    let shown = tested(http.Response.html(200, html"<h1>Ada's  <em>list</em></h1><p>a & b</p>"))
+    let _ = shown.assert_ok()
+        .assert_successful()
+        .assert_see("Ada's")
+        .assert_see("a & b")
+        .assert_dont_see("c & d")
+        .assert_see_in_order(["list", "a & b"])
+        .assert_see_text("Ada's list")
+        .assert_dont_see_text("<em>")
+    assert order_problem(body_text(shown.response), ["a & b", "list"]) is .Some(said) && said.contains("`list` after")
+}
+
+test "JSON assertions follow paths, documents and structures" {
+    let body = "{\"data\": [{\"id\": 1, \"title\": \"Hello\", \"tags\": [\"a\"]}], \"next\": null}"
+    let shown = tested(http.Response.text(200, body))
+    let _ = shown.assert_json_path("data.0.title", "Hello")
+        .assert_json_path("data.0.id", 1i64)
+        .assert_json_path<Vec<str>>("data.0.tags", ["a"])
+        .assert_json_missing_path("data.1")
+        .assert_json_count("data", 1)
+        .assert_json("{\"data\": [{\"title\": \"Hello\"}]}")
+        .assert_exact_json("{\"next\": null, \"data\": [{\"title\": \"Hello\", \"tags\": [\"a\"], \"id\": 1}]}")
+        .assert_json_fragment("{\"id\": 1}")
+        .assert_json_missing("{\"id\": 2}")
+        .assert_json_structure("{\"data\": {\"*\": [\"id\", \"title\"]}}")
+    assert shown.path_problem("data.0.id", "\"1\"") is .Some(wrong) && wrong == "expected `data.0.id` to be \"1\", but it is 1"
+    assert shown.path_problem("data.0.body", "1") is .Some(gone) && gone.contains("missing")
+    assert shown.count_problem("data", 2) is .Some(count) && count.contains("it has 1")
+    assert shown.document_problem("{\"data\": []}", .Exact) is .Some(extra) && extra.contains("`data` has 1 items")
+    assert shown.document_problem("{\"data\": []}", .Contains) is .None
+    assert shown.structure_problem("{\"data\": {\"*\": [\"slug\"]}}") is .Some(lack) && lack == "`data.0.slug` is missing"
+    assert shown.fragment_problem("{\"id\": 2}", true) is .Some(_)
+}
+
+test "a failed assertion says what was there" {
+    provide { std.sys.Random.Fixed } {
+        let shown = tested(rejected())
+        assert shown.status_problem(200) is .Some(status) && status == "expected status 200, got 303"
+        assert shown.redirect_problem(.Some("/posts/1")) is .Some(to) && to == "expected a redirect to `/posts/1`, but it goes to `/posts/create`"
+        assert shown.session_problem("plan", .Some("free")) is .Some(plan) && plan.contains("got `pro`")
+        assert shown.invalid_problem(["body"]) is .Some(field) && field.contains("`title` (can't be blank)")
+        assert shown.valid_problem([]) is .Some(_)
+        let summary = shown.summary()
+        assert summary.contains("status 303") && summary.contains("location: /posts/create")
+        assert summary.contains("error: title can't be blank") && summary.contains("flashed: Post created.")
+        let long = tested(http.Response.text(500, "é".repeat(2000))).summary()
+        assert long.contains("(4000 bytes)")
+    }
+}
+
+priv fn yes(job: Job) -> bool { job.payload == "7" }
+priv fn has_body(mail: Mail) -> bool { mail.body == "b" }
+
+test "job and mail assertions read the waiting queue" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let all = service_migrations(1)
+        all.append_move(queue_migrations(3))
+        all.append_move(queue_name_migrations(5))
+        let _ = sql.migrate(all)?
+        assert_nothing_pushed()?
+        assert_mail_not_queued()?
+        provide { std.sys.Stdio.Null } {
+            send_mail(Mail { to: "a@b.c", subject: "s", body: "b" }, true)?
+        }
+        // Mail is not one of the app's jobs.
+        assert_nothing_pushed()?
+        dispatch("report", "7", 0)?
+        dispatch_with("export", "x", JobOptions { queue: "slow" })?
+        dispatch_chain([QueuedJob { name: "first", payload: "1" }, QueuedJob { name: "next", payload: "2" }])?
+        let _ = dispatch_batch([QueuedJob { name: "one", payload: "" }, QueuedJob { name: "two", payload: "" }], BatchOptions {})?
+        assert_pushed("report")?
+        assert_pushed_times("report", 1)?
+        assert_pushed_with("report", "7")?
+        assert_pushed_where("report", yes)?
+        assert_pushed_on("slow", "export")?
+        assert_not_pushed("next")?
+        assert_chained(["first", "next"])?
+        assert_batched(["one", "two"])?
+        assert_mail_queued("a@b.c", "s")?
+        assert_mail_queued_times(1)?
+        assert_mail_queued_where(has_body)?
+        assert_mail_not_queued("z@b.c")?
+        assert pushed_problem(queued_jobs()?, "absent", .None, any_job, "") is .Some(said) && said.starts_with("expected a job `absent` to be pushed; waiting:") && said.contains("export on slow: x")
+        assert listed_mail(queued_mail()?) == "queued:\n  to a@b.c: s"
+    }
+}
+
+test "database assertions" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql"CREATE TABLE things(name TEXT)".exec()?
+        let _ = sql"INSERT INTO things VALUES('a')".exec()?
+        assert_database_has("things", [("name", sql.text("a"))])?
+        assert_database_missing("things", [("name", sql.text("b"))])?
+        assert_database_count("things", 1)?
+    }
+}

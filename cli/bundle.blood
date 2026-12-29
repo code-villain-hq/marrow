@@ -558,7 +558,7 @@ fn run_job(job: marrow.Job) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Std
         match outcome {
             .None => marrow.finish_job(job)?
             .Some(reason) => {
-                marrow.report_error(marrow.SessionConfig { key: marrow.setting("APP_KEY", "") }, "job ${job.id} failed: $reason")
+                marrow.report_error(marrow.SessionConfig { key: marrow.setting("APP_KEY", ""), previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")) }, "job ${job.id} failed: $reason")
                 marrow.fail_job(job, reason)?
             }
         }
@@ -7359,8 +7359,86 @@ fn names_secret(word: str) -> bool {
     false
 }
 
+/// Where the string opened by the quote at `open` closes, or `text.len()`.
+fn string_end(text: str, open: u64) -> u64 {
+    let at = open + 1
+    while at < text.len() {
+        if text.byte(at) == '"' { return at }
+        at += if text.byte(at) == '\\' { 2 } else { 1 }
+    }
+    text.len()
+}
+
+fn after_spaces(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && text.byte(at) <= 32 { at += 1 }
+    at
+}
+
+/// Where the JSON value starting at `start` ends.
+fn value_end(text: str, start: u64) -> u64 {
+    let at = start
+    let depth: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '"' {
+            at = string_end(text, at)
+        } else if b == '{' || b == '[' {
+            depth += 1
+        } else if b == '}' || b == ']' {
+            if depth == 0 { return at }
+            depth -= 1
+            if depth == 0 { return at + 1 }
+        } else if depth == 0 && (b == ',' || b <= 32) {
+            return at
+        }
+        at += 1
+    }
+    text.len()
+}
+
+/// Blanks what follows a quoted name of something secret and a colon, as in
+/// `{"password":"short"}`.
+fn without_json_secrets(text: str) -> str {
+    let out = ""
+    let kept: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) != '"' {
+            at += 1
+            continue
+        }
+        let end = string_end(text, at)
+        if end >= text.len() { break }
+        let colon = after_spaces(text, end + 1)
+        let name: view str = text[at + 1..end]
+        if colon >= text.len() || text.byte(colon) != ':' || !names_secret(name.to_owned()) {
+            at += 1
+            continue
+        }
+        let start = after_spaces(text, colon + 1)
+        if start >= text.len() { break }
+        let quoted = text.byte(start) == '"'
+        let from = if quoted { start + 1 } else { start }
+        let to = if quoted { string_end(text, start) } else { value_end(text, start) }
+        // A string cut off before its closing quote is blanked to the end.
+        let stop = if to > text.len() { text.len() } else { to }
+        if stop > from {
+            let before: view str = text[kept..from]
+            out.push(before.to_owned())
+            out.push(REDACTED)
+            kept = stop
+        }
+        at = if quoted { stop + 1 } else if stop > start { stop } else { start + 1 }
+    }
+    let after: view str = text[kept..]
+    out.push(after.to_owned())
+    out
+}
+
 /// `text` without the app's keys, addresses with credentials, `name=value`
-/// values, what follows "password:" and the like, and long tokens.
+/// values, what follows "password:" and the like, secrets in JSON, and long
+/// tokens.
 fn redact(text: str, config: SessionConfig) -> str { safe_error(text, config.key, config.previous_keys) }
 
 /// `redact` without a `SessionConfig`.
@@ -7370,7 +7448,7 @@ pub fn safe_error(text: str, key: str, previous_keys: Vec<str>) -> str {
     for old in previous_keys { clean = clean.replace(old, REDACTED) }
     let words: Vec<str> = []
     let hide = false
-    for word in clean.split(" ") {
+    for word in without_json_secrets(clean).split(" ") {
         let label = names_secret(word) && (word.ends_with(":") || word.ends_with("=") || word == "Bearer")
         let shown = if hide && !word.is_empty() {
             REDACTED.clone()
@@ -12483,6 +12561,419 @@ pub fn temporary_download_url(config: SessionConfig, route: str, path: str, expi
     temporary_signed_url(config, "${trim_slashes(route)}/${escape_rest(path)}", expires)?
 }
 "## },
+        File { path: "vendor/marrow/testing/assertions.blood", text: r##"namespace marrow
+
+// Response assertions, after Laravel's `TestResponse`. Each returns the
+// response, so they chain, and a failure says what was there instead:
+//
+//     marrow.tested(http.call(.Post, "/posts", marrow.acting_as(1), "_token=t&title="))
+//         .assert_redirect_to("/posts/create")
+//         .assert_invalid(["title"])
+//
+// Session assertions read the cookie the response set. Give `tested` the app's
+// configuration when it is not `testing_config()`.
+
+const SHOWN_BODY: u64 = 1200
+
+/// A response under test.
+pub struct TestResponse {
+    pub response: http.Response
+    pub config: SessionConfig
+}
+
+pub fn tested(move response: http.Response, move config: SessionConfig = testing_config()) -> TestResponse {
+    TestResponse { response, config }
+}
+
+/// Fails the test with `problem`, followed by what the response held.
+priv fn TestResponse.check(t: TestResponse, problem: Option<str>) needs { std.test.Asserts } {
+    if problem is .Some(said) { std.test.fail_msg("$said\n\n${t.summary()}") }
+}
+
+/// The status, the telling headers, the session's errors and the start of the body.
+fn TestResponse.summary(t: TestResponse) -> str {
+    let out = "status ${t.response.status}"
+    if !t.response.content_type.is_empty() { out.push(", ${t.response.content_type}") }
+    if t.response.header("Location") is .Some(at) { out.push("\nlocation: $at") }
+    if t.session_data() is .Some(data) {
+        if !data.notice.is_empty() { out.push("\nflashed: ${data.notice}") }
+        for e in data.errors { out.push("\nerror: ${e.field} ${e.message}") }
+    }
+    let body = body_text(t.response)
+    if body.is_empty() {
+        out.push("\n(empty body)")
+    } else if body.len() <= SHOWN_BODY {
+        out.push("\n$body")
+    } else {
+        let cut: view str = body[0..body.floor_char_boundary(SHOWN_BODY)]
+        out.push("\n${cut.to_owned()}... (${body.len()} bytes)")
+    }
+    out
+}
+
+// Status and headers.
+
+pub fn TestResponse.assert_status(t: TestResponse, expected: u16) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(t.status_problem(expected))
+    t
+}
+
+fn TestResponse.status_problem(t: TestResponse, expected: u16) -> Option<str> {
+    if t.response.status == expected { .None } else { .Some("expected status $expected, got ${t.response.status}") }
+}
+
+pub fn TestResponse.assert_ok(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(200) }
+pub fn TestResponse.assert_created(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(201) }
+pub fn TestResponse.assert_no_content(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.assert_status(204)
+    t.check(if t.response.body.is_empty() { .None } else { .Some("expected an empty body") })
+    t
+}
+pub fn TestResponse.assert_unauthorized(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(401) }
+pub fn TestResponse.assert_forbidden(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(403) }
+pub fn TestResponse.assert_not_found(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(404) }
+pub fn TestResponse.assert_unprocessable(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(422) }
+
+/// Any 2xx status.
+pub fn TestResponse.assert_successful(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let status = t.response.status
+    t.check(if status >= 200 && status < 300 { .None } else { .Some("expected a 2xx status, got $status") })
+    t
+}
+
+pub fn TestResponse.assert_header(t: TestResponse, name: str, value: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(t.header_problem(name, value))
+    t
+}
+
+fn TestResponse.header_problem(t: TestResponse, name: str, value: str) -> Option<str> {
+    match t.response.header(name) {
+        .Some(found) => if found == value { .None } else { .Some("expected header $name to be `$value`, got `$found`") }
+        .None => .Some("expected header $name to be `$value`, but it is missing")
+    }
+}
+
+pub fn TestResponse.assert_header_missing(t: TestResponse, name: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(match t.response.header(name) {
+        .Some(found) => .Some("expected no header $name, got `$found`")
+        .None => .None
+    })
+    t
+}
+
+/// The response is sent as a file called `name`.
+pub fn TestResponse.assert_download(t: TestResponse, name: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let sent = t.response.header("Content-Disposition") ?? ""
+    t.check(if sent.starts_with("attachment") && sent.contains(name) { .None } else { .Some("expected a download of `$name`, got Content-Disposition `$sent`") })
+    t
+}
+
+// Redirects.
+
+/// A 3xx status with a `Location`.
+pub fn TestResponse.assert_redirect(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(t.redirect_problem(.None))
+    t
+}
+
+/// A redirect to `path`. The configuration's own address in front of it makes
+/// no difference.
+pub fn TestResponse.assert_redirect_to(t: TestResponse, path: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(t.redirect_problem(.Some(path.clone())))
+    t
+}
+
+fn TestResponse.redirect_problem(t: TestResponse, to: Option<str>) -> Option<str> {
+    let status = t.response.status
+    let location = t.response.header("Location") ?? ""
+    if status < 300 || status > 399 || location.is_empty() { return .Some("expected a redirect, got status $status") }
+    let wanted = to ?? return .None
+    if without_origin(location, t.config.url) == without_origin(wanted, t.config.url) { .None } else { .Some("expected a redirect to `$wanted`, but it goes to `$location`") }
+}
+
+fn without_origin(address: str, origin: str) -> str {
+    if !origin.is_empty() && address.starts_with(origin) {
+        let rest: view str = address[origin.len()..]
+        if rest.is_empty() { return "/" }
+        if rest.byte(0) == '/' { return rest.to_owned() }
+    }
+    address.clone()
+}
+
+// The page.
+
+/// The body holds `text`, as written or escaped for HTML.
+pub fn TestResponse.assert_see(t: TestResponse, text: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(order_problem(body_text(t.response), [text.clone()]))
+    t
+}
+
+pub fn TestResponse.assert_dont_see(t: TestResponse, text: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let body = body_text(t.response)
+    t.check(if body.contains(text) || body.contains(escaped(text)) { .Some("expected the response not to contain `$text`") } else { .None })
+    t
+}
+
+pub fn TestResponse.assert_see_in_order(t: TestResponse, texts: [str]) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(order_problem(body_text(t.response), texts))
+    t
+}
+
+/// Like `assert_see`, in what a reader sees: without tags, with references
+/// decoded and runs of space as one.
+pub fn TestResponse.assert_see_text(t: TestResponse, text: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let seen = visible_text(body_text(t.response))
+    t.check(if seen.contains(text) { .None } else { .Some("expected the page's text to contain `$text`; it reads `$seen`") })
+    t
+}
+
+pub fn TestResponse.assert_dont_see_text(t: TestResponse, text: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let seen = visible_text(body_text(t.response))
+    t.check(if seen.contains(text) { .Some("expected the page's text not to contain `$text`") } else { .None })
+    t
+}
+
+fn escaped(text: str) -> str { html"$text".into_str() }
+
+fn order_problem(body: str, texts: [str]) -> Option<str> {
+    let from: u64 = 0
+    for text in texts {
+        let found: Option<(u64, u64)> = .None
+        for form in [text.clone(), escaped(text)] {
+            let at = try { Option.Some(body.find_from(form, from)?) } catch { NotFound => .None }
+            if at is .Some(here) {
+                if found is .None { found = .Some((here, here + form.len())) }
+                if found is .Some(best) && here < best.0 { found = .Some((here, here + form.len())) }
+            }
+        }
+        match found {
+            .Some(span) => from = span.1
+            .None => return .Some(if from == 0 { "expected the response to contain `$text`" } else { "expected the response to contain `$text` after what came before it" })
+        }
+    }
+    .None
+}
+
+fn visible_text(markup: str) -> str {
+    let kept = std.bytes.Bytes.new()
+    let inside = false
+    let space = false
+    for i in 0..markup.len() {
+        let c = markup.byte(i)
+        if c == '<' {
+            inside = true
+        } else if inside {
+            if c == '>' { inside = false }
+        } else if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            space = true
+        } else {
+            if space && !kept.is_empty() { kept.push_byte(' ') }
+            space = false
+            kept.push_byte(c)
+        }
+    }
+    let text = try { kept.to_str()? } catch { std.Malformed { .. } => markup.clone() }
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&amp;", "&")
+}
+
+// Cookies.
+
+fn set_cookie(response: http.Response, name: str) -> Option<str> {
+    for line in response.headers.split("\n") {
+        let colon = try { Option.Some(line.find(":")?) } catch { NotFound => .None }
+        let at = colon ?? continue
+        let header: view str = line[0..at]
+        if !std.text.eq_ignore_ascii_case(header.to_owned(), "set-cookie") { continue }
+        let rest: view str = line[at + 1..line.len()]
+        if http.Cookie.get(rest.to_owned().trim(), name) is .Some(value) { return .Some(value) }
+    }
+    .None
+}
+
+pub fn TestResponse.assert_cookie(t: TestResponse, name: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(if set_cookie(t.response, name) is .Some(_) { .None } else { .Some("expected the cookie `$name` to be set") })
+    t
+}
+
+pub fn TestResponse.assert_cookie_missing(t: TestResponse, name: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(if set_cookie(t.response, name) is .None { .None } else { .Some("expected the cookie `$name` not to be set") })
+    t
+}
+
+// The session.
+
+/// What the session holds after this response, or `.None` when it set none.
+fn TestResponse.session_data(t: TestResponse) -> Option<SessionData> {
+    let value = set_cookie(t.response, COOKIE) ?? return .None
+    let payload = session_payload(t.config, value)
+    try { .Some(std.json.decode<SessionData>(payload)?) } catch { std.json.Bad { .. } => .None }
+}
+
+const NO_SESSION: str = "the response set no session cookie that the configuration can read"
+
+/// A value kept with `put` or `flash_value` is `value`.
+pub fn TestResponse.assert_session_has(t: TestResponse, key: str, value: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(t.session_problem(key, .Some(value.clone())))
+    t
+}
+
+pub fn TestResponse.assert_session_missing(t: TestResponse, key: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(t.session_problem(key, .None))
+    t
+}
+
+fn TestResponse.session_problem(t: TestResponse, key: str, wanted: Option<str>) -> Option<str> {
+    let data = match t.session_data() {
+        .Some(found) => found
+        .None => return if wanted is .None { .None } else { .Some(NO_SESSION) }
+    }
+    let found = match field_value(data.values, key) {
+        .Some(kept) => Option.Some(kept)
+        .None => field_value(data.flashes, key)
+    }
+    match wanted {
+        .Some(value) => match found {
+            .Some(got) => if got == value { .None } else { .Some("expected the session's `$key` to be `$value`, got `$got`") }
+            .None => .Some("expected the session's `$key` to be `$value`, but it has none")
+        }
+        .None => match found {
+            .Some(got) => .Some("expected no `$key` in the session, but it is `$got`")
+            .None => .None
+        }
+    }
+}
+
+/// The message `Session.flash` keeps for the next page, before translation.
+pub fn TestResponse.assert_flashed(t: TestResponse, message: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let problem: Option<str> = match t.session_data() {
+        .Some(data) => if data.notice == message { .None } else { .Some("expected the flashed message `$message`, got `${data.notice}`") }
+        .None => .Some(NO_SESSION)
+    }
+    t.check(problem)
+    t
+}
+
+/// The form's input was kept, with `value` in `name`.
+pub fn TestResponse.assert_old_input(t: TestResponse, name: str, value: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let problem: Option<str> = match t.session_data() {
+        .Some(data) => match field_value(data.input, name) {
+            .Some(got) => if got == value { .None } else { .Some("expected the old input `$name` to be `$value`, got `$got`") }
+            .None => .Some("expected the old input `$name` to be `$value`, but it was not kept")
+        }
+        .None => .Some(NO_SESSION)
+    }
+    t.check(problem)
+    t
+}
+
+/// The session signs in the user `id`; any user when 0.
+pub fn TestResponse.assert_authenticated(t: TestResponse, id: i64 = 0) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let problem: Option<str> = match t.session_data() {
+        .Some(data) => if data.user == 0 { .Some("expected a signed-in session, but it is a guest's") } else if id != 0 && data.user != id { .Some("expected user $id to be signed in, got user ${data.user}") } else { .None }
+        .None => .Some(NO_SESSION)
+    }
+    t.check(problem)
+    t
+}
+
+/// The response's session signs nobody in; so does a response that set none.
+pub fn TestResponse.assert_guest(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let user = match t.session_data() {
+        .Some(data) => data.user
+        .None => 0
+    }
+    t.check(if user == 0 { .None } else { .Some("expected a guest, but user $user is signed in") })
+    t
+}
+
+// Validation errors: those kept in the session for a form, else those of a
+// JSON body shaped like `marrow.invalid`'s.
+
+fn TestResponse.validation_errors(t: TestResponse) -> Vec<FieldError> {
+    if t.session_data() is .Some(data) && !data.errors.is_empty() {
+        let found: Vec<FieldError> = []
+        for e in data.errors { found.push(FieldError { field: e.field.clone(), message: e.message.clone() }) }
+        return found
+    }
+    let found: Vec<FieldError> = []
+    if !t.response.content_type.starts_with("application/json") { return found }
+    let body = try { Option.Some(std.json.Value.parse(body_text(t.response))?) } catch { std.json.Bad { .. } => .None }
+    if body is .Some(json) && json.get_view("errors") is .Some(errors) {
+        match errors {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    match values[i] {
+                        .List { items } => {
+                            for j in 0..items.len() { found.push(FieldError { field: keys[i].clone(), message: items[j].as_str() ?? "" }) }
+                        }
+                        _ => found.push(FieldError { field: keys[i].clone(), message: values[i].as_str() ?? "" })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Each of `fields` was rejected; with none named, something was.
+pub fn TestResponse.assert_invalid(t: TestResponse, fields: [str] = []) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(t.invalid_problem(fields))
+    t
+}
+
+fn TestResponse.invalid_problem(t: TestResponse, fields: [str]) -> Option<str> {
+    let errors = t.validation_errors()
+    if errors.is_empty() {
+        let hint = if t.response.status == 422 && !t.response.content_type.starts_with("application/json") { "; a 422 page shows its errors in the body: use assert_see" } else { "" }
+        return .Some("expected validation errors, found none$hint")
+    }
+    for field in fields {
+        let found = false
+        for e in errors {
+            if e.field == field { found = true }
+        }
+        if !found { return .Some("expected a validation error for `$field`, got ${listed_errors(errors)}") }
+    }
+    .None
+}
+
+/// `field` was rejected with a message that contains `message`.
+pub fn TestResponse.assert_invalid_message(t: TestResponse, field: str, message: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let errors = t.validation_errors()
+    let found = false
+    for e in errors {
+        if e.field == field && e.message.contains(message) { found = true }
+    }
+    t.check(if found { .None } else { .Some("expected an error for `$field` containing `$message`, got ${listed_errors(errors)}") })
+    t
+}
+
+/// None of `fields` was rejected; with none named, nothing was.
+pub fn TestResponse.assert_valid(t: TestResponse, fields: [str] = []) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(t.valid_problem(fields))
+    t
+}
+
+fn TestResponse.valid_problem(t: TestResponse, fields: [str]) -> Option<str> {
+    let errors = t.validation_errors()
+    for e in errors {
+        let named = fields.len() == 0
+        for f in fields {
+            if f == e.field { named = true }
+        }
+        if named { return .Some("unexpected validation errors: ${listed_errors(errors)}") }
+    }
+    .None
+}
+
+fn listed_errors(errors: [FieldError]) -> str {
+    if errors.len() == 0 { return "none" }
+    let lines: Vec<str> = []
+    for e in errors { lines.push("`${e.field}` (${e.message})") }
+    std.text.join(lines, ", ")
+}
+"## },
         File { path: "vendor/marrow/testing/fakes.blood", text: r##"namespace marrow
 
 // Queued mail and jobs stay in the test's database until something works them,
@@ -12499,7 +12990,16 @@ pub fn queued_jobs(name: str = "") -> Vec<Job> needs { sql.Db } fails { sql.Erro
     try {
         sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout FROM jobs WHERE $wanted = '' OR name = $wanted ORDER BY id".query_as<Job>()?
     } catch {
-        // An app without `queue_name_migrations` has only the default queue.
+        _ => jobs_without_timeout(wanted)?
+    }
+}
+
+/// The jobs of an app without `job_timeout_migrations`, and then without
+/// `queue_name_migrations`, which has only the default queue.
+fn jobs_without_timeout(wanted: str) -> Vec<Job> needs { sql.Db } fails { sql.Error } {
+    try {
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, 0 AS timeout FROM jobs WHERE $wanted = '' OR name = $wanted ORDER BY id".query_as<Job>()?
+    } catch {
         _ => sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout FROM jobs WHERE $wanted = '' OR name = $wanted ORDER BY id".query_as<Job>()?
     }
 }
@@ -12513,6 +13013,486 @@ pub fn queued_mail() -> Vec<Mail> needs { sql.Db } fails { sql.Error } {
         }
     }
     found
+}
+
+// Assertions on what is waiting. A failure lists what is there. Jobs do not run
+// and mail is not sent until something works the queue, so these need no switch
+// to turn a fake on. Mail sent without the queue is only printed: queue it in
+// tests (`queue_mail: true`).
+//
+//     marrow.assert_pushed_with("posts.publish", "7")?
+//     marrow.assert_mail_queued("ada@example.com", "Verify your email address")?
+
+/// Marrow's own jobs, which `assert_nothing_pushed` leaves to the mail
+/// assertions.
+fn own_job(name: str) -> bool { name == MAIL_JOB || name == NOTIFICATION_JOB }
+
+fn listed_jobs(jobs: [Job]) -> str {
+    if jobs.len() == 0 { return "no jobs are waiting" }
+    let lines: Vec<str> = []
+    for job in jobs {
+        let on = if job.queue == "default" { "" } else { " on ${job.queue}" }
+        let payload = if job.payload.len() <= 120 { job.payload.clone() } else { "(${job.payload.len()} bytes)" }
+        lines.push("  ${job.name}$on: $payload")
+    }
+    "waiting:\n${std.text.join(lines, "\n")}"
+}
+
+fn matching_jobs(jobs: [Job], name: str, check: (Job) -> bool) -> u64 {
+    let found: u64 = 0
+    for job in jobs {
+        if job.name == name && check(job) { found += 1 }
+    }
+    found
+}
+
+fn any_job(_job: Job) -> bool { true }
+
+fn pushed_problem(jobs: [Job], name: str, times: Option<u64>, check: (Job) -> bool, such: str) -> Option<str> {
+    let found = matching_jobs(jobs, name, check)
+    let right = match times {
+        .Some(n) => found == n
+        .None => found > 0
+    }
+    if right { return .None }
+    let wanted = match times {
+        .Some(n) => "$n jobs `$name`$such, found $found"
+        .None => "a job `$name`$such to be pushed"
+    }
+    .Some("expected $wanted; ${listed_jobs(jobs)}")
+}
+
+priv fn report(problem: Option<str>) needs { std.test.Asserts } {
+    if problem is .Some(said) { std.test.fail_msg(said) }
+}
+
+pub fn assert_pushed(name: str) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    report(pushed_problem(queued_jobs()?, name, .None, any_job, ""))
+}
+
+pub fn assert_pushed_times(name: str, times: u64) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    report(pushed_problem(queued_jobs()?, name, .Some(times), any_job, ""))
+}
+
+/// A job `name` that `check` accepts.
+pub fn assert_pushed_where(name: str, check: (Job) -> bool) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    report(pushed_problem(queued_jobs()?, name, .None, check, " matching the check"))
+}
+
+pub fn assert_pushed_with(name: str, payload: str) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let jobs = queued_jobs()?
+    let found = false
+    for job in jobs {
+        if job.name == name && job.payload == payload { found = true }
+    }
+    report(if found { .None } else { .Some("expected a job `$name` with the payload `$payload`; ${listed_jobs(jobs)}") })
+}
+
+/// A job `name` waiting on the named queue `queue`.
+pub fn assert_pushed_on(queue: str, name: str) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let jobs = queued_jobs()?
+    let found = false
+    for job in jobs {
+        if job.name == name && job.queue == queue { found = true }
+    }
+    report(if found { .None } else { .Some("expected a job `$name` on the queue `$queue`; ${listed_jobs(jobs)}") })
+}
+
+pub fn assert_not_pushed(name: str) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let jobs = queued_jobs()?
+    report(if matching_jobs(jobs, name, any_job) == 0 { .None } else { .Some("expected no job `$name`; ${listed_jobs(jobs)}") })
+}
+
+/// No job is waiting, not counting queued mail and notifications.
+pub fn assert_nothing_pushed() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let jobs = queued_jobs()?
+    let quiet = true
+    for job in jobs {
+        if !own_job(job.name) { quiet = false }
+    }
+    report(if quiet { .None } else { .Some("expected nothing to be pushed; ${listed_jobs(jobs)}") })
+}
+
+fn chain_names(job: Job) -> Vec<str> {
+    let names: Vec<str> = [job.name.clone()]
+    let rest = try { std.json.decode<Vec<QueuedJob>>(job.chain)? } catch { std.json.Bad { .. } => Vec.new<QueuedJob>() }
+    for next in rest { names.push(next.name.clone()) }
+    names
+}
+
+/// A chain of exactly these jobs, the first of them waiting.
+pub fn assert_chained(names: [str]) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let jobs = queued_jobs()?
+    let wanted = joined_names(names)
+    let found = false
+    for job in jobs {
+        if joined_names(chain_names(job)) == wanted { found = true }
+    }
+    report(if found { .None } else { .Some("expected the chain $wanted; ${listed_jobs(jobs)}") })
+}
+
+fn joined_names(names: [str]) -> str {
+    let out = ""
+    for name in names {
+        if !out.is_empty() { out.push(" -> ") }
+        out.push(name)
+    }
+    out
+}
+
+/// A batch whose waiting jobs are these, in order.
+pub fn assert_batched(names: [str]) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let jobs = queued_jobs()?
+    let batches: Vec<i64> = []
+    for job in jobs {
+        if job.batch != 0 && !batches.contains(job.batch) { batches.push(job.batch) }
+    }
+    let wanted = joined_names(names)
+    let found = false
+    for batch in batches {
+        let members: Vec<str> = []
+        for job in jobs {
+            if job.batch == batch { members.push(job.name.clone()) }
+        }
+        if joined_names(members) == wanted { found = true }
+    }
+    report(if found { .None } else { .Some("expected a batch of $wanted; ${listed_jobs(jobs)}") })
+}
+
+fn listed_mail(mail: [Mail]) -> str {
+    if mail.len() == 0 { return "no mail is queued" }
+    let lines: Vec<str> = []
+    for one in mail { lines.push("  to ${one.to}: ${one.subject}") }
+    "queued:\n${std.text.join(lines, "\n")}"
+}
+
+/// How many messages are addressed `to` with `subject`; empty means any.
+fn matching_mail(mail: [Mail], to: str, subject: str) -> u64 {
+    let found: u64 = 0
+    for one in mail {
+        if (to.is_empty() || one.to == to) && (subject.is_empty() || one.subject == subject) { found += 1 }
+    }
+    found
+}
+
+fn described_mail(to: str, subject: str) -> str {
+    let out = "mail"
+    if !to.is_empty() { out.push(" to $to") }
+    if !subject.is_empty() { out.push(" with the subject `$subject`") }
+    out
+}
+
+pub fn assert_mail_queued(to: str = "", subject: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let mail = queued_mail()?
+    report(if matching_mail(mail, to, subject) > 0 { .None } else { .Some("expected ${described_mail(to, subject)} to be queued; ${listed_mail(mail)}") })
+}
+
+pub fn assert_mail_queued_times(times: u64, to: str = "", subject: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let mail = queued_mail()?
+    let found = matching_mail(mail, to, subject)
+    report(if found == times { .None } else { .Some("expected $times of ${described_mail(to, subject)}, found $found; ${listed_mail(mail)}") })
+}
+
+/// A queued message that `check` accepts, for its body, copies or files.
+pub fn assert_mail_queued_where(check: (Mail) -> bool) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let mail = queued_mail()?
+    let found = false
+    for one in mail {
+        if check(one) { found = true }
+    }
+    report(if found { .None } else { .Some("expected a queued mail matching the check; ${listed_mail(mail)}") })
+}
+
+pub fn assert_mail_not_queued(to: str = "", subject: str = "") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let mail = queued_mail()?
+    report(if matching_mail(mail, to, subject) == 0 { .None } else { .Some("expected no ${described_mail(to, subject)}; ${listed_mail(mail)}") })
+}
+"## },
+        File { path: "vendor/marrow/testing/json.blood", text: r##"namespace marrow
+
+// Assertions on a JSON body. A path is dot-separated, with list items numbered
+// from 0 (`data.0.title`), and empty for the whole body. Expected documents are
+// JSON text:
+//
+//     marrow.tested(http.call(.Get, "/api/posts"))
+//         .assert_json_path("data.0.title", "Hello")
+//         .assert_json_count("data", 2)
+//         .assert_json_structure("""{"data": {"*": ["id", "title"]}}""")
+
+@derive(Copy)
+enum JsonMatch { Contains, Exact }
+
+priv fn parsed(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// The value at `path`, or `.None` when there is none. A `null` is a value.
+fn json_at(value: std.json.Value, path: str) -> Option<std.json.Value> {
+    if path.is_empty() { return .Some(value.clone()) }
+    let here = value.clone()
+    for part in path.split(".") {
+        let next: Option<std.json.Value> = match here {
+            .Object { .. } => match here.get_view(part) {
+                .Some(found) => Option.Some(found.to_owned())
+                .None => .None
+            }
+            .List { items } => {
+                let index = try { Option.Some(std.num.parse_u64(part)?) } catch {
+                    std.Malformed { .. } => .None
+                    std.Overflow { .. } => .None
+                }
+                match index {
+                    .Some(i) => if i < items.len() { Option.Some(items[i].clone()) } else { .None }
+                    .None => .None
+                }
+            }
+            _ => .None
+        }
+        match next {
+            .Some(found) => here = found
+            .None => return .None
+        }
+    }
+    .Some(here)
+}
+
+fn joined_path(path: str, key: str) -> str { if path.is_empty() { key.clone() } else { "$path.$key" } }
+
+fn named_path(path: str) -> str { if path.is_empty() { "the JSON response" } else { "`$path`" } }
+
+/// Where `actual` first fails to hold `expected`. `Contains` lets an object have
+/// further keys and a list further items; `Exact` does not.
+fn json_difference(actual: std.json.Value, expected: std.json.Value, path: str, matching: JsonMatch) -> Option<str> {
+    let exact = matching is .Exact
+    match expected {
+        .Object { keys, values } => {
+            match actual {
+                .Object { keys: have, .. } => {
+                    for i in 0..keys.len() {
+                        let below = joined_path(path, keys[i])
+                        match actual.get_view(keys[i]) {
+                            .Some(found) => {
+                                if json_difference(found, values[i], below, matching) is .Some(said) { return .Some(said) }
+                            }
+                            .None => return .Some("`$below` is missing")
+                        }
+                    }
+                    if exact {
+                        for i in 0..have.len() {
+                            if expected.get_view(have[i]) is .None { return .Some("it has `${joined_path(path, have[i])}` too") }
+                        }
+                    }
+                    .None
+                }
+                _ => .Some("${named_path(path)} is ${actual.encode()}")
+            }
+        }
+        .List { items: wanted } => {
+            match actual {
+                .List { items } => {
+                    for i in 0..wanted.len() {
+                        let below = joined_path(path, "$i")
+                        if i >= items.len() { return .Some("`$below` is missing") }
+                        if json_difference(items[i], wanted[i], below, matching) is .Some(said) { return .Some(said) }
+                    }
+                    if exact && items.len() > wanted.len() { return .Some("${named_path(path)} has ${items.len()} items, not ${wanted.len()}") }
+                    .None
+                }
+                _ => .Some("${named_path(path)} is ${actual.encode()}")
+            }
+        }
+        _ => if actual.encode() == expected.encode() { .None } else { .Some("${named_path(path)} is ${actual.encode()}") }
+    }
+}
+
+/// Whether `fragment` is held by `value` or by anything inside it.
+fn has_fragment(value: std.json.Value, fragment: std.json.Value) -> bool {
+    if json_difference(value, fragment, "", .Contains) is .None { return true }
+    match value {
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                if has_fragment(values[i], fragment) { return true }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if has_fragment(items[i], fragment) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// The first key that `structure` names and `actual` lacks. A list names keys
+/// and objects of keys, an object names keys with the structure below them,
+/// `null` names nothing and the key `*` stands for every item.
+fn structure_difference(actual: std.json.Value, structure: std.json.Value, path: str) -> Option<str> {
+    match structure {
+        .Null => .None
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i]
+                match item {
+                    .Str { value } => {
+                        if actual.get_view(value) is .None { return .Some("`${joined_path(path, value)}` is missing") }
+                    }
+                    .Object { .. } => {
+                        if structure_difference(actual, item, path) is .Some(said) { return .Some(said) }
+                    }
+                    _ => return .Some("a JSON structure lists keys and objects of keys, not ${item.encode()}")
+                }
+            }
+            .None
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "*" {
+                    match actual {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                if structure_difference(items[j], values[i], joined_path(path, "$j")) is .Some(said) { return .Some(said) }
+                            }
+                        }
+                        .Object { keys: names, values: below } => {
+                            for j in 0..names.len() {
+                                if structure_difference(below[j], values[i], joined_path(path, names[j])) is .Some(said) { return .Some(said) }
+                            }
+                        }
+                        _ => return .Some("${named_path(path)} is ${actual.encode()}, not a list or object")
+                    }
+                    continue
+                }
+                let below = joined_path(path, keys[i])
+                match actual.get_view(keys[i]) {
+                    .Some(found) => {
+                        if structure_difference(found, values[i], below) is .Some(said) { return .Some(said) }
+                    }
+                    .None => return .Some("`$below` is missing")
+                }
+            }
+            .None
+        }
+        _ => .Some("a JSON structure is a list or an object of keys, not ${structure.encode()}")
+    }
+}
+
+/// Fails with `problem` and the body, indented.
+priv fn TestResponse.check_json(t: TestResponse, problem: Option<str>) needs { std.test.Asserts } {
+    if problem is .Some(said) {
+        let body = body_text(t.response)
+        let shown = try { std.json.format_pretty(body)? } catch { std.json.Bad { .. } => body.clone() }
+        if shown.len() > 3000 {
+            let cut: view str = shown[0..shown.floor_char_boundary(3000)]
+            shown = "${cut.to_owned()}..."
+        }
+        std.test.fail_msg("$said\n\nstatus ${t.response.status}\n$shown")
+    }
+}
+
+priv fn TestResponse.body_json(t: TestResponse) -> Option<std.json.Value> { parsed(body_text(t.response)) }
+
+const NOT_JSON: str = "the response body is not JSON"
+
+fn TestResponse.path_problem(t: TestResponse, path: str, expected: str) -> Option<str> {
+    let body = t.body_json() ?? return .Some(NOT_JSON)
+    let wanted = parsed(expected) ?? return .Some("the expected value is not JSON: $expected")
+    match json_at(body, path) {
+        .Some(found) => if json_difference(found, wanted, path, .Exact) is .None { .None } else { .Some("expected ${named_path(path)} to be ${expected}, but it is ${found.encode()}") }
+        .None => .Some("expected ${named_path(path)} to be $expected, but it is missing")
+    }
+}
+
+/// The value at `path` is `expected`, with the same type: 1 is not "1".
+pub fn TestResponse.assert_json_path<T: std.Json>(t: TestResponse, path: str, expected: T) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check_json(t.path_problem(path, std.json.encode(expected)))
+    t
+}
+
+/// Nothing is at `path`; a `null` there counts as something.
+pub fn TestResponse.assert_json_missing_path(t: TestResponse, path: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let problem: Option<str> = match t.body_json() {
+        .Some(body) => match json_at(body, path) {
+            .Some(found) => .Some("expected nothing at `$path`, but it is ${found.encode()}")
+            .None => .None
+        }
+        .None => .Some(NOT_JSON)
+    }
+    t.check_json(problem)
+    t
+}
+
+fn TestResponse.count_problem(t: TestResponse, path: str, count: u64) -> Option<str> {
+    let body = t.body_json() ?? return .Some(NOT_JSON)
+    let found = json_at(body, path) ?? return .Some("expected ${named_path(path)} to have $count items, but it is missing")
+    let length: Option<u64> = match found {
+        .List { items } => .Some(items.len())
+        .Object { keys, .. } => .Some(keys.len())
+        _ => .None
+    }
+    match length {
+        .Some(n) => if n == count { .None } else { .Some("expected ${named_path(path)} to have $count items, but it has $n") }
+        .None => .Some("expected ${named_path(path)} to have $count items, but it is ${found.encode()}")
+    }
+}
+
+/// The list or object at `path` has `count` items.
+pub fn TestResponse.assert_json_count(t: TestResponse, path: str, count: u64) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check_json(t.count_problem(path, count))
+    t
+}
+
+fn TestResponse.document_problem(t: TestResponse, expected: str, matching: JsonMatch) -> Option<str> {
+    let body = t.body_json() ?? return .Some(NOT_JSON)
+    let wanted = parsed(expected) ?? return .Some("the expected value is not JSON: $expected")
+    match json_difference(body, wanted, "", matching) {
+        .Some(said) => .Some("the JSON response does not match $expected: $said")
+        .None => .None
+    }
+}
+
+/// The body holds at least what `expected` does.
+pub fn TestResponse.assert_json(t: TestResponse, expected: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check_json(t.document_problem(expected, .Contains))
+    t
+}
+
+/// The body is `expected` and nothing more; object keys may be in any order.
+pub fn TestResponse.assert_exact_json(t: TestResponse, expected: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check_json(t.document_problem(expected, .Exact))
+    t
+}
+
+fn TestResponse.fragment_problem(t: TestResponse, fragment: str, wanted: bool) -> Option<str> {
+    let body = t.body_json() ?? return .Some(NOT_JSON)
+    let part = parsed(fragment) ?? return .Some("the expected value is not JSON: $fragment")
+    if has_fragment(body, part) == wanted { return .None }
+    if wanted { .Some("expected the JSON response to contain $fragment") } else { .Some("expected the JSON response not to contain $fragment") }
+}
+
+/// Some object or list in the body, at any depth, holds `fragment`.
+pub fn TestResponse.assert_json_fragment(t: TestResponse, fragment: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check_json(t.fragment_problem(fragment, true))
+    t
+}
+
+/// `fragment` is nowhere in the body.
+pub fn TestResponse.assert_json_missing(t: TestResponse, fragment: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check_json(t.fragment_problem(fragment, false))
+    t
+}
+
+fn TestResponse.structure_problem(t: TestResponse, structure: str) -> Option<str> {
+    let body = t.body_json() ?? return .Some(NOT_JSON)
+    let wanted = parsed(structure) ?? return .Some("the structure is not JSON: $structure")
+    structure_difference(body, wanted, "")
+}
+
+/// The body has the keys `structure` names, whatever their values.
+pub fn TestResponse.assert_json_structure(t: TestResponse, structure: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check_json(t.structure_problem(structure))
+    t
 }
 "## },
         File { path: "vendor/marrow/testing/testing.blood", text: r##"namespace marrow
@@ -12548,7 +13528,8 @@ pub fn acting_as(id: i64) -> str {
 
 /// The headers a browser would send after receiving `response`.
 pub fn headers_after(response: http.Response) -> str {
-    headers_for(response.header("Set-Cookie") ?? "")
+    let value = set_cookie(response, "marrow_session") ?? ""
+    "${FORM_TYPE}cookie: marrow_session=$value\r\n"
 }
 
 /// The response body as text.
@@ -12602,6 +13583,30 @@ pub fn database_has(table: str, row: [(str, sql.Val)]) -> bool needs { sql.Db } 
 
 pub fn database_missing(table: str, row: [(str, sql.Val)]) -> bool needs { sql.Db } fails { sql.Error } {
     database_count(table, row)? == 0
+}
+
+fn described_row(table: str, row: [(str, sql.Val)]) -> str {
+    let parts: Vec<str> = []
+    for pair in row { parts.push(pair.0.clone()) }
+    let named = if parts.is_empty() { "" } else { " matching on ${std.text.join(parts, ", ")}" }
+    "`$table`$named"
+}
+
+/// Fails, saying how many rows the table does hold.
+pub fn assert_database_has(table: str, row: [(str, sql.Val)]) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    if database_count(table, row)? == 0 {
+        std.test.fail_msg("expected a row in ${described_row(table, row)}; none of the table's ${database_count(table)?} rows do")
+    }
+}
+
+pub fn assert_database_missing(table: str, row: [(str, sql.Val)]) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let found = database_count(table, row)?
+    if found != 0 { std.test.fail_msg("expected no row in ${described_row(table, row)}, found $found") }
+}
+
+pub fn assert_database_count(table: str, count: i64) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let found = database_count(table)?
+    if found != count { std.test.fail_msg("expected $count rows in `$table`, found $found") }
 }
 "## },
         File { path: "vendor/marrow/validation/more_rules.blood", text: r##"namespace marrow
