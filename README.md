@@ -753,17 +753,40 @@ Lengths count characters, not bytes, and letters may be of any language. Rules r
 
 ### Debug page
 
-Set `APP_DEBUG=true` in `.env` and a failed page request on your own machine says why: the error, the method and the path, never the query, headers, cookies, body or environment. Keys, `name=value` pairs, addresses with credentials and long tokens in the error are blanked, as a precaution rather than a promise. It is off by default, and stays off when `APP_HTTPS`, `APP_TRUST_PROXY` or `APP_URL` shows a deployment, when `APP_ENV` is anything but `local` or `development`, and for a request that came through a proxy or names another host. API and JSON clients always get the plain answer. In your own app, answer a caught error with `marrow.failed(req, config, "$e")`.
+Set `APP_DEBUG=true` in `.env` and a failed page request on your own machine says why: the error, the method and the path, the route, the `Host`, `Accept`, `Content-Type`, `Content-Length`, `User-Agent` and `X-Requested-With` headers, and the names of the query and form fields, never their values, cookies, other headers or the environment. There is no stack trace: Blood gives none. Keys, `name=value` pairs, addresses with credentials and long tokens in the error are blanked, as a precaution rather than a promise. It is off by default, and stays off when `APP_HTTPS`, `APP_TRUST_PROXY` or `APP_URL` shows a deployment, when `APP_ENV` is anything but `local` or `development`, and for a request that came through a proxy or names another host. API and JSON clients always get the plain answer. In your own app, answer a caught error with `marrow.failed(req, config, "$e")`.
 
 ## Logging
 
 Give a function `needs { std.Log }`, add it to the `needs` of its callers, and write `std.Log.info("order placed", [.Int("order", id)])`; `trace`, `debug`, `warn` and `error` work the same. The app provides the logger while it handles a request (and `queue:work` while it runs a job), so each line names the request's `X-Request-Id`, method and path, or the job. In a test, `provide { std.Log.Null }`.
 
-`LOG_LEVEL` (default `info`) drops lower lines. `LOG_CHANNEL` is `stderr` (default), `daily` or `stderr,daily`; `daily` writes `app.YYYY-MM-DD.log` (UTC, readable by its owner only) in `LOG_PATH` (default `storage/logs`) and keeps `LOG_DAILY_DAYS` files (default 14, `0` for all). `LOG_FORMAT=json` writes one JSON object a line. An unknown level or channel stops the app. A logged line is always one line, and a field named like a password, token, secret, key or cookie is blanked. The message and other values are written as you give them, so never pass a secret, a request body or an environment value.
+`LOG_LEVEL` (default `info`) drops lower lines. `LOG_CHANNEL` is one or a list of `stderr` (default), `daily`, `single` and `syslog`; `single` appends to `app.log` in `LOG_PATH` and never rotates it, and `syslog` writes to stderr with the `<severity>` prefix that systemd's journal reads (nothing is sent to a syslog socket). `LOG_STDERR_LEVEL`, `LOG_DAILY_LEVEL`, `LOG_SINGLE_LEVEL` and `LOG_SYSLOG_LEVEL` give one channel a level of its own. `daily` writes `app.YYYY-MM-DD.log` (UTC, readable by its owner only) in `LOG_PATH` (default `storage/logs`) and keeps `LOG_DAILY_DAYS` files (default 14, `0` for all). `LOG_FORMAT=json` writes one JSON object a line. An unknown level or channel stops the app. A logged line is always one line, and a field named like a password, token, secret, key or cookie is blanked. The message and other values are written as you give them, so never pass a secret, a request body or an environment value.
 
 An error nothing handled goes to the report hook, `errors.Reporter` in `http/errors.blood`, with secrets blanked as far as they can be recognised. It logs it; edit it to send it elsewhere too, adding what that takes to its `needs`. Call `marrow.report_error(config, "$e")` where you catch an error yourself. A panic is not reported: Blood 0.0.26 offers no way to catch one. A 500 that the built-in account routes answer themselves appears only as the request's line.
 
-`errors.Reporter` may override `fn dont_report(kind: str) -> bool` to leave kinds of your own `marrow.Failure` types unreported. It does not affect other errors.
+`errors.Reporter` may override `fn dont_report(kind: str) -> bool` to leave errors unreported: a kind of your own `marrow.Failure` types, or for any other error what comes before its first `:`.
+
+**Throttled reports.** `marrow.ThrottledReports(throttle)` reports each error at most so many times a minute (errors that differ only in numbers count as one) and says later how many it left out. Make the throttle once in `App.Web` in `app.blood`, pass it to `through_global`, and provide it there, inside the reporter:
+
+```
+let reports: marrow.ReportThrottle = marrow.ReportThrottle.new(5)
+defer { marrow.ReportThrottle.close(move reports) }
+// in through_global(.., reports: marrow.ReportThrottle):
+.None => provide { marrow.ThrottledReports(reports) } { answer(mut req, config, pages) }
+```
+
+It is off unless you add this. It counts in this process only.
+
+A form's `FormRequest` may add `fn dont_flash() -> Vec<str> { ["card_number"] }`: those fields, like passwords, are not kept to be shown again after a rejected submission.
+
+### Queries and database errors
+
+`LOG_QUERIES=true` logs each statement and its time at `info`; `LOG_SLOW_QUERIES_MS=500` warns of slow ones. Bound values are never logged, and text and numbers written into the SQL show as `?`. It covers the statements of web requests: `app.blood` provides `marrow.QueryLog(config.log, context)`.
+
+`marrow.is_unique_violation(e)`, `is_foreign_key_violation`, `is_constraint_violation`, `is_transient` and `database_status(e)` (404, 409, 503 or 500) read a `sql.Error`.
+
+### Tracing
+
+`TRACE_FILE=storage/logs/traces.jsonl` writes a span for each request and each of its statements, one line of OTLP JSON each, which the OpenTelemetry Collector's `otlpjsonfile` receiver reads; `OTEL_SERVICE_NAME` names the service. A request's `traceparent` header is continued, and log lines carry `trace_id`. Nothing is sent over the network, the file is not rotated, and jobs and console commands are not traced.
 
 ### Context
 
@@ -772,6 +795,8 @@ An error nothing handled goes to the report hook, `errors.Reporter` in `http/err
 Queued jobs do not take context by themselves. `marrow.dispatch_in_context("name", payload)` carries it, hidden values too, to the job, its chain and its batch callbacks; `dispatch_with`, `dispatch_batch` and `dispatch_chain` take `marrow.Context.carried()` as `context`. It needs `marrow.job_context_migrations(..)` after the job timeout migration, and is stored in the `jobs` table as plain text, so keep secrets out. Mail, notifications and queued listeners do not carry it.
 
 Apps made earlier still build. To use thrown failures and context, copy `app.blood`, `routes/web.blood`, `routes/api.blood`, `run_job` in `main.blood` and `http/errors.blood` from `starter/`, and add the migration.
+
+Apps made earlier add `marrow.QueryLog(config.log, context)` after `marrow.Context.Live("")` in the `provide` of `app.blood`, passing `context.clone()` to `marrow.Logger`, to log and trace queries.
 
 Apps made earlier still build and get the request log's channels. For log calls and the hook, copy `app.blood`, `main.blood` and the end of `http/errors.blood` from `starter/`.
 

@@ -76,7 +76,9 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
         let id = context.id.clone()
         // What a handler adds to `marrow.Context` is on its later lines, and
         // is gone when the request ends.
-        let response = provide { marrow.Logger(config.log, context), marrow.Context.Logged, marrow.Context.Live(""), errors.Reporter } {
+        // `marrow.QueryLog` does nothing until `LOG_QUERIES`,
+        // `LOG_SLOW_QUERIES_MS` or `TRACE_FILE` asks for it.
+        let response = provide { marrow.Logger(config.log, context.clone()), marrow.Context.Logged, marrow.Context.Live(""), marrow.QueryLog(config.log, context), errors.Reporter } {
             through_global(mut req, config, pages)
         }
         response.with_header(marrow.REQUEST_ID, id)
@@ -385,7 +387,8 @@ pub layer Reporter: marrow.ErrorReporter needs { std.Log } {
         std.Log.error("unhandled error", [.Str("error", error)])
     }
 
-    // The kinds of your own `marrow.Failure` types that are not reported.
+    // The kinds of errors that are not reported: your own `marrow.Failure`
+    // types, or what comes before the first ':' of another error.
     fn dont_report(kind: str) -> bool { false }
 }
 "## },
@@ -4173,7 +4176,7 @@ layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlac
                 .Refused(status) => .Some(status)
             }
         }
-        if options.log_requests { log_request(options.log, id, method, path, refused ?? 200, started) }
+        if options.log_requests { log_request(options.log, id, method, path, refused ?? 200, started, "") }
         if !wanted { return http.Outcome.Reply(answer) }
         if refused is .Some(status) { return http.Outcome.Reply(refused_stream(status).with_header(REQUEST_ID, id)) }
         let head = http.ResponseHead.sse()
@@ -6907,7 +6910,8 @@ fn Session.translated(s: Session, errors: Errors) -> Errors {
         File { path: "vendor/marrow/core/log.blood", text: r##"namespace marrow
 
 // Levelled logging, as in laravel/rust-framework: `LOG_LEVEL`, `LOG_CHANNEL`
-// (`stderr`, `daily`, or both), `LOG_FORMAT`, `LOG_PATH` and `LOG_DAILY_DAYS`.
+// (`stderr`, `daily`, `single`, `syslog`, or several), `LOG_FORMAT`, `LOG_PATH`
+// and `LOG_DAILY_DAYS`, with `LOG_<CHANNEL>_LEVEL` for one channel.
 // `Logger` is a `std.Log`, so the app logs with `std.Log.info` and the like.
 // Every line is one line: control characters in what is logged become spaces.
 
@@ -6915,6 +6919,8 @@ fn Session.translated(s: Session, errors: Errors) -> Errors {
 const LOG_FILE_MODE: u32 = 384
 const LOG_PREFIX: str = "app."
 const LOG_SUFFIX: str = ".log"
+/// The `single` channel's file.
+const SINGLE_FILE: str = "app.log"
 
 /// Where log lines go. `log_options` fills it in from the settings.
 pub struct LogOptions {
@@ -6927,6 +6933,24 @@ pub struct LogOptions {
     pub path: str = "storage/logs"
     /// How many daily files are kept; 0 keeps every one.
     pub days: u64 = 14
+    /// One file, `app.log` in `path`, that is never rotated.
+    pub single: bool = false
+    /// Lines on stderr with a `<severity>` prefix, as systemd's journal and
+    /// syslog daemons read it.
+    pub syslog: bool = false
+    /// A channel's own level, instead of `min`.
+    pub stderr_min: Option<std.log.Level> = .None
+    pub daily_min: Option<std.log.Level> = .None
+    pub single_min: Option<std.log.Level> = .None
+    pub syslog_min: Option<std.log.Level> = .None
+    /// Log every statement's SQL and time, never its bound values: see `QueryLog`.
+    pub queries: bool = false
+    /// Warn of a statement that takes this many milliseconds or more; 0 is off.
+    pub slow_ms: u64 = 0
+    /// The file spans are written to; empty is no tracing: see `core/tracing`.
+    pub trace: str = ""
+    /// The `service.name` of the spans.
+    pub service: str = "marrow"
 }
 
 /// The request or job a line belongs to; empty outside one.
@@ -6934,6 +6958,10 @@ pub struct LogContext {
     pub id: str = ""
     pub method: str = ""
     pub path: str = ""
+    /// The request's `traceparent`, when it sent a valid one.
+    pub traceparent: str = ""
+    /// Written on each line when set; `Logger` sets it while tracing is on.
+    pub trace_id: str = ""
 }
 
 /// A level by its name, taking the syslog names too.
@@ -6965,6 +6993,10 @@ pub fn parse_log_options(level: str, channels: str, format: str, path: str, days
                 options.stderr = true
             } else if name == "daily" {
                 options.daily = true
+            } else if name == "single" {
+                options.single = true
+            } else if name == "syslog" {
+                options.syslog = true
             } else if !name.is_empty() {
                 fail std.Malformed { at: 0 }
             }
@@ -6976,10 +7008,41 @@ pub fn parse_log_options(level: str, channels: str, format: str, path: str, days
     options
 }
 
-/// The options from `LOG_LEVEL`, `LOG_CHANNEL`, `LOG_FORMAT`, `LOG_PATH` and
-/// `LOG_DAILY_DAYS`.
+/// A channel's own level by name; empty is none, and an unknown one is refused.
+fn channel_level(name: str) -> Option<std.log.Level> fails { std.Malformed } {
+    if name.is_empty() { return .None }
+    let .Some(found) = log_level(name) else { fail std.Malformed { at: 0 } }
+    .Some(found)
+}
+
+/// The options from `LOG_LEVEL`, `LOG_CHANNEL`, `LOG_FORMAT`, `LOG_PATH`,
+/// `LOG_DAILY_DAYS`, the `LOG_<CHANNEL>_LEVEL` of each channel, `LOG_QUERIES`,
+/// `LOG_SLOW_QUERIES_MS`, `TRACE_FILE` and `OTEL_SERVICE_NAME`.
 pub fn log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, std.Overflow } {
-    parse_log_options(setting("LOG_LEVEL", ""), setting("LOG_CHANNEL", ""), setting("LOG_FORMAT", ""), setting("LOG_PATH", ""), setting("LOG_DAILY_DAYS", ""))?
+    let options = parse_log_options(setting("LOG_LEVEL", ""), setting("LOG_CHANNEL", ""), setting("LOG_FORMAT", ""), setting("LOG_PATH", ""), setting("LOG_DAILY_DAYS", ""))?
+    options.stderr_min = channel_level(setting("LOG_STDERR_LEVEL", ""))?
+    options.daily_min = channel_level(setting("LOG_DAILY_LEVEL", ""))?
+    options.single_min = channel_level(setting("LOG_SINGLE_LEVEL", ""))?
+    options.syslog_min = channel_level(setting("LOG_SYSLOG_LEVEL", ""))?
+    options.queries = setting("LOG_QUERIES", "") == "true"
+    let slow = setting("LOG_SLOW_QUERIES_MS", "")
+    if !slow.is_empty() { options.slow_ms = std.num.parse_u64(slow)? }
+    options.trace = setting("TRACE_FILE", "")
+    options.service = setting("OTEL_SERVICE_NAME", "marrow")
+    options
+}
+
+/// Whether a channel with its own level `own`, or else `min`, takes `level`.
+fn takes(level: std.log.Level, min: std.log.Level, own: Option<std.log.Level>) -> bool {
+    level.severity() >= (own ?? min).severity()
+}
+
+/// Whether any channel writes lines of this level.
+pub fn LogOptions.wants(o: LogOptions, level: std.log.Level) -> bool {
+    (o.stderr && takes(level, o.min, o.stderr_min))
+        || (o.daily && takes(level, o.min, o.daily_min))
+        || (o.single && takes(level, o.min, o.single_min))
+        || (o.syslog && takes(level, o.min, o.syslog_min))
 }
 
 /// `text` as part of one line: no newline or other control character, so what is
@@ -7034,6 +7097,7 @@ pub fn log_line(json: bool, time: str, level: std.log.Level, message: str, field
         if !context.id.is_empty() { line.push(" id=${text_value(single_line(context.id))}") }
         if !context.method.is_empty() { line.push(" method=${text_value(single_line(context.method))}") }
         if !context.path.is_empty() { line.push(" path=${text_value(single_line(context.path))}") }
+        if !context.trace_id.is_empty() { line.push(" trace_id=${text_value(single_line(context.trace_id))}") }
         return line
     }
     let line = "{\"time\":${std.json.encode(time.clone())},\"level\":\"$name\",\"message\":${std.json.encode(text)}"
@@ -7045,6 +7109,7 @@ pub fn log_line(json: bool, time: str, level: std.log.Level, message: str, field
     if !context.id.is_empty() {
         line.push(",\"request\":{\"id\":${std.json.encode(single_line(context.id))},\"method\":${std.json.encode(single_line(context.method))},\"path\":${std.json.encode(single_line(context.path))}}")
     }
+    if !context.trace_id.is_empty() { line.push(",\"trace_id\":${std.json.encode(single_line(context.trace_id))}") }
     line.push("}")
     line
 }
@@ -7086,41 +7151,79 @@ fn prune_logs(dir: str, keep: u64) needs { std.sys.Fs } fails { std.sys.IoError 
     }
 }
 
-fn append_line(options: LogOptions, time: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let file = daily_file(options, time)
-    let new_day = !std.sys.Fs.exists(file)?
-    if new_day { std.sys.Fs.make_dir_all(options.path)? }
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .Append, LOG_FILE_MODE)?
+fn append_to(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, LOG_FILE_MODE)?
     // One write, so that lines from several threads do not mix.
     defer std.sys.Fs.close_quiet(move fd)
     let bytes = std.bytes.of_str("$line\n")
     std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
+fn append_daily(options: LogOptions, time: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = daily_file(options, time)
+    let new_day = !std.sys.Fs.exists(file)?
+    if new_day { std.sys.Fs.make_dir_all(options.path)? }
+    append_to(file, line)?
     if new_day && options.days > 0 { prune_logs(options.path, options.days)? }
 }
 
-/// Writes a finished line to the channels. A file that cannot be written is
-/// reported on stderr with the line, and never fails the caller.
-pub fn write_log(options: LogOptions, line: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
-    if options.stderr { std.sys.Stdio.eprintln(line) }
-    if !options.daily { return }
-    let time = std.time.format_rfc3339(std.sys.Clock.wall())
-    try { append_line(options, time, line)? } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("cannot write the log file in ${options.path}")
-            if !options.stderr { std.sys.Stdio.eprintln(line) }
+fn append_single(options: LogOptions, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "${options.path}/$SINGLE_FILE"
+    if !std.sys.Fs.exists(file)? { std.sys.Fs.make_dir_all(options.path)? }
+    append_to(file, line)?
+}
+
+/// The syslog severity of a level.
+fn syslog_severity(level: std.log.Level) -> str {
+    match level {
+        .Error => "3"
+        .Warn => "4"
+        .Info => "6"
+        _ => "7"
+    }
+}
+
+/// Writes a finished line to the channels that take its level. A file that
+/// cannot be written is reported on stderr with the line, and never fails the
+/// caller.
+pub fn write_log(options: LogOptions, level: std.log.Level, line: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let shown = false
+    if options.syslog && takes(level, options.min, options.syslog_min) {
+        std.sys.Stdio.eprintln("<${syslog_severity(level)}>$line")
+        shown = true
+    } else if options.stderr && takes(level, options.min, options.stderr_min) {
+        std.sys.Stdio.eprintln(line)
+        shown = true
+    }
+    let lost = false
+    if options.single && takes(level, options.min, options.single_min) {
+        try { append_single(options, line)? } catch {
+            std.sys.IoError { .. } => { lost = true }
         }
+    }
+    if options.daily && takes(level, options.min, options.daily_min) {
+        let time = std.time.format_rfc3339(std.sys.Clock.wall())
+        try { append_daily(options, time, line)? } catch {
+            std.sys.IoError { .. } => { lost = true }
+        }
+    }
+    if lost {
+        std.sys.Stdio.eprintln("cannot write the log file in ${options.path}")
+        if !shown { std.sys.Stdio.eprintln(line) }
     }
 }
 
 /// The `std.Log` of the app: provide it where `std.Log.info` and the like are
 /// called.
 pub layer Logger(options: LogOptions, context: LogContext): std.Log needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
-    fn enabled(level: std.log.Level, target: str) -> bool { level.severity() >= options.min.severity() }
+    fn enabled(level: std.log.Level, target: str) -> bool { options.wants(level) }
 
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        if level.severity() < options.min.severity() { return }
+        if !options.wants(level) { return }
         let time = std.time.format_rfc3339(std.sys.Clock.wall())
-        write_log(options, log_line(options.json, time, level, msg, fields, context))
+        let shown = context.clone()
+        if !options.trace.is_empty() { shown.trace_id = trace_of(context.id, context.traceparent).trace_id }
+        write_log(options, level, log_line(options.json, time, level, msg, fields, shown))
     }
 
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
@@ -7139,9 +7242,108 @@ pub service ErrorReporter {
     fn dont_report(kind: str) -> bool { false }
 }
 
+/// The most different errors a throttle counts at once.
+const MAX_THROTTLED: u64 = 256
+const MINUTE_NS: u64 = 60_000_000_000
+
+@derive(Copy)
+struct ReportWindow {
+    started: u64
+    sent: u64
+    held: u64
+}
+
+/// How often each error is reported, as Laravel's `throttle` for exceptions.
+/// Make one where the app starts, so that every request shares it, and provide
+/// `ThrottledReports` after the app's reporter.
+pub struct ReportThrottle {
+    priv per_minute: u64
+    priv windows: std.sync.Mutex<Map<str, ReportWindow>>
+}
+
+/// At most `per_minute` reports a minute of each error; errors that differ only
+/// in their numbers count as one.
+pub fn ReportThrottle.new(per_minute: u64) -> ReportThrottle {
+    ReportThrottle { per_minute, windows: std.sync.Mutex.new(Map.new()) }
+}
+
+pub fn ReportThrottle.close(move throttle: ReportThrottle) {
+    let ReportThrottle { per_minute, windows } = move throttle
+    let _ = std.sync.Mutex.into_inner(move windows)
+}
+
+/// What errors are counted by: the text with every run of digits as one `#`.
+fn throttle_key(error: str) -> str {
+    let out = ""
+    let kept: u64 = 0
+    let at: u64 = 0
+    while at < error.len() && at < 300 {
+        if error.byte(at) < '0' || error.byte(at) > '9' {
+            at += 1
+            continue
+        }
+        let before: view str = error[kept..at]
+        out.push(before.to_owned())
+        out.push("#")
+        while at < error.len() && error.byte(at) >= '0' && error.byte(at) <= '9' { at += 1 }
+        kept = at
+    }
+    if at < error.len() {
+        while at > kept && error.byte(at) >= 128 && error.byte(at) < 192 { at -= 1 }
+    }
+    let rest: view str = error[kept..at]
+    out.push(rest.to_owned())
+    out
+}
+
+/// `.Some` when this error is to be reported now, with how many like it were
+/// left out in the minute before.
+fn ReportThrottle.admit(t: ReportThrottle, error: str, now: u64) -> Option<u64> {
+    let key = throttle_key(error)
+    std.sync.Mutex.with(t.windows, |mut all: Map<str, ReportWindow>| -> Option<u64> {
+        // Past the limit of different errors, the new ones share one count.
+        if !all.contains(key) && all.len() >= MAX_THROTTLED {
+            let old: Vec<str> = []
+            all.for_each(|name: str, window: ReportWindow| { if now - window.started >= MINUTE_NS { old.push(name.clone()) } })
+            for name in old { let _ = all.remove(name) }
+            if all.len() >= MAX_THROTTLED { key = "" }
+        }
+        let window = all.lookup(key) ?? ReportWindow { started: now, sent: 0, held: 0 }
+        let left_out: u64 = 0
+        if now - window.started >= MINUTE_NS {
+            left_out = window.held
+            window = ReportWindow { started: now, sent: 0, held: 0 }
+        }
+        let send = window.sent < t.per_minute
+        if send { window.sent += 1 } else { window.held += 1 }
+        all.insert(key.clone(), window)
+        if send { .Some(left_out) } else { .None }
+    })
+}
+
+/// The `ErrorReporter` in scope, throttled. `throttle` is a parameter of the
+/// function that provides it:
+///
+///     provide { errors.Reporter, marrow.ThrottledReports(throttle) } { .. }
+pub layer ThrottledReports(throttle: ReportThrottle): ErrorReporter needs { ErrorReporter, std.sys.Clock } {
+    fn report(error: str) {
+        if throttle.admit(error, std.sys.Clock.now()) is .Some(left_out) {
+            ErrorReporter.report(if left_out == 0 { error.clone() } else { "$error ($left_out more like it not reported)" })
+        }
+    }
+
+    fn dont_report(kind: str) -> bool { ErrorReporter.dont_report(kind) }
+}
+
+/// The part of an error before its first ':', which names its kind.
+fn error_kind(error: str) -> str { (error.split(":").get_cloned(0) ?? "").trim() }
+
 /// Passes an error nothing handled to the app's `ErrorReporter`, on one line
 /// and with what looks like a secret blanked. `config`'s keys are blanked too.
+/// An error whose kind (what comes before the first ':') the hook's
+/// `dont_report` names is left out.
 pub fn report_error(config: SessionConfig, error: str) needs { ErrorReporter } {
+    if ErrorReporter.dont_report(error_kind(error)) { return }
     ErrorReporter.report(safe_error(single_line(error), config.key, config.previous_keys))
 }
 "## },
@@ -7178,6 +7380,124 @@ pub fn lottery(wins: u64, out_of: u64) -> bool needs { std.sys.Random } fails { 
 ///     let sizes = marrow.together(ids.len(), 4, |i: u64| -> u64 { size_of(i) })
 pub fn together<T: std.Portable>(count: u64, limit: u64, work: |u64| -> T from {}) -> Vec<T> needs { std.tasks.Tasks } {
     std.tasks.for_n_bounded(count, std.num.max(limit, 1), work)
+}
+"## },
+        File { path: "vendor/marrow/core/tracing.blood", text: r##"namespace marrow
+
+// Tracing, narrow: with `TRACE_FILE` set, each request and database statement
+// is written there as one line of OTLP JSON, which the OpenTelemetry Collector's
+// `otlpjsonfile` receiver reads. A request's W3C `traceparent` is continued.
+// Marrow sends nothing over the network.
+
+/// Where a request is in a trace.
+pub struct TraceRef {
+    /// 32 hex digits.
+    pub trace_id: str
+    /// The request's own span: 16 hex digits.
+    pub span_id: str
+    /// The caller's span, or empty.
+    pub parent_id: str = ""
+    /// `false` when the caller said not to record this trace.
+    pub sampled: bool = true
+}
+
+/// `header` when it is a valid `traceparent`, else empty.
+pub fn kept_traceparent(header: str) -> str {
+    if header.is_empty() { return "" }
+    if std.log.SpanContext.parse_traceparent(std.bytes.of_str(header).view_of()) is .Some(_) { header.clone() } else { "" }
+}
+
+fn digest_hex(text: str, from: u64, bytes: u64) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text).view_of())
+    let hex = std.enc.hex_str(digest)
+    let part: view str = hex[from..from + bytes * 2]
+    part.to_owned()
+}
+
+/// The trace of the request with this ID. Both IDs come from the request's ID
+/// (and `traceparent`), so every part of the app names the same ones.
+pub fn trace_of(id: str, traceparent: str) -> TraceRef {
+    let span_id = digest_hex("span:$id", 0, 8)
+    if std.log.SpanContext.parse_traceparent(std.bytes.of_str(traceparent).view_of()) is .Some(found) {
+        return TraceRef { trace_id: found.trace_id.to_hex(), span_id, parent_id: found.span_id.to_hex(), sampled: found.is_sampled() }
+    }
+    TraceRef { trace_id: digest_hex("trace:$id", 0, 16), span_id }
+}
+
+@derive(std.Json)
+struct OtlpValue {
+    stringValue: str
+}
+
+@derive(std.Json)
+struct OtlpAttribute {
+    key: str
+    value: OtlpValue
+}
+
+@derive(std.Json)
+struct OtlpStatus {
+    code: u64
+}
+
+@derive(std.Json)
+struct OtlpSpan {
+    traceId: str
+    spanId: str
+    parentSpanId: str
+    name: str
+    kind: u64
+    startTimeUnixNano: str
+    endTimeUnixNano: str
+    attributes: Vec<OtlpAttribute>
+    status: OtlpStatus
+}
+
+/// OTLP's span kinds.
+const SPAN_SERVER: u64 = 2
+const SPAN_CLIENT: u64 = 3
+
+/// One finished span as a line of OTLP JSON.
+pub fn span_line(service: str, trace_id: str, span_id: str, parent_id: str, name: str, kind: u64, start: i64, end: i64, attributes: Vec<(str, str)>, failed: bool) -> str {
+    let list: Vec<OtlpAttribute> = []
+    for pair in attributes { list.push(OtlpAttribute { key: pair.0.clone(), value: OtlpValue { stringValue: single_line(pair.1) } }) }
+    let span = std.json.encode(OtlpSpan {
+        traceId: trace_id.clone(),
+        spanId: span_id.clone(),
+        parentSpanId: parent_id.clone(),
+        name: single_line(name),
+        kind,
+        startTimeUnixNano: "$start",
+        endTimeUnixNano: "$end",
+        attributes: list,
+        status: OtlpStatus { code: if failed { 2 } else { 0 } },
+    })
+    let named = std.json.encode(single_line(service))
+    "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":$named}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"marrow\"},\"spans\":[$span]}]}]}"
+}
+
+/// Appends a span's line to the trace file, making its folder. A file that
+/// cannot be written is said on stderr, and never fails the caller.
+pub fn write_span(path: str, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        if !std.sys.Fs.exists(path)? {
+            if std.path.parent_view(path) is .Some(dir) {
+                if !dir.is_empty() { std.sys.Fs.make_dir_all(dir.to_owned())? }
+            }
+        }
+        append_to(path, line)?
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot write the trace file $path") }
+    }
+}
+
+/// The server span of a finished request. The path has no query string.
+fn write_request_span(log: LogOptions, span: TraceRef, method: str, path: str, route: str, status: u16, began: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !span.sampled { return }
+    let name = if route.is_empty() { method.clone() } else { "$method $route" }
+    let attributes: Vec<(str, str)> = [("http.request.method", method.clone()), ("url.path", path.clone()), ("http.response.status_code", "$status")]
+    if !route.is_empty() { attributes.push(("http.route", route.clone())) }
+    write_span(log.trace, span_line(log.service, span.trace_id, span.span_id, span.parent_id, name, SPAN_SERVER, began, std.sys.Clock.wall().ns, attributes, status >= 500))
 }
 "## },
         File { path: "vendor/marrow/database/alter.blood", text: r##"namespace marrow
@@ -8389,6 +8709,47 @@ impl sql.ToVal for Decimal {
 /// So that `$price` can be written in `sql"..."`.
 impl sql.Param for Decimal {
     fn write_sql(x: Decimal, mut b: sql.QueryBuilder) { b.push_val(sql.text(x.text)) }
+}
+"## },
+        File { path: "vendor/marrow/database/errors.blood", text: r##"namespace marrow
+
+// What kind of failure a query had, as Laravel's `UniqueConstraintViolationException`
+// and the like. `sql.Error` carries no statement or value, so it is safe to log.
+//
+//     try { models.User.create(user)? } catch {
+//         e => {
+//             if marrow.is_unique_violation(e) { marrow.abort(409, "Already taken")? }
+//             fail e
+//         }
+//     }
+
+/// Another row already has this value of a unique column.
+pub fn is_unique_violation(error: sql.Error) -> bool {
+    error is .UniqueViolation
+}
+
+/// A row that is referred to is missing, or one still referred to was removed.
+pub fn is_foreign_key_violation(error: sql.Error) -> bool {
+    error is .ForeignKeyViolation
+}
+
+/// Any rule of the tables refused the write: unique, foreign key, or another.
+pub fn is_constraint_violation(error: sql.Error) -> bool {
+    error is .UniqueViolation || error is .ForeignKeyViolation || error is .Constraint
+}
+
+/// The database was busy or unreachable: trying again may work.
+pub fn is_transient(error: sql.Error) -> bool {
+    error is .Busy || error is .Connection || error is .Timeout
+}
+
+/// The status to answer with: 404 for a missing row, 409 for a broken
+/// constraint, 503 for a failure that may pass, else 500.
+pub fn database_status(error: sql.Error) -> u16 {
+    if error is .NotFound { return 404 }
+    if is_constraint_violation(error) { return 409 }
+    if is_transient(error) { return 503 }
+    500
 }
 "## },
         File { path: "vendor/marrow/database/find_or_create.blood", text: r##"namespace marrow
@@ -10289,6 +10650,181 @@ pub fn loaded<T: Clone>(found: Map<i64, Vec<T>>) -> Vec<T> {
         }
     }
     every
+}
+"## },
+        File { path: "vendor/marrow/database/query_log.blood", text: r##"namespace marrow
+
+// Query logging, as Laravel's `DB::listen`: a layer over `sql.Db` that logs each
+// statement (`LOG_QUERIES=true`), warns of slow ones (`LOG_SLOW_QUERIES_MS`)
+// and writes a span for each while tracing. Bound values are never read, and
+// text and numbers written into the SQL itself show as `?`.
+
+/// The most of a statement that is logged.
+const MAX_SQL_BYTES: u64 = 2000
+
+fn name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128
+}
+
+/// `statement` with every quoted string and number replaced by `?`, and no
+/// comment. Quoted names and placeholders (`?1`, `$1`) stay.
+pub fn masked_sql(statement: str) -> str {
+    let out = ""
+    let kept: u64 = 0
+    let at: u64 = 0
+    let size = statement.len()
+    while at < size {
+        let b = statement.byte(at)
+        let next = if at + 1 < size { statement.byte(at + 1) } else { 0 }
+        let end = at
+        let mark = "?"
+        if b == '"' || b == '`' {
+            at += 1
+            while at < size && statement.byte(at) != b { at += 1 }
+            at += 1
+            continue
+        } else if b == '\'' {
+            end = at + 1
+            while end < size {
+                if statement.byte(end) == '\'' {
+                    if end + 1 < size && statement.byte(end + 1) == '\'' {
+                        end += 2
+                        continue
+                    }
+                    end += 1
+                    break
+                }
+                // A backslash escape, as PostgreSQL's E'...' has.
+                end += if statement.byte(end) == '\\' { 2 } else { 1 }
+            }
+        } else if b == '$' && !(next >= '0' && next <= '9') {
+            // A dollar-quoted string, or a lone `$`.
+            let tag = at + 1
+            while tag < size && name_byte(statement.byte(tag)) { tag += 1 }
+            if tag >= size || statement.byte(tag) != '$' {
+                at += 1
+                continue
+            }
+            let quote: view str = statement[at..tag + 1]
+            let close = quote.to_owned()
+            end = try { statement.find_from(close, tag + 1)? + close.len() } catch {
+                NotFound { .. } => size
+            }
+        } else if (b == '-' && next == '-') || (b == '/' && next == '*') {
+            mark = ""
+            end = at + 2
+            if b == '-' {
+                while end < size && statement.byte(end) != '\n' { end += 1 }
+            } else {
+                while end + 1 < size && !(statement.byte(end) == '*' && statement.byte(end + 1) == '/') { end += 1 }
+                end += 2
+            }
+        } else if name_byte(b) || b == '?' || b == '$' {
+            // A word, or a placeholder: a number only when it starts with a digit.
+            end = at + 1
+            while end < size && (name_byte(statement.byte(end)) || (b >= '0' && b <= '9' && statement.byte(end) == '.')) { end += 1 }
+            if !(b >= '0' && b <= '9') {
+                at = end
+                continue
+            }
+        } else {
+            at += 1
+            continue
+        }
+        if end > size { end = size }
+        let before: view str = statement[kept..at]
+        out.push(before.to_owned())
+        out.push(mark)
+        kept = end
+        at = end
+    }
+    let after: view str = statement[kept..]
+    out.push(after.to_owned())
+    if out.len() > MAX_SQL_BYTES {
+        let cut = MAX_SQL_BYTES
+        while cut > 0 && out.byte(cut) >= 128 && out.byte(cut) < 192 { cut -= 1 }
+        let head: view str = out[..cut]
+        return head.to_owned()
+    }
+    out
+}
+
+/// Whether anything wants to hear of statements.
+pub fn LogOptions.observes_queries(o: LogOptions) -> bool {
+    o.queries || o.slow_ms > 0 || !o.trace.is_empty()
+}
+
+/// The first word of a statement, in capitals: its operation.
+fn operation(statement: str) -> str {
+    let text = statement.trim()
+    let at: u64 = 0
+    while at < text.len() && name_byte(text.byte(at)) { at += 1 }
+    let word: view str = text[..at]
+    std.text.ascii_upper_str(word.to_owned())
+}
+
+/// Says what a finished statement was, to the log and the trace file.
+fn observe_query(log: LogOptions, context: LogContext, statement: str, started: u64, began: i64, failed: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.Log } {
+    let ms = (std.sys.Clock.now() - started) / 1_000_000
+    let text = masked_sql(statement)
+    let slow = log.slow_ms > 0 && ms >= log.slow_ms
+    if slow {
+        std.Log.warn("slow query", [.Str("sql", text), .Uint("ms", ms)])
+    } else if log.queries {
+        if failed.is_empty() {
+            std.Log.info("query", [.Str("sql", text), .Uint("ms", ms)])
+        } else {
+            std.Log.info("query failed", [.Str("sql", text), .Uint("ms", ms), .Str("error", failed)])
+        }
+    }
+    if log.trace.is_empty() { return }
+    let span = trace_of(context.id, context.traceparent)
+    if !span.sampled { return }
+    let ended = std.sys.Clock.wall().ns
+    let own = digest_hex("query:${context.id}:$started:$ended:$text", 0, 8)
+    let attributes: Vec<(str, str)> = [("db.query.text", text.clone())]
+    if !failed.is_empty() { attributes.push(("error.type", failed.clone())) }
+    write_span(log.trace, span_line(log.service, span.trace_id, own, span.span_id, operation(text), SPAN_CLIENT, began, ended, attributes, !failed.is_empty()))
+}
+
+/// The `sql.Db` in scope, with its statements observed as `log` says; `context`
+/// is the request's or job's. Provide it with `Logger`, after it:
+///
+///     provide { marrow.Logger(config.log, context.clone()), marrow.QueryLog(config.log, context) } { .. }
+pub layer QueryLog(log: LogOptions, context: LogContext): sql.Db needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.Log } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if !log.observes_queries() { return sql.Db.run(tx, kind, s, params, stmt_id)? }
+        let started = std.sys.Clock.now()
+        let began: i64 = std.sys.Clock.wall().ns
+        let out = try { sql.Db.run(tx, kind, s, params, stmt_id)? } catch {
+            e => {
+                observe_query(log, context, s, started, began, "$e")
+                fail e
+            }
+        }
+        observe_query(log, context, s, started, began, "")
+        out
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        if !log.observes_queries() { return sql.Db.run_batch(tx, ops)? }
+        let started = std.sys.Clock.now()
+        let began: i64 = std.sys.Clock.wall().ns
+        let text = ""
+        for i in 0..ops.len() {
+            if i > 0 { text.push("; ") }
+            if text.len() < MAX_SQL_BYTES { text.push(ops[i].sql) }
+        }
+        let out = try { sql.Db.run_batch(tx, ops)? } catch {
+            e => {
+                observe_query(log, context, text, started, began, "$e")
+                fail e
+            }
+        }
+        observe_query(log, context, text, started, began, "")
+        out
+    }
+    ..
 }
 "## },
         File { path: "vendor/marrow/database/relations.blood", text: r##"namespace marrow
@@ -12432,10 +12968,11 @@ pub fn cross_origin(req: http.Request, move response: http.Response, cors: Cors)
 "## },
         File { path: "vendor/marrow/http/debug.blood", text: r##"namespace marrow
 
-// Laravel's debug page, kept narrow: the error, the method and the path. No
-// query, headers, cookies, body or environment, and what looks like a secret in
-// the error or the path is blanked. It shows only when `APP_DEBUG=true` asked
-// for it and nothing says the app is deployed.
+// Laravel's debug page, kept narrow: the error and what the request was (its
+// method, path, route, a few harmless headers, and the names of its query and
+// form fields). No field's value, cookie, other header or environment, and what
+// looks like a secret is blanked. It shows only when `APP_DEBUG=true` asked for
+// it and nothing says the app is deployed. Blood gives no stack trace.
 
 const REDACTED: str = "[redacted]"
 /// The most of an error that is shown.
@@ -12618,23 +13155,61 @@ pub fn safe_error(text: str, key: str, previous_keys: Vec<str>) -> str {
     std.text.join(words, " ")
 }
 
+/// The headers the page shows. None of them carries a credential.
+const SHOWN_HEADERS: [str; 6] = ["host", "accept", "content-type", "content-length", "user-agent", "x-requested-with"]
+/// The most field names that are listed, and the most of one name or header.
+const MAX_FIELDS: u64 = 50
+const MAX_SHOWN_BYTES: u64 = 200
+
+/// The first `most` bytes of `text`, cut between characters.
+fn clipped(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let cut = most
+    while cut > 0 && text.byte(cut) >= 128 && text.byte(cut) < 192 { cut -= 1 }
+    let head: view str = text[..cut]
+    head.to_owned()
+}
+
+/// The names of the fields sent, never their values.
+fn field_names(sent: Params) -> str {
+    let names: Vec<str> = []
+    for pair in sent.pairs {
+        if names.len() == MAX_FIELDS { break }
+        let name = without_tokens(clipped(single_line(pair.0), MAX_SHOWN_BYTES))
+        if !name.is_empty() && !names.contains(name) { names.push(name) }
+    }
+    std.text.join(names, ", ")
+}
+
+/// What the request was, without anything it carried that may be a secret.
+fn request_facts(req: http.Request, config: SessionConfig) -> str {
+    let out = ""
+    if req.route_pattern() is .Some(pattern) { out.push("route: ${pattern.to_owned()}\n") }
+    for name in SHOWN_HEADERS {
+        if req.header(name) is .Some(value) { out.push("$name: ${redact(clipped(single_line(value), MAX_SHOWN_BYTES), config)}\n") }
+    }
+    let query = field_names(query_params(req))
+    if !query.is_empty() { out.push("query fields: $query\n") }
+    let kind = req.header("content-type") ?? ""
+    if kind.starts_with("application/x-www-form-urlencoded") || kind.starts_with("multipart/form-data") {
+        let form = field_names(params(req))
+        if !form.is_empty() { out.push("form fields: $form\n") }
+    }
+    out
+}
+
 /// The answer to a request that failed with `error`: `server_error()`, or in
 /// local development with `APP_DEBUG=true` a page that says why. Log the error
 /// yourself either way, with `report_error`.
 pub fn failed(req: http.Request, config: SessionConfig, error: str) -> http.Response {
     if wants_json(req) || !may_debug(req, config) { return server_error() }
-    let text = redact(error, config)
-    if text.len() > MAX_ERROR_BYTES {
-        // Cut between characters, not inside one.
-        let cut = MAX_ERROR_BYTES
-        while cut > 0 && text.byte(cut) >= 128 && text.byte(cut) < 192 { cut -= 1 }
-        let head: view str = text[..cut]
-        text = head.to_owned()
-    }
+    let text = clipped(redact(error, config), MAX_ERROR_BYTES)
     let method = req.method().name()
     let path = redact(std.text.from_utf8_slice(req.path()) ?? "", config)
+    let facts = request_facts(req, config)
     let body = html"""
         <h1>Server error</h1><p><code>$method $path</code></p><pre>$text</pre>
+        <h2>Request</h2><pre>$facts</pre>
         <p>Shown because <code>APP_DEBUG=true</code> on this machine.</p>
         """
     // Marked as explained, so that the app's own error pages leave it alone.
@@ -12893,6 +13468,10 @@ pub trait FormRequest {
     /// Rules beyond the field attributes, run on what was read. A field that
     /// was wrong holds "" or 0. `input` is everything submitted.
     fn rules(made: Self, input: Params, mut errors: Errors) {}
+
+    /// Fields, besides passwords, that are never kept to be shown again after
+    /// a rejected submission, as Laravel's `dontFlash`.
+    fn dont_flash() -> Vec<str> { [] }
 }
 
 /// A submission read as a `T`, with what was wrong with it so far.
@@ -12912,9 +13491,9 @@ priv fn read_request<T: Input + FormRequest>(req: http.Request, session: Session
     Read { made, input, errors }
 }
 
-priv fn finish<T>(req: http.Request, mut session: Session, form: str, move read: Read<T>) -> Result<T, http.Response> {
+priv fn finish<T: FormRequest>(req: http.Request, mut session: Session, form: str, move read: Read<T>) -> Result<T, http.Response> {
     if read.errors.is_empty() { return .Ok(read.made) }
-    .Err(back(req, mut session, form, kept_fields(read.input), read.errors))
+    .Err(back(req, mut session, form, kept_fields(read.input, FormRequest.dont_flash<T>()), read.errors))
 }
 
 /// The request's form or JSON body as a `T`, once `T` allows the visitor and
@@ -12935,12 +13514,13 @@ pub fn validated_with<T: Input + FormRequest, E>(req: http.Request, mut session:
     finish(req, mut session, form, read)
 }
 
-/// The fields worth showing again: all but passwords and the form's own.
-fn kept_fields(p: Params) -> Vec<str> {
+/// The fields worth showing again: all but passwords, the form's own and those
+/// in `hidden`.
+fn kept_fields(p: Params, hidden: Vec<str>) -> Vec<str> {
     let names: Vec<str> = []
     for pair in p.pairs {
         let name = pair.0.clone()
-        if name.starts_with("_") || std.text.lower(name).contains("password") || holds(names, name) { continue }
+        if name.starts_with("_") || std.text.lower(name).contains("password") || holds(names, name) || holds(hidden, name) { continue }
         names.push(name)
     }
     names
@@ -14254,13 +14834,19 @@ struct LogLine {
     request: LoggedRequest
     status: u64
     duration_ms: u64
+    @std.Json(omit_empty)
+    trace_id: str
 }
 
 /// A finished request as one line of text, or of JSON. A server error is
 /// written at the `error` level.
-pub fn request_line(json: bool, time: str, id: str, method: str, path: str, status: u16, ms: u64) -> str {
+pub fn request_line(json: bool, time: str, id: str, method: str, path: str, status: u16, ms: u64, trace_id: str = "") -> str {
     let level = if status >= 500 { "error" } else { "info" }
-    if !json { return "$time $level $method ${single_line(path)} $status ${ms}ms id=$id" }
+    if !json {
+        let line = "$time $level $method ${single_line(path)} $status ${ms}ms id=$id"
+        if !trace_id.is_empty() { line.push(" trace_id=$trace_id") }
+        return line
+    }
     std.json.encode(LogLine {
         time: time.clone(),
         level,
@@ -14268,6 +14854,7 @@ pub fn request_line(json: bool, time: str, id: str, method: str, path: str, stat
         request: LoggedRequest { id: id.clone(), method: method.clone(), path: path.clone() },
         status: status.to_u64(),
         duration_ms: ms,
+        trace_id: trace_id.clone(),
     })
 }
 
@@ -14278,34 +14865,45 @@ pub fn log_context(req: http.Request) -> LogContext needs { std.sys.Random, std.
         id: request_id_for(req.header("x-request-id") ?? ""),
         method: "${req.method().name()}",
         path: std.text.from_utf8_slice(req.path()) ?? "?",
+        traceparent: kept_traceparent(req.header("traceparent") ?? ""),
     }
 }
 
-/// Writes a finished request's line to `log`'s channels, when its level is
-/// high enough.
-fn log_request(log: LogOptions, id: str, method: str, path: str, status: u16, started: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+/// Writes a finished request's line to `log`'s channels, when one of them
+/// takes its level.
+fn log_request(log: LogOptions, id: str, method: str, path: str, status: u16, started: u64, trace_id: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let level: std.log.Level = if status >= 500 { .Error } else { .Info }
-    if level.severity() < log.min.severity() { return }
+    if !log.wants(level) { return }
     let time = std.time.format_rfc3339(std.sys.Clock.wall())
     let ms = (std.sys.Clock.now() - started) / 1_000_000
-    write_log(log, request_line(log.json, time, id, method, path, status, ms))
+    write_log(log, level, request_line(log.json, time, id, method, path, status, ms, trace_id))
 }
 
 /// The app in scope, giving each response its request's ID and, when `write`,
 /// logging a line for it to `log`'s channels. With `streams`, an answer marked
 /// for the broadcast layer is not logged here: that layer logs what it sends.
+/// With `log.trace`, each request is also written as a server span.
 pub layer RequestLog(write: bool, log: LogOptions, streams: bool): http.App needs { http.App, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
         let started = std.sys.Clock.now()
         let context = log_context(req)
+        let tracing = !log.trace.is_empty()
+        let began: i64 = if tracing { std.sys.Clock.wall().ns } else { 0 }
         // The app may match the path again as it goes, so it is kept from before.
         let answer = http.App.handle(mut req)
         // The app's lines named the ID it answered with.
         let id = answer.header(REQUEST_ID) ?? context.id.clone()
         let marked = streams && answer.status == 501 && answer.header(BROADCAST_MARK) is .Some(_)
-        if write && !marked { log_request(log, id, context.method, context.path, answer.status, started) }
+        let trace_id = ""
+        if tracing && !marked {
+            let span = trace_of(id, context.traceparent)
+            trace_id = span.trace_id.clone()
+            let route = if req.route_pattern() is .Some(pattern) { pattern.to_owned() } else { "" }
+            write_request_span(log, span, context.method, context.path, route, answer.status, began)
+        }
+        if write && !marked { log_request(log, id, context.method, context.path, answer.status, started, trace_id) }
         if answer.header(REQUEST_ID) is .Some(_) { return answer }
         answer.with_header(REQUEST_ID, id)
     }
