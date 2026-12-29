@@ -690,6 +690,15 @@ marrow.query("posts").where_exists(comments)
 
 Policies and soft deletes are not applied inside a subquery by themselves, and there are no table aliases, so a subquery cannot be tied to its own table.
 
+**In parts.** `chunk` and `chunk_by_id` hand a long list to your function a part at a time; return `false` to stop, and they return `false` too.
+
+```blood
+let _ = marrow.query("users").order_by("id").chunk<models.User>(500, { users => greet(users)? })?
+let _ = marrow.query("posts").where_eq("draft", 1).chunk_by_id<models.Post>(100, { p => p.id }, { posts => publish(posts)? })?
+```
+
+Use `chunk_by_id` when the function changes or deletes what the query reads: `chunk` counts its way along the sort, so rows that leave make it skip others. `chunk` needs an `order_by`; `chunk_by_id` sorts by `id` (pass `true` last for newest first) and takes no joins or groups. The function's failures come out of the call.
+
 A scope is a function that narrows a query:
 
 ```blood
