@@ -413,11 +413,17 @@ let greeting = marrow.cache_get("greeting")?
 let total = marrow.cache_remember("posts:total", 3600, || -> i64 { 42 })?
 ```
 
-Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `cache_forget`, `cache_flush`, `cache_increment`, `cache_decrement`, `cache_many` (values in the order of the keys), `cache_put_many` (`(key, value)` pairs, one lifetime; up to 1000 are written as one statement), and `cache_put_json`/`cache_get_json` for types with `@derive(std.Json)`. The `make` closure of `cache_remember` cannot fail: handle errors inside it, or use `cache_get_json` and `cache_put_json`. As in Laravel Rust there is no forever and there are no tags.
+Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `cache_forget`, `cache_flush`, `cache_increment`, `cache_decrement`, `cache_many` (values in the order of the keys), `cache_put_many` (`(key, value)` pairs, one lifetime; up to 1000 are written as one statement), and `cache_put_json`/`cache_get_json` for types with `@derive(std.Json)`. The `make` closure of `cache_remember` cannot fail: handle errors inside it, or use `cache_get_json` and `cache_put_json`. A lock's owner token can be passed on, for example in a job's payload: `marrow.refresh_lock(name, owner, seconds)` extends it for whoever holds that token, `lock_owner(name)` says who does, and `release_lock` gives it up. As in Laravel Rust there is no forever and there are no tags.
 
 **Prefixes.** `marrow.prefixed_cache("shop:")` has `put`, `get`, `many`, `decrement`, `remember`, `flush` and the rest, under that prefix; its `flush` removes only its own entries. There is no app-wide prefix setting: each app keeps its cache in its own database.
 
 **Upkeep.** `blood run -- cache:clear [--prefix=P]` (or `cache_flush`) empties the cache. Held locks (`lock`, unique jobs, `without_overlapping`, scheduled tasks), what running jobs asked of the queue and a `queue:restart` stay; rate limits are in another table and are not touched. Expired entries are never read but stay in the table until `cache:prune` (or `cache_prune`) deletes them: run it from cron, or call `marrow.cache_prune` in a scheduled task. **Apps made earlier** add the two commands by copying the `cache:clear` branch from `starter/main.blood`.
+
+**Stale-while-revalidate.** `marrow.cache_flexible("stats", 60, 600, || -> i64 { count() })` keeps a value for ten minutes and calls it fresh for one. After that, one caller makes it again while the others still get the old one. Unlike Laravel, that caller waits for it: Blood cannot run work after a response.
+
+**Memo and once.** `let memo = marrow.cache_memo()` in a handler or job reads each key from the database once; `memo.put`, `forget`, `increment` and the rest are read back afresh. `let plans: marrow.Once<str> = marrow.once_values()` then `plans.get("team:4", { => load_plan(4) })` makes a value once. Both live in your variable, so nothing carries over to another request.
+
+**Stores.** `marrow.CacheStore` is a service (`get`, `put`, `add`, `increment`, `forget`, `flush`, and `marrow.stored_remember`) with layers you choose: `marrow.DatabaseStore`, `marrow.MemoryStore(10000)` (this process only, at most that many entries, empty after a restart) or one you write for another backend, which reports `marrow.CacheFailed`. `provide { marrow.DatabaseStore, marrow.MemoryFallback(1000) }` answers from memory while the database store fails; `forget` and `flush` still fail then. To use a store in handlers, provide it in `serve_app` around `App.Web` and add `marrow.CacheStore` to the `needs` of what reaches it (tests that provide `App.Web` need a store too). The `cache_*` functions, locks and rate limits always use the database. There is no Redis store.
 
 ## Notifications
 
@@ -866,6 +872,15 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 
 ## Limits and schedules
 
+- **Named limiters** hold several limits, per second, minute, hour or day, for each client or by a key of your own. In `http/middleware/app.blood`, above `route_middleware`:
+
+  ```blood
+  if name == "throttle:uploads" {
+      return marrow.named_throttle(req, name, [marrow.per_minute(10), marrow.per_day(1000).by("all")], mut session)?
+  }
+  ```
+
+  then `r.protect("uploads.store", "throttle:uploads")`. A request must be within every limit, and a refused one counts toward none. `per(max, seconds)` takes up to a day. Seconds are whole clock seconds. Outside routes, `marrow.limit_remaining(key, max, seconds)` and `marrow.clear_limit(key)` go with `too_many`.
 - `marrow.too_many(key, max, seconds)` limits anything; the `token` middleware allows each account 60 requests a minute. Each use is counted in one statement, so requests arriving together cannot pass the limit (on PostgreSQL they take turns under a lock). A password try is counted before the password is checked.
 - `r.protect("comments.store", "throttle:10")` allows 10 requests a minute on a route; `throttle:100,5` is 100 in five minutes (at most `,1440`, a day). Routes with the same numbers share a count; a third part, as `throttle:5,1,uploads`, keeps one apart. A signed-in user is counted by account. A guest is counted by address behind a trusted proxy (`APP_TRUST_PROXY=true`); **without one all guests share one count**, so one visitor can use it up for the others.
 - A request over a limit gets 429 (JSON for an API client) with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0` and `X-RateLimit-Reset`. Other responses of a throttled route, and of one behind `token`, carry `X-RateLimit-Limit` and `X-RateLimit-Remaining`, when `middleware.after` returns `marrow.route_after(name, mut session, response)`, as a new app's does. Apps made earlier are limited without it, but need that line for the headers.

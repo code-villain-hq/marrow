@@ -4221,6 +4221,20 @@ fn count_use(key: str, max: i64, seconds: i64) -> bool needs { sql.Db, std.sys.C
     sql"INSERT INTO rate_hits(key, at) SELECT $key, $now WHERE (SELECT COUNT(*) FROM rate_hits WHERE key = $key) < $max".exec()? == 0
 }
 
+/// How many more uses `too_many` would allow now, without counting one.
+pub fn limit_remaining(key: str, max: i64, seconds: i64) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let since = std.sys.Clock.wall().ns / 1_000_000_000 - seconds
+    let used = sql"SELECT COUNT(*) FROM rate_hits WHERE key = $key AND at > $since".scalar<i64>()?
+    if used < max { max - used } else { 0 }
+}
+
+/// Forgets the uses counted under `key`, such as after a successful sign-in.
+/// Never build `key` from a visitor's input alone: that would let them reset
+/// any limit.
+pub fn clear_limit(key: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM rate_hits WHERE key = $key".exec()?
+}
+
 /// Removes the newest use of `key`, and only that one: earlier ones stay.
 fn take_back(key: str) needs { sql.Db } fails { sql.Error } {
     let delete = if on_postgres() {
@@ -4280,6 +4294,93 @@ fn client_limited(req: http.Request, config: SessionConfig, action: str, max: i6
     let since = std.sys.Clock.wall().ns / 1_000_000_000 - 60
     let _ = sql"DELETE FROM rate_hits WHERE substr(key, 1, 7) = 'client:' AND at <= $since".exec()?
     too_many("client:$action:$address", max, 60)?
+}
+"## },
+        File { path: "vendor/marrow/cache/memo.blood", text: r##"namespace marrow
+
+// Values remembered for as long as their owner lives. Make one inside a
+// handler, job or command and it goes when that returns, so nothing is carried
+// from one request to the next: Blood has no global state to keep it in.
+
+/// The application cache, reading each key from the database once. Writes
+/// through it are read back afresh; writes made any other way are not seen
+/// until a new memo is made. An entry that expires while the memo holds it is
+/// still returned.
+pub struct CacheMemo {
+    priv found: Map<str, Option<str>>
+}
+
+pub fn cache_memo() -> CacheMemo { CacheMemo { found: Map.new() } }
+
+pub fn CacheMemo.get(mut memo: CacheMemo, key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if memo.found.get_cloned(key.clone()) is .Some(known) { return known }
+    let value = cache_get(key)?
+    memo.found.insert(key.clone(), value.clone())
+    value
+}
+
+pub fn CacheMemo.has(mut memo: CacheMemo, key: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    memo.get(key)?.is_some()
+}
+
+pub fn CacheMemo.put(mut memo: CacheMemo, key: str, value: str, seconds: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = memo.found.remove(key.clone())
+    cache_put(key, value, seconds)?
+}
+
+pub fn CacheMemo.add(mut memo: CacheMemo, key: str, value: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = memo.found.remove(key.clone())
+    cache_add(key, value, seconds)?
+}
+
+pub fn CacheMemo.pull(mut memo: CacheMemo, key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = memo.found.remove(key.clone())
+    cache_pull(key)?
+}
+
+pub fn CacheMemo.forget(mut memo: CacheMemo, key: str) needs { sql.Db } fails { sql.Error } {
+    let _ = memo.found.remove(key.clone())
+    cache_forget(key)?
+}
+
+pub fn CacheMemo.increment(mut memo: CacheMemo, key: str, seconds: i64, by: i64 = 1) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = memo.found.remove(key.clone())
+    cache_increment(key, seconds, by)?
+}
+
+/// `cache_get_json`, reading the key once.
+pub fn CacheMemo.get_json<T: std.Json>(mut memo: CacheMemo, key: str) -> Option<T> needs { sql.Db, std.sys.Clock } fails { sql.Error, std.json.Bad } {
+    let .Some(text) = memo.get(key)? else { return .None }
+    .Some(std.json.decode<T>(text)?)
+}
+
+/// `cache_remember`, reading the key once.
+pub fn CacheMemo.remember<T: std.Json>(mut memo: CacheMemo, key: str, seconds: i64, make: () -> T) -> T needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if memo.found.get_cloned(key.clone()) is .Some(.Some(text)) {
+        let known: Option<T> = try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None }
+        if known is .Some(value) { return value }
+    }
+    let value = cache_remember(key, seconds, make)?
+    memo.found.insert(key.clone(), .Some(std.json.encode(value)))
+    value
+}
+
+/// Values made once each, as Laravel's `once`:
+///
+///     let plans: marrow.Once<str> = marrow.once_values()
+///     let plan = plans.get("team:4", { => load_plan(4) })
+pub struct Once<T> {
+    priv made: Map<str, T>
+}
+
+pub fn once_values<T>() -> Once<T> { Once { made: Map.new() } }
+
+/// The value under `key`, made by `make` the first time it is asked for.
+pub fn Once.get<T: std.Clone>(mut once: Once<T>, key: str, make: () -> T) -> T {
+    if once.made.get_cloned(key.clone()) is .Some(value) { return value }
+    let value = make()
+    once.made.insert(key.clone(), value.clone())
+    value
 }
 "## },
         File { path: "vendor/marrow/cache/pages.blood", text: r##"namespace marrow
@@ -4632,6 +4733,10 @@ pub fn PrefixedCache.remember<T: std.Json>(cache: PrefixedCache, key: str, secon
     cache_remember(cache.key(key), seconds, make)?
 }
 
+pub fn PrefixedCache.flexible<T: std.Json>(cache: PrefixedCache, key: str, fresh: i64, stale: i64, make: () -> T) -> T needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_flexible(cache.key(key), fresh, stale, make)?
+}
+
 /// `cache_flush` for this prefix's entries only, saying how many went.
 pub fn PrefixedCache.flush(cache: PrefixedCache) -> i64 needs { sql.Db } fails { sql.Error } {
     flush_entries(cache.prefix.clone())?
@@ -4793,6 +4898,23 @@ pub fn release_lock(name: str, owner: str) -> bool needs { sql.Db } fails { sql.
     sql"DELETE FROM cache WHERE key = $key AND value = $owner".exec()? == 1
 }
 
+/// Gives a lock `seconds` from now (0 keeps it until released), if `owner`
+/// still holds it, and says whether it did. A lock that has lapsed is not
+/// taken back. The owner token may be handed to another process, such as in a
+/// job's payload, to refresh or release the lock there.
+pub fn refresh_lock(name: str, owner: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if seconds < 0 { return false }
+    let key = "marrow_lock:$name"
+    let now = now_seconds()
+    let expires = if seconds > 0 { now + seconds } else { 9_000_000_000_000 }
+    sql"UPDATE cache SET expires = $expires WHERE key = $key AND value = $owner AND expires > $now".exec()? == 1
+}
+
+/// The owner token of whoever holds the lock, or `.None` when it is free.
+pub fn lock_owner(name: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_get("marrow_lock:$name")?
+}
+
 /// Releases the lock whoever holds it.
 pub fn force_release_lock(name: str) needs { sql.Db } fails { sql.Error } {
     let key = "marrow_lock:$name"
@@ -4863,6 +4985,260 @@ pub fn cache_remember<T: std.Json>(key: str, seconds: i64, make: () -> T) -> T n
     if found is .Some(value) { return value }
     let value = make()
     cache_put(key, std.json.encode(value), seconds)?
+    value
+}
+
+/// The longest one caller's claim to refresh a stale value lasts.
+const REFRESH_CLAIM_SECONDS: i64 = 60
+
+/// Stale-while-revalidate. A value is fresh for `fresh` seconds and kept for
+/// `stale` seconds, counted from when it was made. A fresh one is returned as
+/// it is. Once it is stale, one caller makes it again while the others go on
+/// getting the old one. Blood cannot run work after a response, so that one
+/// caller waits for `make`. With nothing kept, each caller runs `make`.
+///
+/// Keeps when the value was made under `<key>:marrow_flexible`.
+pub fn cache_flexible<T: std.Json>(key: str, fresh: i64, stale: i64, make: () -> T) -> T needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let made_key = "$key:marrow_flexible"
+    let found = cache_many([key.clone(), made_key.clone()])?
+    if found[0] is .Some(text) && found[1] is .Some(made) {
+        let kept: Option<T> = try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None }
+        if kept is .Some(value) {
+            if now_seconds() < (std.num.parse_i64(made) ?? 0) + fresh { return value }
+            let claim = "flexible:$key"
+            if !take_lock(claim, made, REFRESH_CLAIM_SECONDS)? { return value }
+            defer drop_claim(claim, made)?
+            // Another caller may have finished between the read and the claim.
+            if (cache_get(made_key)? ?? "") != made { return value }
+            return put_flexible(key, made_key, stale, make)?
+        }
+    }
+    put_flexible(key, made_key, stale, make)?
+}
+
+fn put_flexible<T: std.Json>(key: str, made_key: str, stale: i64, make: () -> T) -> T needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let value = make()
+    let now = now_seconds()
+    cache_put_many([(key.clone(), std.json.encode(value)), (made_key.clone(), "$now")], stale)?
+    value
+}
+
+fn drop_claim(claim: str, owner: str) needs { sql.Db } fails { sql.Error } {
+    let _ = release_lock(claim, owner)?
+}
+"## },
+        File { path: "vendor/marrow/cache/stores.blood", text: r##"namespace marrow
+
+// A cache behind a service, so an app can choose where values live: the
+// database, this process's memory, or a driver of its own, which is a layer of
+// `CacheStore`. The `cache_*` functions, locks and rate limits always use the
+// database.
+
+/// A store could not be read or written.
+@derive(Show)
+pub struct CacheFailed {
+    pub message: str
+}
+
+pub service CacheStore {
+    /// The value under `key`, unless it has expired or was never put.
+    fn get(key: str) -> Option<str> fails { CacheFailed };
+    fn put(key: str, value: str, seconds: i64) fails { CacheFailed };
+    /// Keeps `value` only if nothing unexpired is under `key`. Zero seconds or
+    /// less stores nothing.
+    fn add(key: str, value: str, seconds: i64) -> bool fails { CacheFailed };
+    /// Adds `by` to the number under `key`; a missing key starts from zero and
+    /// lasts `seconds`.
+    fn increment(key: str, seconds: i64, by: i64) -> i64 fails { CacheFailed };
+    fn forget(key: str) fails { CacheFailed };
+    fn flush() fails { CacheFailed };
+}
+
+/// The application cache of the database, as `cache_put` and the rest use it.
+pub layer DatabaseStore: CacheStore needs { sql.Db, std.sys.Clock } {
+    fn get(key: str) -> Option<str> fails { CacheFailed } {
+        try { cache_get(key)? } catch { e => fail CacheFailed { message: "$e" } }
+    }
+    fn put(key: str, value: str, seconds: i64) fails { CacheFailed } {
+        try { cache_put(key, value, seconds)? } catch { e => fail CacheFailed { message: "$e" } }
+    }
+    fn add(key: str, value: str, seconds: i64) -> bool fails { CacheFailed } {
+        try { cache_add(key, value, seconds)? } catch { e => fail CacheFailed { message: "$e" } }
+    }
+    fn increment(key: str, seconds: i64, by: i64) -> i64 fails { CacheFailed } {
+        try { cache_increment(key, seconds, by)? } catch { e => fail CacheFailed { message: "$e" } }
+    }
+    fn forget(key: str) fails { CacheFailed } {
+        try { cache_forget(key)? } catch { e => fail CacheFailed { message: "$e" } }
+    }
+    fn flush() fails { CacheFailed } {
+        try { cache_flush()? } catch { e => fail CacheFailed { message: "$e" } }
+    }
+}
+
+struct MemoryEntry {
+    value: str
+    expires: i64
+}
+
+/// The entry under `key` that is still good at `now`.
+fn live(items: std.SecureMap<str, MemoryEntry>, key: str, now: i64) -> Option<str> {
+    match items.get_view(key) {
+        .Some(entry) => if entry.expires > now { .Some(entry.value.clone()) } else { .None }
+        .None => .None
+    }
+}
+
+/// Keeps at most `max` entries: expired ones go first, then a tenth of the
+/// rest, those soonest to expire.
+fn keep_entry(mut items: std.SecureMap<str, MemoryEntry>, key: str, value: str, expires: i64, now: i64, max: u64) {
+    if max == 0 { return }
+    if !items.contains(key.clone()) && items.len() >= max {
+        let ages: Vec<i64> = []
+        for held in items.keys() {
+            if items.get_view(held) is .Some(entry) {
+                if entry.expires <= now { let _ = items.remove(held.clone()) } else { ages.push(entry.expires) }
+            }
+        }
+        if items.len() >= max {
+            ages.sort()
+            let cut = ages[max / 10]
+            let over = max / 10 + 1
+            let gone: u64 = 0
+            for held in items.keys() {
+                if gone == over { break }
+                if items.get_view(held) is .Some(entry) && entry.expires <= cut {
+                    let _ = items.remove(held.clone())
+                    gone += 1
+                }
+            }
+        }
+    }
+    items.insert(key.clone(), MemoryEntry { value: value.clone(), expires })
+}
+
+
+fn empty_memory() -> std.sync.Mutex<std.SecureMap<str, MemoryEntry>> needs { std.sys.Random } fails { std.sys.IoError } {
+    std.sync.Mutex.new(std.SecureMap.new()?)
+}
+
+fn memory_get(items: std.sync.Mutex<std.SecureMap<str, MemoryEntry>>, key: str, now: i64) -> Option<str> {
+    std.sync.Mutex.with(items, |mut all: std.SecureMap<str, MemoryEntry>| live(all, key, now))
+}
+
+fn memory_put(items: std.sync.Mutex<std.SecureMap<str, MemoryEntry>>, key: str, value: str, seconds: i64, now: i64, max: u64) {
+    std.sync.Mutex.with(items, |mut all: std.SecureMap<str, MemoryEntry>| {
+        if seconds > 0 { keep_entry(mut all, key, value, now + seconds, now, max) } else { let _ = all.remove(key.clone()) }
+    })
+}
+
+fn memory_add(items: std.sync.Mutex<std.SecureMap<str, MemoryEntry>>, key: str, value: str, seconds: i64, now: i64, max: u64) -> bool {
+    if seconds <= 0 { return false }
+    std.sync.Mutex.with(items, |mut all: std.SecureMap<str, MemoryEntry>| {
+        if live(all, key, now).is_some() { return false }
+        keep_entry(mut all, key, value, now + seconds, now, max)
+        true
+    })
+}
+
+fn memory_increment(items: std.sync.Mutex<std.SecureMap<str, MemoryEntry>>, key: str, seconds: i64, by: i64, now: i64, max: u64) -> i64 fails { CacheFailed } {
+    let sum = std.sync.Mutex.with(items, |mut all: std.SecureMap<str, MemoryEntry>| -> Option<i64> {
+        let number: i64 = 0
+        let expires = now + seconds
+        if all.get_view(key) is .Some(entry) && entry.expires > now {
+            number = std.num.parse_i64(entry.value) ?? 0
+            expires = entry.expires
+        }
+        if (by > 0 && number > std.i64.MAX - by) || (by < 0 && number < std.i64.MIN - by) { return .None }
+        let total = number + by
+        keep_entry(mut all, key, "$total", expires, now, max)
+        .Some(total)
+    })
+    let .Some(total) = sum else { fail CacheFailed { message: "the number under `$key` is out of range" } }
+    total
+}
+
+fn memory_forget(items: std.sync.Mutex<std.SecureMap<str, MemoryEntry>>, key: str) {
+    std.sync.Mutex.with(items, |mut all: std.SecureMap<str, MemoryEntry>| { let _ = all.remove(key.clone()) })
+}
+
+fn memory_flush(items: std.sync.Mutex<std.SecureMap<str, MemoryEntry>>) {
+    std.sync.Mutex.with(items, |mut all: std.SecureMap<str, MemoryEntry>| {
+        for held in all.keys() { let _ = all.remove(held.clone()) }
+    })
+}
+
+/// A cache in this process's memory, of at most `max` entries, shared by the
+/// threads it is provided around. It is empty after a restart, other processes
+/// do not see it and `cache:clear` cannot reach it. A full store drops entries
+/// early, so do not keep in it what must last.
+pub layer MemoryStore(max: u64): CacheStore needs { std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let items: std.sync.Mutex<std.SecureMap<str, MemoryEntry>> = empty_memory()?
+
+    fn get(key: str) -> Option<str> fails { CacheFailed } { memory_get(items, key, now_seconds()) }
+    fn put(key: str, value: str, seconds: i64) fails { CacheFailed } { memory_put(items, key, value, seconds, now_seconds(), max) }
+    fn add(key: str, value: str, seconds: i64) -> bool fails { CacheFailed } { memory_add(items, key, value, seconds, now_seconds(), max) }
+    fn increment(key: str, seconds: i64, by: i64) -> i64 fails { CacheFailed } { memory_increment(items, key, seconds, by, now_seconds(), max)? }
+    fn forget(key: str) fails { CacheFailed } { memory_forget(items, key) }
+    fn flush() fails { CacheFailed } { memory_flush(items) }
+}
+
+/// Failover: `provide { marrow.DatabaseStore, marrow.MemoryFallback(1000) }`.
+/// While the store underneath fails, this process's memory answers, so values
+/// and counts then differ between processes. `forget` and `flush` still fail
+/// with it, as what it keeps would come back.
+pub layer MemoryFallback(max: u64): CacheStore needs { CacheStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let items: std.sync.Mutex<std.SecureMap<str, MemoryEntry>> = empty_memory()?
+
+    fn get(key: str) -> Option<str> fails { CacheFailed } {
+        try { CacheStore.get(key)? } catch { e => {
+            using_memory("$e")
+            memory_get(items, key, now_seconds())
+        } }
+    }
+    fn put(key: str, value: str, seconds: i64) fails { CacheFailed } {
+        try {
+            CacheStore.put(key, value, seconds)?
+            memory_forget(items, key)
+        } catch { e => {
+            using_memory("$e")
+            memory_put(items, key, value, seconds, now_seconds(), max)
+        } }
+    }
+    fn add(key: str, value: str, seconds: i64) -> bool fails { CacheFailed } {
+        try { CacheStore.add(key, value, seconds)? } catch { e => {
+            using_memory("$e")
+            memory_add(items, key, value, seconds, now_seconds(), max)
+        } }
+    }
+    fn increment(key: str, seconds: i64, by: i64) -> i64 fails { CacheFailed } {
+        try { CacheStore.increment(key, seconds, by)? } catch { e => {
+            using_memory("$e")
+            memory_increment(items, key, seconds, by, now_seconds(), max)?
+        } }
+    }
+    fn forget(key: str) fails { CacheFailed } {
+        memory_forget(items, key)
+        CacheStore.forget(key)?
+    }
+    fn flush() fails { CacheFailed } {
+        memory_flush(items)
+        CacheStore.flush()?
+    }
+}
+
+fn using_memory(reason: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("cache: using memory, as the store failed: $reason")
+}
+
+/// `cache_remember` over the store in scope.
+pub fn stored_remember<T: std.Json>(key: str, seconds: i64, make: () -> T) -> T needs { CacheStore } fails { CacheFailed } {
+    if CacheStore.get(key)? is .Some(text) {
+        let kept: Option<T> = try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None }
+        if kept is .Some(value) { return value }
+    }
+    let value = make()
+    CacheStore.put(key, std.json.encode(value), seconds)?
     value
 }
 "## },
@@ -15204,6 +15580,67 @@ pub fn route_after(name: str, mut session: Session, move response: http.Response
         return response.with_header("X-RateLimit-Limit", "$limit").with_header("X-RateLimit-Remaining", "$remaining")
     }
     response
+}
+
+/// One of the limits of a named limiter: `max` requests in `seconds`, counted
+/// for each client, or together for all who share `key`.
+pub struct Limit {
+    pub max: i64
+    pub seconds: i64
+    pub key: str = ""
+}
+
+/// `max` requests in each clock second.
+pub fn per_second(max: i64) -> Limit { Limit { max, seconds: 1 } }
+pub fn per_minute(max: i64) -> Limit { Limit { max, seconds: 60 } }
+pub fn per_hour(max: i64) -> Limit { Limit { max, seconds: 3600 } }
+pub fn per_day(max: i64) -> Limit { Limit { max, seconds: 86_400 } }
+/// `max` requests in `seconds`, at most a day.
+pub fn per(max: i64, seconds: i64) -> Limit { Limit { max, seconds } }
+
+/// Counts by `key`, such as "team:4" or "all", in place of the client.
+pub fn Limit.by(limit: Limit, key: str) -> Limit { Limit { max: limit.max, seconds: limit.seconds, key: key.clone() } }
+
+/// A named limiter, for `http/middleware/app.blood`:
+///
+///     if name == "throttle:uploads" {
+///         return marrow.named_throttle(req, name, [marrow.per_minute(10), marrow.per_day(100)], mut session)?
+///     }
+///
+/// A request must be within every limit, and one that is refused counts toward
+/// none of them. Routes using one name share its counts. A limit that cannot
+/// be kept, or no limit at all, refuses the request.
+pub fn named_throttle(req: http.Request, name: str, limits: Vec<Limit>, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let broken = limits.is_empty()
+    for limit in limits {
+        if limit.max <= 0 || limit.seconds <= 0 || limit.seconds > MAX_THROTTLE_MINUTES * 60 { broken = true }
+    }
+    if broken {
+        std.sys.Stdio.eprintln("unusable limits for middleware: $name")
+        return .Some(server_error())
+    }
+    // Keys and addresses come and go, so their old rows are removed here.
+    let since = std.sys.Clock.wall().ns / 1_000_000_000 - MAX_THROTTLE_MINUTES * 60
+    let _ = sql"DELETE FROM rate_hits WHERE substr(key, 1, 15) = 'throttle:named|' AND at <= $since".exec()?
+    let client = throttle_client(req, session)?
+    let counted: Vec<str> = []
+    let tightest = RouteCount { name: name.clone(), limit: 0, remaining: std.i64.MAX }
+    for limit in limits {
+        let seconds = limit.seconds
+        let key = if limit.key.is_empty() { "throttle:named|$seconds|$name|$client" } else { "throttle:named|$seconds|$name|by:${limit.key}" }
+        let quota = take_use(key, limit.max, seconds)?
+        if quota.refused {
+            for earlier in counted { take_back(earlier)? }
+            return .Some(throttled(req, quota, session))
+        }
+        counted.push(key)
+        if quota.remaining < tightest.remaining {
+            tightest.limit = quota.limit
+            tightest.remaining = quota.remaining
+        }
+    }
+    session.counted.push(tightest)
+    .None
 }
 "## },
         File { path: "vendor/marrow/http/typed_input.blood", text: r##"namespace marrow

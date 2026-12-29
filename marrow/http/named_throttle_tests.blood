@@ -1,0 +1,99 @@
+namespace marrow
+
+/// One page behind a named limiter.
+layer NamedPages: http.App needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/x", 1)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = testing_config()
+        config.trust_proxy = true
+        let session = Session.load(req, config, 0) ?? Session.guest()
+        session.trust_links(config)
+        try {
+            let limits: Vec<Limit> = [per_minute(3), per_day(5)]
+            let which = req.header("x-limits") ?? ""
+            if which == "shared" { limits = [per_minute(5), per_hour(2).by("all")] }
+            if which == "second" { limits = [per_second(1)] }
+            if which == "none" { limits = [] }
+            if which == "zero" { limits = [per_minute(0)] }
+            if which == "long" { limits = [per(5, 86_401)] }
+            let refused = named_throttle(req, "throttle:test", limits, mut session)?
+            match refused {
+                .Some(found) => found
+                .None => route_after("throttle:test", mut session, http.Response.text(200, "ok"))
+            }
+        } catch { e => {
+            std.sys.Stdio.eprintln("$e")
+            server_error()
+        } }
+    }
+}
+
+test "a named limiter holds every limit and reports the tightest" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, NamedPages } {
+        throttle_setup()?
+        let one = "x-forwarded-for: 10.0.0.1\r\n"
+        let first = http.call(.Get, "/x", one)
+        assert first.header("X-RateLimit-Limit") is .Some(limit) && limit == "3"
+        assert first.header("X-RateLimit-Remaining") is .Some(left) && left == "2"
+        for _ in 0..2 { assert http.call(.Get, "/x", one).status == 200 }
+        let over = http.call(.Get, "/x", one)
+        assert over.status == 429
+        assert over.header("Retry-After") is .Some(wait) && wait == "60"
+        assert http.call(.Get, "/x", "x-forwarded-for: 10.0.0.2\r\n").status == 200
+    }
+}
+
+test "a request refused by one limit counts toward none" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, NamedPages } {
+        throttle_setup()?
+        let one = "x-limits: shared\r\nx-forwarded-for: 10.0.0.1\r\n"
+        let two = "x-limits: shared\r\nx-forwarded-for: 10.0.0.2\r\n"
+        assert http.call(.Get, "/x", one).status == 200
+        assert http.call(.Get, "/x", two).status == 200
+        for _ in 0..4 { assert http.call(.Get, "/x", one).status == 429 }
+        // Only the one request that passed is counted for this client.
+        assert limit_remaining("throttle:named|60|throttle:test|ip:10.0.0.1", 5, 60)? == 4
+        clear_limit("throttle:named|3600|throttle:test|by:all")?
+        assert http.call(.Get, "/x", one).status == 200
+    }
+}
+
+test "a named limiter with unusable limits refuses" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, NamedPages } {
+        throttle_setup()?
+        for which in ["none", "zero", "long"] {
+            assert http.call(.Get, "/x", "x-limits: $which\r\n").status == 500
+        }
+        assert http.call(.Get, "/x", "x-limits: second\r\n").status == 200
+        assert http.call(.Get, "/x", "x-limits: second\r\n").status == 429
+    }
+}
+
+test "PostgreSQL: a named limiter gives back what a refused request took" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pkg_cache_named")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let all = auth_migrations(1)
+            all.append_move(role_migrations(3))
+            all.append_move(account_migrations(4))
+            all.append_move(sign_in_migrations(10))
+            all.append_move(limit_migrations(11))
+            let _ = migrate(all)?
+            provide { NamedPages } {
+                let one = "x-limits: shared\r\nx-forwarded-for: 10.0.0.1\r\n"
+                let two = "x-limits: shared\r\nx-forwarded-for: 10.0.0.2\r\n"
+                assert http.call(.Get, "/x", one).status == 200
+                assert http.call(.Get, "/x", two).status == 200
+                assert http.call(.Get, "/x", one).status == 429
+                assert limit_remaining("throttle:named|60|throttle:test|ip:10.0.0.1", 5, 60)? == 4
+            }
+            drop_schema("marrow_t_pkg_cache_named")?
+        }
+    } }
+}
