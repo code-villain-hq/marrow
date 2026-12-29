@@ -575,6 +575,7 @@ Tokens made by `/tokens` and `/api/tokens` do not expire. Changing or resetting 
 ## Flags, commands, pages and languages
 
 - `marrow.feature_enabled("name")`, switched with `blood run -- feature:on name`. Needs `marrow.feature_migrations(n)`.
+- Per user or other scope: `marrow.feature_value("button", marrow.user_scope(id), || -> str { "blue" })` asks the closure once and keeps the answer (`feature_active` for on/off; `"false"` is inactive). Change it with `activate_feature`, `deactivate_feature`, `forget_feature`, `set_feature_everyone` (stored scopes only) or `feature:purge name`. Needs `marrow.feature_scope_migrations(n)`.
 - Add your own commands in `console/commands.blood`.
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`.
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).

@@ -64,7 +64,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | HTTP client | Blood | `pkg/http` |
 | WebSockets | Blood | `pkg/http` |
 | Concurrency and tasks, Processes | Partial | requests are served on several threads with connection and time limits; `std.tasks` and `marrow.together` run work beside each other, only as far as threads are spare; no async, so hashing and queries hold their thread |
-| Feature flags | Partial | on or off for everyone, `feature:on` and `feature:off` |
+| Feature flags | Partial | on or off for everyone (`feature:on`, `feature:off`), and text or on/off values per user or other scope, resolved once and kept (`feature_value`, `activate_feature`, `set_feature_everyone`, `feature:purge`); flags are names in calls, not declared, so there is no route middleware, eager loading or sharing with pages |
 | Localization | Partial | `lang/<locale>.txt` and `Accept-Language`; built-in pages and messages stay English |
 | Events | Blood | call a function, or `marrow.dispatch` a job; the sign-in pages record authentication events for the app to read, with no registered listeners |
 | Workflows | Partial | recorded steps a retried job skips; no timers or signals |
