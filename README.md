@@ -737,6 +737,8 @@ Run migrations with `marrow.migrate`, not `sql.migrate`. Blood 0.0.26 refuses `A
 
 A guest gets no session cookie until there is something to keep: a form with a CSRF token, a message, or a sign-in.
 
+`r.shared_max_age("posts.index", 60)` lets a CDN or proxy answer for a route on its own for 60 seconds (`s-maxage`): what it gives may be that old, and messages do not show on that page. Without it a CDN may sit in front with no setup and stays correct, because it asks each time. Marrow purges nothing.
+
 ### Parts
 
 A part is a piece of a public page that is kept and rebuilt on its own, such as a list of the latest comments on an otherwise unchanging page:
