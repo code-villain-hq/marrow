@@ -1,0 +1,202 @@
+namespace marrow_cli
+
+// `marrow dev`: the app's server and queue worker, built and restarted when a
+// source file changes. Files are watched by asking for their times and sizes a
+// few times a second.
+
+/// Where builds go: `.blood/` is already in the starter's `.gitignore`.
+const DEV_DIR: str = ".blood/dev"
+const POLL_NS: u64 = 500_000_000
+/// A change is built once nothing else has moved for this long.
+const SETTLE_NS: u64 = 200_000_000
+/// How long a process has to end after SIGTERM before it is killed.
+const STOP_NS: u64 = 10_000_000_000
+
+/// A process `dev` started and has not yet seen end.
+struct Running {
+    name: str
+    child: std.sys.IoChild
+}
+
+/// Whether a directory can hold source. `public/` is read from disk by the
+/// running server, so a change there needs no restart.
+pub fn watched_dir(path: str) -> bool {
+    let name = "/$path"
+    !name.contains("/.") && path != "public" && path != "storage" && path != "dist" && path != "target"
+        && !name.ends_with("/node_modules")
+}
+
+/// Whether a change to this file is built: source, language files (read at
+/// start) and the lock file.
+pub fn watched_file(path: str) -> bool {
+    if path == "package.lock" { return true }
+    let name = "/$path"
+    if name.contains("/.") { return false }
+    path.ends_with(".blood") || (path.starts_with("lang/") && path.ends_with(".json"))
+}
+
+/// One line for each watched file under `root`, with its time and size, so that
+/// any edit, addition or removal gives a different text.
+pub fn snapshot(root: str) -> str needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let dirs: Vec<str> = [""]
+    loop (next: u64 = 0) {
+        if next >= dirs.len() { break }
+        let dir = dirs[next].clone()
+        // A directory or file can go away while it is being read.
+        let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("$root/$dir")
+        if entries is .Some(list) {
+            for entry in list {
+                let path = if dir.is_empty() { entry.name.clone() } else { "$dir/${entry.name}" }
+                if entry.kind is .Dir {
+                    if watched_dir(path) { dirs.push(path) }
+                } else if watched_file(path) {
+                    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat("$root/$path")
+                    if stat is .Some(now) { found.push("$path ${now.modified.ns} ${now.len}") }
+                }
+            }
+        }
+        continue(next + 1)
+    }
+    found.sort()
+    let out = ""
+    for line in found { out.push("$line\n") }
+    out
+}
+
+/// Runs the app here until SIGINT or SIGTERM, building and restarting it when
+/// its source changes. A build that fails leaves what is running alone.
+pub fn dev() needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, Refused } {
+    if !std.sys.Fs.exists("package.blood")? || !std.sys.Fs.exists("main.blood")? {
+        fail Refused { reason: "run `marrow dev` in the directory of an app" }
+    }
+    std.sys.Fs.make_dir_all(DEV_DIR)?
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let running = std.Vec.new_linear<Running>()
+    // However this ends, nothing it started is left behind.
+    defer {
+        stop_all(mut running)
+        discard(move running)
+    }
+    std.sys.Stdio.eprintln("dev: building; Ctrl+C stops")
+    let built = ""
+    loop {
+        let seen = snapshot(".")
+        if seen != built {
+            if std.sys.Signals.wait(signals, .Some(SETTLE_NS))? is .Some(_) { break }
+            // Still being written: look again.
+            if snapshot(".") != seen { continue() }
+            // Taken before the build, so an edit made during it is built next.
+            built = seen
+            let ready = build()?
+            // Ctrl+C reaches the build too: do not start what was asked to stop.
+            if std.sys.Signals.try_recv(signals)? is .Some(_) { break }
+            if ready {
+                stop_all(mut running)
+                std.sys.Fs.rename("$DEV_DIR/next", "$DEV_DIR/app")?
+                running.push_linear(start("server", "serve")?)
+                running.push_linear(start("queue worker", "queue:work")?)
+            } else if running.is_empty_linear() {
+                std.sys.Stdio.eprintln("dev: nothing is running; waiting for a change")
+            } else {
+                std.sys.Stdio.eprintln("dev: still running the last good build; waiting for a change")
+            }
+        }
+        report_ended(mut running)
+        if std.sys.Signals.wait(signals, .Some(POLL_NS))? is .Some(_) { break }
+    }
+    std.sys.Stdio.eprintln("dev: stopping")
+}
+
+/// Checks the app, builds it into `next` and applies its migrations. `false`,
+/// after the compiler or the app has said why, when one of them fails.
+fn build() -> bool needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    // A build leaves out what nothing calls, errors in it too: check first.
+    let check = std.sys.command("blood")
+    std.sys.arg(mut check, "check")
+    if !succeeds(mut check)? {
+        std.sys.Stdio.eprintln("dev: the check failed")
+        return false
+    }
+    let compile = std.sys.command("blood")
+    std.sys.arg(mut compile, "build")
+    // A release build of an app takes minutes; this one, seconds after the first.
+    std.sys.arg(mut compile, "--dev")
+    std.sys.arg(mut compile, "-o")
+    std.sys.arg(mut compile, "$DEV_DIR/next")
+    if !succeeds(mut compile)? {
+        std.sys.Stdio.eprintln("dev: the build failed")
+        return false
+    }
+    // Once, here: the server and the worker would otherwise both migrate.
+    let migrate = std.sys.command("$DEV_DIR/next")
+    std.sys.arg(mut migrate, "migrate")
+    if !succeeds(mut migrate)? {
+        std.sys.Stdio.eprintln("dev: the migrations failed")
+        return false
+    }
+    true
+}
+
+/// Runs a command to its end, on this terminal.
+fn succeeds(mut command: std.sys.Command) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    command.stdout = .Inherit
+    command.stderr = .Inherit
+    match std.sys.Process.run_status(command)?.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+}
+
+fn start(name: str, command: str) -> Running needs { std.sys.Process } fails { std.sys.IoError } {
+    let app = std.sys.command("$DEV_DIR/app")
+    std.sys.arg(mut app, command)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    Running { name: name.clone(), child: std.sys.spawn_io(app, options)? }
+}
+
+/// Says which processes ended on their own, and forgets them.
+fn report_ended(mut running: Vec<Running>) needs { std.sys.Stdio, std.sys.Process } {
+    let kept = std.Vec.new_linear<Running>()
+    loop {
+        let process = try { running.pop_linear()? } catch { std.NotFound { .. } => break }
+        let Running { name, child } = move process
+        // A failure here would leave the list unconsumed, so it reads as "still running".
+        let status: Option<Option<std.sys.Exit>> = try child.try_wait()
+        if status is .Some(.Some(ended)) {
+            std.sys.Stdio.eprintln("dev: the $name ended ($ended); it starts again with the next change")
+            child.abort()
+        } else {
+            kept.push_linear(Running { name, child })
+        }
+    }
+    loop {
+        let process = try { kept.pop_linear()? } catch { std.NotFound { .. } => break }
+        running.push_linear(process)
+    }
+    discard(move kept)
+}
+
+/// Ends the list, killing anything still in it.
+fn discard(move running: Vec<Running>) needs { std.sys.Process } {
+    std.Vec.drain_with(move running) { move process =>
+        let Running { name: _, child } = move process
+        child.abort()
+    }
+}
+
+/// Asks each process to end, waits for it, and kills one that does not.
+fn stop_all(mut running: Vec<Running>) needs { std.sys.Process } {
+    loop {
+        let process = try { running.pop_linear()? } catch { std.NotFound { .. } => break }
+        let Running { name: _, child } = move process
+        // Not yet waited for, so the id is still this process.
+        let asked: Option<()> = try std.sys.Process.kill(child.pid().to_u64(), 15)
+        if asked is .Some(_) {
+            let _: Option<Option<std.sys.Exit>> = try child.wait_within(STOP_NS)
+        }
+        // Kills what is still running, and frees the handle either way.
+        child.abort()
+    }
+}

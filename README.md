@@ -36,6 +36,18 @@ blood run marrow_cli.main -- bundle
 blood run marrow_cli.main -- bundle --check
 ```
 
+## Develop an app
+
+In the app's folder, after `blood pkg lock`:
+
+```bash
+marrow dev
+```
+
+It runs the server and `queue:work`, and watches the `.blood` files, `lang/*.json` and `package.lock` (not hidden folders, `public/`, `storage/`, `dist/` or `target/`). After a change it runs `blood check`, then `blood build --dev`, then `migrate` with the new build, and only then restarts both. If one of the three fails, its message is shown and the last good build keeps serving. An error in a test file fails the check too. Ctrl+C stops everything it started.
+
+Set `APP_KEY` to stay signed in across restarts, and restart `marrow dev` after changing `.env`. Files in `public/` are read as they are. Islands still need `./app build`, the scheduler `blood run -- schedule:work`, and the browser a reload by hand.
+
 ## Run the example
 
 ```bash
