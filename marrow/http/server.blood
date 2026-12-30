@@ -9,11 +9,12 @@ namespace marrow
 // in the accept queue, a time limit for receiving a request, and a drain on
 // SIGINT and SIGTERM.
 //
-// A password hash takes 19 MiB and a whole CPU for milliseconds, so only a few
-// run at once: with a thread per hash, 60 threads held over 1 GiB. A request
-// that brings a password takes one of those places for as long as it is
-// handled. The gate is here, around the app, because Blood has no global state:
-// inside `verify_password` it would put a `needs` on every caller.
+// A password hash takes 64 MiB and a whole CPU for a tenth of a second or so,
+// so only a few run at once: with a thread per hash, 60 threads could hold
+// nearly 4 GiB. A request that brings a password takes one of those places for
+// as long as it is handled. The gate is here, around the app, because Blood has
+// no global state: inside `verify_password` it would put a `needs` on every
+// caller.
 
 /// The most serving threads, whatever `WEB_THREADS` says.
 const MAX_THREADS: u64 = 128
@@ -64,17 +65,32 @@ fn count_setting(name: str, fallback: u64) -> u64 needs { std.sys.Env, std.sys.F
 /// thread hashing a password serves nobody else, and an idle one costs little.
 pub fn default_threads(cpus: u64) -> u64 { std.num.clamp(std.num.min(cpus, MAX_THREADS) * 5, 16, 64) }
 
+/// What the password hashes running at once may use, in KiB, when
+/// `PASSWORD_HASHES` is unset.
+const HASH_MEMORY_KIB: u64 = 524288
+
+/// `PASSWORD_HASHES` when it is unset: a hash per CPU, or fewer where that many
+/// at `mem_kib` each would pass `HASH_MEMORY_KIB`.
+fn default_password_hashes(cpus: u64, mem_kib: u32) -> u64 { std.num.clamp(std.num.min(cpus, HASH_MEMORY_KIB / mem_kib.to_u64()), 1, MAX_THREADS) }
+
+/// Whether a request is an API one with a Basic header, whose password
+/// "auth.basic" hashes. The arguments are its path and `Authorization`.
+fn brings_basic(path: str, authorization: str) -> bool {
+    path.starts_with("/api/") && std.text.ascii_lower_str(authorization).starts_with("basic ")
+}
+
 /// Whether handling a request may hash a password: it brings a `password` or
-/// `current_password` field, as every form and API call that hashes does. The
+/// `current_password` field, as every form and API call that hashes does (an
+/// empty password is refused without hashing). The
 /// last three arguments are its method, `Content-Type` and body.
 pub fn brings_password(method: http.Method, kind: str, body: [u8]) -> bool {
     if method == .Get || method == .Head { return false }
-    let text = std.text.from_utf8_slice(body) ?? ""
-    // JSON may spell a key with `\u` escapes, and a form with `%` ones.
-    if kind.starts_with("application/json") { return text.contains("password") || text.contains("\\u") }
+    // A file in a multipart body need not be UTF-8, and its fields still count.
+    let text = std.text.from_utf8_slice(body) ?? std.text.from_utf8_lossy(body)
     if text.contains("password") { return true }
-    // Some routes read JSON whatever the request says it is.
-    if text.contains("\\u") && text.trim().starts_with("{") { return true }
+    // JSON may spell a key with `\u` escapes, and a form with `%` ones. Some
+    // routes read one of them whatever the request says it is.
+    if text.contains("\\u") && (kind.starts_with("application/json") || text.trim().starts_with("{")) { return true }
     if !text.contains("%") { return false }
     for pair in http.Form.parse(text) {
         if pair.0 == "password" || pair.0 == "current_password" { return true }
@@ -89,7 +105,7 @@ layer PasswordGate(permits: u64): http.App needs { http.App } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if !brings_password(req.method(), req.header("content-type") ?? "", req.body_bytes()) { return http.App.handle(mut req) }
+        if !brings_password(req.method(), req.header("content-type") ?? "", req.body_bytes()) && !brings_basic(std.text.from_utf8_slice(req.path()) ?? "", req.header("authorization") ?? "") { return http.App.handle(mut req) }
         slots.acquire(1)
         defer slots.release(1)
         http.App.handle(mut req)
@@ -109,7 +125,7 @@ pub fn server_options(port: u16) -> ServerOptions needs { std.sys.Env, std.sys.F
         // Queries are short, so more readers than CPUs only use memory.
         readers: std.num.min(count_setting("DB_READERS", std.num.min(cpus, threads))?, MAX_THREADS),
         // More hashes than CPUs finish no sooner and only hold memory.
-        password_hashes: std.num.clamp(count_setting("PASSWORD_HASHES", cpus)?, 1, MAX_THREADS),
+        password_hashes: std.num.clamp(count_setting("PASSWORD_HASHES", default_password_hashes(cpus, hash_cost().mem_kib))?, 1, MAX_THREADS),
         max_connections: std.num.max(count_setting("WEB_MAX_CONNECTIONS", 10000)?, 1),
         request_seconds: std.num.clamp(count_setting("WEB_REQUEST_SECONDS", 30)?, 1, 3600),
         stall_seconds: std.num.min(count_setting("WEB_STALL_SECONDS", 10)?, 3600),
