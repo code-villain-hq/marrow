@@ -1,0 +1,89 @@
+namespace marrow
+
+// "password" hashes to 5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8.
+const LEAKED: str = "password"
+const RANGE: str = "1D72CD07550416C216D8AD296BF5C0AE8E0:10\r\n1E4C9B93F3F0682250B6CF8331B7EE68FD8:3730471\r\nFFFFFFD07550416C216D8AD296BF5C0AE8E:0"
+
+fn asks_the_service() needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Stdio, std.test.Asserts } {
+    http.ClientStubCtrl.on_get("/range/5baa6", 200, RANGE)
+    assert !uncompromised(LEAKED)
+    assert uncompromised(LEAKED, 3730471)
+    assert !uncompromised(LEAKED, 3730470)
+    for request in http.ClientStubCtrl.requests() {
+        // Five characters of the digest, and nothing of the password.
+        assert request.url.ends_with("/range/5baa6")
+        assert request.headers.get("add-padding") == .Some("true")
+    }
+}
+
+test "a leaked password is refused and only five digest characters are sent" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.Stdio.Null } { asks_the_service() }
+}
+
+fn service_down() needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Stdio, std.test.Asserts } {
+    http.ClientStubCtrl.on_get("/range/5baa6", 503, "later")
+    assert uncompromised(LEAKED)
+    // No route answers this prefix: the request fails.
+    assert uncompromised("another password entirely")
+    assert !uncompromised("")
+}
+
+test "a service that cannot answer lets the password through, as Laravel does" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.Stdio.Null } { service_down() }
+}
+
+fn only_after_the_other_rules() needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Stdio, std.test.Asserts } {
+    http.ClientStubCtrl.on_get("/range/5baa6", 200, RANGE)
+    let errors = Errors.new()
+    errors.password("password", "short")
+    errors.uncompromised("password", "short")
+    assert http.ClientStubCtrl.requests().len() == 0
+    let fine = Errors.new()
+    fine.uncompromised("password", LEAKED)
+    assert !fine.is_empty()
+}
+
+test "the rule asks nothing about a password already refused" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.Stdio.Null } { only_after_the_other_rules() }
+}
+
+layer BreachedPages: http.App needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { auth_routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = testing_config()
+        let session = try { Session.open(req, config)? } catch {
+            e => return server_error()
+        }
+        if !session.allows(req) { return forbidden() }
+        let signed: Option<http.Response> = match refuse_breached(req, mut session, config) {
+            .Some(refused) => .Some(refused)
+            .None => auth(req, mut session, config)
+        }
+        match signed {
+            .Some(answer) => session.save(answer, config)
+            .None => not_found()
+        }
+    }
+}
+
+priv fn accounts_made() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT COUNT(*) FROM users".scalar<i64>()? }
+
+fn registering(password: str) -> str { "_token=t&name=Ada&email=ada%40example.com&password=$password&password_confirmation=$password" }
+
+test "the built-in register page refuses a leaked password" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, BreachedPages } {
+        http.ClientStubCtrl.on_get("/range/5baa6", 200, RANGE)
+        let _ = sql.migrate(token_setup_migrations())?
+        let refused = http.call(.Post, "/register", guest_headers(), registering(LEAKED))
+        assert refused.status == 303 && refused.header("Location") == .Some("/register")
+        assert accounts_made()? == 0
+        // A password the other rules refuse is not asked about.
+        http.ClientStubCtrl.clear_requests()
+        let short = http.call(.Post, "/register", guest_headers(), registering("short"))
+        assert short.status == 303 && http.ClientStubCtrl.requests().len() == 0
+        // One the service does not know, or cannot be asked about, registers.
+        let made = http.call(.Post, "/register", guest_headers(), registering("a+much+better+one"))
+        assert made.status == 303 && accounts_made()? == 1
+    }
+}
