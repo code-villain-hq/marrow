@@ -338,6 +338,25 @@ pub fn run(name: str) -> bool needs { sql.Db, std.sys.Stdio } fails { sql.Error,
     bootstrap.run(name)?
 }
 "## },
+        File { path: "console/pruning.blood", text: r##"namespace pruning
+
+/// The models `model:prune` prunes, as `["Post"]`. Each also needs a branch in
+/// `prunable` and in `prune`. To run it daily, schedule
+/// `marrow.Task { name: "model-prune", cron: "0 0 * * *", command: ["model:prune"] }`.
+pub fn models() -> Vec<str> {
+    let all: Vec<str> = []
+    all
+}
+
+/// The records `model:prune --pretend` counts, as
+/// `if name == "Post" { return models.Post.prunable() }`. For a model that soft
+/// deletes, add `.with_trashed()`.
+pub fn prunable(name: str) -> Option<marrow.Select> { .None }
+
+/// Removes them and returns how many, as
+/// `if name == "Post" { return models.Post.prune()? }`.
+pub fn prune(name: str) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error } { 0 }
+"## },
         File { path: "console/schedule.blood", text: r##"namespace scheduled
 
 /// What runs on a schedule, as `schedule:list` shows it. Have cron run
@@ -1127,7 +1146,7 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         std.sys.Stdio.eprintln("every worker will stop after the job it has in hand")
     } else if command == "queue:pause" || command == "queue:continue" || command == "queue:clear" || command == "queue:retry-batch" {
         let _ = marrow.migrate_from_schema(database.migrations())?
-        if !marrow.queue_command(std.os.args())? {
+        if !on_queue_database()? {
             if command == "queue:clear" { fail Unconfirmed {} }
             fail UnknownJob {}
         }
@@ -1152,6 +1171,12 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
     } else if command == "schedule:list" {
         let _ = marrow.migrate_from_schema(database.migrations())?
         std.sys.Stdio.write_out(std.bytes.of_str(marrow.schedule_list(scheduled.tasks())?))?
+    } else if command == "schedule:test" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        test_schedule()?
+    } else if command == "model:prune" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        prune_models()?
     } else if command == "schedule:task" {
         // Started by `schedule:run`, for one task whose output it keeps.
         if scheduled.run_task(std.os.args().get_cloned(1) ?? "")? is .Some(reason) {
@@ -1166,7 +1191,7 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         if !marrow.migration_command(std.os.args(), database.migrations())? { fail Unconfirmed {} }
     } else if command == "queue:failed" || command == "queue:retry" || command == "queue:forget" || command == "queue:flush" || command == "queue:prune-failed" || command == "queue:prune-batches" {
         let _ = marrow.migrate_from_schema(database.migrations())?
-        if !marrow.failed_command(std.os.args())? {
+        if !on_queue_database()? {
             if command == "queue:flush" { fail Unconfirmed {} }
             fail UnknownJob {}
         }
@@ -1223,11 +1248,77 @@ fn run_schedule() needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sy
     if failed { fail TaskFailed {} }
 }
 
+/// `schedule:test`: the task named by `--name`, or the one picked, due or not.
+fn test_schedule() needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } fails { sql.Error, std.os.Errno, TaskFailed, BadArgument } {
+    bootstrap.boot()?
+    let names: Vec<str> = []
+    for task in scheduled.tasks() { names.push(task.name.clone()) }
+    let given = std.os.args().get_cloned(1) ?? ""
+    let name = if given.starts_with("--name=") {
+        let named: view str = given[7..]
+        named.to_owned()
+    } else if given.is_empty() && !names.is_empty() {
+        marrow.choice("Which task would you like to run?", names, "")
+    } else {
+        given.clone()
+    }
+    let .Some(found) = marrow.schedule_test(scheduled.tasks(), name) else {
+        std.sys.Stdio.eprintln("no scheduled task is named `$name`")
+        fail BadArgument {}
+    }
+    let run = found
+    if run.next_due() is .Some(task) {
+        if scheduled_failed(mut run, task, false) { fail TaskFailed {} }
+    }
+}
+
+/// `model:prune`, over the models of console/pruning.blood.
+fn prune_models() needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, BadArgument } {
+    bootstrap.boot()?
+    let choice = marrow.prune_choice(std.os.args(), pruning.models())
+    if !choice.problem.is_empty() {
+        std.sys.Stdio.eprintln(choice.problem)
+        fail BadArgument {}
+    }
+    if choice.models.is_empty() { std.sys.Stdio.eprintln("no prunable models: list them in console/pruning.blood") }
+    for name in choice.models {
+        if !choice.pretend {
+            let gone = pruning.prune(name)?
+            std.sys.Stdio.eprintln("$gone $name record(s) pruned")
+            continue
+        }
+        let found: i64 = 0
+        if pruning.prunable(name) is .Some(q) { found = q.count()? }
+        std.sys.Stdio.eprintln("$found $name record(s) would be pruned")
+    }
+}
+
+/// A `queue:` command on the failed or waiting jobs, on the database in use or
+/// on the connection it names (see `marrow.queue_connection`).
+fn on_queue_database() -> bool needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { sql.Error, std.Malformed, marrow.BadDatabase } {
+    let target = marrow.queue_connection(std.os.args())
+    if target.connection.is_empty() { return operate(target.args.clone())? }
+    let other = marrow.named_connection(target.connection)?
+    if other.postgres {
+        let pool = open_pool(other.target, 1)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), marrow.Postgres } { return operate(target.args.clone())? }
+    }
+    provide { sql.sqlite.Open(other.target, .{ busy_ms: marrow.WORKER_BUSY_MS }) } { return operate(target.args.clone())? }
+}
+
+fn operate(args: Vec<str>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.Malformed } {
+    let command = args.get_cloned(0) ?? ""
+    if command == "queue:pause" || command == "queue:continue" || command == "queue:clear" || command == "queue:retry-batch" { return marrow.queue_command(args)? }
+    marrow.failed_command(args.clone())?
+}
+
 /// Runs one due task and says whether it failed. A database error is reported
 /// and counted against this task only, so the others still run.
-fn scheduled_failed(mut run: marrow.ScheduleRun, task: marrow.Task) -> bool needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } {
+fn scheduled_failed(mut run: marrow.ScheduleRun, task: marrow.Task, ask: bool = true) -> bool needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } {
     try {
-        if !scheduled.wanted(task.name)? { return false }
+        // `schedule:test` runs the task whether it is wanted or not.
+        if ask && !scheduled.wanted(task.name)? { return false }
         let .Some(started) = run.start(task)? else { return false }
         let error: Option<str> = if scheduled.before(task.name) is .Some(reason) {
             .Some(reason.clone())
@@ -10090,6 +10181,7 @@ fn built_in() -> Vec<Signature> {
         signature("feature:purge", "Forget a feature's stored setting", [("name", "The feature")]),
         signature("key:generate", "Write a new APP_KEY to .env", [], [("show", "Only print a key; write nothing"), ("force", "Replace the key .env has")]),
         signature("lang:publish", "Add the texts to translate to a language file", [("locale", "The language, as pl")]),
+        signature("model:prune", "Delete the records its prunable models name", [], [("model=", "Only this model"), ("except=", "Every model but this"), ("pretend", "Only count them")]),
         signature("migrate", "Apply the pending migrations"),
         signature("migrate:fresh", "Delete everything and migrate again", [], [("force", "Required: every table and its data is lost")]),
         signature("migrate:refresh", "Undo migrations and apply them again", [], [("step=", "Only the last so many"), ("force", "Required")]),
@@ -10098,18 +10190,18 @@ fn built_in() -> Vec<Signature> {
         signature("migrate:status", "Say which migrations have run"),
         signature("schema:dump", "Write the schema, without rows, to database/schema/", [], [("path=", "Write this file instead")]),
         signature("schema:load", "Make a database no migration has run on from the dump", [], [("path=", "Read this file instead"), ("force", "Run in production without asking")]),
-        signature("queue:clear", "Delete the jobs waiting on a queue", [], [("queue=", "The queue (default)"), ("force", "Run in production without asking")]),
-        signature("queue:continue", "Continue a paused queue", [("queue", "The queue, or --all")], [("all", "End queue:pause --all")]),
+        signature("queue:clear", "Delete the jobs waiting on a queue", [], [("queue=", "The queue (default)"), ("force", "Run in production without asking"), ("connection=", "The connection whose queue it is")]),
+        signature("queue:continue", "Continue a paused queue", [("queue", "The queue, or --all")], [("all", "End queue:pause --all"), ("connection=", "The connection whose queue it is")]),
         signature("queue:drain", "Work the queue until it is empty", [], [("queue=", "Queues to take from, first first, as high,default"), ("sleep=", "Seconds to wait when there is no job"), ("max-jobs=", "Stop after so many jobs"), ("max-time=", "Stop after so many seconds"), ("timeout=", "Seconds a job may run"), ("concurrency=", "Jobs to run at the same time"), ("connection=", "Held connection to take jobs from")]),
-        signature("queue:failed", "List the failed jobs"),
-        signature("queue:flush", "Delete the failed jobs", [], [("hours=", "Only those older than this"), ("force", "Run in production without asking")]),
-        signature("queue:forget", "Delete a failed job", [("id", "The job")]),
-        signature("queue:pause", "Stop workers taking a queue's jobs", [("queue", "The queue, or --all")], [("all", "Every queue")]),
-        signature("queue:prune-batches", "Delete old batches", [], [("hours=", "Finished ones older than this (24)"), ("unfinished=", "Also unfinished ones older than this"), ("cancelled=", "Also cancelled ones older than this")]),
-        signature("queue:prune-failed", "Delete old failed jobs", [], [("hours=", "Those older than this (24)")]),
+        signature("queue:failed", "List the failed jobs", [], [("connection=", "The connection whose queue it is")]),
+        signature("queue:flush", "Delete the failed jobs", [], [("hours=", "Only those older than this"), ("force", "Run in production without asking"), ("connection=", "The connection whose queue it is")]),
+        signature("queue:forget", "Delete a failed job", [("id", "The job")], [("connection=", "The connection whose queue it is")]),
+        signature("queue:pause", "Stop workers taking a queue's jobs", [("queue", "The queue, or --all")], [("all", "Every queue"), ("connection=", "The connection whose queue it is")]),
+        signature("queue:prune-batches", "Delete old batches", [], [("hours=", "Finished ones older than this (24)"), ("unfinished=", "Also unfinished ones older than this"), ("cancelled=", "Also cancelled ones older than this"), ("connection=", "The connection whose queue it is")]),
+        signature("queue:prune-failed", "Delete old failed jobs", [], [("hours=", "Those older than this (24)"), ("connection=", "The connection whose queue it is")]),
         signature("queue:restart", "Stop the workers after the job in hand"),
-        signature("queue:retry", "Queue failed jobs again", [("ids", "The jobs, or all (the default)")]),
-        signature("queue:retry-batch", "Queue a batch's failed jobs again", [("ids", "The batches")]),
+        signature("queue:retry", "Queue failed jobs again", [("ids", "The jobs, or all (the default)")], [("connection=", "The connection whose queue it is")]),
+        signature("queue:retry-batch", "Queue a batch's failed jobs again", [("ids", "The batches")], [("connection=", "The connection whose queue it is")]),
         signature("queue:work", "Work the queue", [], [("queue=", "Queues to take from, first first, as high,default"), ("sleep=", "Seconds to wait when there is no job"), ("max-jobs=", "Stop after so many jobs"), ("max-time=", "Stop after so many seconds"), ("timeout=", "Seconds a job may run"), ("concurrency=", "Jobs to run at the same time"), ("connection=", "Held connection to take jobs from"), ("stop-when-empty", "Stop when no job is waiting")]),
         signature("route:list", "List the routes", [], [("path=", "Only paths containing this"), ("name=", "Only names containing this"), ("method=", "Only this HTTP method"), ("middleware", "Show middleware, also -v"), ("json", "Print as JSON")]),
         signature("route:urls", "Write routes/urls.blood: a typed function for each named route"),
@@ -10117,6 +10209,7 @@ fn built_in() -> Vec<Signature> {
         signature("schedule:interrupt", "End the sub-minute repeats of runs in progress"),
         signature("schedule:list", "List the scheduled tasks and their next runs"),
         signature("schedule:run", "Run the tasks that are due"),
+        signature("schedule:test", "Run one scheduled task now", [], [("name=", "The task; asked for if left out")]),
         signature("schedule:work", "Run schedule:run every minute, without cron"),
         signature("token:create", "Create an API token", [("email", "Whose token"), ("name", "What it is for"), ("days", "Days it lasts, 0 for no end (optional)"), ("scopes", "As \"posts.read posts.write\"; all if left out")]),
         signature("token:prune", "Delete expired API tokens"),
@@ -19451,6 +19544,53 @@ pub fn sync_ids(table: str) needs { sql.Db } fails { sql.Error } {
     if !on_postgres() { return }
     let from = sql.ident(table)
     let _ = sql"SELECT setval(pg_get_serial_sequence(quote_ident($table), 'id'), COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM $from".scalar<i64>()?
+}
+"## },
+        File { path: "vendor/marrow/database/pruning.blood", text: r##"namespace marrow
+
+// `model:prune`, after Laravel's. There is no reflection, so the app names its
+// prunable models in console/pruning.blood.
+
+/// What a `model:prune` command asks for.
+pub struct PruneChoice {
+    /// The models to prune, in the app's order.
+    pub models: Vec<str>
+    /// Only count what would be removed.
+    pub pretend: bool
+    /// Why the command is refused; empty when it is not.
+    pub problem: str
+}
+
+/// Reads `model:prune [--model=Name ..] [--except=Name ..] [--pretend]` from
+/// `args` (`std.os.args()`), for the models `listed`. A name that is not listed
+/// is refused, so that a mistyped `--except` removes nothing.
+pub fn prune_choice(args: Vec<str>, listed: Vec<str>) -> PruneChoice {
+    let only: Vec<str> = []
+    let except: Vec<str> = []
+    let pretend = false
+    let problem = ""
+    for i in 1..args.len() {
+        let arg = args[i].clone()
+        if arg == "--pretend" {
+            pretend = true
+            continue
+        }
+        let parts = arg.split("=")
+        if parts.len() != 2 || (parts[0] != "--model" && parts[0] != "--except") {
+            problem = "model:prune does not take `$arg`"
+            continue
+        }
+        if !listed.contains(parts[1]) { problem = "`${parts[1]}` is not listed in console/pruning.blood" }
+        if parts[0] == "--model" { only.push(parts[1].clone()) } else { except.push(parts[1].clone()) }
+    }
+    if !only.is_empty() && !except.is_empty() { problem = "--model and --except cannot be combined" }
+    let models: Vec<str> = []
+    if problem.is_empty() {
+        for name in listed {
+            if (only.is_empty() || only.contains(name)) && !except.contains(name) { models.push(name.clone()) }
+        }
+    }
+    PruneChoice { models, pretend, problem }
 }
 "## },
         File { path: "vendor/marrow/database/query.blood", text: r##"namespace marrow
@@ -33713,6 +33853,19 @@ pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { sql.Db, 
     failed
 }
 
+/// Sends `mail` here and now, without the queue. `.None` means it was accepted,
+/// or printed because no mail server is set.
+fn deliver_now(mail: Mail, config: MailConfig) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls } {
+    if mail_fault(mail) is .Some(why) { return .Some(why.clone()) }
+    if config.port == 0 {
+        print_message(mail, config.print_text)
+        return .None
+    }
+    let seed = "${std.sys.Clock.wall().ns}\n${mail.to}\n${mail.subject}"
+    let digest = std.crypto.hkdf_sha256_extract("marrow/message-id", seed)
+    smtp_send(mail, config, std.enc.hex_str(digest[0..16]))
+}
+
 /// Whether the reason ends in a 5xx status, as `exchange` words a refusal.
 fn refused_for_good(why: str) -> bool {
     let n = why.len()
@@ -35962,6 +36115,45 @@ pub fn queue_command(args: Vec<str>) -> bool needs { sql.Db, std.sys.Clock, std.
     }
     true
 }
+
+/// The database a `queue:` command is for, and the command without its name.
+pub struct QueueTarget {
+    /// A connection of `named_connection`, or empty for the database in use.
+    pub connection: str
+    /// What `queue_command` or `failed_command` is given.
+    pub args: Vec<str>
+}
+
+/// Takes the connection out of `args` (`std.os.args()`): `--connection=NAME`,
+/// `queue:clear NAME`, or `NAME:queue` for `queue:pause` and `queue:continue`,
+/// as Laravel names them. A second name is left for the command to refuse.
+pub fn queue_connection(args: Vec<str>) -> QueueTarget {
+    let command = args.get_cloned(0) ?? ""
+    let pausing = command == "queue:pause" || command == "queue:continue"
+    let out = QueueTarget { connection: "", args: [] }
+    for i in 0..args.len() {
+        let arg = args[i].clone()
+        if i > 0 && out.connection.is_empty() {
+            if arg.starts_with("--connection=") && arg.len() > 13 {
+                let name: view str = arg[13..]
+                out.connection = name.to_owned()
+                continue
+            }
+            if command == "queue:clear" && !arg.is_empty() && !arg.starts_with("-") {
+                out.connection = arg.clone()
+                continue
+            }
+            let parts = arg.split(":")
+            if pausing && i == 1 && parts.len() == 2 && !parts[0].is_empty() && !arg.starts_with("-") {
+                out.connection = parts[0].clone()
+                out.args.push(if parts[1].is_empty() { "default" } else { parts[1].clone() })
+                continue
+            }
+        }
+        out.args.push(arg)
+    }
+    out
+}
 "## },
         File { path: "vendor/marrow/queue/payloads.blood", text: r##"namespace marrow
 
@@ -37252,13 +37444,44 @@ pub fn schedule_run(tasks: Vec<Task>) -> ScheduleRun needs { std.sys.Clock, std.
             false
         }
         if due {
-            run.tasks.push(task.clone())
+            run.tasks.push(captured(task.clone()))
             run.next_at.push(NEVER)
             run.elected.push(0)
         }
     }
     run
 }
+
+/// `schedule:test`: a run of the task `name` alone, due or not. Its schedule,
+/// windows, environments and `one_server` are passed over; its overlap lock,
+/// pings and mail are not. `.None` when no task has the name.
+pub fn schedule_test(tasks: Vec<Task>, name: str) -> Option<ScheduleRun> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let minute = std.sys.Clock.wall().ns / SECOND / 60
+    for task in tasks {
+        if task.name != name { continue }
+        let one = task.clone()
+        one.one_server = false
+        one.every_seconds = 0
+        return .Some(ScheduleRun { tasks: [captured(one)], next_at: [NEVER], elected: [0], position: 0, minute, signal: .None, interrupted: false })
+    }
+    .None
+}
+
+/// A task whose output is to be mailed keeps it in a file, of its own if it
+/// names none.
+fn captured(move task: Task) -> Task needs { std.sys.Fs, std.sys.Stdio } {
+    if !task.output.is_empty() || !task.mails() { return task }
+    try {
+        std.sys.Fs.make_dir_all("storage/logs")?
+        let digest = std.crypto.hkdf_sha256_extract("marrow/schedule-output", task.name)
+        task.output = "storage/logs/schedule-${std.enc.hex_str(digest[0..8])}.log"
+    } catch {
+        e => std.sys.Stdio.eprintln("task ${task.name}: its output cannot be kept: $e")
+    }
+    task
+}
+
+fn Task.mails(t: Task) -> bool { !t.email_output_to.is_empty() || !t.email_written_output_to.is_empty() || !t.email_output_on_failure.is_empty() }
 
 /// The next task to try: each due one in turn, then whichever repeats next,
 /// after waiting for its time. `.None` ends the run. After
@@ -37331,14 +37554,50 @@ pub fn ScheduleRun.start(mut run: ScheduleRun, task: Task) -> Option<Started> ne
 }
 
 /// `finish_task`, then the task's pings.
-pub fn ScheduleRun.finish(mut run: ScheduleRun, started: Started, error: Option<str>) -> TaskResult needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } fails { sql.Error } {
+pub fn ScheduleRun.finish(mut run: ScheduleRun, started: Started, error: Option<str>) -> TaskResult needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } fails { sql.Error } {
     let after = started.ping_after.clone()
     let success = started.ping_success.clone()
     let failure = started.ping_failure.clone()
+    let written = started.email_written_output_to.clone()
+    let always = started.email_output_to.clone()
+    let on_failure = started.email_output_on_failure.clone()
     let result = finish_task(started, error)?
+    email_output(result, always, written, on_failure)
     ping(after, result.name, "ping_after")
     if result.failed() { ping(failure, result.name, "ping_failure") } else { ping(success, result.name, "ping_success") }
     result
+}
+
+/// Mails what the task wrote, at once rather than queued, as Laravel's
+/// scheduler does. With no mail server it is printed as other mail is. What
+/// goes wrong is noted on stderr and changes nothing else.
+fn email_output(result: TaskResult, always: Vec<str>, written: Vec<str>, on_failure: Vec<str>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } {
+    if always.is_empty() && written.is_empty() && on_failure.is_empty() { return }
+    let text = try { if result.output.is_empty() || !std.sys.Fs.exists(result.output)? { "" } else { std.sys.Fs.read_text(result.output)? } } catch {
+        _ => {
+            std.sys.Stdio.eprintln("task ${result.name}: its output cannot be read, so it is not mailed")
+            return
+        }
+    }
+    let to: Vec<str> = []
+    for one in always { to.push(one.clone()) }
+    if !text.is_empty() {
+        for one in written { to.push(one.clone()) }
+    }
+    if result.failed() {
+        for one in on_failure { to.push(one.clone()) }
+    }
+    for address in to {
+        send_now(Mail { to: address.clone(), subject: "Scheduled Job Output For [${result.name}]", body: text.clone() }, result.name)
+    }
+}
+
+fn send_now(mail: Mail, task: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } {
+    let why: Option<str> = try { deliver_now(mail, mail_config()?) } catch {
+        std.Malformed { .. } => .Some("the mail settings cannot be read")
+        std.Overflow { .. } => .Some("the mail settings cannot be read")
+    }
+    if why is .Some(reason) { std.sys.Stdio.eprintln("task $task: its output was not mailed: $reason") }
 }
 
 /// Asks for `url`, giving up after ten seconds. The address is the app's own
@@ -37365,7 +37624,7 @@ fn send_ping(url: str, task: str, kind: str) needs { http.Client, std.sys.Stdio 
 
 /// Whether the task is run by `run_declared` rather than by `run_task`: it has
 /// a declared action, or an `output` file.
-pub fn Task.runs_itself(t: Task) -> bool { t.declared() > 0 || !t.output.is_empty() }
+pub fn Task.runs_itself(t: Task) -> bool { t.declared() > 0 || !t.output.is_empty() || t.mails() }
 
 fn Task.declared(t: Task) -> i64 {
     let count: i64 = 0
@@ -37668,6 +37927,14 @@ pub struct Task {
     pub ping_after: str = ""
     pub ping_success: str = ""
     pub ping_failure: str = ""
+    /// Addresses mailed what the task wrote, after each run. Without an
+    /// `output` it is kept in a file under storage/logs. A `job` writes nothing
+    /// here: it only queues. Sent by `ScheduleRun.finish`.
+    pub email_output_to: Vec<str> = []
+    /// The same, only when it wrote something.
+    pub email_written_output_to: Vec<str> = []
+    /// The same, only when the task failed.
+    pub email_output_on_failure: Vec<str> = []
 }
 
 /// A task that `start_task` let through. `finish_task` releases its lock.
@@ -37678,6 +37945,9 @@ pub struct Started {
     ping_after: str
     ping_success: str
     ping_failure: str
+    email_output_to: Vec<str>
+    email_written_output_to: Vec<str>
+    email_output_on_failure: Vec<str>
 }
 
 /// How a task ended.
@@ -37775,7 +38045,7 @@ pub fn start_task(task: Task) -> Option<Started> needs { sql.Db, std.sys.Clock, 
 }
 
 fn started_task(task: Task, owner: str) -> Started {
-    Started { name: task.name.clone(), output: task.output.clone(), owner: owner.clone(), ping_after: task.ping_after.clone(), ping_success: task.ping_success.clone(), ping_failure: task.ping_failure.clone() }
+    Started { name: task.name.clone(), output: task.output.clone(), owner: owner.clone(), ping_after: task.ping_after.clone(), ping_success: task.ping_success.clone(), ping_failure: task.ping_failure.clone(), email_output_to: task.email_output_to.clone(), email_written_output_to: task.email_written_output_to.clone(), email_output_on_failure: task.email_output_on_failure.clone() }
 }
 
 /// Releases the task's lock, reports a failure on stderr and returns how it
@@ -39046,6 +39316,39 @@ pub fn TestResponse.assert_unauthorized(t: TestResponse) -> view TestResponse fr
 pub fn TestResponse.assert_forbidden(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(403) }
 pub fn TestResponse.assert_not_found(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(404) }
 pub fn TestResponse.assert_unprocessable(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(422) }
+
+pub fn TestResponse.assert_accepted(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(202) }
+pub fn TestResponse.assert_moved_permanently(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(301) }
+pub fn TestResponse.assert_found(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(302) }
+pub fn TestResponse.assert_not_modified(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(304) }
+pub fn TestResponse.assert_temporary_redirect(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(307) }
+pub fn TestResponse.assert_permanent_redirect(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(308) }
+pub fn TestResponse.assert_bad_request(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(400) }
+pub fn TestResponse.assert_payment_required(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(402) }
+pub fn TestResponse.assert_method_not_allowed(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(405) }
+pub fn TestResponse.assert_not_acceptable(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(406) }
+pub fn TestResponse.assert_request_timeout(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(408) }
+pub fn TestResponse.assert_conflict(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(409) }
+pub fn TestResponse.assert_gone(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(410) }
+pub fn TestResponse.assert_unsupported_media_type(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(415) }
+pub fn TestResponse.assert_failed_dependency(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(424) }
+pub fn TestResponse.assert_too_many_requests(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(429) }
+pub fn TestResponse.assert_internal_server_error(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(500) }
+pub fn TestResponse.assert_service_unavailable(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } { t.assert_status(503) }
+
+/// Any 4xx status.
+pub fn TestResponse.assert_client_error(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let status = t.response.status
+    t.check(if status >= 400 && status < 500 { .None } else { .Some("expected a 4xx status, got $status") })
+    t
+}
+
+/// Any 5xx status.
+pub fn TestResponse.assert_server_error(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let status = t.response.status
+    t.check(if status >= 500 && status < 600 { .None } else { .Some("expected a 5xx status, got $status") })
+    t
+}
 
 /// Any 2xx status.
 pub fn TestResponse.assert_successful(t: TestResponse) -> view TestResponse from { t } needs { std.test.Asserts } {
@@ -40953,6 +41256,134 @@ fn TestResponse.structure_problem(t: TestResponse, structure: str) -> Option<str
 /// The body has the keys `structure` names, whatever their values.
 pub fn TestResponse.assert_json_structure(t: TestResponse, structure: str) -> view TestResponse from { t } needs { std.test.Asserts } {
     t.check_json(t.structure_problem(structure))
+    t
+}
+
+/// The body is `expected` and nothing more, with list items in any order.
+pub fn TestResponse.assert_similar_json(t: TestResponse, expected: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check_json(t.similar_problem(expected))
+    t
+}
+
+fn TestResponse.similar_problem(t: TestResponse, expected: str) -> Option<str> {
+    let body = t.body_json() ?? return .Some(NOT_JSON)
+    let wanted = parsed(expected) ?? return .Some("the expected value is not JSON: $expected")
+    if similar_text(body) == similar_text(wanted) { .None } else { .Some("the JSON response is not similar to $expected") }
+}
+
+/// `value` written so that two that differ only in the order of keys and list
+/// items are the same text.
+fn similar_text(value: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { parts.push("${std.json.encode(keys[i])}:${similar_text(values[i])}") }
+            parts.sort()
+            "{${std.text.join(parts, ",")}}"
+        }
+        .List { items } => {
+            for i in 0..items.len() { parts.push(similar_text(items[i])) }
+            parts.sort()
+            "[${std.text.join(parts, ",")}]"
+        }
+        _ => value.encode()
+    }
+}
+
+/// The body has exactly the keys `structure` names, and no others.
+pub fn TestResponse.assert_exact_json_structure(t: TestResponse, structure: str) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let problem: Option<str> = match t.body_json() {
+        .Some(body) => match parsed(structure) {
+            .Some(wanted) => match structure_difference(body, wanted, "") {
+                .Some(said) => .Some(said.clone())
+                .None => exact_structure_difference(body, wanted, "")
+            }
+            .None => .Some("the structure is not JSON: $structure")
+        }
+        .None => .Some(NOT_JSON)
+    }
+    t.check_json(problem)
+    t
+}
+
+/// The first key that `actual` has and `structure` does not name, for a
+/// structure that `structure_difference` found nothing against. `null` leaves
+/// what is below it unchecked.
+fn exact_structure_difference(actual: std.json.Value, structure: std.json.Value, path: str) -> Option<str> {
+    match structure {
+        .List { items } => {
+            let named: Vec<str> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { value } => named.push(value.clone())
+                    .Object { keys, values } => {
+                        for j in 0..keys.len() {
+                            named.push(keys[j].clone())
+                            if actual.get_view(keys[j]) is .Some(found) {
+                                if exact_structure_difference(found.to_owned(), values[j], joined_path(path, keys[j])) is .Some(said) { return .Some(said) }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match actual {
+                .Object { keys, .. } => {
+                    for i in 0..keys.len() {
+                        if !named.contains(keys[i]) { return .Some("it has `${joined_path(path, keys[i])}` too") }
+                    }
+                    .None
+                }
+                _ => .Some("${named_path(path)} is ${actual.encode()}, not an object")
+            }
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "*" {
+                    match actual {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                if exact_structure_difference(items[j], values[i], joined_path(path, "$j")) is .Some(said) { return .Some(said) }
+                            }
+                        }
+                        .Object { keys: names, values: below } => {
+                            for j in 0..names.len() {
+                                if exact_structure_difference(below[j], values[i], joined_path(path, names[j])) is .Some(said) { return .Some(said) }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if actual.get_view(keys[i]) is .Some(found) {
+                    if exact_structure_difference(found.to_owned(), values[i], joined_path(path, keys[i])) is .Some(said) { return .Some(said) }
+                }
+            }
+            if structure.get_view("*") is .None {
+                if actual is .Object { keys: have, .. } {
+                    for i in 0..have.len() {
+                        if structure.get_view(have[i]) is .None { return .Some("it has `${joined_path(path, have[i])}` too") }
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// The value at `path` reads as a `T` that passes `check`.
+pub fn TestResponse.assert_json_path_where<T: std.Json>(t: TestResponse, path: str, check: (T) -> bool) -> view TestResponse from { t } needs { std.test.Asserts } {
+    let problem: Option<str> = match t.body_json() {
+        .Some(body) => match json_at(body, path) {
+            .Some(found) => {
+                let text = found.encode()
+                let passed = try { check(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => false }
+                if passed { .None } else { .Some("expected ${named_path(path)} to pass the check, but it is $text") }
+            }
+            .None => .Some("expected ${named_path(path)} to pass the check, but it is missing")
+        }
+        .None => .Some(NOT_JSON)
+    }
+    t.check_json(problem)
     t
 }
 "## },

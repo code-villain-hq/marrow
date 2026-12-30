@@ -14,6 +14,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **An app made before Blood 0.0.28** also follows [Blood 0.0.28](#blood-0028) below, together with the steps here.
 
+**`model:prune`, `schedule:test`, `--connection`:** copy `console/pruning.blood` and, in `main.blood`, `on_queue_database`, `operate`, `test_schedule`, `prune_models`, their branches and `scheduled_failed` from a new app. A loop of your own around `ScheduleRun.finish` now also needs `std.sys.Env` and `std.sys.Fs`.
+
 ## 1. Back up and stop
 
 Stop the server, the `queue:work` workers and cron, then copy the database:
