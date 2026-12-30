@@ -506,7 +506,7 @@ return session.receive_upload(req, marrow.public_disk())
 | Setting | Meaning |
 |---|---|
 | `MAIL_HOST` | the server, `127.0.0.1` unless set |
-| `MAIL_PORT` | 0 (the default) prints mail: in full where `APP_ENV` is `local`, `development` or `testing`, otherwise only the recipient and subject, and `serve` refuses a `MAIL_HOST`, `MAIL_USERNAME` or `MAIL_PASSWORD` without a port |
+| `MAIL_PORT` | 0 (the default) prints mail: in full where `APP_ENV` is `local`, `development` or `testing`, otherwise only the recipient and subject, and `serve` refuses a `MAIL_HOST`, `MAIL_USERNAME` or `MAIL_PASSWORD` without a port. Queued mail is printed by `queue:work` (which `marrow dev` runs); elsewhere than a development machine its job then fails, to be sent by `queue:retry` once a port is set |
 | `MAIL_ENCRYPTION` | `starttls`, `tls` or `none`. Unset: `tls` for port 465, `none` for this machine, else `starttls` |
 | `MAIL_USERNAME`, `MAIL_PASSWORD` | sign in with `AUTH PLAIN` or `AUTH LOGIN` |
 | `MAIL_FROM_ADDRESS` | the sender's address; `MAIL_FROM` is read when it is unset |
@@ -1306,7 +1306,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - Registering and changing the email take one bare address only, not `Name <address>`. Verification, reset and change-notice mail is not sent to a stored address that is not bare, and no reset link is made for it. `Name <address>` is for mail your own code builds.
 - Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
-- **Mail is printed to the terminal** on your machine (`APP_ENV=local`) until `MAIL_PORT` names a mail server. Then it is queued, and `marrow queue:work` delivers it. See [Sending mail](#sending-mail).
+- **Mail is printed to the terminal** on your machine (`APP_ENV=local`) until `MAIL_PORT` names a mail server. Then it is queued, and `marrow queue:work` delivers it. Mail your own code queues before that, with `marrow.send_mail(mail, true)`, is printed by the worker. See [Sending mail](#sending-mail).
 - For HTML mail set `html` on the `Mail`, usually `marrow.mail_layout(title, html"<p>$text</p>", footer)`; `body` stays the plain-text version. Attach files with `attachments: [marrow.attach("invoice.pdf", bytes, "application/pdf")]`, at most 25 MiB together. More is refused when the mail is sent, with `mail_fault` saying so. A file name may hold any text but quotes, slashes, backslashes and control characters; an inline image's name is plain ASCII without spaces.
 - In tests nothing is sent: with `queue_mail: true`, `marrow.queued_mail(config.key)?` reads back the messages waiting (they are encrypted; the `assert_mail_*` helpers take the key as their last argument), and `marrow.queued_jobs(name)?` the jobs.
 - [API](#api) requests sign in with a bearer token.
@@ -2200,7 +2200,7 @@ let _ = marrow.tested(marrow.call(.Get, "/api/posts"))
 ```
 
 - Status and headers: `assert_status`, `assert_ok`, `assert_created`, `assert_no_content`, `assert_successful`, `assert_unauthorized`, `assert_forbidden`, `assert_not_found`, `assert_unprocessable`, `assert_header`, `assert_header_missing`, `assert_download`, `assert_cookie`, `assert_cookie_missing`, `assert_redirect`, `assert_redirect_to`.
-- Page: `assert_see`, `assert_dont_see`, `assert_see_in_order` (plain or HTML-escaped), `assert_see_text`, `assert_dont_see_text` (without tags).
+- Page: `assert_see`, `assert_dont_see`, `assert_see_in_order` (plain or HTML-escaped), `assert_see_text`, `assert_dont_see_text` (without tags). `assert_see(text, false)` and `assert_dont_see(text, false)` match the body only as written, to check escaping: `.assert_dont_see("<script>", false)`.
 - Views: a view is a function, so call it with the data you expect, as in `.assert_view(views.posts.show(record))`; `assert_view_missing` is the opposite. The body must hold that markup exactly. There is no `assertViewHas` by name.
 - Session, read from the response's cookie: `assert_session_has`, `assert_session_missing`, `assert_flashed`, `assert_old_input`, `assert_authenticated`, `assert_guest`. Pass the app's configuration as `tested`'s second argument when it is not `testing_config()`.
 - Validation, from the session or a JSON 422: `assert_invalid`, `assert_invalid_message`, `assert_valid`. A 422 HTML page has no list to read: use `assert_see`.

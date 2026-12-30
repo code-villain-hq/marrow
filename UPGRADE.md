@@ -451,6 +451,8 @@ An `i64` field of a `@derive(marrow.Input)` struct now takes negative numbers; b
 
 Nothing needs changing: `send_mail` takes its delay as an optional third argument, and existing `notifications_for(id)` calls still get the latest 50.
 
+Queued mail is now printed by `queue:work` when `MAIL_PORT` is 0, so `marrow.deliver_job` needs `std.sys.Stdio`; add it where `blood check` asks, if code of your own calls it.
+
 For a command of your own to fail with `marrow.CommandFailed`:
 
 - add it to the `fails` of `run` in `console/commands.blood` (and in `bootstrap/providers.blood`, for packages' commands), and of `main`, `observed_console` and `console` in `main.blood`;

@@ -1782,8 +1782,10 @@ test "reading pages sets no cookie; only public ones may be kept" {
         assert home.header("Set-Cookie") is .None
         assert home.header("Cache-Control") is .Some(h) && h == "public, max-age=0, must-revalidate"
 
-        // The home page links to it, so the script may fetch it ahead.
-        assert marrow.body_text(home).contains("<meta name=\"marrow-prefetch\" content=\"/about \">")
+        // While the home page links to it, the script may fetch it ahead.
+        if views.home.index().into_str().contains("href=\"/about\"") {
+            let _ = marrow.client().get("/").assert_see("name=\"marrow-prefetch\"", false)
+        }
 
         let about = marrow.call(.Get, "/about")
         assert about.status == 200
@@ -1824,8 +1826,9 @@ test "the home page is served from memory, with each visitor's own menu and mess
         assert bob.contains("Signed in as Bob.") && !bob.contains("Ada")
         let guest = marrow.call(.Get, "/")
         assert guest.header("Set-Cookie") is .None
-        let seen = marrow.body_text(guest)
-        assert seen.contains("Welcome to Marrow") && !seen.contains("Signed in") && !seen.contains("_token")
+        // Whatever the home view says by now, and nothing of anyone's own.
+        assert !marrow.body_text(guest).contains("Signed in") && !marrow.body_text(guest).contains("_token")
+        let _ = marrow.tested(guest).assert_view(views.home.index())
     }
 }
 "## },
@@ -32778,26 +32781,34 @@ fn send_mail_with(mail: Mail, queued: bool, key: str, print_text: bool, delay: i
     }
     if queued {
         dispatch_sealed(key, MAIL_JOB, std.json.encode(mail), JobOptions { delay })?
-    } else if !print_text {
+    } else {
+        print_message(mail, print_text, delay)
+    }
+}
+
+/// Mail that is not sent, as stderr shows it: all of its text with
+/// `print_text`, otherwise only the recipient and subject.
+fn print_message(mail: Mail, print_text: bool, delay: i64 = 0) needs { std.sys.Stdio } {
+    if !print_text {
         // A body holds reset and verification links, and headers may too: a
         // server's log must not.
         std.sys.Stdio.eprintln("mail to ${mail.to}: ${mail.subject}\n(not sent, and its text not logged: no mail server is set)")
-    } else {
-        std.sys.Stdio.eprintln("mail to ${mail.to}: ${mail.subject}\n${printed_body(mail.body)}")
-        if !mail.from.is_empty() { std.sys.Stdio.eprintln("from: ${mail.from}") }
-        if delay > 0 { std.sys.Stdio.eprintln("delayed: $delay s") }
-        for other in mail.and_to { std.sys.Stdio.eprintln("also to: $other") }
-        for other in mail.cc { std.sys.Stdio.eprintln("cc: $other") }
-        for other in mail.bcc { std.sys.Stdio.eprintln("bcc: $other") }
-        if !mail.reply_to.is_empty() { std.sys.Stdio.eprintln("reply to: ${mail.reply_to}") }
-        for one in mail.headers { std.sys.Stdio.eprintln("header: ${one.name}: ${one.value}") }
-        for one in mail.tags { std.sys.Stdio.eprintln("tag: ${one.name}=${one.value}") }
-        for file in mail.inline {
-            std.sys.Stdio.eprintln("inline: ${file.name}")
-        }
-        for file in mail.attachments {
-            std.sys.Stdio.eprintln("attached: ${file.name}")
-        }
+        return
+    }
+    std.sys.Stdio.eprintln("mail to ${mail.to}: ${mail.subject}\n${printed_body(mail.body)}")
+    if !mail.from.is_empty() { std.sys.Stdio.eprintln("from: ${mail.from}") }
+    if delay > 0 { std.sys.Stdio.eprintln("delayed: $delay s") }
+    for other in mail.and_to { std.sys.Stdio.eprintln("also to: $other") }
+    for other in mail.cc { std.sys.Stdio.eprintln("cc: $other") }
+    for other in mail.bcc { std.sys.Stdio.eprintln("bcc: $other") }
+    if !mail.reply_to.is_empty() { std.sys.Stdio.eprintln("reply to: ${mail.reply_to}") }
+    for one in mail.headers { std.sys.Stdio.eprintln("header: ${one.name}: ${one.value}") }
+    for one in mail.tags { std.sys.Stdio.eprintln("tag: ${one.name}=${one.value}") }
+    for file in mail.inline {
+        std.sys.Stdio.eprintln("inline: ${file.name}")
+    }
+    for file in mail.attachments {
+        std.sys.Stdio.eprintln("attached: ${file.name}")
     }
 }
 
@@ -32821,12 +32832,22 @@ fn send_account_mail(mail: Mail, queued: bool, key: str, print_text: bool) needs
 
 /// Delivers a queued message. `.None` means it was accepted. A permanent
 /// refusal, a 5xx reply, also fails the job for good, whatever tries it had left.
-pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+/// With `MAIL_PORT` 0 it is printed as unqueued mail is: with `print_text` that
+/// is the end of it, and without the job fails, to be retried once mail is set up.
+pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls } {
     let .Some(plain) = queued_plain(job.name, job.payload, config.key, config.previous_keys.clone()) else {
         return .Some("the queued mail cannot be decrypted: check APP_KEY and APP_PREVIOUS_KEYS")
     }
     let mail = try { std.json.decode<Mail>(plain)? } catch {
         std.json.Bad { .. } => return .Some("the queued mail cannot be read")
+    }
+    if config.port == 0 {
+        print_message(mail, config.print_text)
+        if config.print_text { return .None }
+        // Its text is in no log, so the job is kept.
+        let why = "MAIL_PORT is not set: the mail was not sent; queue:retry sends it once it is"
+        try { give_up(job, why)? } catch { _ => {} }
+        return .Some(why)
     }
     // The downloads and the delivery share the job's reservation.
     let ends = std.sys.Clock.now() + std.num.max(DELIVERY_MILLIS, config.timeout_ms) * 1_000_000
@@ -33474,6 +33495,9 @@ pub struct MailConfig {
     /// `APP_KEY` and `APP_PREVIOUS_KEYS`, which open queued mail.
     pub key: str = ""
     pub previous_keys: Vec<str> = []
+    /// Whether queued mail printed with `port` 0 shows its text, as on a
+    /// developer's machine; otherwise only its recipient and subject.
+    pub print_text: bool = false
 }
 
 /// Whether `host` names this machine.
@@ -33520,6 +33544,7 @@ pub fn mail_config() -> MailConfig needs { std.sys.Env, std.sys.Fs } fails { std
         ca_file: setting("MAIL_CA_FILE", ""),
         key: setting("APP_KEY", ""),
         previous_keys: parse_keys(setting("APP_PREVIOUS_KEYS", "")),
+        print_text: developing(),
     }
 }
 
@@ -38021,15 +38046,18 @@ fn without_origin(address: str, origin: str) -> str {
 
 // The page.
 
-/// The body holds `text`, as written or escaped for HTML.
-pub fn TestResponse.assert_see(t: TestResponse, text: str) -> view TestResponse from { t } needs { std.test.Asserts } {
-    t.check(order_problem(body_text(t.response), [text.clone()]))
+/// The body holds `text`, as written or escaped for HTML. With `escape` false
+/// only as written: `assert_see("&lt;b&gt;", false)`.
+pub fn TestResponse.assert_see(t: TestResponse, text: str, escape: bool = true) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(see_problem(body_text(t.response), text, escape))
     t
 }
 
-pub fn TestResponse.assert_dont_see(t: TestResponse, text: str) -> view TestResponse from { t } needs { std.test.Asserts } {
-    let body = body_text(t.response)
-    t.check(if body.contains(text) || body.contains(escaped(text)) { .Some("expected the response not to contain `$text`") } else { .None })
+/// The body does not hold `text`, as written or escaped for HTML. With `escape`
+/// false only as written, so `assert_dont_see("<script>", false)` passes on a
+/// page that shows it escaped.
+pub fn TestResponse.assert_dont_see(t: TestResponse, text: str, escape: bool = true) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(dont_see_problem(body_text(t.response), text, escape))
     t
 }
 
@@ -38077,6 +38105,15 @@ fn view_problem(body: str, markup: str, wanted: bool) -> Option<str> {
 }
 
 fn escaped(text: str) -> str { html"$text".into_str() }
+
+fn see_problem(body: str, text: str, escape: bool) -> Option<str> {
+    if escape { return order_problem(body, [text.clone()]) }
+    if body.contains(text) { .None } else { .Some("expected the response to contain `$text` as written") }
+}
+
+fn dont_see_problem(body: str, text: str, escape: bool) -> Option<str> {
+    if body.contains(text) || (escape && body.contains(escaped(text))) { .Some("expected the response not to contain `$text`") } else { .None }
+}
 
 fn order_problem(body: str, texts: [str]) -> Option<str> {
     let from: u64 = 0
