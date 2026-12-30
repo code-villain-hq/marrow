@@ -13123,11 +13123,10 @@ fn smaller(left: Option<i64>, size: i64) -> i64 {
 // A value compared with a column of another type. SQLite converts it, or finds
 // no row. PostgreSQL fails the whole query, so there the builder's conditions
 // carry a comment that names their column, and `marrow.Postgres` reads each
-// value as that column's type before it is bound. One that no value of the type
-// can equal is bound as a null, which matches no row. The builder has no
-// condition that negates a comparison with a value, so this never widens what a
-// query reads, updates or deletes; `NOT EXISTS` and `NOT IN` of a subquery that
-// finds nothing hold, as on SQLite.
+// value as that column's type before it is bound. One that certainly is no
+// value of the type is bound as a null, which matches no row; one that cannot be
+// judged here is sent as it is. A null for a value the type does hold would make
+// `NOT EXISTS` of a subquery hold, and so widen what a query deletes.
 
 /// What opens the comment.
 const MARK: str = "/*marrow:"
@@ -13183,7 +13182,9 @@ fn fit_values(kinds: std.sync.Mutex<Map<str, str>>, tx: sql.TxScope, s: str, mut
         let named: view str = quoted[MARK.len()..quoted.len() - 2]
         let parts = named.to_owned().split(".")
         if parts.len() != 2 { continue }
-        let .Some(kind) = column_kind(kinds, tx, s, parts[0], parts[1])? else { continue }
+        let .Some(cached) = column_kind(kinds, tx, s, parts[0], parts[1])? else { continue }
+        let kind = cached
+        let read_again = false
         // The placeholder, or each in the list, that follows.
         let at = past
         if at < n && s.byte(at) == '(' { at += 1 }
@@ -13195,12 +13196,66 @@ fn fit_values(kinds: std.sync.Mutex<Map<str, str>>, tx: sql.TxScope, s: str, mut
                 at += 1
             }
             if number > 0 && number <= values.len() {
-                let fitted = read_as(kind, values[number - 1])
-                values[number - 1] = fitted
+                let fit = read_as(kind, values[number - 1])
+                // What was read before may be out of date, by another process or a
+                // rolled-back change: look again before a value is altered.
+                if !read_again && alters(fit, values[number - 1]) {
+                    forget_kinds(kinds)
+                    read_again = true
+                    if column_kind(kinds, tx, s, parts[0], parts[1])? is .Some(now) {
+                        kind = now
+                        fit = read_as(kind, values[number - 1])
+                    }
+                }
+                match fit {
+                    .Keep(fitted) => { values[number - 1] = fitted }
+                    .Nothing => { values[number - 1] = sql.Val.Null }
+                    .Ask => if values[number - 1] is .Text(text) && pg_refuses(tx, kind, text)? {
+                        values[number - 1] = sql.Val.Null
+                    }
+                }
             }
             if at + 1 < n && s.byte(at) == ',' && s.byte(at + 1) == ' ' { at += 2 } else { break }
         }
     }
+}
+
+/// How a value is bound for a column: as `Keep` holds it, as a null, or as the
+/// database says.
+enum Fit {
+    Keep(sql.Val)
+    Nothing
+    Ask
+}
+
+/// Whether `fit` binds something else than `value`, other than a number as text.
+fn alters(fit: Fit, value: sql.Val) -> bool {
+    match fit {
+        .Keep(fitted) => match (value, fitted) {
+            (.Text(before), .Text(after)) => before != after
+            (.Text(_), _) => true
+            (.Real(_), .Int(_)) => true
+            (.Null, _) => false
+            (_, .Null) => true
+            _ => false
+        }
+        .Nothing => !(value is .Null)
+        .Ask => true
+    }
+}
+
+/// Whether PostgreSQL says `text` is no value of the type. Before version 16 it
+/// cannot be asked, and the value is sent as it is.
+fn pg_refuses(tx: sql.TxScope, kind: str, text: str) -> bool needs { sql.Db } fails { sql.Error } {
+    match tx {
+        .In(id) => provide { sql.InTx(id) } { pg_judges(kind, text)? }
+        .Auto => pg_judges(kind, text)?
+    }
+}
+
+fn pg_judges(kind: str, text: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT COUNT(*) FROM pg_proc WHERE proname = 'pg_input_is_valid'".scalar<i64>()? == 0 { return false }
+    sql"SELECT CASE WHEN pg_input_is_valid($text, $kind) THEN 0 ELSE 1 END".scalar<i64>()? == 1
 }
 
 /// The type of a column of `table`, or else of a table that the statement joins.
@@ -13239,44 +13294,60 @@ fn forget_kinds(kinds: std.sync.Mutex<Map<str, str>>) {
     std.sync.Mutex.with(kinds, |mut all: Map<str, str>| { all = Map.new() })
 }
 
+/// Whether a statement may change a column's type: `ALTER`, `CREATE`, `DROP` or
+/// a `DO` block, after any comments.
 fn changes_schema(s: str) -> bool {
-    let (first, _) = following(s, 0)
-    first == "ALTER" || first == "CREATE" || first == "DROP"
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            i += 1
+        } else if (c == '-' || c == '/') && skipped(s, i) > i {
+            i = skipped(s, i)
+        } else {
+            break
+        }
+    }
+    let (first, _) = following(s, i)
+    first == "ALTER" || first == "CREATE" || first == "DROP" || first == "DO"
 }
 
-/// `value` as a column of this type reads it, and a null when no value of the
-/// type equals it. Types not named here are left to the database.
-fn read_as(kind: str, value: sql.Val) -> sql.Val {
+/// `value` as a column of this type reads it. Types not named here are left to
+/// the database.
+fn read_as(kind: str, value: sql.Val) -> Fit {
     // PostgreSQL holds no text with a NUL in it.
-    if value is .Text(text) && text.contains("\0") { return sql.Val.Null }
+    if value is .Text(text) && text.contains("\0") { return .Nothing }
     if kind == "bigint" { return whole_number(value, std.i64.MIN, std.i64.MAX) }
     if kind == "integer" { return whole_number(value, -2147483648, 2147483647) }
     if kind == "smallint" { return whole_number(value, -32768, 32767) }
     if kind == "double precision" || kind == "real" || kind.starts_with("numeric") {
-        if value is .Text(text) && finite(text.trim()) is .None { return sql.Val.Null }
-        return value.clone()
+        if value is .Text(text) && finite(text.trim()) is .None {
+            let lower = std.text.ascii_lower_str(text)
+            return if has_digit(text) || lower.contains("inf") || lower.contains("nan") { .Ask } else { .Nothing }
+        }
+        return .Keep(value.clone())
     }
     if kind == "text" || kind.starts_with("character") {
-        return match value {
+        return .Keep(match value {
             .Int(n) => sql.text("$n")
             .Real(f) => {
                 let written = "$f"
                 sql.text(if written.contains(".") { written } else { "$written.0" })
             }
             _ => value.clone()
+        })
+    }
+    match value {
+        .Text(text) => text_fit(kind, text)
+        // PostgreSQL takes `1` and `0` for a boolean only as text.
+        .Int(n) => {
+            if kind == "boolean" { return if n == 0 || n == 1 { .Keep(sql.text("$n")) } else { .Nothing } }
+            if typed_text(kind) { .Nothing } else { .Keep(value.clone()) }
         }
+        .Real(_) => if typed_text(kind) { .Nothing } else { .Keep(value.clone()) }
+        _ => .Keep(value.clone())
     }
-    let fits = match value {
-        .Null => true
-        .Text(text) => text_fits(kind, text)
-        .Int(n) => kind == "boolean" && (n == 0 || n == 1) || !typed_text(kind)
-        .Real(_) => !typed_text(kind)
-        _ => true
-    }
-    if !fits { return sql.Val.Null }
-    // PostgreSQL takes `1` and `0` for a boolean only as text.
-    if kind == "boolean" && value is .Int(n) { return sql.text("$n") }
-    value.clone()
 }
 
 /// The types checked here that no number stands for.
@@ -13284,36 +13355,91 @@ fn typed_text(kind: str) -> bool {
     kind == "uuid" || kind == "boolean" || kind == "date" || kind.starts_with("timestamp") || kind.starts_with("time ")
 }
 
-fn text_fits(kind: str, text: str) -> bool {
-    if kind == "uuid" { return (try std.Uuid.parse(text)).is_ok() }
-    if kind == "boolean" {
-        let word = std.text.ascii_lower_str(text.trim())
-        let words: Vec<str> = ["0", "1", "t", "f", "true", "false", "y", "n", "yes", "no", "on", "off"]
-        return words.contains(word)
+fn text_fit(kind: str, text: str) -> Fit {
+    let kept: Fit = .Keep(sql.text(text))
+    if kind == "uuid" { return if is_uuid(text) { kept } else { .Nothing } }
+    if kind == "boolean" { return if is_truth(text) { kept } else { .Nothing } }
+    let moment = kind == "date" || kind.starts_with("timestamp")
+    if !moment && !kind.starts_with("time ") { return kept }
+    let trimmed = text.trim()
+    if (moment && is_moment(trimmed)) || (!moment && is_clock(trimmed)) { return kept }
+    // Without a digit only these words are read.
+    let lower = std.text.ascii_lower_str(trimmed)
+    let words: Vec<str> = ["epoch", "infinity", "now", "today", "tomorrow", "yesterday", "allballs"]
+    let worded = false
+    for word in words {
+        if lower.contains(word) { worded = true }
     }
-    if kind == "date" || kind.starts_with("timestamp") { return is_moment(text.trim()) }
-    if kind.starts_with("time ") { return is_clock(text.trim()) }
-    true
+    if (!worded && !has_digit(trimmed)) || (moment && impossible_day(lower)) { return .Nothing }
+    .Ask
+}
+
+fn has_digit(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= '0' && text.byte(i) <= '9' { return true }
+    }
+    false
+}
+
+/// The forms PostgreSQL reads: 32 hex digits, a hyphen allowed after any group
+/// of four, the whole in braces or not.
+fn is_uuid(text: str) -> bool {
+    let n = text.len()
+    let braced = n > 0 && text.byte(0) == '{'
+    let at: u64 = if braced { 1 } else { 0 }
+    for i in 0..32u64 {
+        if at >= n { return false }
+        let c = text.byte(at)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+        at += 1
+        if i % 4 == 3 && i < 31 && at < n && text.byte(at) == '-' { at += 1 }
+    }
+    if braced { return at + 1 == n && text.byte(at) == '}' }
+    at == n
+}
+
+/// `1`, `0`, `on`, `off`, or the start of `true`, `false`, `yes`, `no`, `on` or
+/// `off` that no other of them shares.
+fn is_truth(text: str) -> bool {
+    let word = std.text.ascii_lower_str(text.trim())
+    let words: Vec<str> = ["0", "1", "on", "of", "off"]
+    if words.contains(word) { return true }
+    if word.is_empty() { return false }
+    let spelled: Vec<str> = ["true", "false", "yes", "no"]
+    for full in spelled {
+        if full.starts_with(word) { return true }
+    }
+    false
 }
 
 /// `YYYY-MM-DD`, alone or with a time, and the words PostgreSQL reads as one.
 fn is_moment(text: str) -> bool {
     let words: Vec<str> = ["now", "today", "tomorrow", "yesterday", "epoch", "infinity", "-infinity"]
     if words.contains(std.text.ascii_lower_str(text)) { return true }
-    if text.len() < 10 { return false }
-    let day: view str = text[0..10]
-    let date = day.to_owned()
-    if !is_day(date) { return false }
-    let year = digit_pair(date, 0) * 100 + digit_pair(date, 2)
-    let month = digit_pair(date, 5)
-    let in_month = digit_pair(date, 8)
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-    let last = if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
-    if year == 0 || month < 1 || month > 12 || in_month < 1 || in_month > last { return false }
+    if !starts_with_day(text) || impossible_day(text) { return false }
     if text.len() == 10 { return true }
     let mark = text.byte(10)
     let rest: view str = text[11..text.len()]
     (mark == ' ' || mark == 'T') && is_clock(rest.to_owned())
+}
+
+fn starts_with_day(text: str) -> bool {
+    if text.len() < 10 { return false }
+    let day: view str = text[0..10]
+    is_day(day.to_owned())
+}
+
+/// Whether `text` starts with a `YYYY-MM-DD` that no calendar has. Years before
+/// Christ are not judged.
+fn impossible_day(text: str) -> bool {
+    if !starts_with_day(text) || text.contains("b") || text.contains("B") { return false }
+    if text.len() > 10 && text.byte(10) >= '0' && text.byte(10) <= '9' { return false }
+    let year = digit_pair(text, 0) * 100 + digit_pair(text, 2)
+    let month = digit_pair(text, 5)
+    let in_month = digit_pair(text, 8)
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let last = if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+    year == 0 || month < 1 || month > 12 || in_month < 1 || in_month > last
 }
 
 /// `HH:MM`, with seconds, a fraction and an offset if given.
@@ -13353,26 +13479,31 @@ fn finite(text: str) -> Option<f64> {
 }
 
 /// A whole number between `least` and `most`, also when written as `7.0`, which
-/// SQLite takes for 7.
-fn whole_number(value: sql.Val, least: i64, most: i64) -> sql.Val {
+/// SQLite takes for 7. Text that PostgreSQL may read another way, such as `0x10`,
+/// is for it to judge.
+fn whole_number(value: sql.Val, least: i64, most: i64) -> Fit {
     let number: Option<i64> = match value {
         .Int(n) => .Some(n)
         .Real(f) => whole_part(f)
         .Text(text) => {
             let exact: Option<i64> = try std.num.parse_i64(text.trim())
             match exact {
-                .Some(n) => .Some(n)
+                // As written, when PostgreSQL reads it the same.
+                .Some(n) => {
+                    if n >= least && n <= most && "$n" == text { return .Keep(sql.text(text)) }
+                    .Some(n)
+                }
                 .None => match finite(text.trim()) {
                     .Some(f) => whole_part(f)
-                    .None => .None
+                    .None => return if has_digit(text) { .Ask } else { .Nothing }
                 }
             }
         }
-        _ => return value.clone()
+        _ => return .Keep(value.clone())
     }
     match number {
-        .Some(n) => if n >= least && n <= most { sql.Val.Int(n) } else { sql.Val.Null }
-        .None => sql.Val.Null
+        .Some(n) => if n >= least && n <= most { .Keep(sql.Val.Int(n)) } else { .Nothing }
+        .None => .Nothing
     }
 }
 
@@ -15109,7 +15240,9 @@ pub layer Postgres: sql.Db needs { sql.Db } {
             if text.contains(MARK) { fit_values(kinds, tx, text, mut values)? }
             changed.push(sql.BatchOp { kind: ops[i].kind, sql: text, params: values, stmt_id: ops[i].stmt_id })
         }
-        sql.Db.run_batch(tx, changed.view_of())?
+        let out = sql.Db.run_batch(tx, changed.view_of())?
+        forget_kinds(kinds)
+        out
     }
 
     fn exec_script(s: str) fails { sql.Error } {
@@ -17310,6 +17443,9 @@ pub fn down_of(up: str) -> Option<str> {
 /// out the builder's changes to existing tables, and afterwards stops tables from
 /// reusing the ids of deleted rows (`keep_ids`).
 ///
+/// They run in version order, wherever each is listed, and one of Marrow's that
+/// was left out is run even after later ones.
+///
 /// Each migration runs in its own transaction. On PostgreSQL a lock makes
 /// servers that start together take turns.
 pub fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
@@ -17335,7 +17471,11 @@ pub fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { s
 }
 
 /// `sql.migrate`, with the migrations it cannot run done here.
-fn apply(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
+fn apply(listed: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
+    // `sql.migrate` refuses a list that is not in version order.
+    let migrations: Vec<sql.Migration> = []
+    for m in listed { migrations.push(m.clone()) }
+    migrations.sort_by_key({ m => m.version })
     let postgres = on_postgres()
     let count = catch_up(migrations)?
     let done: Vec<Applied> = if !migrations_table()? { [] } else { applied()? }
@@ -18157,31 +18297,50 @@ fn undo_nested(mut work: Work, mark: u64, seq: u64) needs { sql.Db } {
 /// Marrow's migrations are numbered below this; an app's own start here.
 const APP_VERSIONS: i64 = 101
 
-/// Runs the pending migrations of Marrow's that `sql.migrate` refuses because
-/// the app's own, numbered from 101, ran before them: an upgrade adds them to
-/// an app that already has tables of its own. Returns how many ran.
+/// Runs the pending migrations of Marrow's that `sql.migrate` refuses because a
+/// later one has run: an upgrade adds them to an app that already has tables of
+/// its own, or a line left out of `database/migrations.blood` is added after the
+/// others ran. `migrations` are in version order. Returns how many ran.
 fn catch_up(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
     if !migrations_table()? { return 0 }
     let done = applied()?
     let count: u64 = 0
     for m in migrations {
-        if m.version >= APP_VERSIONS || has_run(done, m.version) || !only_app_ran_after(done, m.version) { continue }
+        if m.version >= APP_VERSIONS || has_run(done, m.version) || !ran_after(done, m.version) { continue }
+        if !is_marrows(m.name) && !only_app_ran_after(done, m.version) { continue }
         run_steps([Step { version: m.version, name: m.name.clone(), script: m.up.clone(), checksum: sql.Migration.checksum(m.up) }], false)?
         count += 1
     }
     count
 }
 
-/// Whether something ran after `version`, and all of it was the app's own.
-fn only_app_ran_after(done: Vec<Applied>, version: i64) -> bool {
-    let later = false
+/// Whether `name` is that of one of Marrow's migrations.
+fn is_marrows(name: str) -> bool {
+    let names: Vec<str> = [
+        "create_users", "create_login_attempts", "add_user_role", "add_session_version", "create_password_resets", "create_api_tokens",
+        "add_verified_at", "add_verify_sent", "add_token_scopes", "add_token_created_at", "add_token_last_used_at", "create_user_sessions",
+        "add_totp_secret", "add_totp_enabled", "add_totp_last", "create_recovery_codes", "add_user_locale",
+        "create_cache", "create_jobs", "create_rate_hits", "add_token_expiry", "create_features", "create_feature_values",
+        "create_notifications", "create_broadcasts", "create_workflow_steps", "create_workflow_runs", "create_workflow_signals",
+        "add_job_options", "create_job_batches", "add_job_queue", "add_job_timeout", "add_job_context", "add_job_failed_at",
+        "add_job_limits", "add_batch_times",
+    ]
+    names.contains(name)
+}
+
+fn ran_after(done: Vec<Applied>, version: i64) -> bool {
     for a in done {
-        if a.version > version {
-            if a.version < APP_VERSIONS { return false }
-            later = true
-        }
+        if a.version > version { return true }
     }
-    later
+    false
+}
+
+/// Whether all that ran after `version` was the app's own.
+fn only_app_ran_after(done: Vec<Applied>, version: i64) -> bool {
+    for a in done {
+        if a.version > version && a.version < APP_VERSIONS { return false }
+    }
+    true
 }
 
 /// The `database/migrations.blood` lines that an app made by an earlier Marrow

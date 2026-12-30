@@ -88,24 +88,111 @@ test "PostgreSQL: a value its column cannot hold matches no row" {
     } }
 }
 
-test "PostgreSQL's own types read what they can hold" {
-    let null = sql.Val.Null
-    for kind in ["date", "timestamp without time zone", "timestamp with time zone"] {
-        for odd in ["soon", "2026-02-30", "2026-13-01", "2026-01-01 25:00", "2026-01-01x"] { assert read_as(kind, sql.text(odd)).is_null() }
-        for fine in ["2026-02-28", "2024-02-29", "2026-01-02 03:04:05", "2026-01-02T03:04:05.5Z", "2026-01-02 03:04+02:00", "now"] { assert !read_as(kind, sql.text(fine)).is_null() }
-        assert read_as(kind, sql.int(1)).is_null()
+/// Whether the value is certainly none of the type.
+fn certainly_none(kind: str, value: sql.Val) -> bool { read_as(kind, value) is .Nothing }
+
+fn bound_text(kind: str, value: sql.Val) -> str {
+    match read_as(kind, value) {
+        .Keep(bound) => match bound {
+            .Text(text) => text.clone()
+            _ => ""
+        }
+        _ => ""
     }
-    assert read_as("boolean", sql.int(1)) is .Text(one) && one == "1"
-    assert read_as("boolean", sql.int(2)).is_null() && read_as("boolean", sql.text("maybe")).is_null()
-    assert !read_as("boolean", sql.text("true")).is_null()
-    assert read_as("integer", sql.text("3000000000")).is_null() && read_as("smallint", sql.int(40000)).is_null()
-    assert read_as("character varying(20)", sql.real(7.0)) is .Text(written) && written == "7.0"
-    assert read_as("numeric(10,2)", sql.text("1.50")) is .Text(kept) && kept == "1.50"
-    assert read_as("jsonb", sql.text("x")) is .Text(_) && read_as("bigint", null).is_null()
+}
+
+test "PostgreSQL's own types read what they can hold" {
+    for kind in ["date", "timestamp without time zone", "timestamp with time zone"] {
+        for odd in ["soon", "2026-02-30", "2026-13-01"] { assert certainly_none(kind, sql.text(odd)) }
+        for unsure in ["2026-01-01 25:00", "2026-01-01x", "Jan 2 2027", "2027-01-02 10:00 UTC", "2021-02-29 BC"] { assert read_as(kind, sql.text(unsure)) is .Ask }
+        for fine in ["2026-02-28", "2024-02-29", "2026-01-02 03:04:05", "2026-01-02T03:04:05.5Z", "2026-01-02 03:04+02:00", "now"] { assert bound_text(kind, sql.text(fine)) == fine }
+        assert certainly_none(kind, sql.int(1))
+    }
+    assert bound_text("boolean", sql.int(1)) == "1" && bound_text("boolean", sql.text("true")) == "true"
+    assert certainly_none("boolean", sql.int(2)) && certainly_none("boolean", sql.text("maybe"))
+    assert certainly_none("integer", sql.text("3000000000")) && certainly_none("smallint", sql.int(40000))
+    assert bound_text("character varying(20)", sql.real(7.0)) == "7.0"
+    assert bound_text("numeric(10,2)", sql.text("1.50")) == "1.50"
+    assert bound_text("jsonb", sql.text("x")) == "x" && read_as("bigint", sql.Val.Null) is .Keep(_)
 }
 
 test "only column names reach the comment" {
     assert (try equal_to("t", "a*/b", 1i64).build(sql.Dialect.Sqlite)).is_err()
     let (written, _) = equal_to("t", "u.a", 1i64).build(sql.Dialect.Sqlite)?
     assert written.contains("= /*marrow:u.a*/")
+}
+
+fn events() -> Select { query("events") }
+
+fn events_where<T: sql.ToVal>(column: str, value: T) -> i64 needs { sql.Db } fails { sql.Error } {
+    events().where_eq(column, value).count()?
+}
+
+/// Ways of writing a value that PostgreSQL reads, and Marrow must not lose.
+fn check_spellings() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE events(id INTEGER PRIMARY KEY, at TIMESTAMPTZ, on_day DATE, at_time TIME, code UUID, done BOOLEAN, price DOUBLE PRECISION, n INTEGER)")?
+    sql.exec_script("INSERT INTO events VALUES(1, '2027-01-02 10:00:00+00', '2027-01-02', '24:00', '0190b5f4-7c2e-7d31-9a4b-2f6c1e8d9a10', TRUE, 'Infinity', 16)")?
+    for at in ["2027-01-02 10:00:00+0000", "2027-01-02 10:00:00 UTC", "Jan 2 2027 10:00 UTC", "2027-01-02T11:00:00+0100"] { assert events_where("at", at)? == 1 }
+    assert events_where("on_day", "January 2, 2027")? == 1 && events_where("on_day", "20270102")? == 1 && events_where("at_time", "24:00")? == 1
+    for code in ["0190b5f47c2e7d319a4b2f6c1e8d9a10", "{0190b5f4-7c2e-7d31-9a4b-2f6c1e8d9a10}", "0190B5F4-7C2E-7D31-9A4B-2F6C1E8D9A10"] { assert events_where("code", code)? == 1 }
+    assert events_where("done", "tr")? == 1 && events_where("done", " YE ")? == 1 && events_where("price", "infinity")? == 1 && events_where("n", "0x10")? == 1
+
+    // What is no value of the type still matches nothing, and fails nothing,
+    // also in a transaction.
+    let found = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            let none: i64 = 0
+            for at in ["soon", "", "2027-02-30", "Jan 45 2027", "2027-01-02 77:00", "12 o'clock"] { none += events_where("at", at)? + events_where("on_day", at)? + events_where("at_time", at)? }
+            for code in ["x", "0190b5f47c2e7d319a4b2f6c1e8d9a1", "{0190b5f47c2e7d319a4b2f6c1e8d9a10"] { none += events_where("code", code)? }
+            none + events_where("done", "o")? + events_where("price", "1 pound")? + events_where("n", "7up")? + events_where("n", "16")? * 100
+        }
+    })?
+    assert found == 100
+
+    // So a negated subquery removes no more than it should.
+    let same = query("events").where_eq("events.at", "2027-01-02 10:00:00 UTC")
+    assert query("events").where_not_exists(same).count()? == 0
+}
+
+test "PostgreSQL: every spelling PostgreSQL reads is compared" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_pgfix_spell")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            check_spellings()?
+            drop_schema("marrow_pgfix_spell")?
+        }
+    } }
+}
+
+test "schema statements are seen behind comments and in blocks" {
+    for s in ["ALTER TABLE a ADD b INT", "  -- why\n/* and */ ALTER TABLE a ADD b INT", "DO $$$$ BEGIN END $$$$", "/* x */ drop table a"] { assert changes_schema(s) }
+    assert !changes_schema("-- ALTER\nSELECT 1") && !changes_schema("/* DROP */")
+}
+
+test "PostgreSQL: a type that another process changed is read again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_pgfix_stale")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            sql.exec_script("CREATE TABLE seats(id INTEGER PRIMARY KEY, number INTEGER, price INTEGER)")?
+            sql.exec_script("INSERT INTO seats VALUES(1, 7, 7)")?
+            assert seats_numbered("7")? == 1 && seats().where_eq("price", 7i64).count()? == 1
+            // Past the layer, as another process would.
+            provide { sql.pg.Pooled(pool) } {
+                sql.Db.exec_script("ALTER TABLE seats ALTER COLUMN number TYPE TEXT; ALTER TABLE seats ALTER COLUMN price TYPE TEXT; UPDATE seats SET number = 'seven', price = '7.0'")?
+            }
+            assert seats_numbered("seven")? == 1
+            assert seats().where_eq("price", "7.0").count()? == 1
+            drop_schema("marrow_pgfix_stale")?
+        }
+    } }
 }
