@@ -23,17 +23,122 @@ test "the build writes fixed pages only, and refuses a personal or missing one" 
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("public")?
         std.sys.write_text("public/account.js", "1")?
-        assert prebuild(built_site(), about_page)? == ["dist/about/index.html"]
-        let text = std.sys.Fs.read_text("dist/about/index.html")?
+        assert prebuild(built_site(), about_page, "b1")? == ["dist/static/about/index.html"]
+        let text = std.sys.Fs.read_text("dist/static/about/index.html")?
         assert text.contains("<p>about 1</p>")
         assert text.contains("href=\"/login\"")
         assert text.contains("<script src=\"/account.js?v=")
         assert !text.contains("_token")
 
-        let leaking_page_built: Option<Vec<str>> = try prebuild(built_site(), leaking_page)
+        let leaking_page_built: Option<Vec<str>> = try prebuild(built_site(), leaking_page, "b1")
         assert leaking_page_built is .None
-        assert !std.sys.Fs.exists("dist/about/index.html")?
-        let no_page_built: Option<Vec<str>> = try prebuild(built_site(), no_page)
+        assert !std.sys.Fs.exists("dist/static/about/index.html")?
+        let no_page_built: Option<Vec<str>> = try prebuild(built_site(), no_page, "b1")
         assert no_page_built is .None
+    }
+}
+
+layer Testing.BuiltPages: Pages needs { sql.Db } {
+    fn fixed(visit: Visit) -> Option<PublicPage> { .Some(PublicPage { title: "About", body: html"<p>about again</p>" }) }
+
+    fn data(visit: Visit) -> Option<PublicPage> fails { sql.Error } {
+        let marker = sql"SELECT body FROM jobs LIMIT 1".scalar<str>()?
+        let id = visit.param(0)
+        .Some(PublicPage { title: "Notes", body: html"<p>made from $marker id=$id</p>" })
+    }
+
+    fn own(visit: Visit, user: User, token: str) -> html.Html fails { sql.Error } { html.Html.empty() }
+
+    fn paths(route: u32) -> Vec<Vec<str>> fails { sql.Error } {
+        let out: Vec<Vec<str>> = []
+        if route == 3 { out.push(["7"]) }
+        out
+    }
+}
+
+fn shipped_site() -> Routes {
+    let r = built_site()
+    r.get("note", "/notes/{id}", 3)
+    r.data_page("notes", .{ reads: ["notes"] })
+    r.data_page("note", .{ reads: ["notes"] })
+    r
+}
+
+layer Testing.Shipped(build: str, limits: CacheLimits): http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let cache: PageCache = PageCache.open(build, limits)
+    defer { PageCache.close(move cache) }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        shipped_site().register(mut b)?
+        b.add(.Get, "/stat", 99)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == 99 { return http.Response.text(200, "${cache.prebuilt()}") }
+        let table = shipped_site()
+        let .Some(visit) = table.visit(req) else { return not_found() }
+        provide { Testing.BuiltPages } {
+            try { public_response(req, table, visit, cache, testing_config())? } catch { e => server_error() }
+        }
+    }
+}
+
+/// A database with a table the pages read and one that is not counted, whose
+/// text shows when a page was rendered; then a build of them.
+fn ship() needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, std.sys.IoError, BuildRefused } {
+    sql.Db.exec_script("CREATE TABLE notes(body TEXT); CREATE TABLE jobs(body TEXT); INSERT INTO jobs VALUES ('build')")?
+    std.sys.Fs.make_dir_all("public")?
+    let _ = prebuild(shipped_site(), about_page, "b1")?
+    provide { Testing.BuiltPages } {
+        assert prebuild_data(shipped_site())? == ["/notes", "note 7"]
+    }
+    let _ = sql"UPDATE jobs SET body = 'serve'".exec()?
+}
+
+fn served_body(path: str) -> str needs { http.App } {
+    body_text(http.call(.Get, path))
+}
+
+test "a built copy is served without rendering it, also from dist when memory is full" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        ship()?
+        for limits in [CacheLimits {}, CacheLimits { bytes: 0 }] {
+            provide { Testing.Shipped("b1", limits) } {
+                assert served_body("/stat") == "3"
+                assert served_body("/about").contains("<p>about 1</p>")
+                assert served_body("/notes").contains("made from build")
+                assert served_body("/notes/7").contains("made from build id=7")
+                // Not listed: rendered when asked for.
+                assert served_body("/notes/8").contains("made from serve id=8")
+            }
+        }
+    }
+}
+
+test "a built copy of another build or database, or of a changed table, is rendered again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        ship()?
+        for build in ["b2", ""] {
+            provide { Testing.Shipped(build, CacheLimits {}) } {
+                assert served_body("/stat") == "0"
+                assert served_body("/about").contains("about again")
+                assert served_body("/notes").contains("made from serve")
+            }
+        }
+        let _ = sql"INSERT INTO notes(body) VALUES ('x')".exec()?
+        provide { Testing.Shipped("b1", CacheLimits {}) } {
+            assert served_body("/about").contains("<p>about 1</p>")
+            assert served_body("/notes").contains("made from serve")
+        }
+        // Another database with the same shape and the same counts.
+        let _ = sql"DELETE FROM notes".exec()?
+        let _ = sql"UPDATE marrow_versions SET version = version - 2 WHERE tag = 'notes'".exec()?
+        provide { Testing.Shipped("b1", CacheLimits {}) } {
+            assert served_body("/notes").contains("made from build")
+        }
+        let _ = sql"UPDATE marrow_versions SET version = version + 1 WHERE tag = '@db'".exec()?
+        provide { Testing.Shipped("b1", CacheLimits {}) } {
+            assert served_body("/notes").contains("made from serve")
+        }
     }
 }

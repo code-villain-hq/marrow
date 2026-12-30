@@ -57,7 +57,7 @@ The app already sends the right `Cache-Control`: a proxy or CDN that follows it 
 Serving `dist/` from the proxy is optional. Those files hold the signed-out menu, so serve them only to requests without a session; `public/account.js` also fills in the real menu from `/_account` (never stored) if a signed-in visitor gets one. Add the security headers there yourself, because the app is not involved. For nginx:
 
 ```nginx
-map $cookie_marrow_session $prebuilt { "" /dist; default /none; }
+map $cookie_marrow_session $prebuilt { "" /dist/static; default /none; }
 location / {
     root /path/to/app;
     add_header Cache-Control "public, max-age=0, must-revalidate";

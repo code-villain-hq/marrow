@@ -62,12 +62,15 @@ layer App.Pages: marrow.Pages needs { sql.Db } {
     fn data(visit: marrow.Visit) -> Option<marrow.PublicPage> fails { sql.Error } { routes.data_pages(visit)? }
 
     fn own(visit: marrow.Visit, user: marrow.User, token: str) -> html.Html fails { sql.Error } { routes.own_parts(visit, user, token)? }
+
+    fn paths(route: u32) -> Vec<Vec<str>> fails { sql.Error } { routes.page_paths(route)? }
 }
 
 /// The application: sessions, CSRF protection and security headers around
 /// sign-in and the web routes.
 pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    let pages: marrow.PageCache = marrow.PageCache.new()
+    // With the pages `./app build` rendered, those still current.
+    let pages: marrow.PageCache = marrow.PageCache.for_server(config)
     defer { marrow.PageCache.close(move pages) }
     // Built once: routes/web.blood lists the same routes for every request.
     let table: marrow.Routes = routes.table()
@@ -714,8 +717,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         }
         // At deploy time, before there is a database.
         if command == "build" {
-            for file in marrow.build_islands()? { std.sys.Stdio.eprintln("built $file") }
-            for file in marrow.prebuild(routes.table(), routes.fixed_pages)? { std.sys.Stdio.eprintln("built $file") }
+            build(std.os.args().contains("--require-database"))?
             return
         }
         if command == "route:list" {
@@ -729,7 +731,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         }
         if command == "serve" {
             marrow.require_mail_settings()?
-            let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", forwarded: marrow.trusted_forwarded(), log_requests: marrow.setting("LOG_REQUESTS", "true") == "true", token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost() }
+            let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", forwarded: marrow.trusted_forwarded(), log_requests: marrow.setting("LOG_REQUESTS", "true") == "true", token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost(), build: marrow.build_identity(), page_cache: cache_limits() }
             for file in config.languages.broken() { std.sys.Stdio.eprintln("$file is not a JSON object of texts: nothing is read from it") }
             let options = marrow.server_options(port.to_u16())?
             // `DB_CONNECTION=pgsql` and `DB_URL` pick PostgreSQL. Its pool holds
@@ -763,6 +765,53 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         }
         provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } { observed_console(command)? }
     }
+}
+
+/// `PAGE_CACHE_PAGES` and `PAGE_CACHE_BYTES`, when set.
+fn cache_limits() -> marrow.CacheLimits needs { std.sys.Env, std.sys.Fs } {
+    let defaults = marrow.CacheLimits {}
+    marrow.CacheLimits { pages: std.num.parse_u64(marrow.setting("PAGE_CACHE_PAGES", "")) ?? defaults.pages, bytes: std.num.parse_u64(marrow.setting("PAGE_CACHE_BYTES", "")) ?? defaults.bytes }
+}
+
+/// `./app build`: compiles islands and renders the fixed pages, then, when the
+/// database is there and migrated, the data pages. Without one they are built
+/// when `serve` starts; `--require-database` fails instead.
+fn build(require_database: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, std.os.Errno, marrow.BuildRefused, marrow.BadDatabase } {
+    for file in marrow.build_islands()? { std.sys.Stdio.eprintln("built $file") }
+    let identity = marrow.build_identity()
+    for file in marrow.prebuild(routes.table(), routes.fixed_pages, identity)? { std.sys.Stdio.eprintln("built $file") }
+    let later = marrow.data_routes(routes.table())
+    if later.is_empty() { return }
+    let why = "there is no database"
+    if marrow.postgres_url()? is .Some(url) {
+        why = build_on_postgres(url)?
+    } else if std.sys.Fs.exists(marrow.setting("DB_PATH", "app.db"))? {
+        // Never made here: a build must not create the database.
+        provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } { why = build_data()? }
+    }
+    if why.is_empty() { return }
+    for name in later { std.sys.Stdio.eprintln("put off $name: $why") }
+    if require_database { fail marrow.BuildRefused { reason: "data pages were not built: $why" } }
+}
+
+fn build_on_postgres(url: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, marrow.BuildRefused } {
+    let pool = try { sql.pg.Pool.open_url(url)? } catch {
+        _ => { return "the database cannot be reached" }
+    }
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool), marrow.Postgres } { build_data()? }
+}
+
+/// The data pages, on the database provided. Returns why none were built, or
+/// nothing.
+fn build_data() -> str needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error, std.sys.IoError, marrow.BuildRefused } {
+    if marrow.pending_migrations(database.migrations())? > 0 { return "the database has migrations to run" }
+    bootstrap.boot()?
+    marrow.check_page_reads(routes.table())?
+    provide { App.Pages } {
+        for address in marrow.prebuild_data(routes.table())? { std.sys.Stdio.eprintln("built $address") }
+    }
+    ""
 }
 
 /// Serves the web application on the database already provided.
@@ -1314,6 +1363,13 @@ pub fn fixed_pages(visit: marrow.Visit) -> Option<marrow.PublicPage> {
 pub fn data_pages(visit: marrow.Visit) -> Option<marrow.PublicPage> needs { sql.Db } fails { sql.Error } {
     // marrow:pages
     .None
+}
+
+/// Which records of a data route with `{...}` `./app build` renders ahead, as
+/// `if route == POSTS_SHOW { return ids.. }`, each the values of those parts.
+/// The others are built when first asked for.
+pub fn page_paths(route: u32) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    []
 }
 
 /// What only the signed-in visitor sees on a public page. Never kept.
@@ -6321,6 +6377,84 @@ layer BroadcastTicks(stop: view std.sync.Atomic<bool>): http.Ticker needs { Stre
 
 fn stopping(stop: std.sync.Atomic<bool>) -> bool { stop.load(std.sync.Ordering.SeqCst) }
 "## },
+        File { path: "vendor/marrow/cache/built.blood", text: r##"namespace marrow
+
+/// The pages `./app build` rendered, as `serve` reads them back:
+/// `dist/manifest.json` and one file a page under `dist/data/`. They are build
+/// output, loaded as trusted HTML, so only the deploy may write them.
+const BUILD_MANIFEST: str = "dist/manifest.json"
+
+@derive(std.Json)
+struct Manifest {
+    /// Which build made them: see `build_identity`.
+    build: str
+    pages: Vec<BuiltEntry>
+}
+
+@derive(std.Json)
+struct BuiltEntry {
+    key: str
+    /// See `Versions.stamp`, or "fixed".
+    stamp: str
+    made: i64
+    file: str
+}
+
+@derive(std.Json)
+struct StoredPage {
+    title: str
+    description: str
+    canonical: str
+    head: Head
+    body: str
+    tail: str
+}
+
+fn StoredPage.page(s: StoredPage) -> PublicPage {
+    PublicPage { title: s.title.clone(), description: s.description.clone(), canonical: s.canonical.clone(), head: s.head.clone(), body: html.Html.raw_trusted(s.body.clone()), tail: html.Html.raw_trusted(s.tail.clone()) }
+}
+
+fn read_stored(file: str) -> Option<StoredPage> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(file)
+    let .Some(found) = text else { return .None }
+    try { std.json.decode_bytes(std.bytes.of_str(found).view_of())? } catch { std.json.Bad { .. } => .None }
+}
+
+fn read_manifest() -> Option<Manifest> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(BUILD_MANIFEST)
+    let .Some(found) = text else { return .None }
+    try { std.json.decode_bytes(std.bytes.of_str(found).view_of())? } catch { std.json.Bad { .. } => .None }
+}
+
+/// What tells one build of the program from another: a hash of the running
+/// executable with `APP_URL` and `ASSET_URL`, which pages can hold. Empty when
+/// the executable cannot be read, and then nothing from `dist/` is used.
+pub fn build_identity() -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(raw) = std.sys.Env.arg0_bytes() else { return "" }
+    let text: Option<str> = try std.text.from_utf8_slice(raw.view_of())
+    let .Some(started) = text else { return "" }
+    let path = started.clone()
+    // Started by name, as a shell does it: the first such file on `PATH`.
+    if !path.contains("/") {
+        let found = ""
+        for folder in setting("PATH", "").split(":") {
+            let candidate = "$folder/$path"
+            let exists: Option<bool> = try std.sys.Fs.exists(candidate)
+            if !folder.is_empty() && (exists ?? false) {
+                found = candidate
+                break
+            }
+        }
+        path = found
+    }
+    if path.is_empty() { return "" }
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(program) = read else { return "" }
+    let code = fingerprint(program.view_of())
+    let addresses = "${setting("APP_URL", "")} ${setting("ASSET_URL", "")}"
+    "$code-${fingerprint(std.bytes.of_str(addresses).view_of())}"
+}
+"## },
         File { path: "vendor/marrow/cache/commands.blood", text: r##"namespace marrow
 
 /// The commands about the application cache: `cache:clear [--prefix=P]` and
@@ -6674,18 +6808,27 @@ pub fn Once.get<T: std.Clone>(mut once: Once<T>, key: str, make: () -> T) -> T {
 "## },
         File { path: "vendor/marrow/cache/pages.blood", text: r##"namespace marrow
 
-/// The most pages kept, the largest one kept, and the most memory all may take.
-const MAX_PAGES: u64 = 200
+/// The largest page kept in memory, and the longest address.
 const MAX_PAGE_BYTES: u64 = 200_000
-const MAX_CACHE_BYTES: u64 = 8_000_000
 const MAX_KEY_BYTES: u64 = 600
+
+/// How much memory the page cache may use. Pages rendered on demand keep to
+/// `pages` and `bytes`, least recently used dropped first. Pages `./app build`
+/// rendered are never dropped for those: up to `bytes` of them stay in memory,
+/// and the rest are read from `dist/`.
+@derive(Copy)
+pub struct CacheLimits {
+    pub pages: u64 = 200
+    pub bytes: u64 = 8_000_000
+}
 
 /// The shared part of one page. It is made only from a `PublicPage`, which has
 /// nowhere to put a name, a token or a message meant for one visitor.
 struct Kept {
     /// What it was made from: see `Versions.stamp`.
     stamp: str
-    expires: i64
+    /// When, in seconds since 1970: `max_age` counts from here.
+    made: i64
     title: str
     description: str
     canonical: str
@@ -6697,22 +6840,74 @@ struct Kept {
 struct Shelf {
     pages: Map<str, Kept>
     bytes: u64
+    /// The pages of the last build, by key.
+    built: Map<str, Built>
+    built_bytes: u64
     /// The schema version at which every table was last seen to be watched.
     watched: i64
+}
+
+/// A page `./app build` rendered. It keeps its place when it is rendered again.
+struct Built {
+    stamp: str
+    made: i64
+    /// Where to read it, while it is not in memory.
+    file: str
+    kept: Option<Kept>
+}
+
+fn current(stamp: str, made: i64, wanted: str, max_age: i64, now: i64) -> bool {
+    stamp == wanted && (max_age <= 0 || now - made < max_age)
 }
 
 /// The server's page cache: bounded, and the least recently used page goes first.
 pub struct PageCache {
     priv shelf: std.sync.Mutex<Shelf>
     priv assets: Assets
+    priv limits: CacheLimits
 }
 
-pub fn PageCache.new() -> PageCache {
-    PageCache { shelf: std.sync.Mutex.new(Shelf { pages: Map.new(), bytes: 0, watched: -1 }), assets: Assets.new() }
+pub fn PageCache.new(limits: CacheLimits = CacheLimits {}) -> PageCache {
+    PageCache { shelf: std.sync.Mutex.new(Shelf { pages: Map.new(), bytes: 0, built: Map.new(), built_bytes: 0, watched: -1 }), assets: Assets.new(), limits }
+}
+
+/// The server's cache, holding what `./app build` rendered for this very build
+/// (`build`, from `build_identity`; empty loads nothing). Each page is still
+/// checked against this database before it is served.
+pub fn PageCache.open(build: str, limits: CacheLimits = CacheLimits {}) -> PageCache needs { std.sys.Fs } {
+    let cache = PageCache.new(limits)
+    if !build.is_empty() { cache.load(build) }
+    cache
+}
+
+fn PageCache.load(cache: PageCache, build: str) needs { std.sys.Fs } {
+    let .Some(manifest) = read_manifest() else { return }
+    if manifest.build != build { return }
+    for entry in manifest.pages {
+        if !entry.file.starts_with("dist/data/") || entry.file.contains("..") { continue }
+        let kept: Option<Kept> = .None
+        if read_stored(entry.file) is .Some(stored) {
+            let made = kept_from(entry.stamp, entry.made, stored.page())
+            if made.size(entry.key) <= MAX_PAGE_BYTES { kept = .Some(made) }
+        }
+        std.sync.Mutex.with(cache.shelf, |mut s: Shelf| {
+            if kept is .Some(found) && s.built_bytes + found.size(entry.key) > cache.limits.bytes { kept = .None }
+            if kept is .Some(found) { s.built_bytes += found.size(entry.key) }
+            s.built.insert(entry.key.clone(), Built { stamp: entry.stamp.clone(), made: entry.made, file: entry.file.clone(), kept: move kept })
+        })
+    }
+}
+
+/// `open` with the server's settings.
+pub fn PageCache.for_server(config: SessionConfig) -> PageCache needs { std.sys.Fs } { PageCache.open(config.build, config.page_cache) }
+
+/// How many pages of the last build are known.
+pub fn PageCache.prebuilt(cache: PageCache) -> u64 {
+    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| s.built.len())
 }
 
 pub fn PageCache.close(move cache: PageCache) {
-    let PageCache { shelf, assets } = move cache
+    let PageCache { shelf, assets, limits } = move cache
     let _ = std.sync.Mutex.into_inner(move shelf)
     Assets.close(move assets)
 }
@@ -6741,41 +6936,88 @@ fn Head.size(h: Head) -> u64 {
     total
 }
 
-/// The page stored under `key`, if it was made at `stamp` and is not too old.
-priv fn PageCache.get(cache: PageCache, key: str, stamp: str, now: i64) -> Option<PublicPage> {
-    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| -> Option<PublicPage> {
-        match s.pages.shift_remove(key.clone()) {
-            .Some(kept) => {
-                if kept.stamp != stamp || kept.expires <= now {
-                    s.bytes -= kept.size(key)
-                    return .None
-                }
-                let page = PublicPage { title: kept.title.clone(), description: kept.description.clone(), canonical: kept.canonical.clone(), head: kept.head.clone(), body: html.Html.raw_trusted(kept.body.clone()), tail: html.Html.raw_trusted(kept.tail.clone()) }
+fn Kept.page(kept: Kept) -> PublicPage {
+    PublicPage { title: kept.title.clone(), description: kept.description.clone(), canonical: kept.canonical.clone(), head: kept.head.clone(), body: html.Html.raw_trusted(kept.body.clone()), tail: html.Html.raw_trusted(kept.tail.clone()) }
+}
+
+fn kept_from(stamp: str, made: i64, page: PublicPage) -> Kept {
+    let body = html"${page.body}".into_str()
+    let tail = html"${page.tail}".into_str()
+    Kept { stamp: stamp.clone(), made, title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), head: page.head.clone(), body, tail }
+}
+
+/// What a lookup finds: the page, a file of the build to read it from, or
+/// nothing current.
+enum Hit {
+    Page(PublicPage)
+    File(str)
+    Miss
+}
+
+priv fn PageCache.find(cache: PageCache, key: str, stamp: str, max_age: i64, now: i64) -> Hit {
+    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| -> Hit {
+        if s.pages.shift_remove(key.clone()) is .Some(kept) {
+            if !current(kept.stamp, kept.made, stamp, max_age, now) {
+                s.bytes -= kept.size(key)
+            } else {
+                let page = kept.page()
                 // Put back at the young end.
                 s.pages.insert(key.clone(), kept)
-                .Some(page)
+                return .Page(page)
             }
-            .None => .None
         }
+        let .Some(built) = s.built.shift_remove(key.clone()) else { return .Miss }
+        let found: Hit = .Miss
+        if current(built.stamp, built.made, stamp, max_age, now) {
+            found = match built.kept {
+                .Some(kept) => .Page(kept.page())
+                .None => if built.file.is_empty() { .Miss } else { .File(built.file.clone()) }
+            }
+        }
+        // Its place is kept, for when it is rendered again.
+        s.built.insert(key.clone(), built)
+        found
     })
 }
 
-/// Keeps a page. One with a CSRF field in it, or too large, is not kept.
-priv fn PageCache.put(cache: PageCache, key: str, stamp: str, expires: i64, page: PublicPage) {
-    let body = html"${page.body}".into_str()
-    let tail = html"${page.tail}".into_str()
-    if key.len() > MAX_KEY_BYTES || body.contains("name=\"_token\"") || tail.contains("name=\"_token\"") { return }
-    let kept = Kept { stamp: stamp.clone(), expires, title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), head: page.head.clone(), body, tail }
+/// The current page under `key`, from memory or from the build's files.
+fn PageCache.get(cache: PageCache, key: str, stamp: str, max_age: i64, now: i64) -> Option<PublicPage> needs { std.sys.Fs } {
+    match cache.find(key, stamp, max_age, now) {
+        .Page(page) => .Some(page)
+        .File(file) => match read_stored(file) {
+            .Some(stored) => .Some(stored.page())
+            .None => .None
+        }
+        .Miss => .None
+    }
+}
+
+/// Keeps a page. One with a CSRF field in it, or too large, is not kept. One
+/// the build rendered stays among the build's pages, while there is room.
+priv fn PageCache.put(cache: PageCache, key: str, stamp: str, made: i64, page: PublicPage) {
+    let kept = kept_from(stamp, made, page)
+    if key.len() > MAX_KEY_BYTES || kept.body.contains("name=\"_token\"") || kept.tail.contains("name=\"_token\"") { return }
     let size = kept.size(key)
-    if size > MAX_PAGE_BYTES { return }
+    if size > MAX_PAGE_BYTES || size > cache.limits.bytes || cache.limits.pages == 0 { return }
     std.sync.Mutex.with(cache.shelf, |mut s: Shelf| {
         if s.pages.shift_remove(key.clone()) is .Some(old) { s.bytes -= old.size(key) }
-        while s.pages.len() >= MAX_PAGES || s.bytes + size > MAX_CACHE_BYTES {
+        if s.built.shift_remove(key.clone()) is .Some(slot) {
+            let before = match slot.kept {
+                .Some(old) => old.size(key)
+                .None => 0
+            }
+            s.built_bytes -= before
+            let fits = s.built_bytes + size <= cache.limits.bytes
+            if fits { s.built_bytes += size }
+            s.built.insert(key.clone(), Built { stamp: stamp.clone(), made, file: "", kept: if fits { .Some(move kept) } else { .None } })
+            if fits { return }
+        }
+        while s.pages.len() >= cache.limits.pages || s.bytes + size > cache.limits.bytes {
             let oldest = s.pages.keys_view()[0].clone()
             if s.pages.shift_remove(oldest.clone()) is .Some(gone) { s.bytes -= gone.size(oldest) }
         }
         s.bytes += size
-        s.pages.insert(key.clone(), kept)
+        s.pages.insert(key.clone(), kept_from(stamp, made, page))
     })
 }
 
@@ -6803,20 +7045,20 @@ priv fn cache_key(v: Visit) -> str {
 /// A page from the database is current while the tables it `reads` are as they
 /// were when it was made (any write at all, when none are named), and for no
 /// longer than `max_age` seconds when that is set.
-fn PageCache.fetch(cache: PageCache, visit: Visit, policy: PagePolicy) -> Option<PublicPage> needs { Pages, sql.Db, std.sys.Clock } fails { sql.Error } {
+fn PageCache.fetch(cache: PageCache, visit: Visit, policy: PagePolicy) -> Option<PublicPage> needs { Pages, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     let key = cache_key(visit)
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let data = policy.kind == .Data
     // With no stamp (a busy database, say) the page is built and not kept.
     let stamp = if data { cache.stamp(policy.reads) } else { "fixed" }
-    if !stamp.is_empty() && cache.get(key, stamp, now) is .Some(page) { return .Some(page) }
+    let max_age = if data { policy.max_age } else { 0 }
+    if !stamp.is_empty() && cache.get(key, stamp, max_age, now) is .Some(page) { return .Some(page) }
     let made = if data { Pages.data(visit)? } else { Pages.fixed(visit) }
     match made {
         .Some(page) => {
             // A page that wrote, or raced a write, is shown but not kept.
             let after = if data { cache.stamp(policy.reads) } else { "fixed" }
-            let expires = if data && policy.max_age > 0 { now + policy.max_age } else { std.i64.MAX }
-            if !stamp.is_empty() && after == stamp && page.keep { cache.put(key, stamp, expires, page) }
+            if !stamp.is_empty() && after == stamp && page.keep { cache.put(key, stamp, now, page) }
             .Some(page)
         }
         .None => .None
@@ -7928,14 +8170,15 @@ pub struct BuildRefused {
     pub reason: str
 }
 
-/// Writes every fixed public page without `{...}` in its path to `dist/`, as
-/// the signed-out visitor sees it, for a proxy or CDN to serve. Fails, so the
-/// deploy does, when such a page has no content or holds anything personal.
+/// Renders every fixed public page without `{...}` in its path: as the
+/// signed-out visitor sees it to `dist/static/`, for a proxy or CDN to serve,
+/// and for `serve` to `dist/data/`. Fails, so the deploy does, when such a page
+/// has no content or holds anything personal. Clears the last build's files.
+/// `build` is `build_identity()`.
 ///
 /// `pages` is a plain function: it has no effects, so it can be run before the
-/// database exists. Pages that read the database are not prebuilt, because a
-/// file cannot be dropped when the data changes.
-pub fn prebuild(r: Routes, pages: fn(Visit) -> Option<PublicPage>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, BuildRefused } {
+/// database exists.
+pub fn prebuild(r: Routes, pages: fn(Visit) -> Option<PublicPage>, build: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, BuildRefused } {
     if std.sys.Fs.exists(MANIFEST)? {
         let listed: Option<str> = try std.sys.Fs.read_text(MANIFEST)
         let old = listed ?? ""
@@ -7943,19 +8186,21 @@ pub fn prebuild(r: Routes, pages: fn(Visit) -> Option<PublicPage>) -> Vec<str> n
             if file.starts_with("dist/") && !file.contains("..") && std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
         }
     }
-    std.sys.Fs.make_dir_all("dist")?
+    if std.sys.Fs.exists(BUILD_MANIFEST)? { std.sys.Fs.remove(BUILD_MANIFEST)? }
+    std.sys.Fs.make_dir_all("dist/data")?
     let script = if std.sys.Fs.exists("public/account.js")? {
         "<script src=\"/account.js?v=${asset_version("account.js")}\" defer></script>\n"
     } else {
         ""
     }
     let written: Vec<str> = []
-    let manifest = ""
+    let files = ""
+    let manifest = Manifest { build: build.clone(), pages: [] }
     for route in r.list {
-        if route.method != .Get || r.kind(route.id) != .Fixed || route.pattern.contains("{") || route.pattern.contains("*") { continue }
+        if route.method != .Get || route.alias_of is .Some(_) || r.kind(route.id) != .Fixed || route.pattern.contains("{") || route.pattern.contains("*") { continue }
         let path = route.pattern.clone()
         if path.contains("..") { fail BuildRefused { reason: "$path is not a usable file name" } }
-        let visit = Visit { route: route.id, params: [], fields: [] }
+        let visit = build_visit(route, [])
         let page = match pages(visit) {
             .Some(found) => found
             .None => fail BuildRefused { reason: "$path is marked public but fixed_pages has no page for it" }
@@ -7963,14 +8208,78 @@ pub fn prebuild(r: Routes, pages: fn(Visit) -> Option<PublicPage>) -> Vec<str> n
         let response = stamped(public_document(page, account_links(.None, ""), html.Html.empty(), html.Html.empty()))
         if personal(response) { fail BuildRefused { reason: "$path holds something meant for one visitor" } }
         let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
-        let folder = if path == "/" { "dist" } else { "dist$path" }
+        let folder = if path == "/" { "dist/static" } else { "dist/static$path" }
         let file = "$folder/index.html"
         std.sys.Fs.make_dir_all(folder)?
         std.sys.Fs.write_atomic(file, text.replace("</head>", "$script</head>"))?
-        manifest.push("$file\n")
+        files.push("$file\n")
         written.push(file)
+        if page.keep { store(mut manifest, mut files, cache_key(visit), "fixed", 0, page)? }
     }
-    std.sys.Fs.write_atomic(MANIFEST, manifest)?
+    write_manifest(manifest, files)?
+    written
+}
+
+/// The visit `route` gets with no query, for the parts of the path in `params`.
+fn build_visit(route: Route, params: Vec<str>) -> Visit {
+    let fields: Vec<Field> = []
+    for name in route.vary { fields.push(Field { name: name.clone(), value: "" }) }
+    Visit { route: route.id, params: params.clone(), fields }
+}
+
+/// Writes one page for `serve` and notes it.
+fn store(mut manifest: Manifest, mut files: str, key: str, stamp: str, made: i64, page: PublicPage) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "dist/data/${manifest.pages.len()}.json"
+    let stored = StoredPage { title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), head: page.head.clone(), body: html"${page.body}".into_str(), tail: html"${page.tail}".into_str() }
+    std.sys.Fs.write_atomic(file, std.json.encode(stored))?
+    files.push("$file\n")
+    manifest.pages.push(BuiltEntry { key: key.clone(), stamp: stamp.clone(), made, file })
+}
+
+fn write_manifest(manifest: Manifest, files: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(BUILD_MANIFEST, std.json.encode(manifest))?
+    std.sys.Fs.write_atomic(MANIFEST, "$files$BUILD_MANIFEST\n")?
+}
+
+/// The data pages `./app build` renders, by name: what it lists as put off
+/// when it has no database.
+pub fn data_routes(r: Routes) -> Vec<str> {
+    let found: Vec<str> = []
+    for route in r.list {
+        if route.method == .Get && route.alias_of is .None && r.kind(route.id) == .Data { found.push(route.name.clone()) }
+    }
+    found
+}
+
+/// Renders every data page for `serve`, after `prebuild`: those with a fixed
+/// address, and those `Pages.paths` lists for a route with `{...}`. Each is
+/// stamped with this database and what it read, so it is rendered again rather
+/// than served once either differs. Returns the addresses built.
+pub fn prebuild_data(r: Routes) -> Vec<str> needs { Pages, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, std.sys.IoError, BuildRefused } {
+    let .Some(manifest) = read_manifest() else { fail BuildRefused { reason: "run prebuild first" } }
+    let listed: Option<str> = try std.sys.Fs.read_text(MANIFEST)
+    let files = (listed ?? "").replace("$BUILD_MANIFEST\n", "")
+    let cache = PageCache.new()
+    defer { PageCache.close(move cache) }
+    let written: Vec<str> = []
+    for route in r.list {
+        if route.method != .Get || route.alias_of is .Some(_) || r.kind(route.id) != .Data || route.pattern.contains("*") { continue }
+        let policy = r.policy(route.id)
+        let every: Vec<Vec<str>> = []
+        if route.pattern.contains("{") { every = Pages.paths(route.id)? } else { every.push([]) }
+        for params in every {
+            let visit = build_visit(route, params.clone())
+            let address = if params.is_empty() { route.pattern.clone() } else { "${route.name} ${std.text.join(params, " ")}" }
+            let stamp = cache.versions()?.stamp(policy.reads)
+            let made = std.sys.Clock.wall().ns / 1_000_000_000
+            let .Some(page) = Pages.data(visit)? else { continue }
+            if !page.keep || html"${page.body}${page.tail}".into_str().contains("name=\"_token\"") { continue }
+            if cache.versions()?.stamp(policy.reads) != stamp { continue }
+            store(mut manifest, mut files, cache_key(visit), stamp, made, page)?
+            written.push(address)
+        }
+    }
+    write_manifest(manifest, files)?
     written
 }
 
@@ -18782,6 +19091,17 @@ pub fn down_of(up: str) -> Option<str> {
     .Some(std.text.join(down, "; "))
 }
 
+/// How many of these migrations have not run here.
+pub fn pending_migrations(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
+    if !migrations_table()? { return migrations.len() }
+    let ran = applied()?
+    let pending: u64 = 0
+    for m in migrations {
+        if !has_run(ran, m.version) { pending += 1 }
+    }
+    pending
+}
+
 /// Runs the migrations not yet applied and returns how many ran. Use it in
 /// place of `sql.migrate`: it takes the page cache's triggers away first, carries
 /// out the builder's changes to existing tables, and afterwards stops tables from
@@ -22819,6 +23139,9 @@ pub service Pages {
     /// buttons. Asked on every request and never stored. `token` is their CSRF
     /// token, for forms.
     fn own(visit: Visit, user: User, token: str) -> html.Html fails { sql.Error };
+    /// Which addresses of a data route with `{...}` `./app build` renders, each
+    /// the values of those parts. The others are built when first asked for.
+    fn paths(route: u32) -> Vec<Vec<str>> fails { sql.Error };
 }
 
 /// What a page built from the database depends on.
@@ -23553,6 +23876,7 @@ pub struct Meta {
 /// As in Laravel, once any `og_` field or `image` is set, `og:title` and
 /// `og:description` fall back to the page's. Once any `twitter_` field is set,
 /// the Twitter title, description and image fall back to the Open Graph ones.
+@derive(std.Json)
 pub struct Head {
     /// Such as `website` or `article`.
     pub og_type: str = ""
@@ -23591,6 +23915,7 @@ pub struct Head {
 }
 
 /// A `<link>` to an icon.
+@derive(std.Json)
 pub struct Icon {
     pub href: str
     /// `icon` or `apple-touch-icon`.
@@ -23602,6 +23927,7 @@ pub struct Icon {
 }
 
 /// A `<link rel="alternate">` to a feed.
+@derive(std.Json)
 pub struct Feed {
     pub href: str
     pub title: str
@@ -25582,6 +25908,11 @@ pub struct SessionConfig {
     /// `ASSET_URL`, as given to `AssetHost`, so that a public page's `ETag`
     /// changes with it.
     pub asset_url: str = ""
+    /// `build_identity()`, so that the server may use what `./app build`
+    /// rendered. Empty uses none of it.
+    pub build: str = ""
+    /// `PAGE_CACHE_PAGES` and `PAGE_CACHE_BYTES`.
+    pub page_cache: CacheLimits = CacheLimits {}
     /// Queue mail for `queue:work` to deliver, instead of printing it.
     pub queue_mail: bool = false
     /// Every request arrives through a proxy of yours that sets

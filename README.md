@@ -748,7 +748,14 @@ let head = marrow.Head { og_type: "article", image: "https://example.com/cover.p
 
 ## Prebuild and prefetch
 
-`./app build` writes every `fixed_page` without `{...}` in its path to `dist/`, as a signed-out visitor sees it, and fails if one holds anything personal. It also compiles `islands/`. The server does not read `dist/`; it is for a proxy or CDN (see [DEPLOY.md](DEPLOY.md)).
+`./app build` renders ahead of time, so that no visitor waits for a first render:
+
+- every `fixed_page`, before any database exists, failing if one holds something personal;
+- every data page without `{...}`, and the addresses `page_paths` in `routes/web.blood` lists for one with, when the database is there and migrated. Without one it says what it put off, and `serve` builds those at startup; `build --require-database` fails instead.
+
+It also compiles `islands/`. `serve` reads the pages back from `dist/` (`dist/manifest.json`) and uses a copy only when it was made by this very build (the executable, `APP_URL` and `ASSET_URL`) for this database, its schema and the versions of the tables the page reads. So a page built in CI against another database is rendered again rather than served. To use build-time data pages in production, build against the production database (or the SQLite file you ship), with its settings, and run `build` again after restoring a backup: a restored database repeats old counts. `PAGE_CACHE_PAGES` (200) and `PAGE_CACHE_BYTES` (8000000) limit the pages rendered on demand; built pages are not dropped for those, and what does not fit in memory is read from `dist/`.
+
+`dist/static/` holds the fixed pages as a signed-out visitor sees them, for a proxy or CDN to serve (see [DEPLOY.md](DEPLOY.md)). The rest of `dist/` is for `serve` alone.
 
 A page that links (`<a href="/about">`) to a public route with a fixed address gets `<link rel="prefetch">` for it, five at most. Sign-in pages, private routes and anything that changes data are never prefetched. Stylesheets are also named in a `Link: rel=preload` header.
 

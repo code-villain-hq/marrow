@@ -1,17 +1,26 @@
 namespace marrow
 
-/// The most pages kept, the largest one kept, and the most memory all may take.
-const MAX_PAGES: u64 = 200
+/// The largest page kept in memory, and the longest address.
 const MAX_PAGE_BYTES: u64 = 200_000
-const MAX_CACHE_BYTES: u64 = 8_000_000
 const MAX_KEY_BYTES: u64 = 600
+
+/// How much memory the page cache may use. Pages rendered on demand keep to
+/// `pages` and `bytes`, least recently used dropped first. Pages `./app build`
+/// rendered are never dropped for those: up to `bytes` of them stay in memory,
+/// and the rest are read from `dist/`.
+@derive(Copy)
+pub struct CacheLimits {
+    pub pages: u64 = 200
+    pub bytes: u64 = 8_000_000
+}
 
 /// The shared part of one page. It is made only from a `PublicPage`, which has
 /// nowhere to put a name, a token or a message meant for one visitor.
 struct Kept {
     /// What it was made from: see `Versions.stamp`.
     stamp: str
-    expires: i64
+    /// When, in seconds since 1970: `max_age` counts from here.
+    made: i64
     title: str
     description: str
     canonical: str
@@ -23,22 +32,74 @@ struct Kept {
 struct Shelf {
     pages: Map<str, Kept>
     bytes: u64
+    /// The pages of the last build, by key.
+    built: Map<str, Built>
+    built_bytes: u64
     /// The schema version at which every table was last seen to be watched.
     watched: i64
+}
+
+/// A page `./app build` rendered. It keeps its place when it is rendered again.
+struct Built {
+    stamp: str
+    made: i64
+    /// Where to read it, while it is not in memory.
+    file: str
+    kept: Option<Kept>
+}
+
+fn current(stamp: str, made: i64, wanted: str, max_age: i64, now: i64) -> bool {
+    stamp == wanted && (max_age <= 0 || now - made < max_age)
 }
 
 /// The server's page cache: bounded, and the least recently used page goes first.
 pub struct PageCache {
     priv shelf: std.sync.Mutex<Shelf>
     priv assets: Assets
+    priv limits: CacheLimits
 }
 
-pub fn PageCache.new() -> PageCache {
-    PageCache { shelf: std.sync.Mutex.new(Shelf { pages: Map.new(), bytes: 0, watched: -1 }), assets: Assets.new() }
+pub fn PageCache.new(limits: CacheLimits = CacheLimits {}) -> PageCache {
+    PageCache { shelf: std.sync.Mutex.new(Shelf { pages: Map.new(), bytes: 0, built: Map.new(), built_bytes: 0, watched: -1 }), assets: Assets.new(), limits }
+}
+
+/// The server's cache, holding what `./app build` rendered for this very build
+/// (`build`, from `build_identity`; empty loads nothing). Each page is still
+/// checked against this database before it is served.
+pub fn PageCache.open(build: str, limits: CacheLimits = CacheLimits {}) -> PageCache needs { std.sys.Fs } {
+    let cache = PageCache.new(limits)
+    if !build.is_empty() { cache.load(build) }
+    cache
+}
+
+fn PageCache.load(cache: PageCache, build: str) needs { std.sys.Fs } {
+    let .Some(manifest) = read_manifest() else { return }
+    if manifest.build != build { return }
+    for entry in manifest.pages {
+        if !entry.file.starts_with("dist/data/") || entry.file.contains("..") { continue }
+        let kept: Option<Kept> = .None
+        if read_stored(entry.file) is .Some(stored) {
+            let made = kept_from(entry.stamp, entry.made, stored.page())
+            if made.size(entry.key) <= MAX_PAGE_BYTES { kept = .Some(made) }
+        }
+        std.sync.Mutex.with(cache.shelf, |mut s: Shelf| {
+            if kept is .Some(found) && s.built_bytes + found.size(entry.key) > cache.limits.bytes { kept = .None }
+            if kept is .Some(found) { s.built_bytes += found.size(entry.key) }
+            s.built.insert(entry.key.clone(), Built { stamp: entry.stamp.clone(), made: entry.made, file: entry.file.clone(), kept: move kept })
+        })
+    }
+}
+
+/// `open` with the server's settings.
+pub fn PageCache.for_server(config: SessionConfig) -> PageCache needs { std.sys.Fs } { PageCache.open(config.build, config.page_cache) }
+
+/// How many pages of the last build are known.
+pub fn PageCache.prebuilt(cache: PageCache) -> u64 {
+    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| s.built.len())
 }
 
 pub fn PageCache.close(move cache: PageCache) {
-    let PageCache { shelf, assets } = move cache
+    let PageCache { shelf, assets, limits } = move cache
     let _ = std.sync.Mutex.into_inner(move shelf)
     Assets.close(move assets)
 }
@@ -67,41 +128,88 @@ fn Head.size(h: Head) -> u64 {
     total
 }
 
-/// The page stored under `key`, if it was made at `stamp` and is not too old.
-priv fn PageCache.get(cache: PageCache, key: str, stamp: str, now: i64) -> Option<PublicPage> {
-    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| -> Option<PublicPage> {
-        match s.pages.shift_remove(key.clone()) {
-            .Some(kept) => {
-                if kept.stamp != stamp || kept.expires <= now {
-                    s.bytes -= kept.size(key)
-                    return .None
-                }
-                let page = PublicPage { title: kept.title.clone(), description: kept.description.clone(), canonical: kept.canonical.clone(), head: kept.head.clone(), body: html.Html.raw_trusted(kept.body.clone()), tail: html.Html.raw_trusted(kept.tail.clone()) }
+fn Kept.page(kept: Kept) -> PublicPage {
+    PublicPage { title: kept.title.clone(), description: kept.description.clone(), canonical: kept.canonical.clone(), head: kept.head.clone(), body: html.Html.raw_trusted(kept.body.clone()), tail: html.Html.raw_trusted(kept.tail.clone()) }
+}
+
+fn kept_from(stamp: str, made: i64, page: PublicPage) -> Kept {
+    let body = html"${page.body}".into_str()
+    let tail = html"${page.tail}".into_str()
+    Kept { stamp: stamp.clone(), made, title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), head: page.head.clone(), body, tail }
+}
+
+/// What a lookup finds: the page, a file of the build to read it from, or
+/// nothing current.
+enum Hit {
+    Page(PublicPage)
+    File(str)
+    Miss
+}
+
+priv fn PageCache.find(cache: PageCache, key: str, stamp: str, max_age: i64, now: i64) -> Hit {
+    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| -> Hit {
+        if s.pages.shift_remove(key.clone()) is .Some(kept) {
+            if !current(kept.stamp, kept.made, stamp, max_age, now) {
+                s.bytes -= kept.size(key)
+            } else {
+                let page = kept.page()
                 // Put back at the young end.
                 s.pages.insert(key.clone(), kept)
-                .Some(page)
+                return .Page(page)
             }
-            .None => .None
         }
+        let .Some(built) = s.built.shift_remove(key.clone()) else { return .Miss }
+        let found: Hit = .Miss
+        if current(built.stamp, built.made, stamp, max_age, now) {
+            found = match built.kept {
+                .Some(kept) => .Page(kept.page())
+                .None => if built.file.is_empty() { .Miss } else { .File(built.file.clone()) }
+            }
+        }
+        // Its place is kept, for when it is rendered again.
+        s.built.insert(key.clone(), built)
+        found
     })
 }
 
-/// Keeps a page. One with a CSRF field in it, or too large, is not kept.
-priv fn PageCache.put(cache: PageCache, key: str, stamp: str, expires: i64, page: PublicPage) {
-    let body = html"${page.body}".into_str()
-    let tail = html"${page.tail}".into_str()
-    if key.len() > MAX_KEY_BYTES || body.contains("name=\"_token\"") || tail.contains("name=\"_token\"") { return }
-    let kept = Kept { stamp: stamp.clone(), expires, title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), head: page.head.clone(), body, tail }
+/// The current page under `key`, from memory or from the build's files.
+fn PageCache.get(cache: PageCache, key: str, stamp: str, max_age: i64, now: i64) -> Option<PublicPage> needs { std.sys.Fs } {
+    match cache.find(key, stamp, max_age, now) {
+        .Page(page) => .Some(page)
+        .File(file) => match read_stored(file) {
+            .Some(stored) => .Some(stored.page())
+            .None => .None
+        }
+        .Miss => .None
+    }
+}
+
+/// Keeps a page. One with a CSRF field in it, or too large, is not kept. One
+/// the build rendered stays among the build's pages, while there is room.
+priv fn PageCache.put(cache: PageCache, key: str, stamp: str, made: i64, page: PublicPage) {
+    let kept = kept_from(stamp, made, page)
+    if key.len() > MAX_KEY_BYTES || kept.body.contains("name=\"_token\"") || kept.tail.contains("name=\"_token\"") { return }
     let size = kept.size(key)
-    if size > MAX_PAGE_BYTES { return }
+    if size > MAX_PAGE_BYTES || size > cache.limits.bytes || cache.limits.pages == 0 { return }
     std.sync.Mutex.with(cache.shelf, |mut s: Shelf| {
         if s.pages.shift_remove(key.clone()) is .Some(old) { s.bytes -= old.size(key) }
-        while s.pages.len() >= MAX_PAGES || s.bytes + size > MAX_CACHE_BYTES {
+        if s.built.shift_remove(key.clone()) is .Some(slot) {
+            let before = match slot.kept {
+                .Some(old) => old.size(key)
+                .None => 0
+            }
+            s.built_bytes -= before
+            let fits = s.built_bytes + size <= cache.limits.bytes
+            if fits { s.built_bytes += size }
+            s.built.insert(key.clone(), Built { stamp: stamp.clone(), made, file: "", kept: if fits { .Some(move kept) } else { .None } })
+            if fits { return }
+        }
+        while s.pages.len() >= cache.limits.pages || s.bytes + size > cache.limits.bytes {
             let oldest = s.pages.keys_view()[0].clone()
             if s.pages.shift_remove(oldest.clone()) is .Some(gone) { s.bytes -= gone.size(oldest) }
         }
         s.bytes += size
-        s.pages.insert(key.clone(), kept)
+        s.pages.insert(key.clone(), kept_from(stamp, made, page))
     })
 }
 
@@ -129,20 +237,20 @@ priv fn cache_key(v: Visit) -> str {
 /// A page from the database is current while the tables it `reads` are as they
 /// were when it was made (any write at all, when none are named), and for no
 /// longer than `max_age` seconds when that is set.
-fn PageCache.fetch(cache: PageCache, visit: Visit, policy: PagePolicy) -> Option<PublicPage> needs { Pages, sql.Db, std.sys.Clock } fails { sql.Error } {
+fn PageCache.fetch(cache: PageCache, visit: Visit, policy: PagePolicy) -> Option<PublicPage> needs { Pages, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     let key = cache_key(visit)
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let data = policy.kind == .Data
     // With no stamp (a busy database, say) the page is built and not kept.
     let stamp = if data { cache.stamp(policy.reads) } else { "fixed" }
-    if !stamp.is_empty() && cache.get(key, stamp, now) is .Some(page) { return .Some(page) }
+    let max_age = if data { policy.max_age } else { 0 }
+    if !stamp.is_empty() && cache.get(key, stamp, max_age, now) is .Some(page) { return .Some(page) }
     let made = if data { Pages.data(visit)? } else { Pages.fixed(visit) }
     match made {
         .Some(page) => {
             // A page that wrote, or raced a write, is shown but not kept.
             let after = if data { cache.stamp(policy.reads) } else { "fixed" }
-            let expires = if data && policy.max_age > 0 { now + policy.max_age } else { std.i64.MAX }
-            if !stamp.is_empty() && after == stamp && page.keep { cache.put(key, stamp, expires, page) }
+            if !stamp.is_empty() && after == stamp && page.keep { cache.put(key, stamp, now, page) }
             .Some(page)
         }
         .None => .None
