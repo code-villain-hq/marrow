@@ -120,3 +120,5 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 - Serving was load tested on macOS only; Linux is untested.
 - Serve it behind an HTTPS proxy and set `APP_HTTPS=true`; the server itself listens on localhost.
 - The sign-in limit is 5 tries a minute per account and client network (IPv6 by /64), as Laravel Rust's, behind a trusted proxy (`APP_TRUST_PROXY=true`), so a stranger cannot lock the owner out; guesses spread over many networks get 5 each. Without a proxy it is per account, so someone can lock another person out for a minute. A proxy also limits each client address over all accounts; without it many emails can still be tried. An IPv6 client with many addresses is counted separately for each.
+
+`.env` follows Laravel's syntax (no multi-line values or `$NAME` expansion), and a file that cannot be read stops start-up. Without `APP_KEY` only `local`, `development` and `testing` serve. A job whose chain cannot be read is failed and keeps it.

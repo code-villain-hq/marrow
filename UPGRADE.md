@@ -253,6 +253,16 @@ For `uploads:prune`, which deletes uploaded files that no row names (README.md s
 
 The steps above keep the app behaving as before, with these differences: form fields other than passwords are trimmed, and queued mail is encrypted with `APP_KEY`. Newer features (CORS, trusted hosts, public pages, `_method`, the mail settings check, request logging and so on) need their wiring copied from `starter/`; [README.md](README.md) says what each needs under "Apps made earlier".
 
+## `.env`, `APP_KEY` and mail on a server
+
+A development machine is one with `APP_ENV` `local`, `development` or `testing`. Every other value, and none, is a server.
+
+- **A server does not start without an `APP_KEY` of 32 bytes or more.** In `main.blood`, delete `app_key()` and use `key: marrow.serving_key()?` in `SessionConfig`.
+- **A server does not start with mail half set up**: `MAIL_HOST`, `MAIL_USERNAME` or `MAIL_PASSWORD` without `MAIL_PORT`. This needs no change in your code.
+- **Mail that is not sent is printed in full only on a development machine.** A server logs the recipient and subject. Add `print_mail: marrow.developing()` to `SessionConfig` in `main.blood`, or account mail prints no link on your machine either. A test that reads a link from printed mail needs `print_mail: true`, or `APP_ENV=testing` when it calls `send_mail` itself.
+- **A `.env` that cannot be read stops start-up**: unreadable, not UTF-8, or with a line that is not `NAME=value`. In `main.blood`, call `marrow.check_env_file()?` before `bootstrap.register()?`, inside the same `try`.
+- `.env` lines are now read as Laravel reads them: `export NAME=value`, spaces around `=`, single quotes and a byte order mark work, `\"`, `\\`, `\$` and `\n` are escapes inside double quotes, and ` #` starts a comment after a value without quotes (quote a value that holds one). A quoted value may not run over several lines, and `$OTHER` is not expanded.
+
 ## PostgreSQL
 
 The first Marrow had only SQLite. README.md, "PostgreSQL", says how to switch an app; Marrow has no tool that moves existing rows from SQLite.

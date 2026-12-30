@@ -80,7 +80,7 @@ blood test
 cd blog && blood run
 ```
 
-The blog listens on http://localhost:3000 and keeps its data in `blog.db` in the directory you run it from. Register at `/register` before writing posts. The blog comes without a `.env`, so it counts as production: to run `db:seed` or `migrate:rollback` there, set `APP_ENV=local`.
+The blog listens on http://localhost:3000 and keeps its data in `blog.db` in the directory you run it from. Register at `/register` before writing posts. The blog comes without a `.env`, so it counts as production, where `serve` needs `APP_KEY`: to try it, run `APP_ENV=local blood run`.
 
 ## In an app
 
@@ -506,7 +506,7 @@ return session.receive_upload(req, marrow.public_disk())
 | Setting | Meaning |
 |---|---|
 | `MAIL_HOST` | the server, `127.0.0.1` unless set |
-| `MAIL_PORT` | 0 (the default) prints mail |
+| `MAIL_PORT` | 0 (the default) prints mail: in full where `APP_ENV` is `local`, `development` or `testing`, otherwise only the recipient and subject, and `serve` refuses a `MAIL_HOST`, `MAIL_USERNAME` or `MAIL_PASSWORD` without a port |
 | `MAIL_ENCRYPTION` | `starttls`, `tls` or `none`. Unset: `tls` for port 465, `none` for this machine, else `starttls` |
 | `MAIL_USERNAME`, `MAIL_PASSWORD` | sign in with `AUTH PLAIN` or `AUTH LOGIN` |
 | `MAIL_FROM_ADDRESS` | the sender's address; `MAIL_FROM` is read when it is unset |
@@ -1223,7 +1223,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - Registering and changing the email take one bare address only, not `Name <address>`. Verification, reset and change-notice mail is not sent to a stored address that is not bare, and no reset link is made for it. `Name <address>` is for mail your own code builds.
 - Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
-- **Mail is printed to the terminal** until `MAIL_PORT` names a mail server. Then it is queued, and `blood run -- queue:work` delivers it. See [Sending mail](#sending-mail).
+- **Mail is printed to the terminal** on your machine (`APP_ENV=local`) until `MAIL_PORT` names a mail server. Then it is queued, and `blood run -- queue:work` delivers it. See [Sending mail](#sending-mail).
 - For HTML mail set `html` on the `Mail`, usually `marrow.mail_layout(title, html"<p>$text</p>", footer)`; `body` stays the plain-text version. Attach files with `attachments: [marrow.attach("invoice.pdf", bytes, "application/pdf")]`, at most 25 MiB together. More is refused when the mail is sent, with `mail_fault` saying so. A file name may hold any text but quotes, slashes, backslashes and control characters; an inline image's name is plain ASCII without spaces.
 - In tests nothing is sent: with `queue_mail: true`, `marrow.queued_mail(config.key)?` reads back the messages waiting (they are encrypted; the `assert_mail_*` helpers take the key as their last argument), and `marrow.queued_jobs(name)?` the jobs.
 - [API](#api) requests sign in with a bearer token.
@@ -2112,7 +2112,7 @@ let _ = marrow.tested(http.call(.Get, "/api/posts"))
 - Validation, from the session or a JSON 422: `assert_invalid`, `assert_invalid_message`, `assert_valid`. A 422 HTML page has no list to read: use `assert_see`.
 - JSON: `assert_json_path`, `assert_json_missing_path`, `assert_json_count`, `assert_json`, `assert_exact_json`, `assert_json_fragment`, `assert_json_missing`, `assert_json_structure`. Documents are JSON text; a number given to `assert_json_path` needs its type (`1i64`).
 
-Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed: provide `std.sys.Stdio.Capture` and use `assert_mail_sent(to, subject, containing)`, `assert_mail_sent_times(times, to, subject)` or `assert_mail_not_sent(to, subject)`, which see the printed text (not the HTML); `marrow.sent_mail()` lists it. For queued mail set `queue_mail: true`, and give each `assert_mail_*` the key the mail was queued with as its last argument (arguments are positional, so pass `""` for a filter you skip).
+Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed: provide `std.sys.Stdio.Capture` and use `assert_mail_sent(to, subject, containing)`, `assert_mail_sent_times(times, to, subject)` or `assert_mail_not_sent(to, subject)`, which see the printed text (not the HTML); `marrow.sent_mail()` lists it. Account mail is printed only with `print_mail: true` in the session configuration. For queued mail set `queue_mail: true`, and give each `assert_mail_*` the key the mail was queued with as its last argument (arguments are positional, so pass `""` for a filter you skip).
 
 ### Building requests
 
@@ -2193,7 +2193,7 @@ assert marrow.database_count("posts")? == 3
 
 ## Sessions and CSRF
 
-- Sessions live in a cookie encrypted with `APP_KEY` (at least 32 bytes). Without it (or with one shorter than 32 bytes) `serve` does not start, unless `APP_ENV` is `local` or `development`: then it uses a temporary key and sessions end on restart. The cookie is encrypted (AES-256-GCM), so the visitor can neither read nor change it. Cookies that earlier versions only signed still work and are encrypted when next saved.
+- Sessions live in a cookie encrypted with `APP_KEY` (at least 32 bytes). Without it `serve` refuses to start, except where `APP_ENV` is `local`, `development` or `testing`: there it uses a temporary key and sessions end on restart. The cookie is encrypted (AES-256-GCM), so the visitor can neither read nor change it. Cookies that earlier versions only signed still work and are encrypted when next saved.
 - `session.flash("Saved.")` shows a message on the next page that calls `session.take_notice()`.
 - `session.put("cart", "3")` keeps a value; `get`, `pull` and `forget` read and remove it. `session.flash_value("status", "sent")` keeps one until `session.take_flash("status")` reads it (it does not expire after one request, as Laravel's does). `session.reflash()` puts back what this request has read (flashed values, the notice, old input) for another read, and `keep_flash(["status"])` only those values.
 - Lists, numbers and `@derive(std.Json)` types are kept as JSON: `put_json("ids", ids)`, `get_json<Vec<i64>>("ids")`, `push("seen", id)` and `increment("visits")`. A value of another type is left as it is and reads as `.None`. JSON fields a type does not have are ignored, though: `get_json` reads a wider struct as a narrower one, and `push` then rewrites the whole list without the extra fields, so use one type per key.
