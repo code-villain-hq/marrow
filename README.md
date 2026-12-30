@@ -792,7 +792,7 @@ It also compiles `islands/`. `serve` reads the pages back from `dist/` (`dist/ma
 
 `dist/static/` holds the fixed pages as a signed-out visitor sees them, for a proxy or CDN to serve (see [DEPLOY.md](DEPLOY.md)). The rest of `dist/` is for `serve` alone.
 
-Stylesheets are also named in a `Link: rel=preload` header.
+Stylesheets are also named in a `Link: rel=preload` header. A page with `marrow.js` also lists, in a `meta` tag, which of the pages it links to are public ones with a fixed address; pointing at such a link fetches it. The browser still asks the server before showing it (`max-age=0`), which answers `304` without the page again.
 
 ## Islands
 

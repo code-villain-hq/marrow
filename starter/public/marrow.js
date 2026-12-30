@@ -39,6 +39,23 @@
     }
   }
 
+  // A link to one of the pages the server listed is fetched as soon as it is
+  // pointed at. They are public pages: fetching one changes nothing.
+  const listed = document.querySelector('meta[name="marrow-prefetch"]')?.content.split(' ') ?? [];
+  const fetched = new Set();
+  function ahead(event) {
+    const link = event.target.closest?.('a[href]');
+    const path = link?.getAttribute('href');
+    if (!path || !listed.includes(path) || fetched.has(path)) return;
+    fetched.add(path);
+    const hint = document.createElement('link');
+    hint.rel = 'prefetch';
+    hint.href = path;
+    document.head.append(hint);
+  }
+  addEventListener('pointerover', ahead, { passive: true });
+  addEventListener('touchstart', ahead, { passive: true });
+
   for (const place of places()) fallbacks.set(place, place.innerHTML);
   load();
 
