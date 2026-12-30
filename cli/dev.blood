@@ -1,8 +1,8 @@
 namespace marrow_cli
 
 // `marrow dev`: the app's server and queue worker, built and restarted when a
-// source file changes. Files are watched by asking for their times and sizes a
-// few times a second.
+// source file changes, or one of them ends on its own. Files are watched by
+// asking for their times and sizes a few times a second.
 
 /// Where builds go: `.blood/` is already in the starter's `.gitignore`.
 const DEV_DIR: str = ".blood/dev"
@@ -11,11 +11,64 @@ const POLL_NS: u64 = 500_000_000
 const SETTLE_NS: u64 = 200_000_000
 /// How long a process has to end after SIGTERM before it is killed.
 const STOP_NS: u64 = 10_000_000_000
+/// How long after a process ends on its own it is started again, in polls of
+/// `POLL_NS`: a second, doubled each time it ends again, up to half a minute.
+const RESTART_POLLS: u64 = 2
+const RESTART_MAX_POLLS: u64 = 60
+/// A process that ran for this long, a minute, starts over at the shortest wait.
+const STEADY_POLLS: u64 = 120
 
 /// A process `dev` started and has not yet seen end.
 struct Running {
     name: str
     child: std.sys.IoChild
+}
+
+/// What `dev` keeps running: how to start it, and when to start it again after
+/// it ended on its own.
+struct Service {
+    program: str
+    name: str
+    command: str
+    /// Times in a row it ended without having run for `STEADY_NS`.
+    ends: u64
+    /// Polls it has run since it was last started.
+    ran: u64
+    /// Polls left before it is started again, while it is not running.
+    wait: Option<u64>
+}
+
+fn service(program: str, name: str, command: str) -> Service {
+    Service { program: program.clone(), name: name.clone(), command: command.clone(), ends: 0, ran: 0, wait: .None }
+}
+
+/// Polls to wait before the next start of a process that has ended `ends` times
+/// in a row before this one.
+pub fn restart_wait(ends: u64) -> u64 {
+    let polls = RESTART_POLLS
+    loop (done: u64 = 0) {
+        if done >= ends || polls >= RESTART_MAX_POLLS { break }
+        polls *= 2
+        continue(done + 1)
+    }
+    if polls > RESTART_MAX_POLLS { RESTART_MAX_POLLS } else { polls }
+}
+
+/// Plans the next start of a service that has ended, and says how many seconds
+/// from now that is.
+fn plan_restart(mut services: Vec<Service>, at: u64) -> u64 {
+    if services[at].ran >= STEADY_POLLS { services[at].ends = 0 }
+    let polls = restart_wait(services[at].ends)
+    services[at].ends += 1
+    services[at].wait = .Some(polls)
+    polls * POLL_NS / 1_000_000_000
+}
+
+fn waiting_to_start(services: Vec<Service>) -> bool {
+    for one in services {
+        if one.wait is .Some(_) { return true }
+    }
+    false
 }
 
 /// Whether a directory can hold source. `public/` is read from disk by the
@@ -80,7 +133,8 @@ pub fn unbuilt_islands(root: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// Runs the app here until SIGINT or SIGTERM, building and restarting it when
-/// its source changes. A build that fails leaves what is running alone.
+/// its source changes, and starting again what ends on its own. A build that
+/// fails leaves what is running alone.
 pub fn dev() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, Refused } {
     std.sys.Fs.make_dir_all(DEV_DIR)?
     let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
@@ -93,6 +147,7 @@ pub fn dev() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, st
     }
     std.sys.Stdio.eprintln("dev: building (the first build takes a few minutes); Ctrl+C stops")
     let built = ""
+    let services: Vec<Service> = []
     loop {
         let seen = snapshot(".")
         if seen != built {
@@ -107,19 +162,21 @@ pub fn dev() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, st
             if ready {
                 stop_all(mut running, STOP_NS)
                 std.sys.Fs.rename("$DEV_DIR/next", "$DEV_DIR/app")?
-                running.push_linear(start("server", "serve")?)
-                running.push_linear(start("queue worker", "queue:work")?)
+                // A new build starts at once, and counts its ends afresh.
+                services = [service("$DEV_DIR/app", "server", "serve"), service("$DEV_DIR/app", "queue worker", "queue:work")]
+                for one in services { running.push_linear(start(one.program, one.name, one.command)?) }
                 for name in unbuilt_islands(".") {
                     std.sys.Stdio.eprintln("dev: island $name is not compiled, so it will not respond: run `marrow build --assets`")
                 }
-            } else if running.is_empty_linear() {
+            } else if running.is_empty_linear() && !waiting_to_start(services) {
                 std.sys.Stdio.eprintln("dev: nothing is running; waiting for a change")
             } else {
                 std.sys.Stdio.eprintln("dev: still running the last good build; waiting for a change")
             }
         }
-        report_ended(mut running)
+        report_ended(mut running, mut services)
         if std.sys.Signals.wait(signals, .Some(POLL_NS))? is .Some(_) { break }
+        start_due(mut running, mut services)
     }
     std.sys.Stdio.eprintln("dev: stopping")
 }
@@ -167,15 +224,16 @@ fn succeeds(mut command: std.sys.Command) -> bool needs { std.sys.Process } fail
     }
 }
 
-fn start(name: str, command: str) -> Running needs { std.sys.Process } fails { std.sys.IoError } {
-    let app = std.sys.command("$DEV_DIR/app")
+fn start(program: str, name: str, command: str) -> Running needs { std.sys.Process } fails { std.sys.IoError } {
+    let app = std.sys.command(program)
     std.sys.arg(mut app, command)
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
     Running { name: name.clone(), child: std.sys.spawn_io(app, options)? }
 }
 
-/// Says which processes ended on their own, and forgets them.
-fn report_ended(mut running: Vec<Running>) needs { std.sys.Stdio, std.sys.Process } {
+/// Says which processes ended on their own, forgets them, and plans their next
+/// start.
+fn report_ended(mut running: Vec<Running>, mut services: Vec<Service>) needs { std.sys.Stdio, std.sys.Process } {
     let kept = std.Vec.new_linear<Running>()
     loop {
         let process = try { running.pop_linear()? } catch { std.NotFound { .. } => break }
@@ -183,8 +241,15 @@ fn report_ended(mut running: Vec<Running>) needs { std.sys.Stdio, std.sys.Proces
         // A failure here would leave the list unconsumed, so it reads as "still running".
         let status: Option<Option<std.sys.Exit>> = try child.try_wait()
         if status is .Some(.Some(ended)) {
-            std.sys.Stdio.eprintln("dev: the $name ended ($ended); it starts again with the next change")
             child.abort()
+            loop (at: u64 = 0) {
+                if at >= services.len() { break }
+                if services[at].name == name {
+                    let seconds = plan_restart(mut services, at)
+                    std.sys.Stdio.eprintln("dev: the $name ended ($ended); starting it again in ${seconds}s, or at once after a change")
+                }
+                continue(at + 1)
+            }
         } else {
             kept.push_linear(Running { name, child })
         }
@@ -194,6 +259,34 @@ fn report_ended(mut running: Vec<Running>) needs { std.sys.Stdio, std.sys.Proces
         running.push_linear(process)
     }
     discard(move kept)
+}
+
+/// Counts a poll for each service, and starts those whose wait is over.
+fn start_due(mut running: Vec<Running>, mut services: Vec<Service>) needs { std.sys.Stdio, std.sys.Process } {
+    loop (at: u64 = 0) {
+        if at >= services.len() { break }
+        let left: u64 = if services[at].wait is .Some(polls) { polls } else { 0 }
+        if services[at].wait is .None {
+            services[at].ran += 1
+        } else if left > 1 {
+            services[at].wait = .Some(left - 1)
+        } else {
+            services[at].wait = .None
+            services[at].ran = 0
+            let name = services[at].name.clone()
+            match try start(services[at].program, name, services[at].command) {
+                .Ok(process) => {
+                    running.push_linear(process)
+                    std.sys.Stdio.eprintln("dev: started the $name again")
+                }
+                .Err(error) => {
+                    let seconds = plan_restart(mut services, at)
+                    std.sys.Stdio.eprintln("dev: the $name could not be started ($error); trying again in ${seconds}s")
+                }
+            }
+        }
+        continue(at + 1)
+    }
 }
 
 /// Ends the list, killing anything still in it.
