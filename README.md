@@ -78,7 +78,7 @@ Apps made before roles existed need `marrow.role_migrations(n)` in their migrati
 
 `marrow make:resource reply comment:references body:text` adds a `comment_id` column that must point at an existing comment, and is deleted with it. Its forms offer a drop-down of comments, named by their first column that is not a reference; `?comment_id=3` on the create page selects one.
 
-For uploads, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. Pass `true` as the last argument of `marrow.resources` to accept larger requests.
+For a generated upload, use a [`file` or `image` column](#file-and-image-columns). By hand, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. Pass `true` as the last argument of `marrow.resources` to accept larger requests.
 
 [PARITY.md](PARITY.md) lists what Laravel Rust has and Marrow does not.
 
@@ -153,7 +153,7 @@ Ids are `base` to `base + 9`, writes get `auth`, and `only`/`except` work. The h
 
 ### Precognition
 
-To validate a form while it is being filled in, mark its route with `r.precognitive("signup.store")` and read its input with `marrow.validated` or `validated_with`. A POST, PUT or PATCH with `Precognition: true` (and the CSRF token) then gets 204 with `Precognition-Success: true`, or a 422 of the errors, and the handler goes no further. `Precognition-Validate-Only: email,items.*.name` limits the answer to those fields. A route that is not marked answers such a request 400. **A marked handler that validates some other way would act on it.** `marrow.is_precognitive(req)` lets rules skip costly work. Apps made earlier copy the two `precognition_refusal` calls from `starter/app.blood`.
+To validate a form while it is being filled in, mark its route with `r.precognitive("signup.store")` and read its input with `marrow.validated` or `validated_with` (the `store` and `update` handlers of `make:resource` already stop before saving or storing a file). A POST, PUT or PATCH with `Precognition: true` (and the CSRF token) then gets 204 with `Precognition-Success: true`, or a 422 of the errors, and the handler goes no further. `Precognition-Validate-Only: email,items.*.name` limits the answer to those fields. A route that is not marked answers such a request 400. **A marked hand-written handler that validates some other way would act on it**, unless it returns `marrow.precognition_answer` first. `marrow.is_precognitive(req)` lets rules skip costly work. Apps made earlier copy the two `precognition_refusal` calls from `starter/app.blood`.
 
 ### Middleware parameters and after-middleware
 
@@ -1440,11 +1440,13 @@ fn work_background(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Stdio, s
 }
 
 fn record_background(job: marrow.Job) needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
-    let _ = marrow.settle_job(job, jobs.handle(job))?
+    if marrow.refuse_background(job)? is .None {
+        let _ = marrow.settle_job(job, jobs.handle(job))?
+    }
 }
 ```
 
-The jobs stay in the table until they run. Blood cannot hand `std.sys.Env` to a thread, so a handler run here cannot read settings (`queue_encrypter` among them); a job's `timeout` is not enforced, and mail is not queued there.
+The jobs stay in the table until they run. Blood cannot hand `std.sys.Env` to a thread, so a handler run here cannot read settings (`queue_encrypter` among them); a job's `timeout` is not enforced, and mail is not queued there. `marrow.refuse_background` fails a mail, notification or encrypted job on that queue at once, saying why, instead of letting it use up its tries.
 
 There is one database: no Redis or SQS driver, and no connection chosen by name.
 
@@ -1555,12 +1557,27 @@ Each block opens the database, so for a busy PostgreSQL one hold a pool in your 
 marrow make:resource event title:string venue:references:nullable done:boolean due:date starts:timestamp seats:integer:nullable:default=10 timestamps
 ```
 
-- A column is `name:type` (`string`, `text`, `integer`, `boolean`, `date`, `timestamp`) or `other:references`, followed by `:nullable`, `:unique`, `:hidden` and, last, `:default=value`. `timestamps` adds `created_at` and `updated_at`.
+- A column is `name:type` (`string`, `text`, `integer`, `boolean`, `date`, `timestamp`, `file`, `image`) or `other:references`, followed by `:nullable`, `:unique`, `:hidden` and, last, `:default=value`. `timestamps` adds `created_at` and `updated_at`.
 - `name:uuid` or `name:ulid` adds a unique key the model fills when a record is saved; see [UUID and ULID keys](#uuid-and-ulid-keys).
 - Forms use number, checkbox, date and date-and-time inputs, and each value is validated. Nullable columns are `Option` fields in the model, and may be left blank. A default fills the new-record form and the database column.
 - Times are UTC, stored as `YYYY-MM-DD HH:MM:SS`; the form says so and does not convert from the visitor's time zone.
 - With `timestamps`, `update` moves `updated_at` and leaves `created_at` alone, whatever the struct holds. (This changed: new models have no `revise`, and older ones keep theirs.)
 - A boolean cannot be nullable or unique, and SQL keywords such as `order` or `on` cannot name columns. A default may not contain quotes, backslashes, `$`, braces, `;`, `?` or `__`.
+
+### File and image columns
+
+```bash
+marrow make:resource product title:string photo:image manual:file:nullable
+```
+
+A `file` takes what `errors.file` does (png, jpg, gif, webp, pdf or txt up to 5 MB), an `image` only the pictures among them, both checked by content. The form sends `multipart/form-data`; the request may carry 5 MB for each such column. The column keeps only the random name the server gave the file in `storage/uploads`, which is not under `public/`. Back up that folder with the database. They take `:nullable` and no other flag.
+
+- A required one must be chosen on create. On update, a column with no file sent keeps the one it has. A nullable one cannot be emptied from the form.
+- A file is served at `/products/{id}/files/photo` to whoever `can_view` lets see the record, asked on every request, and is never cached (`private, no-store`).
+- A replaced file is removed once the row is saved, and a deleted record's files once the delete has committed. A soft delete keeps them until `force_delete` or `prune`. These model methods need `std.sys.Fs` and `std.sys.Stdio`.
+- Files stay behind when the database deletes rows by cascade (a parent or an account is deleted), on bulk or SQL deletes, and when your own code changes the column. `models.Product.unreferenced(names)` and `marrow.remove_upload` clean those up. Inside a transaction of your own, a delete removes the file before your commit.
+- Neither a form field, `fill` nor JSON can set the column. Your own code passes the name `marrow.store_field` returned to `from_form`; leaving it out empties the column.
+- With `api`, create and update also take `multipart/form-data` (JSON cannot carry a file), and the JSON gives each file's address under `/api/`, fetched with a token.
 
 ### Hidden columns, fill, hooks and casts
 

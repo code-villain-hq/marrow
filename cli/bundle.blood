@@ -781,7 +781,13 @@ fn work_background(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Stdio, s
 
 fn record_background(job: marrow.Job) needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
     jobs.processing(job)
-    let done = marrow.settle_job(job, jobs.handle(job))?
+    let done = match marrow.refuse_background(job)? {
+        .Some(failed) => {
+            std.sys.Stdio.eprintln("background job ${failed.id} failed: ${failed.error}")
+            failed
+        }
+        .None => marrow.settle_job(job, jobs.handle(job))?
+    }
     jobs.processed(done)
 }
 
@@ -13371,8 +13377,34 @@ fn sqlite_dump() -> str needs { sql.Db } fails { sql.Error } {
 
 /// A URL without its password, and the password, which goes to the client
 /// programs in the environment: every user of the machine can read arguments.
+/// `?password=` wins over the one before the `@`, as it does in libpq.
 fn without_password(url: str) -> (str, Option<str>) {
     if !url.contains("://") { return (url.clone(), .None) }
+    let parts = url.split("?")
+    if parts.len() < 2 { return without_user_password(url) }
+    let tail: view str = url[parts[0].len() + 1..]
+    let query = tail.to_owned()
+    let kept: Vec<str> = []
+    let asked: Option<str> = .None
+    for pair in query.split("&") {
+        let halves = pair.split("=")
+        let name = ""
+        std.enc.push_percent_decode_lossy(mut name, halves[0])
+        if name != "password" {
+            kept.push(pair.clone())
+            continue
+        }
+        let value = ""
+        if pair.len() > halves[0].len() { std.enc.push_percent_decode_lossy(mut value, text_of(pair, halves[0].len() + 1, pair.len())) }
+        asked = .Some(value)
+    }
+    let (address, password) = without_user_password(parts[0].clone())
+    let rest = if kept.is_empty() { "" } else { "?${std.text.join(kept, "&")}" }
+    ("$address$rest", if asked is .Some(found) { .Some(found.clone()) } else { password })
+}
+
+/// `without_password` for the part before any `?`.
+fn without_user_password(url: str) -> (str, Option<str>) {
     let from: u64 = 0
     while from + 3 < url.len() && text_of(url, from, from + 3) != "://" { from += 1 }
     from += 3
@@ -15647,6 +15679,9 @@ pub fn masked_sql(statement: str) -> str {
             continue
         } else if b == '\'' {
             end = at + 1
+            // Only `E'...'` has backslash escapes: elsewhere `'\'` is a whole string.
+            let marker = if at > 0 { statement.byte(at - 1) } else { 0 }
+            let escapes = (marker == 'E' || marker == 'e') && (at < 2 || !name_byte(statement.byte(at - 2)))
             while end < size {
                 if statement.byte(end) == '\'' {
                     if end + 1 < size && statement.byte(end + 1) == '\'' {
@@ -15656,8 +15691,7 @@ pub fn masked_sql(statement: str) -> str {
                     end += 1
                     break
                 }
-                // A backslash escape, as PostgreSQL's E'...' has.
-                end += if statement.byte(end) == '\\' { 2 } else { 1 }
+                end += if escapes && statement.byte(end) == '\\' { 2 } else { 1 }
             }
         } else if b == '$' && !(next >= '0' && next <= '9') {
             // A dollar-quoted string, or a lone `$`.
@@ -18745,6 +18779,63 @@ pub fn Session.failed_page(session: Session, req: http.Request, status: u16, mes
     abort_page(req, session, status, message, errors)
 }
 "## },
+        File { path: "vendor/marrow/http/file_columns.blood", text: r##"namespace marrow
+
+// What the `file` and `image` columns of a generated resource use. The record
+// keeps only the name `store_field` made: a form or a JSON body never sets it.
+
+/// What an `image` column takes. SVG can carry scripts, so it is not one.
+const IMAGE_TYPES: [str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+
+fn image_types() -> Vec<str> {
+    let types: Vec<str> = []
+    for kind in IMAGE_TYPES { types.push(kind.clone()) }
+    types
+}
+
+/// The rules of the file sent in `field`: those of `Errors.file`, only
+/// pictures when `image`, and `required` when one must be chosen.
+pub fn Errors.upload_field(mut e: Errors, req: http.Request, field: str, required: bool = false, image: bool = false) {
+    match upload(req, field) {
+        .Some(file) => {
+            if image {
+                e.file_within(field, file, UploadRules { max_bytes: MAX_UPLOAD_BYTES, types: image_types() })
+            } else {
+                e.file(field, file)
+            }
+        }
+        .None => {
+            if required { e.presence(field, "") }
+        }
+    }
+}
+
+/// Stores the file sent in `field` as `store_upload` does and returns its
+/// name, or empty text when none was chosen. Check it with `upload_field`
+/// first. An `image` keeps a picture's extension, whatever it was called. A
+/// file that cannot be written is logged and ends the request with a 500.
+pub fn store_field(req: http.Request, field: str, image: bool = false) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Abort } {
+    let .Some(file) = upload(req, field) else { return "" }
+    let types = image_types()
+    try { if image { keep_upload(file, types.view_of())? } else { store_upload(file)? } } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("could not store an upload: $kind at $path")
+            fail Abort { status: 500 }
+        }
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("could not name an upload: no random bytes")
+            fail Abort { status: 500 }
+        }
+    }
+}
+
+/// The fields of an API request that may carry files: a
+/// `multipart/form-data` body, otherwise JSON as `json_params` reads it.
+pub fn body_params(req: http.Request) -> Params fails { Abort } {
+    if boundary_of(req.header("content-type") ?? "").is_empty() { return json_params(req)? }
+    params(req)
+}
+"## },
         File { path: "vendor/marrow/http/form_request.blood", text: r##"namespace marrow
 
 // Form requests: a typed input that says who may send it and what else must
@@ -19982,8 +20073,9 @@ const PRECOGNITION: str = "Precognition"
 /// when it is not. Call it after `group` and `resource`, with the full name.
 ///
 /// **The route's handler must read its input with `validated` or
-/// `validated_with`**, which answer such a request before the handler goes on.
-/// A handler that checks its input some other way would act on it.
+/// `validated_with`**, which answer such a request before the handler goes on,
+/// or return `precognition_answer` itself before it saves anything, as the
+/// handlers of `make:resource` do. Any other handler would act on it.
 pub fn Routes.precognitive(mut r: Routes, name: str) {
     let found = false
     for i in 0..r.list.len() {
@@ -20031,6 +20123,13 @@ pub fn precognition_response(req: http.Request, errors: Errors) -> http.Response
         invalid(wanted)
     }
     answer.with_header(PRECOGNITION, "true").with_header("Vary", PRECOGNITION)
+}
+
+/// `precognition_response` in the session's language, for a handler that checks
+/// its input itself, as generated `store` and `update` do: return it when
+/// `is_precognitive`, before anything is saved.
+pub fn precognition_answer(req: http.Request, session: Session, errors: Errors) -> http.Response {
+    precognition_response(req, session.translated(errors))
 }
 
 /// Whether the dotted `field` is the one `pattern` names, where a `*` part
@@ -23810,7 +23909,12 @@ pub fn Errors.file_within(mut e: Errors, field: str, file: Upload, rules: Upload
 /// its extension is kept only when allowed and the content fits it. One that would not pass is
 /// kept as `.bin`, which is only ever downloaded.
 pub fn store_upload(file: Upload) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    let kind = stored_kind(file, SAFE_TYPES)
+    keep_upload(file, SAFE_TYPES)?
+}
+
+/// `store_upload`, keeping an extension of `types`, which are safe ones.
+fn keep_upload(file: Upload, types: [str]) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let kind = stored_kind(file, types)
     let name = "${random_hex(16)?}${if kind.is_empty() { ".bin" } else { kind }}"
     std.sys.Fs.make_dir_all("storage/uploads")?
     std.sys.Fs.write_atomic("storage/uploads/$name", file.bytes.view_of())?
@@ -24202,6 +24306,7 @@ const STYLE: str = """
     input, textarea, select { display: block; width: 100%; box-sizing: border-box; margin: .25rem 0 1rem; padding: .5rem; font: inherit; }
     .errors { color: #a4161a; }
     .notice { color: #1b6b32; }
+    img { max-width: 100%; height: auto; }
     </style>
     """
 
@@ -27032,6 +27137,28 @@ pub fn job_payload(job: Job, e: Encrypter) -> Option<str> {
     if !job.payload.starts_with(SEALED_PAYLOAD) { return .Some(job.payload.clone()) }
     let parts = job.payload.clone().split(SEALED_PAYLOAD)
     open_with_keys(PAYLOAD_LABEL, e.key, e.previous.clone(), job.name, parts.get_cloned(1) ?? "")
+}
+
+/// Fails `job` for good when the server's own worker cannot run it: mail,
+/// notifications and encrypted payloads need settings, which its thread does not
+/// have. `.None`, with nothing done, for any other job. `run` it otherwise:
+///
+///     let done = match marrow.refuse_background(job)? {
+///         .Some(failed) => failed
+///         .None => marrow.settle_job(job, jobs.handle(job))?
+///     }
+pub fn refuse_background(job: Job) -> Option<JobEvent> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let what = if job.name == MAIL_JOB {
+        "mail"
+    } else if job.name == NOTIFICATION_JOB {
+        "notifications"
+    } else if job.payload.starts_with(SEALED_PAYLOAD) {
+        "encrypted jobs"
+    } else {
+        return .None
+    }
+    fail_job_now(job, "$what cannot run on the background queue: its thread has no settings or app key. Dispatch to a queue that `queue:work` takes, then `queue:retry ${job.id}`.")?
+    .Some(settle_job(job, .None)?)
 }
 "## },
         File { path: "vendor/marrow/queue/queue.blood", text: r##"namespace marrow
