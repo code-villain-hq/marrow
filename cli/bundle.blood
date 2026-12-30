@@ -9028,10 +9028,16 @@ const EMBEDDED_SOURCE: str = "embedded/files.blood"
 /// ones that were changed by hand.
 const UNPACKED: str = "storage/embedded.txt"
 
-/// Whether a file or folder may be embedded. Hidden names and anything that
-/// looks like an environment file, which holds secrets, never are.
+/// Whether a file or folder may be embedded. Hidden names and environment files
+/// (`.env`, `.env.*`, `*.env`), which hold secrets, never are.
 fn embeddable(name: str) -> bool {
-    !name.is_empty() && !name.starts_with(".") && !std.text.ascii_lower_str(name).contains(".env")
+    let lower = std.text.ascii_lower_str(name)
+    !name.is_empty() && !name.starts_with(".") && !lower.ends_with(".env")
+}
+
+/// `embeddable`, and `public/.well-known`, the one hidden folder that is.
+fn embeddable_folder(path: str, name: str) -> bool {
+    embeddable(name) || (path == "public/.well-known" && name == ".well-known")
 }
 
 /// Whether the name can be written inside a Blood string as it is.
@@ -9047,8 +9053,13 @@ fn plain_name(name: str) -> bool {
 fn unpackable(path: str) -> bool {
     let parts = path.split("/")
     if parts.len() < 2 { return false }
-    for part in parts {
-        if !embeddable(part) || part.contains("\\") { return false }
+    let at = ""
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if i > 0 { at.push("/") }
+        at.push(part)
+        let allowed = if i + 1 < parts.len() { embeddable_folder(at, part) } else { embeddable(part) }
+        if !allowed || part.contains("\\") { return false }
     }
     let root = parts[0].clone()
     for folder in EMBEDDED_FOLDERS {
@@ -9057,35 +9068,45 @@ fn unpackable(path: str) -> bool {
     false
 }
 
-/// Every file under `folder` that may be embedded, in a stable order. Links
-/// are not followed, so nothing outside the folder is taken.
-fn embeddable_files(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Every file under `folder` that may be embedded, in a stable order, and what
+/// was left out. Links are not followed, so nothing outside the folder is taken.
+fn embeddable_files(folder: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let found: Vec<str> = []
-    if !std.sys.Fs.exists(folder)? { return found }
+    let skipped: Vec<str> = []
+    if !std.sys.Fs.exists(folder)? { return (found, skipped) }
     let folders: Vec<str> = [folder.clone()]
     loop (next: u64 = 0) {
         if next >= folders.len() { break }
         let at = folders[next].clone()
         for entry in std.sys.Fs.list(at)? {
-            if !embeddable(entry.name) { continue }
-            if entry.kind is .Dir { folders.push("$at/${entry.name}") }
-            if entry.kind is .File { found.push("$at/${entry.name}") }
+            let path = "$at/${entry.name}"
+            if entry.kind is .Dir && embeddable_folder(path, entry.name) {
+                folders.push(path)
+            } else if entry.kind is .File && embeddable(entry.name) {
+                found.push(path)
+            } else {
+                skipped.push(if entry.kind is .Dir { "$path/" } else { path })
+            }
         }
         continue(next + 1)
     }
     found.sort()
-    found
+    skipped.sort()
+    (found, skipped)
 }
 
 /// Writes `embedded/files.blood` with every file of `public/` and `lang/`, and
-/// returns their paths. With `clear`, writes it empty. Hidden files, `.env`
-/// files and links are left out.
-pub fn embed_assets(clear: bool = false) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, BuildRefused } {
+/// returns their paths. With `clear`, writes it empty. Hidden files (but for
+/// `public/.well-known/`), env files and links are left out, and each is named
+/// on standard error.
+pub fn embed_assets(clear: bool = false) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, BuildRefused } {
     let written: Vec<str> = []
     let out = "namespace embedded\n\n/// Written by `blood run -- embed`; do not edit. Each file of public/ and\n/// lang/ as a path and its bytes in base64.\npub fn files() -> Vec<(str, str)> {\n    ["
     for folder in EMBEDDED_FOLDERS {
         if clear { break }
-        for path in embeddable_files(folder)? {
+        let (found, skipped) = embeddable_files(folder)?
+        for path in skipped { std.sys.Stdio.eprintln("skipped $path") }
+        for path in found {
             if !plain_name(path) { fail BuildRefused { reason: "cannot embed `$path`: rename it" } }
             let bytes = std.sys.Fs.read(path)?
             out.push("\n        (\"$path\", \"")
@@ -9113,9 +9134,52 @@ fn unpacked_hash(manifest: str, path: str) -> str {
     ""
 }
 
+/// Whether `path` is a file reached through no link below its first folder.
+fn plain_file(path: str) -> bool needs { std.sys.Fs } {
+    let parts = path.split("/")
+    let at = parts[0].clone()
+    for i in 1..parts.len() {
+        at.push("/")
+        at.push(parts[i])
+        let right = try {
+            let kind = std.sys.Fs.lstat(at)?.kind
+            if i + 1 < parts.len() { kind is .Dir } else { kind is .File }
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !right { return false }
+    }
+    parts.len() > 1
+}
+
+/// Removes the files an earlier binary wrote that `files` no longer holds, and
+/// the folders that empties. A file changed since is left, as is anything
+/// outside the embedded folders.
+fn remove_dropped(manifest: str, files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let carried: Set<str> = Set.new()
+    for file in files { let _ = carried.insert(file.0.clone()) }
+    for line in manifest.lines() {
+        // A 16 character hash, a space, the path.
+        if line.len() <= 17 || line.byte(16) != ' ' { continue }
+        let hash: view str = line[0..16]
+        let rest: view str = line[17..]
+        let path = rest.to_owned()
+        if carried.contains(path) || !unpackable(path) || !plain_file(path) { continue }
+        if fingerprint(std.sys.Fs.read(path)?.view_of()) != hash.to_owned() { continue }
+        std.sys.Fs.remove(path)?
+        // A file may take a folder's name in the newer binary.
+        let folder = folder_of(path)
+        while folder.contains("/") && std.sys.Fs.list(folder)?.is_empty() {
+            std.sys.Fs.remove_tree(folder)?
+            folder = folder_of(folder)
+        }
+    }
+}
+
 /// Writes the embedded files that are missing, and those it wrote before that a
-/// newer binary has changed; returns how many. A file changed since, or one it
-/// did not write, is left alone. Does nothing when nothing is embedded.
+/// newer binary has changed; returns how many. Those it wrote before that the
+/// binary no longer holds are removed. A file changed since, or one it did not
+/// write, is left alone. Does nothing when nothing is embedded.
 pub fn unpack(files: Vec<(str, str)>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     if files.is_empty() { return 0 }
     let manifest = ""
@@ -9123,11 +9187,14 @@ pub fn unpack(files: Vec<(str, str)>) -> u64 needs { std.sys.Fs } fails { std.sy
         let text: Option<str> = try std.sys.Fs.read_text(UNPACKED)
         manifest = text ?? ""
     }
+    for file in files {
+        if !unpackable(file.0) { fail std.Malformed { at: 0 } }
+    }
+    remove_dropped(manifest, files)?
     let kept = ""
     let count: u64 = 0
     for file in files {
         let path = file.0.clone()
-        if !unpackable(path) { fail std.Malformed { at: 0 } }
         let bytes = std.enc.base64_decode_vec(std.bytes.of_str(file.1), .Standard)?
         let wanted = fingerprint(bytes.view_of())
         let before = unpacked_hash(manifest, path)
@@ -25264,6 +25331,7 @@ fn extras_fault(mail: Mail) -> Option<str> {
             if !file.url.is_empty() && !fetchable_url(file.url) { return .Some("an attached URL must be https, without a user name or password") }
         }
     }
+    if too_many_urls(mail) { return .Some("there are more than 10 attached URLs") }
     if files_too_large(mail) { return .Some("the attached files are over 25 MiB together") }
     .None
 }
@@ -25518,11 +25586,17 @@ struct FetchFailed {
 /// The longest a download takes, and the most redirects it follows.
 const FETCH_MILLIS: u64 = 30_000
 const FETCH_REDIRECTS: u32 = 5
+/// The most URL attachments of one message, and the longest all their downloads
+/// take together. A queued job is taken again after 300 seconds, which would
+/// send its mail twice, so this leaves time to send it.
+const FETCH_FILES: u64 = 10
+const FETCH_ALL_MILLIS: u64 = 120_000
 
 /// Attaches the file at an `https` URL, downloaded when the mail is delivered:
 /// by `queue:work`, or by `smtp_send`. It is sent as `name`, by default the
 /// last part of the URL's path, with the type that name's ending suggests. All
-/// of a message's files share its 25 MiB. A URL with a user name or password,
+/// of a message's files share its 25 MiB. A message has at most 10 of them, and
+/// they download within 120 seconds together. A URL with a user name or password,
 /// one that leads to a private or local address, and any answer but 200 are
 /// refused, and the mail is not sent. Printed mail downloads nothing.
 pub fn attach_url(url: str, name: str = "", content_type: str = "") -> Attachment {
@@ -25556,25 +25630,59 @@ fn has_urls(mail: Mail) -> bool {
 
 /// The bytes at `url`, at most `limit` of them. `config` is the client's rule
 /// about where it may go: delivery passes the strict default, and only tests
-/// pass another, to reach a fake on this machine.
-fn fetch_url(url: str, limit: u64, config: http.ClientFetchConfig) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
-    let timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: FETCH_MILLIS, total_ms: FETCH_MILLIS, idle_ms: FETCH_MILLIS }
-    // Compressed bytes would be attached as they came, so none are asked for.
-    let request = try { http.ClientRequest.get(url).with_header("Accept-Encoding", "identity")? } catch {
-        _ => fail FetchFailed { why: "the request could not be made", forever: true }
-    }
-    let bounded = request.with_timeout(timeout).with_max_response_bytes(limit)
+/// pass another, to reach a fake on this machine. It takes at most `millis`,
+/// redirects included.
+fn fetch_url(url: str, limit: u64, config: http.ClientFetchConfig, millis: u64 = FETCH_MILLIS) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
+    let deadline = std.sys.Clock.now() + millis * 1_000_000
     provide { http.DnsLookup, http.ClientFetch(config) } {
-        let response = try { http.execute_with_redirects(bounded, http.RedirectConfig { max_redirects: FETCH_REDIRECTS })? } catch {
-            http.ClientError.Request { kind, .. } => fail request_failure(kind)
-            http.ClientError.Response { kind, status, .. } => fail response_failure(kind, status)
-        }
+        let response = fetch_following(url, limit, deadline)?
         if response.status != 200 { fail status_failure(response.status) }
         let encoding = response.headers.get("content-encoding") ?? ""
         if !encoding.is_empty() && std.text.lower(encoding) != "identity" { fail FetchFailed { why: "the server compressed the file", forever: true } }
         if response.body.len() > limit { fail too_large() }
         response.body.clone()
     }
+}
+
+/// A `GET` for an attachment. Compressed bytes would be attached as they came,
+/// so none are asked for.
+fn file_request(url: str, limit: u64) -> http.ClientRequest fails { FetchFailed } {
+    let request = try { http.ClientRequest.get(url).with_header("Accept-Encoding", "identity")? } catch {
+        _ => fail FetchFailed { why: "the request could not be made", forever: true }
+    }
+    request.with_max_response_bytes(limit)
+}
+
+/// The answer to a `GET` of `url` once its redirects are followed, all by
+/// `deadline`, a `Clock.now` time. The client's own redirect helper would time
+/// each hop afresh.
+fn fetch_following(url: str, limit: u64, deadline: u64) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { FetchFailed } {
+    let refused = FetchFailed { why: "its URL or redirect is not allowed", forever: true }
+    let at = url.clone()
+    for _ in 0..FETCH_REDIRECTS + 1 {
+        let now = std.sys.Clock.now()
+        let left = if now < deadline { (deadline - now) / 1_000_000 } else { 0 }
+        if left == 0 { fail FetchFailed { why: "it took too long", forever: false } }
+        let connect = if left < 10_000 { left } else { 10_000 }
+        let timeout = http.ClientTimeout { connect_ms: connect, headers_ms: left, total_ms: left, idle_ms: left }
+        let request = file_request(at, limit)?.with_timeout(timeout)
+        let response = try { http.Client.execute(request)? } catch {
+            http.ClientError.Request { kind, .. } => fail request_failure(kind)
+            http.ClientError.Response { kind, status, .. } => fail response_failure(kind, status)
+        }
+        if !http.is_redirect(response.status) { return response }
+        let location = response.headers.get("location") ?? ""
+        if location.is_empty() { return response }
+        let from = try { http.parse_url(at)? } catch { http.BadUrl { .. } => fail refused }
+        let previous = file_request(at, limit)?
+        let next = try { http.redirect_next_request(response.status, from.scheme, from.host, from.port, location, previous)? } catch {
+            http.ClientError.Request { kind, .. } => fail request_failure(kind)
+            http.ClientError.Response { .. } => fail refused
+        }
+        let .Some(found) = next else { fail refused }
+        at = found.url.clone()
+    }
+    fail refused
 }
 
 fn too_large() -> FetchFailed { FetchFailed { why: "the attached files are over 25 MiB together", forever: true } }
@@ -25605,22 +25713,40 @@ fn request_failure(kind: http.RequestError) -> FetchFailed {
     }
 }
 
+fn too_many_urls(mail: Mail) -> bool {
+    let count: u64 = 0
+    for file in mail.attachments { if !file.url.is_empty() { count += 1 } }
+    for file in mail.inline { if !file.url.is_empty() { count += 1 } }
+    count > FETCH_FILES
+}
+
+/// How long the next download may take when all must end by `deadline`, a
+/// `Clock.now` time.
+fn fetch_millis(deadline: u64) -> u64 needs { std.sys.Clock } fails { FetchFailed } {
+    let now = std.sys.Clock.now()
+    let left = if now < deadline { (deadline - now) / 1_000_000 } else { 0 }
+    if left == 0 { fail FetchFailed { why: "the downloads took too long together", forever: false } }
+    if left < FETCH_MILLIS { left } else { FETCH_MILLIS }
+}
+
 /// Downloads every URL attachment of `mail` into it, within what its other
-/// files leave of the 25 MiB.
-fn fetch_attachments(mut mail: Mail, config: http.ClientFetchConfig) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
+/// files leave of the 25 MiB and within `millis` for all of them.
+fn fetch_attachments(mut mail: Mail, config: http.ClientFetchConfig, millis: u64 = FETCH_ALL_MILLIS) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
+    if too_many_urls(mail) { fail FetchFailed { why: "there are more than 10 attached URLs", forever: true } }
+    let deadline = std.sys.Clock.now() + millis * 1_000_000
     let held: u64 = 0
     for file in mail.inline { held += file.data.len() / 4 * 3 }
     for file in mail.attachments { held += file.data.len() / 4 * 3 }
     let left = if held < ATTACHMENT_LIMIT { ATTACHMENT_LIMIT - held } else { 0 }
     for i in 0..mail.attachments.len() {
         if mail.attachments[i].url.is_empty() { continue }
-        let bytes = fetch_url(mail.attachments[i].url, left, config)?
+        let bytes = fetch_url(mail.attachments[i].url, left, config, fetch_millis(deadline)?)?
         left -= bytes.len()
         mail.attachments[i] = attach(mail.attachments[i].name, bytes.view_of(), mail.attachments[i].content_type)
     }
     for i in 0..mail.inline.len() {
         if mail.inline[i].url.is_empty() { continue }
-        let bytes = fetch_url(mail.inline[i].url, left, config)?
+        let bytes = fetch_url(mail.inline[i].url, left, config, fetch_millis(deadline)?)?
         left -= bytes.len()
         mail.inline[i] = attach(mail.inline[i].name, bytes.view_of(), mail.inline[i].content_type)
     }
@@ -29678,7 +29804,9 @@ pub fn Disk.move_to(d: Disk, from: str, to: str) needs { std.sys.Fs } fails { Ba
     set_mark(source, false)?
 }
 
-/// `copy` onto `other`, such as from a private disk to a public one.
+/// `copy` onto `other`, such as from a private disk to a public one. A private
+/// source file stays private. A file of a private disk that was not marked
+/// leaves the target's mark as it is.
 pub fn Disk.copy_to_disk(d: Disk, other: Disk, from: str, to: str) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
     let source = d.other_file(other, from, to)?
     let target = other.place(to)?
@@ -29687,7 +29815,8 @@ pub fn Disk.copy_to_disk(d: Disk, other: Disk, from: str, to: str) needs { std.s
         other.put_private(to, std.sys.Fs.read(source)?.view_of())?
     } else {
         other.put(to, std.sys.Fs.read(source)?.view_of())?
-        set_mark(target, false)?
+        // A private disk marks no file, so it has no say in what may be shown.
+        if !d.base_url.is_empty() { set_mark(target, false)? }
     }
 }
 
