@@ -340,5 +340,8 @@
       refresh();
       if (by !== me) toast('Someone else changed the board.');
     });
+    // A stream that was refused or dropped: the board may no longer be shared
+    // with this account, which the fetch finds out.
+    stream.addEventListener('error', () => setTimeout(refresh, 1000));
   }
 })();
