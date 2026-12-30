@@ -689,7 +689,13 @@ fn work_background(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Stdio, s
 
 fn record_background(job: marrow.Job) needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
     jobs.processing(job)
-    let done = marrow.settle_job(job, jobs.handle(job))?
+    let done = match marrow.refuse_background(job)? {
+        .Some(failed) => {
+            std.sys.Stdio.eprintln("background job ${failed.id} failed: ${failed.error}")
+            failed
+        }
+        .None => marrow.settle_job(job, jobs.handle(job))?
+    }
     jobs.processed(done)
 }
 
@@ -11375,8 +11381,34 @@ fn sqlite_dump() -> str needs { sql.Db } fails { sql.Error } {
 
 /// A URL without its password, and the password, which goes to the client
 /// programs in the environment: every user of the machine can read arguments.
+/// `?password=` wins over the one before the `@`, as it does in libpq.
 fn without_password(url: str) -> (str, Option<str>) {
     if !url.contains("://") { return (url.clone(), .None) }
+    let parts = url.split("?")
+    if parts.len() < 2 { return without_user_password(url) }
+    let tail: view str = url[parts[0].len() + 1..]
+    let query = tail.to_owned()
+    let kept: Vec<str> = []
+    let asked: Option<str> = .None
+    for pair in query.split("&") {
+        let halves = pair.split("=")
+        let name = ""
+        std.enc.push_percent_decode_lossy(mut name, halves[0])
+        if name != "password" {
+            kept.push(pair.clone())
+            continue
+        }
+        let value = ""
+        if pair.len() > halves[0].len() { std.enc.push_percent_decode_lossy(mut value, text_of(pair, halves[0].len() + 1, pair.len())) }
+        asked = .Some(value)
+    }
+    let (address, password) = without_user_password(parts[0].clone())
+    let rest = if kept.is_empty() { "" } else { "?${std.text.join(kept, "&")}" }
+    ("$address$rest", if asked is .Some(found) { .Some(found.clone()) } else { password })
+}
+
+/// `without_password` for the part before any `?`.
+fn without_user_password(url: str) -> (str, Option<str>) {
     let from: u64 = 0
     while from + 3 < url.len() && text_of(url, from, from + 3) != "://" { from += 1 }
     from += 3
@@ -13628,6 +13660,9 @@ pub fn masked_sql(statement: str) -> str {
             continue
         } else if b == '\'' {
             end = at + 1
+            // Only `E'...'` has backslash escapes: elsewhere `'\'` is a whole string.
+            let marker = if at > 0 { statement.byte(at - 1) } else { 0 }
+            let escapes = (marker == 'E' || marker == 'e') && (at < 2 || !name_byte(statement.byte(at - 2)))
             while end < size {
                 if statement.byte(end) == '\'' {
                     if end + 1 < size && statement.byte(end + 1) == '\'' {
@@ -13637,8 +13672,7 @@ pub fn masked_sql(statement: str) -> str {
                     end += 1
                     break
                 }
-                // A backslash escape, as PostgreSQL's E'...' has.
-                end += if statement.byte(end) == '\\' { 2 } else { 1 }
+                end += if escapes && statement.byte(end) == '\\' { 2 } else { 1 }
             }
         } else if b == '$' && !(next >= '0' && next <= '9') {
             // A dollar-quoted string, or a lone `$`.
@@ -18581,11 +18615,12 @@ pub fn Redirect.with_errors(move to: Redirect, mut session: Session, form: str, 
     to
 }
 
-/// What was submitted, without passwords and fields starting with `_`, and the
-/// errors, for the form `form`. Input too large for the cookie is left out and
+/// What was submitted, without passwords, fields starting with `_` and those in
+/// `dont_flash` (pass `marrow.FormRequest.dont_flash<T>()` for a form request's),
+/// and the errors, for the form `form`. Input too large for the cookie is left out and
 /// the errors are kept.
-pub fn Redirect.with_input(move to: Redirect, req: http.Request, mut session: Session, form: str, errors: Errors) -> Redirect {
-    if !session.remember(form, req, kept_fields(params(req), []), errors) { session.keep_errors(form, errors) }
+pub fn Redirect.with_input(move to: Redirect, req: http.Request, mut session: Session, form: str, errors: Errors, dont_flash: Vec<str> = []) -> Redirect {
+    if !session.remember(form, req, kept_fields(params(req), dont_flash), errors) { session.keep_errors(form, errors) }
     to
 }
 
@@ -24819,6 +24854,28 @@ pub fn job_payload(job: Job, e: Encrypter) -> Option<str> {
     if !job.payload.starts_with(SEALED_PAYLOAD) { return .Some(job.payload.clone()) }
     let parts = job.payload.clone().split(SEALED_PAYLOAD)
     open_with_keys(PAYLOAD_LABEL, e.key, e.previous.clone(), job.name, parts.get_cloned(1) ?? "")
+}
+
+/// Fails `job` for good when the server's own worker cannot run it: mail,
+/// notifications and encrypted payloads need settings, which its thread does not
+/// have. `.None`, with nothing done, for any other job. `run` it otherwise:
+///
+///     let done = match marrow.refuse_background(job)? {
+///         .Some(failed) => failed
+///         .None => marrow.settle_job(job, jobs.handle(job))?
+///     }
+pub fn refuse_background(job: Job) -> Option<JobEvent> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let what = if job.name == MAIL_JOB {
+        "mail"
+    } else if job.name == NOTIFICATION_JOB {
+        "notifications"
+    } else if job.payload.starts_with(SEALED_PAYLOAD) {
+        "encrypted jobs"
+    } else {
+        return .None
+    }
+    fail_job_now(job, "$what cannot run on the background queue: its thread has no settings or app key. Dispatch to a queue that `queue:work` takes, then `queue:retry ${job.id}`.")?
+    .Some(settle_job(job, .None)?)
 }
 "## },
         File { path: "vendor/marrow/queue/queue.blood", text: r##"namespace marrow

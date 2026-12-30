@@ -338,7 +338,7 @@ return routes.table().redirect_to("posts.create", [])
     .response()
 ```
 
-`marrow.redirect_to(path)` and `redirect_to(name, args)` only lead to this site: anything else becomes `/`. They also take `with_query`, `with_value` and `with_errors`. `with_input` keeps what was submitted except passwords and fields starting with `_`. On the form, `let old = session.old("/posts/create")` then `old.text_field("title", "Title")`, `old.text_area`, `old.check_field` and `old.select_field` fill in the old value and show the field's error; `marrow.field_error(errors, "title")` is the error alone and `marrow.method_field("PUT")` the `_method` field.
+`marrow.redirect_to(path)` and `redirect_to(name, args)` only lead to this site: anything else becomes `/`. They also take `with_query`, `with_value` and `with_errors`. `with_input` keeps what was submitted except passwords, fields starting with `_` and any named in its last argument, `dont_flash`, such as `marrow.FormRequest.dont_flash<NewPost>()`. On the form, `let old = session.old("/posts/create")` then `old.text_field("title", "Title")`, `old.text_area`, `old.check_field` and `old.select_field` fill in the old value and show the field's error; `marrow.field_error(errors, "title")` is the error alone and `marrow.method_field("PUT")` the `_method` field.
 
 ## Cookies
 
@@ -1372,11 +1372,13 @@ fn work_background(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Stdio, s
 }
 
 fn record_background(job: marrow.Job) needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
-    let _ = marrow.settle_job(job, jobs.handle(job))?
+    if marrow.refuse_background(job)? is .None {
+        let _ = marrow.settle_job(job, jobs.handle(job))?
+    }
 }
 ```
 
-The jobs stay in the table until they run. Blood cannot hand `std.sys.Env` to a thread, so a handler run here cannot read settings (`queue_encrypter` among them); a job's `timeout` is not enforced, and mail is not queued there.
+The jobs stay in the table until they run. Blood cannot hand `std.sys.Env` to a thread, so a handler run here cannot read settings (`queue_encrypter` among them); a job's `timeout` is not enforced, and mail is not queued there. `marrow.refuse_background` fails a mail, notification or encrypted job on that queue at once, saying why, instead of letting it use up its tries.
 
 There is one database: no Redis or SQS driver, and no connection chosen by name.
 
