@@ -1951,7 +1951,7 @@ For steps inside a job of your own, `marrow.step_result` and `marrow.finish_step
 
 - `/account` changes name, email and password.
 - `public/app.css` is loaded by every page.
-- The built-in styles cover forms, plain tables and the page links of a list (`<nav class="pages">`); `public/app.css` overrides any of them.
+- The built-in styles cover forms, buttons, tables and the page links of a list (`<nav class="pages">`), fit a phone and follow the visitor's light or dark setting, with nothing loaded from elsewhere. `public/app.css` comes after them and overrides any of them; with light colours of your own, add `:root { color-scheme: light; }` there.
 - The account menu links to **API tokens** only in an app that takes them: one with a route behind `"token"`, `"stateful"` or `"scope:..."`, or with `token_scopes`. `marrow.SessionConfig { api_tokens: false, .. }` leaves the link out anyway; `/tokens` itself stays.
 
 **Apps made earlier** get the `no-store` default and lazy session cookies by copying in the new `vendor/marrow/`. Asset caching, public pages and islands need these edits, as in `starter/`: in `app.blood` pass served files through `marrow.asset_response`, pages through `marrow.stamped` and `marrow.hinted`, and add `App.Pages`, the page cache and the public branch; add `fixed_pages`, `data_pages`, `shared_parts`, `personal_parts` and `page_paths` to `routes/web.blood`. In `main.blood` replace `sql.migrate` with `marrow.migrate`, without which a migration that renames or drops a column fails once a page has been cached.

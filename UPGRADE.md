@@ -28,6 +28,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **Errors to a webhook** (optional) needs no edit: set `LOG_CHANNEL=stderr,webhook` and `LOG_WEBHOOK_URL` (README, "Logging").
 
+**New default styles** for the built-in layout need no edit: pages fit a phone and follow the visitor's light or dark setting. `public/app.css` still comes after them. An `app.css` that sets light colours of its own should add `:root { color-scheme: light; }` (or set both text and background), or a visitor in dark mode gets a mix of the two.
+
 **Faster, smaller starts:** in `serve` of `main.blood`, pass `build: marrow.serving_identity()` in place of `marrow.build_identity()` (`build` keeps the latter), and put the `start_again` loop inside `if marrow.needs_wal_switch(path) { ... }`, as in a new app. Without these edits an app works as before.
 
 **A faster start on SQLite:** copy the `serve` lines of `main.blood` from `let path` through the opening of the pool with `readers` from a new app: a database that is already there is then migrated on the serving pool, not on one of its own that is closed again. Without the edit an app works as before.
