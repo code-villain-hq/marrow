@@ -80,11 +80,13 @@ Some of the app's commands:
 | `marrow user:admin <email>` | make a user an admin |
 | `marrow key:generate` | write a new `APP_KEY` to `.env` (`--show` only prints one; see [Encryption and key rotation](#encryption-and-key-rotation)) |
 
-On a server there is no `marrow`: the binary takes the same names, as `./app migrate`. `marrow <name>` builds the app as `marrow dev` does and runs it, so it needs no step before it. The `blood` commands keep working (`blood test`, `blood run -- migrate`).
+On a server there is no `marrow`: the binary takes the same names, as `./app migrate`. `marrow <name>` builds the app for development (`blood run --dev`) and runs it, so it needs no step before it. The `blood` commands keep working (`blood test`, `blood run -- migrate`).
 
 ## Developing with `marrow dev`
 
-`marrow dev` runs the server and `queue:work`, and watches the `.blood` files, `lang/*.json` and `package.lock` (not hidden folders, `public/`, `storage/`, `dist/` or `target/`). After a change it runs `blood check`, then `blood build --dev`, then `migrate` with the new build, and only then restarts both. If one of the three fails, its message is shown and the last good build keeps serving. An error in a test file fails the check too. Ctrl+C stops everything it started. A server or worker still running 10 seconds after being asked to stop is killed, with what it started, such as a job with its own timeout in its `queue:run` process.
+`marrow dev` runs the server and `queue:work`, and watches the `.blood` files, `lang/*.json` and `package.lock` (not hidden folders, `public/`, `storage/`, `dist/` or `target/`). After a change it runs `blood check`, then `blood build --dev --opt 1`, then `migrate` with the new build, and only then restarts both. If one of the three fails, its message is shown and the last good build keeps serving. An error in a test file fails the check too. Ctrl+C stops everything it started. A server or worker still running 10 seconds after being asked to stop is killed, with what it started, such as a job with its own timeout in its `queue:run` process.
+
+`--opt 1` is there for password hashing: in an unoptimised build a sign-in takes seconds (1.5 to 4.4 s measured, by the machine's load), and with it about 0.25 s. The price is paid on the first build, which takes about half as much CPU time again (95 s against 60 s, and more wall-clock time on a busy or small machine); rebuilds after an edit take the same. The hashing cost itself is the same in every build. `marrow serve`, `marrow db:seed` and the other app commands go through `blood run`, which has no `--opt`, so hashing stays slow in those.
 
 Run `marrow key:generate` once to stay signed in across restarts, and restart `marrow dev` after changing `.env`. Files in `public/` are read as they are. Islands still need `marrow build --assets`, the scheduler `marrow schedule:work`, and the browser a reload by hand.
 
@@ -2473,6 +2475,14 @@ blood pkg lock
 blood check
 blood test
 ```
+
+While editing, leave out the tests tagged `slow` (those that take over 1 s, mostly ones that hash many passwords):
+
+```bash
+blood test --skip-tag slow
+```
+
+Run plain `blood test`, which runs everything, before committing or merging. Give a new test that takes over 1 s `@tag("slow")` on the line above it; `blood test --slowest 80` lists the times. The PostgreSQL tests are skipped unless `MARROW_TEST_PG` is set.
 
 The command carries the files of `starter/` and `marrow/` in `cli/bundle.blood`. After changing either, rebuild that file, check it, and build the command again (`blood run marrow_cli.main` runs the command from source, so it is never stale):
 
