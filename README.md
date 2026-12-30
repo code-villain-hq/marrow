@@ -796,21 +796,41 @@ Stylesheets are also named in a `Link: rel=preload` header. A page with `marrow.
 
 ## Islands
 
-A part of a page can run in the browser as Blood compiled to WebAssembly:
+A part of a page can run in the browser as Blood compiled to WebAssembly. What it shows is written once, in `ui/`, and called by both the server (for the first HTML) and the browser (after every change); what it does is in `islands/<name>/`.
 
 ```bash
 marrow make:island counter
 ```
 
 ```blood
-marrow.island("counter", "5", html"<p>Count: 5</p>")   // name, props, server HTML
+let state = ui.Counter { count: 5 }
+marrow.island_with("counter", state, ui.counter(state), .{ load: .Visible })   // in a view or page
 ```
 
 ```bash
-BLOOD_WASM_LD=/path/to/wasm-ld ./app build
+./app build            # optimised for size
+./app build --fast     # quicker to compile, about twice the size
 ```
 
-Only a page with an island loads `/islands.js`, preloads the module and allows `'wasm-unsafe-eval'`. The server HTML stays if JavaScript or the module fails. An app without `islands/` needs no `wasm-ld`. The island's `render` sets HTML: escape text of your own. `std.sys.Clock` and `std.sys.Random` do not link for wasm in Blood 0.0.26.
+`make:island` writes `ui/counter.blood` (the `@derive(std.Json)` props and the render function), `islands/counter/` (the event logic), `public/islands.js`, and adds `ui` and the island to `package.blood` and `workspace.blood`. `ui/` is compiled for both sides, so it cannot depend on Marrow. The props are printed into the page: never put a secret there, nor anything about one visitor on a public page. `marrow.island(name, props, fallback)` still passes text. The server HTML stays if JavaScript or the module fails, and only a page with an island loads `/islands.js`, preloads the module and allows `'wasm-unsafe-eval'`. An island inside a lazy part is not started.
+
+**`wasm-ld`.** Building an island needs it; an app without `islands/` does not. It comes with LLVM (`brew install lld`, `apt install lld`), and rustup ships one at `~/.rustup/toolchains/<host>/lib/rustlib/<target>/bin/gcc-ld/wasm-ld`. When it is not on `PATH`, set `BLOOD_WASM_LD` to it. Marrow downloads nothing.
+
+**Options** of `island_with`: `load` (`.Load`, `.Idle` or `.Visible`), `subscribe` and `events` (broadcasting), `resync`, `tick_ms`.
+
+**What the island exports.** `island_mount(island, props) -> handle`; `island_event(island, handle, msg, value)` for a click, typing, a change or a form submit on an element with `data-msg="n"` (`value` is the control's value, the form's fields, or `data-arg`); and, when wanted, `island_receive(island, handle, name, data)` for everything that arrives from outside:
+
+| `name` | When |
+|---|---|
+| `event:<name>` | a broadcast on a subscribed channel; `data` is what was sent |
+| `reply:<status>:<path>` | the answer to `send`; status 0 when it did not arrive |
+| `page:visible`, `page:hidden`, `page:leave`, `page:tick` | the page and the clock |
+
+**What it can call**, declared as `extern service` functions: `dom_patch(island, html)` changes the island's elements, keeping those that stay (matched by position, so a reordered list moves content between elements); `dom_send(island, flags, method, path, body)` sends a request to this site, form encoded, with the CSRF token unless `flags` is 1 (a route `without_csrf`), and 2 lets it outlive the page; `dom_now()` is the time in milliseconds. `std.sys.Clock` and `std.sys.Random` do not link for wasm in Blood 0.0.26.
+
+A page that is shared holds no CSRF token, so the loader asks `/_token` before its first write: it answers only this site's scripts, and gives a guest a session. Live updates need `serve_broadcasting` (see [Broadcasting](#broadcasting)).
+
+**Islands made before** (breaking): the loader and the exports changed. Delete `public/islands.js` and `islands/<name>/`, run `make:island` again and move your logic over; name each island's entry `island_<name>.main`.
 
 ## Errors and validation
 
