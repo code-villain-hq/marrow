@@ -62,14 +62,14 @@ pub enum OnceSignIn {
 /// not sign it in. `cost` is the app's `SessionConfig.hashing`, so that an
 /// address with no account takes as long to refuse as one with. With
 /// `SessionConfig.login_field`, give its column as `login_field`, and `email`
-/// holds that name.
-pub fn once(email: str, password: str, cost: HashCost, login_field: str = "") -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+/// holds that name. With `SessionConfig.sign_in_when`, give it too.
+pub fn once(email: str, password: str, cost: HashCost, login_field: str = "", sign_in_when: Option<sql.Query> = .None) -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
     let heard: Vec<AuthEvent> = []
-    once_heard(email, password, cost, mut heard, login_field)?
+    once_heard(email, password, cost, mut heard, login_field, "", sign_in_when)?
 }
 
-fn once_heard(email: str, password: str, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "", from: str = "") -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
-    match verify_credentials(email, password, false, cost, false, mut heard, column, from)? {
+fn once_heard(email: str, password: str, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "", from: str = "", when: Option<sql.Query> = .None) -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    match verify_credentials(email, password, false, cost, false, mut heard, column, from, when)? {
         .Limited => .Limited
         .Wrong => .Refused
         .Right(account) => if two_factor_enabled(account.id)? { .Refused } else { .Right(account.user()) }
@@ -124,7 +124,7 @@ fn basic_middleware(req: http.Request, mut session: Session) -> Option<http.Resp
         session.events.push(AuthEvent.LoginThrottled { login: given.email.clone() })
         return .Some(too_many_basic())
     }
-    let found = try { once_heard(given.email, given.password, links.hashing, mut session.events, links.login_column, client_network(req, config))? } catch {
+    let found = try { once_heard(given.email, given.password, links.hashing, mut session.events, links.login_column, client_network(req, config), links.sign_in_when)? } catch {
         std.crypto.Argon2Error.InvalidParallelism | std.crypto.Argon2Error.InvalidIterations | std.crypto.Argon2Error.MemoryTooSmall | std.crypto.Argon2Error.PasswordTooLong | std.crypto.Argon2Error.SaltTooShort | std.crypto.Argon2Error.SaltTooLong | std.crypto.Argon2Error.SecretTooLong | std.crypto.Argon2Error.AssociatedDataTooLong | std.crypto.Argon2Error.TagTooShort | std.crypto.Argon2Error.TagTooLong => return .Some(server_error())
         _ => ?
     }
@@ -167,15 +167,7 @@ fn too_many_basic() -> http.Response {
 /// apart and nothing limits wrong keys: make keys long and random, and keep
 /// their SHA-256 digest, not the key.
 pub fn request_guard(req: http.Request, name: str, found: Option<User>, mut session: Session, scopes: str = "") -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
-    if !api_path(req) {
-        std.sys.Stdio.eprintln("a request guard only works on routes under /api/")
-        return .Some(server_error())
-    }
-    if another_site(req, session.forwarded()) { return .Some(api_error(403, "Forbidden")) }
-    let .Some(links) = session.links else { return .Some(server_error()) }
-    let config = SessionConfig { key: "", trust_proxy: links.trust_proxy }
-    // The key has been judged already, so only a wrong one needs counting:
-    // counting a right one until it is judged would refuse a busy client.
+    if guard_closed(req, session) is .Some(refused) { return .Some(refused) }
     // An account that has since been deleted or disabled signs nobody in.
     let account: Option<User> = match found {
         .Some(user) => {
@@ -184,14 +176,68 @@ pub fn request_guard(req: http.Request, name: str, found: Option<User>, mut sess
         }
         .None => .None
     }
-    let .Some(user) = account else {
-        if client_limited(req, config, "guard", CLIENT_WRONG_KEYS)? { return .Some(too_many_basic()) }
-        return .Some(api_error(401, "unauthenticated"))
-    }
-    if client_spent(req, config, "guard", CLIENT_WRONG_KEYS)? { return .Some(too_many_basic()) }
+    let .Some(user) = account else { return guard_refusal(req, session)? }
     let id = user.id
-    let key = "api:$id"
-    if limit_request(req, name, key, API_PER_MINUTE, 60, mut session)? is .Some(refused) { return .Some(refused) }
+    if guard_admits(req, name, "api:$id", mut session)? is .Some(refused) { return .Some(refused) }
     session.adopt(user, scopes)?
     .None
+}
+
+/// A guard for a kind of caller of your own, kept in a table of its own: API
+/// clients, devices, partners. It is Laravel Rust's `RequestGuard` with another
+/// `User` type: your code finds which one a request is from, and this lets it
+/// in. No user is signed in, so `current_user` finds nobody, "auth" refuses and
+/// no policy takes a client for the account with its number. The handler asks
+/// `session.guarded("client")` for the id and reads its own table:
+///
+///     if name == "auth:client" {
+///         return marrow.request_guard_for(req, name, "client", client_of(req)?, mut session)?
+///     }
+///
+/// `kind` is your name for this kind of caller. The rules are `request_guard`'s:
+/// only under `/api/`, refused to another site, `.None` is a 401 counted with
+/// wrong keys, 60 requests a minute for each caller and only the `scopes` you
+/// give. Refusing a caller that has been switched off is your finder's job.
+pub fn request_guard_for(req: http.Request, name: str, kind: str, found: Option<i64>, mut session: Session, scopes: str = "") -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if guard_closed(req, session) is .Some(refused) { return .Some(refused) }
+    if kind.is_empty() {
+        std.sys.Stdio.eprintln("a request guard needs the name of its kind of caller")
+        return .Some(server_error())
+    }
+    let .Some(id) = found else { return guard_refusal(req, session)? }
+    if guard_admits(req, name, "api:$kind:$id", mut session)? is .Some(refused) { return .Some(refused) }
+    session.admit(kind, id, scopes)
+    .None
+}
+
+/// Where no guard of the app's own answers.
+fn guard_closed(req: http.Request, session: Session) -> Option<http.Response> needs { std.sys.Stdio } {
+    if !api_path(req) {
+        std.sys.Stdio.eprintln("a request guard only works on routes under /api/")
+        return .Some(server_error())
+    }
+    if another_site(req, session.forwarded()) { return .Some(api_error(403, "Forbidden")) }
+    if session.links is .None { return .Some(server_error()) }
+    .None
+}
+
+fn guard_config(session: Session) -> SessionConfig {
+    let trust_proxy = match session.links {
+        .Some(links) => links.trust_proxy
+        .None => false
+    }
+    SessionConfig { key: "", trust_proxy }
+}
+
+/// The key has been judged already, so only a wrong one needs counting:
+/// counting a right one until it is judged would refuse a busy client.
+fn guard_refusal(req: http.Request, session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if client_limited(req, guard_config(session), "guard", CLIENT_WRONG_KEYS)? { return .Some(too_many_basic()) }
+    .Some(api_error(401, "unauthenticated"))
+}
+
+/// The limits on a caller whose key was right.
+fn guard_admits(req: http.Request, name: str, key: str, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if client_spent(req, guard_config(session), "guard", CLIENT_WRONG_KEYS)? { return .Some(too_many_basic()) }
+    limit_request(req, name, key, API_PER_MINUTE, 60, mut session)?
 }
