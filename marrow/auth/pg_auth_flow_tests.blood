@@ -1,0 +1,365 @@
+namespace marrow
+
+// Tokens, two-factor and account changes, as their SQLite tests check them, on
+// PostgreSQL.
+
+test "PostgreSQL: a token may act only in its scopes, and cannot get more" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_auth")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, TokenPages } {
+        token_setup()?
+        let reader = create_token(1, "reader", 0, "posts.read")?
+        let writer = create_token(1, "writer", 0, "posts.write posts.read posts.write")?
+        let full = create_token(1, "full", 0, "posts.read *")?
+        let none = create_token(1, "none", 0, "")?
+        assert http.call(.Get, "/api/me", bearer_header(none)).status == 201
+        assert http.call(.Post, "/api/write", bearer_header(none)).status == 403
+        let refused = http.call(.Post, "/api/write", bearer_header(reader))
+        assert refused.status == 403
+        assert refused.header("WWW-Authenticate") is .Some(why) && why == "Bearer error=\"insufficient_scope\", scope=\"posts.write\""
+        assert http.call(.Post, "/api/write", bearer_header(writer)).status == 201
+        assert http.call(.Post, "/api/write", bearer_header(full)).status == 201
+        assert http.call(.Post, "/api/write").status == 401
+        assert sql"SELECT scopes FROM api_tokens WHERE name = 'writer'".scalar<str>()? == "posts.write posts.read"
+        assert sql"SELECT scopes FROM api_tokens WHERE name = 'full'".scalar<str>()? == "*"
+        // Neither route that makes tokens takes a token for a password.
+        let asked = http.call(.Post, "/api/tokens", bearer_header(reader), "{\"device_name\":\"more\"}")
+        assert asked.status == 422
+        assert http.call(.Post, "/tokens", bearer_header(reader), "name=more&full_access=on").status == 403
+        assert tokens_of(1)?.len() == 4
+        assert !scopes_allow("posts.read", "posts") && !scopes_allow("", "") && !scopes_allow("a b", "")
+        drop_schema("marrow_t_pgflow_auth")?
+    } } } }
+}
+
+test "PostgreSQL: last use is noted to the minute, and long expired tokens are pruned" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_auth")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, TokenPages } {
+        token_setup()?
+        let token = create_token(1, "cli", 1)?
+        assert tokens_of(1)?[0].last_used_at == 0
+        assert http.call(.Get, "/api/me", bearer_header(token)).status == 201
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        assert tokens_of(1)?[0].last_used_at == now
+        let recent = now - 59
+        let _ = sql"UPDATE api_tokens SET last_used_at = $recent".exec()?
+        assert http.call(.Get, "/api/me", bearer_header(token)).status == 201
+        assert tokens_of(1)?[0].last_used_at == recent
+        let _ = sql"UPDATE api_tokens SET last_used_at = $recent - 1".exec()?
+        assert http.call(.Get, "/api/me", bearer_header(token)).status == 201
+        assert tokens_of(1)?[0].last_used_at == now
+
+        let lately = now - 60
+        let _ = sql"UPDATE api_tokens SET expires = $lately".exec()?
+        assert prune_tokens()? == 0 && tokens_of(1)?.len() == 1
+        assert body_text(http.call(.Get, "/tokens", acting_as(1))).contains(", expired")
+        let long_ago = now - 86400
+        let _ = sql"UPDATE api_tokens SET expires = $long_ago".exec()?
+        let _ = create_token(1, "forever")?
+        assert prune_tokens()? == 1 && tokens_of(1)?.len() == 1
+        assert tokens_of(1)?[0].name == "forever"
+        drop_schema("marrow_t_pgflow_auth")?
+    } } } }
+}
+
+test "PostgreSQL: an app trades a password for a token" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_auth")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, TokenPages } {
+        token_setup()?
+        assert http.call(.Post, "/api/tokens", "", "not json").status == 400
+        assert http.call(.Post, "/api/tokens", "", "{}").status == 422
+        assert http.call(.Post, "/api/tokens", "", sign_in_body(",\"scopes\":[\"admin\"]")).status == 422
+        assert http.call(.Post, "/api/tokens", "", "{\"email\":\"ada@example.com\",\"password\":\"wrong\",\"device_name\":\"p\"}").status == 422
+        assert http.call(.Post, "/api/tokens", "", "{\"email\":\"eve@example.com\",\"password\":\"wrong\",\"device_name\":\"p\"}").status == 422
+        assert tokens_of(1)?.is_empty()
+        let made = http.call(.Post, "/api/tokens", "", sign_in_body())
+        assert made.status == 201 && body_text(made).contains("\"scopes\":[\"*\"]")
+        assert made.header("Set-Cookie") is .None
+        assert http.call(.Post, "/api/write", bearer_header(issued(made)?)).status == 201
+        let limited = http.call(.Post, "/api/tokens", "", sign_in_body(",\"scopes\":[\"posts.read\"]"))
+        assert limited.status == 201
+        assert http.call(.Post, "/api/write", bearer_header(issued(limited)?)).status == 403
+        assert tokens_of(1)?.len() == 2 && tokens_of(1)?[0].name == "phone"
+        drop_schema("marrow_t_pgflow_auth")?
+    } } } }
+}
+
+test "PostgreSQL: an app revokes the token it sends, and no other" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_auth")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, TokenPages } {
+        token_setup()?
+        let mine = create_token(1, "phone", 0, "")?
+        let other = create_token(1, "laptop", 0, "*", "acme_")?
+        assert other.starts_with("acme_")
+        assert create_token(2, "odd", 0, "*", "no spaces")?.starts_with("mt_")
+        assert http.call(.Delete, "/api/tokens/current").status == 401
+        assert http.call(.Delete, "/api/tokens/current", bearer_header("mt_nothing")).status == 401
+        assert tokens_of(1)?.len() == 2
+        assert http.call(.Delete, "/api/tokens/current", bearer_header(mine)).status == 204
+        assert http.call(.Get, "/api/me", bearer_header(mine)).status == 401
+        assert http.call(.Get, "/api/me", bearer_header(other)).status == 201
+        assert tokens_of(1)?.len() == 1 && tokens_of(2)?.len() == 1
+        drop_schema("marrow_t_pgflow_auth")?
+    } } } }
+}
+
+test "PostgreSQL: a token may be asked to expire" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_auth")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, TokenPages } {
+        token_setup()?
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        assert http.call(.Post, "/api/tokens", "", sign_in_body(",\"expires_in_days\":0")).status == 422
+        assert http.call(.Post, "/api/tokens", "", sign_in_body(",\"expires_in_days\":4000")).status == 422
+        assert http.call(.Post, "/api/tokens", "", sign_in_body(",\"expires_in_days\":2")).status == 201
+        assert tokens_of(1)?[0].expires == now + 2 * 86400
+        let password = "current_password=long+enough+pass"
+        assert http.call(.Post, "/tokens", acting_as(1), "_token=t&name=x&expires_in_days=never&$password").status == 422
+        assert http.call(.Post, "/tokens", acting_as(1), "_token=t&name=x&expires_in_days=7&$password").status == 200
+        assert tokens_of(1)?[0].expires == now + 7 * 86400
+        assert http.call(.Post, "/tokens", acting_as(1), "_token=t&name=y&expires_in_days=&$password").status == 200
+        assert tokens_of(1)?[0].expires == 0
+        drop_schema("marrow_t_pgflow_auth")?
+    } } } }
+}
+
+test "PostgreSQL: a secret saved unencrypted still works and is encrypted when used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_auth")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        plaintext_account()?
+        let config = testing_config()
+        assert check_totp(1, current_code(), config)?
+        let stored = stored_secret(1)?
+        assert stored.starts_with("v1:")
+        assert !stored.contains("3132333435363738")
+        assert open_secret(1, stored, config) is .Some(secret) && secret == "3132333435363738393031323334353637383930"
+        let _ = sql"UPDATE users SET totp_last = 0".exec()?
+        assert check_totp(1, current_code(), config)?
+        drop_schema("marrow_t_pgflow_auth")?
+    } } } }
+}
+
+test "PostgreSQL: new recovery codes need the password and replace the old ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_auth")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, ConfirmPages } {
+        confirm_setup()?
+        let _ = sql.migrate(two_factor_migrations(30))?
+        assert regenerate_recovery_codes(1)? is .None
+        let setup = body_text(http.call(.Get, "/two-factor", acting_as(1)))
+        assert setup.contains("<svg") && setup.contains("Or add")
+        let _ = enable_two_factor(1)?
+        let _ = sql"INSERT INTO recovery_codes(user_id, hash) VALUES(1, 'old')".exec()?
+        let refused = http.call(.Post, "/two-factor/recovery-codes", acting_as(1), "_token=t&password=nope")
+        assert refused.header("Location") is .Some(at) && at == "/two-factor"
+        assert sql"SELECT COUNT(*) FROM recovery_codes".scalar<i64>()? == 9
+        let shown = body_text(http.call(.Post, "/two-factor/recovery-codes", acting_as(1), "_token=t&password=correct+horse"))
+        assert shown.contains("New recovery codes")
+        assert sql"SELECT COUNT(*) FROM recovery_codes".scalar<i64>()? == 8
+        assert sql"SELECT COUNT(*) FROM recovery_codes WHERE hash = 'old'".scalar<i64>()? == 0
+        assert body_text(http.call(.Get, "/two-factor", acting_as(1))).contains("Unused codes left: 8")
+        drop_schema("marrow_t_pgflow_auth")?
+    } } } }
+}
+
+test "PostgreSQL: sign-in records events, each once, without secrets" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_auth")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, HeardPages } {
+        confirm_setup()?
+        let _ = sql.migrate(two_factor_migrations(30))?
+        let _ = sql"CREATE TABLE heard(name TEXT NOT NULL)".exec()?
+        let _ = http.call(.Post, "/login", acting_as(0), "_token=t&email=ada%40example.com&password=nope")
+        assert heard()? == "attempting ada@example.com, failed ada@example.com"
+        let codes = enable_two_factor(1)?
+        let first = http.call(.Post, "/login", acting_as(0), "_token=t&email=ada%40example.com&password=correct+horse")
+        assert heard()? == "attempting ada@example.com, validated 1, challenged 1"
+        let wrong = http.call(.Post, "/two-factor/challenge", headers_after(first), "_token=t&code=nope")
+        assert heard()? == "code failed 1"
+        let code = codes[0].clone()
+        let _ = http.call(.Post, "/two-factor/challenge", headers_after(wrong), "_token=t&code=$code")
+        // The fixed random source makes all eight codes alike, so none is left.
+        assert heard()? == "recovery 1 0, in 1"
+        drop_schema("marrow_t_pgflow_auth")?
+    } } } }
+}
+
+test "PostgreSQL: addresses match whatever their case, the exact one first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_auth")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        setup()?
+        assert normalize_email("  Ada@Example.COM\n") == "ada@example.com"
+        assert stored_email(" ADA@example.com ")? is .Some(found) && found == "ada@example.com"
+        let _ = sql"INSERT INTO users(id, name, email, password) VALUES(2, 'Bea', 'Bea@Example.com', ''), (3, 'Ada', 'ADA@example.com', '')".exec()?
+        assert stored_email("bea@example.com")? is .Some(mixed) && mixed == "Bea@Example.com"
+        assert stored_email("ADA@example.com")? is .Some(other) && other == "ADA@example.com"
+        assert stored_email("ada@example.com")? is .Some(first) && first == "ada@example.com"
+        assert user_by_email("BEA@example.com")? is .Some(bea) && bea.id == 2
+        assert user_by_id(2)? is .Some(same) && same.email == "Bea@Example.com"
+        assert user_by_id(99)? is .None
+        drop_schema("marrow_t_pgflow_auth")?
+    } } } }
+}
+
+test "PostgreSQL: a password reset removes the account's recorded sign-ins" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_auth")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        setup()?
+        let _ = sql"INSERT INTO users(id, name, email, password) VALUES(2, 'Bob', 'bob@example.com', '')".exec()?
+        let _ = sql"INSERT INTO user_sessions(sid, user_id, agent, created) VALUES('a', 1, '', 0), ('b', 2, '', 0)".exec()?
+        let token = create_reset("Ada@Example.com")? ?? ""
+        assert reset_password("ADA@example.com", token, "new password", HashCost {})?
+        assert sql"SELECT COUNT(*) FROM user_sessions WHERE user_id = 1".scalar<i64>()? == 0
+        assert sql"SELECT COUNT(*) FROM user_sessions".scalar<i64>()? == 1
+        drop_schema("marrow_t_pgflow_auth")?
+    } } } }
+}
+
+test "PostgreSQL: a reset removes two-factor only from an unverified account" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_auth")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        setup()?
+        let _ = sql"INSERT INTO users(id, name, email, password, verified_at) VALUES(2, 'Bob', 'bob@example.com', '', 5)".exec()?
+        let _ = enable_two_factor(1)?
+        let _ = enable_two_factor(2)?
+        let squatted = create_reset("ada@example.com")? ?? ""
+        assert !reset_password("ada@example.com", "wrong", "new password", HashCost {})?
+        assert two_factor_enabled(1)?
+        assert reset_password("ada@example.com", squatted, "new password", HashCost {})?
+        assert !two_factor_enabled(1)?
+        assert sql"SELECT COUNT(*) FROM recovery_codes WHERE user_id = 1".scalar<i64>()? == 0
+        let proven = create_reset("bob@example.com")? ?? ""
+        assert reset_password("bob@example.com", proven, "new password", HashCost {})?
+        assert two_factor_enabled(2)?
+        assert sql"SELECT COUNT(*) FROM recovery_codes WHERE user_id = 2".scalar<i64>()? == 8
+        drop_schema("marrow_t_pgflow_auth")?
+    } } } }
+}
+
+test "PostgreSQL: a profile save made from an old copy does not bring back an old address" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_auth")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        setup()?
+        // Read before another request moved the account and it was verified.
+        let stale = User { id: 1, name: "Ada", email: "victim@example.com", role: "user" }
+        let _ = sql"UPDATE users SET verified_at = 5 WHERE id = 1".exec()?
+        assert change_profile(stale, "Ada L", "victim@example.com", testing_config())?
+        assert sql"SELECT email FROM users WHERE id = 1".scalar<str>()? == "ada@example.com"
+        assert sql"SELECT name FROM users WHERE id = 1".scalar<str>()? == "Ada L"
+        drop_schema("marrow_t_pgflow_auth")?
+    } } } }
+}
+
+test "PostgreSQL: an address that changed while its link was checked is not marked verified" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_auth")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed } {
+        setup()?
+        // The link was checked against the old address, then the account moved.
+        let _ = sql"UPDATE users SET email = 'victim@example.com' WHERE id = 1".exec()?
+        assert !mark_verified(1, "ada@example.com", 9)?
+        assert !verified(1)?
+        assert mark_verified(1, "victim@example.com", 9)?
+        assert verified(1)?
+        assert mark_verified(1, "victim@example.com", 9)?
+        drop_schema("marrow_t_pgflow_auth")?
+    } } } }
+}
+
+test "PostgreSQL: an account is deleted only after the password is confirmed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_auth")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, ConfirmPages } {
+        delete_setup()?
+        let _ = sql"INSERT INTO api_tokens(user_id, name, hash) VALUES(1, 'phone', 'x')".exec()?
+        let asked = http.call(.Post, "/account/delete", "${acting_as(1)}host: localhost\r\nreferer: http://localhost/account/delete\r\n", "_token=t")
+        assert asked.header("Location") is .Some(at) && at == "/confirm-password"
+        assert sql"SELECT COUNT(*) FROM users".scalar<i64>()? == 1
+        let confirmed = http.call(.Post, "/confirm-password", headers_after(asked), "_token=t&password=correct+horse")
+        let gone = http.call(.Post, "/account/delete", headers_after(confirmed), "_token=t")
+        assert gone.header("Location") is .Some(at) && at == "/"
+        assert sql"SELECT COUNT(*) FROM users".scalar<i64>()? == 0
+        assert sql"SELECT COUNT(*) FROM api_tokens".scalar<i64>()? == 0
+        let after = http.call(.Get, "/account", headers_after(gone))
+        assert after.header("Location") is .Some(at) && at == "/login"
+        drop_schema("marrow_t_pgflow_auth")?
+    } } } }
+}

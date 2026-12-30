@@ -110,6 +110,7 @@ Other differences:
 - `migrate:fresh --force` drops every table and view in the connection's current schema.
 - The pool holds up to 10 connections for all the threads; there is no setting for it.
 - The page cache is emptied through triggers on your tables, as on SQLite, so the database user must own them.
+- A column may be added while the app serves. A statement that reads `*` is not kept prepared, because PostgreSQL would fail it once on each connection after the column. Changing the type of a column that a kept statement names still fails that statement once on each connection.
 
 **Tests.** `blood test` uses SQLite in memory. The framework's PostgreSQL tests are skipped unless `MARROW_TEST_PG` holds the URL of a database for tests; each makes and drops its own schema there.
 
