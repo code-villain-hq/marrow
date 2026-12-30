@@ -199,7 +199,21 @@ let comment = models.Comment.viewable(id, user)?     // also changeable, deletab
 
 For your own models, `find_or_fail` then `can_view(user).authorize()?` does the same.
 
-To bind by something other than the id, a resource's `:unique`, `uuid` and `ulid` columns also get `find_by_<column>`, `viewable_by_<column>`, `changeable_by_<column>` and `deletable_by_<column>`, for a route of your own such as `/p/{slug}`: `models.Page.viewable_by_slug(req.param(0) ?? "", user)?`. The generated pages still use the id.
+To bind by something other than the id, a resource's `:unique`, `uuid` and `ulid` columns also get `find_by_<column>`, `viewable_by_<column>`, `changeable_by_<column>` and `deletable_by_<column>`, for a route of your own such as `/p/{slug}`: `models.Page.viewable_by_slug(req.param(0) ?? "", user)?`. The generated pages still use the id, unless the resource has a route key.
+
+`route_key=<column>` makes the generated web and API routes name records by a column in place of the id:
+
+```
+marrow make:resource post title:string slug:string:unique route_key=slug
+marrow make:resource doc name:string public:uuid route_key=public api
+```
+
+- The column is a `uuid` or `ulid` one, or a `string:unique` that is neither nullable nor hidden and has no default. A string key may hold letters, numbers, `-` and `_`, and not `create`.
+- `/posts/{slug}`, the forms, redirects, file addresses and `posts_show_url(key)` use the key; the id answers 404. A changed key changes the address at once, with no redirect from the old one.
+- The dispatch turns the key into the id first. The parent check, the policy and the writes are then those of a numbered resource.
+- A resource made later with `post:references` links to the post by its key, and only when the viewer may see the post (a shared page: when a guest may).
+- The primary key is still the integer `id`: references and pivots hold it, the create form takes `?post_id=3`, and the API sends `id` and `post_id` beside the key. Under a parent in a path, `/posts/{post}/..` still takes the parent's id.
+- Give it when the resource is made; an existing resource is not rewritten.
 
 A `@derive` on a handler could generate that line, since Blood lets a deriver read a function's signature and write another function. Marrow has none: you still write the route and its dispatch, so it would only move `viewable` from that line into an attribute.
 
@@ -207,7 +221,9 @@ Apps made earlier keep their handlers as they are. `make:resource` needs the cur
 
 ### Typed URL functions
 
-`marrow make:resource comment ..` adds `comments_index_url()`, `comments_show_url(id)`, and the same for `create`, `store`, `edit`, `update` and `destroy` to `routes/web.blood`. Call them as `routes.comments_show_url(comment.id)`: a misspelt name or a missing id does not compile. An action dropped with `only` or `except` still has its function, which then gives `/missing-route/..`. With `api` it also adds `comments_api_show_url(id)` and the other four. For routes you write yourself, add a function beside them in the same way. The generator does this only for resources it makes from now on.
+`marrow make:resource comment ..` adds `comments_index_url()`, `comments_show_url(id)`, and the same for `create`, `store`, `edit`, `update` and `destroy` to `routes/web.blood`. Call them as `routes.comments_show_url(comment.id)`: a misspelt name or a missing id does not compile. An action dropped with `only` or `except` still has its function, which then gives `/missing-route/..`. With `api` it also adds `comments_api_show_url(id)` and the other four. The generator does this only for resources it makes from now on.
+
+`blood run -- route:urls` writes `routes/urls.blood`, with a function for every other named route: `post.publish` with `{id}` becomes `post_publish_url(id)`, an `i64` when the part has `where_number` and a `str` otherwise. Run it again after changing the routes, and delete the file first if the app no longer compiles. An app made earlier needs the `route:urls` branch of `starter/main.blood`.
 
 ### Partial and nested resources
 
@@ -1646,7 +1662,7 @@ pub fn Post.prunable() -> Option<marrow.Select> { .Some(Post.query().where_eq("d
 
 ### UUID and ULID keys
 
-`marrow make:resource invoice total:integer number:ulid` gives each invoice a `number` that `create` fills (unless your code set it) and nothing changes afterwards. Forms never set it, the API sends it, and `models.Invoice.find_by_number(text)` reads by it. The primary key stays the integer `id`, which generated routes, references and pivots use.
+`marrow make:resource invoice total:integer number:ulid` gives each invoice a `number` that `create` fills (unless your code set it) and nothing changes afterwards. Forms never set it, the API sends it, and `models.Invoice.find_by_number(text)` reads by it. The primary key stays the integer `id`, which references and pivots use; with `route_key=number` the routes use the number instead (see [Route model binding](#route-model-binding)).
 
 For a table of your own with a text primary key, `marrow.uuid()` (version 7) and `marrow.ulid()` make one. Both sort by time. The database supplies the time and random bits; treat them as names, not secrets.
 
