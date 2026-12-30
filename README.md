@@ -418,6 +418,15 @@ return marrow.with_csp(marrow.page(200, "Map", body), marrow.Csp { nonce, img: [
 
 The nonce is new for every request and a response given one is `private, no-store`. It only allows scripts: inline styles are already allowed. Calling `with_csp` again adds more. For every page, do it in after-middleware and pass the result through `marrow.secure` again.
 
+**Framing.** No page can be shown in a frame (`X-Frame-Options: DENY`, `frame-ancestors 'none'`) unless it says who may:
+
+```blood
+return marrow.with_csp(marrow.page(200, "Widget", body), marrow.Csp { frame_ancestors: ["'self'"] })              // this site
+return marrow.with_csp(marrow.page(200, "Widget", body), marrow.Csp { frame_ancestors: ["https://partner.test"] })  // that one
+```
+
+`'self'` sends `SAMEORIGIN`; naming another site drops `X-Frame-Options`, which cannot name one. For the whole app, do the same in global after-middleware (`after_global` in `http/middleware`), which every request passes, and pass the result through `marrow.secure` again. Downloads and disk files are never frameable.
+
 ## Shared view data and fragments
 
 `session.share("team", name)` in middleware keeps a value for this request only; a view reads `session.shared("team")`. `marrow.page_or_fragment(req, 200, meta, before, list, after)` sends `list` alone to a script (`X-Requested-With: XMLHttpRequest` or `HX-Request: true`) and the whole page otherwise, with `Vary` set.
@@ -430,7 +439,7 @@ marrow.download_bytes("photo.png", bytes)
 marrow.download_file(req, "storage/reports", name, "Report.pdf")  // a file on disk
 ```
 
-Check first that the visitor may have the file. `download_file`'s path may come from a visitor: `..`, a leading `/`, a backslash, control characters, names starting with a dot and symbolic links all answer 404. The download name is safe in the header whatever it holds. Downloads are `private, no-store`.
+Check first that the visitor may have the file. `download_file`'s path may come from a visitor: `..`, a leading `/`, a backslash, control characters, names starting with a dot and symbolic links all answer 404. The download name is safe in the header whatever it holds. Downloads are `private, no-store`. The name's extension picks the content type (documents, spreadsheets, archives, pictures, audio, video, fonts; anything else is `application/octet-stream`). A downloaded HTML page or SVG drawing cannot run: every download is an `attachment` with `nosniff` and a `sandbox` content policy.
 
 A file, or a range of one, over 16 MiB is streamed 64 KiB at a time by `marrow.serve` and `marrow.serve_broadcasting`, without `Content-Length`; this also holds for `response` and `public/`. A file replaced or removed during its download ends the connection, so the browser sees it failed. HTTP/1.0 has no way to show that, so there such a file is a 505 (behind nginx set `proxy_http_version 1.1`, as DEPLOY.md does). The app's answer for such a file has its status (200 or 206) and headers but no body, and a signed `x-marrow-file` mark, so your error handling leaves it alone; under any other server it is an empty 500, and `http.call` in a test shows the unsent answer.
 
@@ -549,13 +558,13 @@ let greeting = marrow.cache_get("greeting")?
 let total = marrow.cache_remember("posts:total", 3600, || -> i64 { 42 })?
 ```
 
-Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `cache_forget`, `cache_flush`, `cache_increment`, `cache_decrement`, `cache_many` (values in the order of the keys), `cache_put_many` (`(key, value)` pairs, one lifetime; up to 1000 are written as one statement), and `cache_put_json`/`cache_get_json` for types with `@derive(std.Json)`. The `make` closure of `cache_remember` cannot fail: handle errors inside it, or use `cache_get_json` and `cache_put_json`. A lock's owner token can be passed on, for example in a job's payload: `marrow.refresh_lock(name, owner, seconds)` extends it for whoever holds that token, `lock_owner(name)` says who does, and `release_lock` gives it up. As in Laravel Rust there is no forever and there are no tags.
+Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `cache_forget`, `cache_flush`, `cache_increment`, `cache_decrement`, `cache_many` (values in the order of the keys), `cache_put_many` (`(key, value)` pairs, one lifetime; up to 1000 are written as one statement), and `cache_put_json`/`cache_get_json` for types with `@derive(std.Json)`. When making the value can fail, use `cache_try_remember` with `{ => try load() }`: it gives a `Result`, and a failure is not kept. `cache_increment` fails on a value that is not a whole number and leaves it as it is. A lock's owner token can be passed on, for example in a job's payload: `marrow.refresh_lock(name, owner, seconds)` extends it for whoever holds that token, `lock_owner(name)` says who does, and `release_lock` gives it up. As in Laravel Rust there is no forever and there are no tags.
 
 **Prefixes.** `marrow.prefixed_cache("shop:")` has `put`, `get`, `many`, `decrement`, `remember`, `flush` and the rest, under that prefix; its `flush` removes only its own entries. There is no app-wide prefix setting: each app keeps its cache in its own database.
 
 **Upkeep.** `marrow cache:clear [--prefix=P]` (or `cache_flush`) empties the cache. Held locks (`lock`, unique jobs, `without_overlapping`, scheduled tasks), what running jobs asked of the queue, a `queue:restart`, paused queues and a `schedule:interrupt` stay; rate limits are in another table and are not touched. Expired entries are never read but stay in the table until `cache:prune` (or `cache_prune`) deletes them: run it from cron, or call `marrow.cache_prune` in a scheduled task. **Apps made earlier** add the two commands by copying the `cache:clear` branch from `starter/main.blood`.
 
-**Stale-while-revalidate.** `marrow.cache_flexible("stats", 60, 600, || -> i64 { count() })` keeps a value for ten minutes and calls it fresh for one. After that, one caller makes it again while the others still get the old one. Unlike Laravel, that caller waits for it: Blood cannot run work after a response.
+**Stale-while-revalidate.** `marrow.cache_flexible("stats", 60, 600, || -> i64 { count() })` keeps a value for ten minutes and calls it fresh for one. After that, one caller makes it again while the others still get the old one. Unlike Laravel, that caller waits for it: Blood cannot run work after a response. `cache_try_flexible("stats", 60, 600, { => try count() })` takes a `make` that can fail: with nothing kept the failure is returned, and when a stale value cannot be made again that caller gets the old one and the failure is printed (the error type needs `@derive(Show)`).
 
 **Memo and once.** `let memo = marrow.cache_memo()` in a handler or job reads each key from the database once; `memo.put`, `forget`, `increment` and the rest are read back afresh. `let plans: marrow.Once<str> = marrow.once_values()` then `plans.get("team:4", { => load_plan(4) })` makes a value once. Both live in your variable, so nothing carries over to another request.
 

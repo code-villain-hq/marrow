@@ -7170,6 +7170,21 @@ pub fn CacheMemo.remember<T: std.Json>(mut memo: CacheMemo, key: str, seconds: i
     value
 }
 
+/// `cache_try_remember`, reading the key once.
+pub fn CacheMemo.try_remember<T: std.Json, E>(mut memo: CacheMemo, key: str, seconds: i64, make: () -> Result<T, E>) -> Result<T, E> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if memo.found.get_cloned(key.clone()) is .Some(.Some(text)) {
+        let known: Option<T> = try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None }
+        if known is .Some(value) { return .Ok(value) }
+    }
+    match cache_try_remember(key, seconds, make)? {
+        .Ok(value) => {
+            memo.found.insert(key.clone(), .Some(std.json.encode(value)))
+            .Ok(value)
+        }
+        .Err(error) => .Err(error)
+    }
+}
+
 /// Values made once each, as Laravel's `once`:
 ///
 ///     let plans: marrow.Once<str> = marrow.once_values()
@@ -7542,6 +7557,14 @@ pub fn PrefixedCache.flexible<T: std.Json>(cache: PrefixedCache, key: str, fresh
     cache_flexible(cache.key(key), fresh, stale, make)?
 }
 
+pub fn PrefixedCache.try_remember<T: std.Json, E>(cache: PrefixedCache, key: str, seconds: i64, make: () -> Result<T, E>) -> Result<T, E> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_try_remember(cache.key(key), seconds, make)?
+}
+
+pub fn PrefixedCache.try_flexible<T: std.Json, E: std.Show>(cache: PrefixedCache, key: str, fresh: i64, stale: i64, make: () -> Result<T, E>) -> Result<T, E> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno } {
+    cache_try_flexible(cache.key(key), fresh, stale, make)?
+}
+
 /// `cache_flush` for this prefix's entries only, saying how many went.
 pub fn PrefixedCache.flush(cache: PrefixedCache) -> i64 needs { sql.Db } fails { sql.Error } {
     flush_entries(cache.prefix.clone())?
@@ -7584,11 +7607,14 @@ pub fn cache_forget(key: str) needs { sql.Db } fails { sql.Error } {
 }
 
 /// Adds `by` to the number under `key` and returns it. A missing or expired
-/// key starts from zero and lasts `seconds`.
+/// key starts from zero and lasts `seconds`. A value that is not a whole number
+/// is left as it is, and the call fails.
 pub fn cache_increment(key: str, seconds: i64, by: i64 = 1) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_seconds()
     let expires = now + seconds
-    sql"INSERT INTO cache(key, value, expires) VALUES($key, $by, $expires) ON CONFLICT(key) DO UPDATE SET value = CASE WHEN cache.expires > $now THEN CAST(cache.value AS INTEGER) + $by ELSE $by END, expires = CASE WHEN cache.expires > $now THEN cache.expires ELSE $expires END RETURNING CAST(value AS INTEGER) AS number".returning_one<CachedNumber>()?.number
+    let added = sql"INSERT INTO cache(key, value, expires) VALUES($key, $by, $expires) ON CONFLICT(key) DO UPDATE SET value = CASE WHEN cache.expires > $now THEN CAST(cache.value AS INTEGER) + $by ELSE $by END, expires = CASE WHEN cache.expires > $now THEN cache.expires ELSE $expires END WHERE CASE WHEN cache.expires <= $now THEN 1 WHEN CAST(CAST(cache.value AS INTEGER) AS TEXT) = cache.value THEN 1 ELSE 0 END = 1 RETURNING CAST(value AS INTEGER) AS number".returning_opt<CachedNumber>()?
+    let .Some(row) = added else { fail sql.Error.Decode }
+    row.number
 }
 
 /// `cache_increment` the other way: a missing or expired key starts from zero,
@@ -7781,20 +7807,48 @@ pub fn cache_get_json<T: std.Json>(key: str) -> Option<T> needs { sql.Db, std.sy
 
 /// The cached value, or else what `make` returns, kept for `seconds`. A cached
 /// value that no longer reads as `T` counts as missing. Requests that miss at
-/// the same time each run `make`; hold a `lock` to prevent that.
+/// the same time each run `make`; hold a `lock` to prevent that. For a `make`
+/// that can fail, use `cache_try_remember`.
 pub fn cache_remember<T: std.Json>(key: str, seconds: i64, make: () -> T) -> T needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let found: Option<T> = try { cache_get_json<T>(key)? } catch {
+    if cache_readable<T>(key)? is .Some(value) { return value }
+    keep_remembered(key, seconds, move make())?
+}
+
+/// `cache_remember` for a `make` that can fail, such as
+/// `{ => try load() }`. A failure is returned and nothing is kept.
+pub fn cache_try_remember<T: std.Json, E>(key: str, seconds: i64, make: () -> Result<T, E>) -> Result<T, E> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if cache_readable<T>(key)? is .Some(value) { return .Ok(value) }
+    match make() {
+        .Ok(value) => .Ok(keep_remembered(key, seconds, move value)?)
+        .Err(error) => .Err(error)
+    }
+}
+
+/// The value under `key`, unless it is missing or does not read as `T`.
+fn cache_readable<T: std.Json>(key: str) -> Option<T> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    try { cache_get_json<T>(key)? } catch {
         std.json.Bad { .. } => .None
         _ => ?
     }
-    if found is .Some(value) { return value }
-    let value = make()
+}
+
+fn keep_remembered<T: std.Json>(key: str, seconds: i64, move value: T) -> T needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     cache_put(key, std.json.encode(value), seconds)?
     value
 }
 
 /// The longest one caller's claim to refresh a stale value lasts.
 const REFRESH_CLAIM_SECONDS: i64 = 60
+
+/// What a `cache_flexible` caller has to do.
+enum Flexible<T> {
+    /// Nothing: this value will do.
+    Serve(T),
+    /// Make the value again: it is stale, and this caller holds the claim.
+    Refresh(T, str),
+    /// Make the value: none is kept.
+    Make,
+}
 
 /// Stale-while-revalidate. A value is fresh for `fresh` seconds and kept for
 /// `stale` seconds, counted from when it was made. A fresh one is returned as
@@ -7805,26 +7859,60 @@ const REFRESH_CLAIM_SECONDS: i64 = 60
 /// Keeps when the value was made under `<key>:marrow_flexible`.
 pub fn cache_flexible<T: std.Json>(key: str, fresh: i64, stale: i64, make: () -> T) -> T needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let made_key = "$key:marrow_flexible"
-    let found = cache_many([key.clone(), made_key.clone()])?
-    if found[0] is .Some(text) && found[1] is .Some(made) {
-        let kept: Option<T> = try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None }
-        if kept is .Some(value) {
-            if now_seconds() < (std.num.parse_i64(made) ?? 0) + fresh { return value }
-            let claim = "flexible:$key"
-            // Not `made`: a claim that lapsed must not release a later one.
-            let owner = random_hex(16)?
-            if !take_lock(claim, owner, REFRESH_CLAIM_SECONDS)? { return value }
-            defer drop_claim(claim, owner)?
-            // Another caller may have finished between the read and the claim.
-            if (cache_get(made_key)? ?? "") != made { return value }
-            return put_flexible(key, made_key, stale, make)?
+    match flexible_read<T>(key, made_key, fresh)? {
+        .Serve(value) => value
+        .Refresh(_, owner) => {
+            defer drop_claim("flexible:$key", owner)?
+            put_flexible(key, made_key, stale, move make())?
         }
+        .Make => put_flexible(key, made_key, stale, move make())?
     }
-    put_flexible(key, made_key, stale, make)?
 }
 
-fn put_flexible<T: std.Json>(key: str, made_key: str, stale: i64, make: () -> T) -> T needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let value = make()
+/// `cache_flexible` for a `make` that can fail. With nothing kept, the failure
+/// is returned. When a stale value cannot be made again, the caller gets that
+/// value, as Laravel's callers do, and the failure is printed.
+pub fn cache_try_flexible<T: std.Json, E: std.Show>(key: str, fresh: i64, stale: i64, make: () -> Result<T, E>) -> Result<T, E> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno } {
+    let made_key = "$key:marrow_flexible"
+    match flexible_read<T>(key, made_key, fresh)? {
+        .Serve(value) => .Ok(value)
+        .Refresh(old, owner) => {
+            defer drop_claim("flexible:$key", owner)?
+            match make() {
+                .Ok(value) => .Ok(put_flexible(key, made_key, stale, move value)?)
+                .Err(error) => {
+                    std.sys.Stdio.eprintln("cache: kept the stale value of `$key`: $error")
+                    .Ok(old)
+                }
+            }
+        }
+        .Make => match make() {
+            .Ok(value) => .Ok(put_flexible(key, made_key, stale, move value)?)
+            .Err(error) => .Err(error)
+        }
+    }
+}
+
+fn flexible_read<T: std.Json>(key: str, made_key: str, fresh: i64) -> Flexible<T> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let found = cache_many([key.clone(), made_key.clone()])?
+    let .Some(text) = found[0] else { return .Make }
+    let .Some(made) = found[1] else { return .Make }
+    let kept: Option<T> = try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(value) = kept else { return .Make }
+    if now_seconds() < (std.num.parse_i64(made) ?? 0) + fresh { return .Serve(value) }
+    let claim = "flexible:$key"
+    // Not `made`: a claim that lapsed must not release a later one.
+    let owner = random_hex(16)?
+    if !take_lock(claim, owner, REFRESH_CLAIM_SECONDS)? { return .Serve(value) }
+    // Another caller may have finished between the read and the claim.
+    if (cache_get(made_key)? ?? "") != made {
+        drop_claim(claim, owner)?
+        return .Serve(value)
+    }
+    .Refresh(value, owner)
+}
+
+fn put_flexible<T: std.Json>(key: str, made_key: str, stale: i64, move value: T) -> T needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_seconds()
     cache_put_many([(key.clone(), std.json.encode(value)), (made_key.clone(), "$now")], stale)?
     value
@@ -7949,20 +8037,23 @@ fn memory_add(items: std.sync.Mutex<std.SecureMap<str, MemoryEntry>>, key: str, 
 }
 
 fn memory_increment(items: std.sync.Mutex<std.SecureMap<str, MemoryEntry>>, key: str, seconds: i64, by: i64, now: i64, max: u64) -> i64 fails { CacheFailed } {
-    let sum = std.sync.Mutex.with(items, |mut all: std.SecureMap<str, MemoryEntry>| -> Option<i64> {
+    let sum = std.sync.Mutex.with(items, |mut all: std.SecureMap<str, MemoryEntry>| -> Result<i64, str> {
         let number: i64 = 0
         let expires = now + seconds
         if all.get_view(key) is .Some(entry) && entry.expires > now {
-            number = std.num.parse_i64(entry.value) ?? 0
+            let .Some(held) = try { Option.Some(std.num.parse_i64(entry.value)?) } catch { _ => .None } else { return .Err("the value under `$key` is not a number") }
+            number = held
             expires = entry.expires
         }
-        if (by > 0 && number > std.i64.MAX - by) || (by < 0 && number < std.i64.MIN - by) { return .None }
+        if (by > 0 && number > std.i64.MAX - by) || (by < 0 && number < std.i64.MIN - by) { return .Err("the number under `$key` is out of range") }
         let total = number + by
         keep_entry(mut all, key, "$total", expires, now, max)
-        .Some(total)
+        .Ok(total)
     })
-    let .Some(total) = sum else { fail CacheFailed { message: "the number under `$key` is out of range" } }
-    total
+    match sum {
+        .Ok(total) => total
+        .Err(message) => fail CacheFailed { message: message.clone() }
+    }
 }
 
 fn memory_forget(items: std.sync.Mutex<std.SecureMap<str, MemoryEntry>>, key: str) {
@@ -8056,6 +8147,21 @@ pub fn stored_remember<T: std.Json>(key: str, seconds: i64, make: () -> T) -> T 
     let value = make()
     CacheStore.put(key, std.json.encode(value), seconds)?
     value
+}
+
+/// `cache_try_remember` over the store in scope.
+pub fn stored_try_remember<T: std.Json, E>(key: str, seconds: i64, make: () -> Result<T, E>) -> Result<T, E> needs { CacheStore } fails { CacheFailed } {
+    if CacheStore.get(key)? is .Some(text) {
+        let kept: Option<T> = try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None }
+        if kept is .Some(value) { return .Ok(value) }
+    }
+    match make() {
+        .Ok(value) => {
+            CacheStore.put(key, std.json.encode(value), seconds)?
+            .Ok(value)
+        }
+        .Err(error) => .Err(error)
+    }
 }
 "## },
         File { path: "vendor/marrow/console/arguments.blood", text: r##"namespace marrow
@@ -22133,6 +22239,9 @@ pub struct Csp {
     pub frame: Vec<str> = []
     pub worker: Vec<str> = []
     pub form_action: Vec<str> = []
+    /// Who may show the response in a frame: `'self'` for this site's own
+    /// pages, or another site's origin. Empty means nobody.
+    pub frame_ancestors: Vec<str> = []
 }
 
 /// This request's nonce, for `<script nonce="...">` and `Csp { nonce }`. It is
@@ -22159,6 +22268,7 @@ pub fn with_csp(move response: http.Response, csp: Csp) -> http.Response {
     add_sources(mut parts, "frame-src", csp.frame)
     add_sources(mut parts, "worker-src", csp.worker)
     add_sources(mut parts, "form-action", csp.form_action)
+    add_sources(mut parts, "frame-ancestors", csp.frame_ancestors)
     let out = if nonce { response.with_header("Cache-Control", "private, no-store") } else { response }
     if parts.is_empty() { return out }
     out.with_header(CSP_HEADER, std.text.join(parts, "; "))
@@ -22206,6 +22316,15 @@ fn sources(extra: str, directive: str, base: str) -> str {
     out
 }
 
+/// Who `extra` lets frame the response, or empty for nobody.
+fn frame_sources(extra: str) -> str {
+    let named: Vec<str> = []
+    for source in sources(extra, "frame-ancestors", "").split(" ") {
+        if !source.is_empty() && source != "'none'" { named.push(source.clone()) }
+    }
+    std.text.join(named, " ")
+}
+
 /// The page policy, with what `extra` adds. Only a page with islands may
 /// compile WebAssembly.
 fn page_policy(extra: str, islands: bool) -> str {
@@ -22219,7 +22338,9 @@ fn page_policy(extra: str, islands: bool) -> str {
         if !added.is_empty() { out.push("$directive 'self' $added; ") }
     }
     let forms = sources(extra, "form-action", "'self'")
-    out.push("frame-ancestors 'none'; form-action $forms; base-uri 'self'")
+    let framers = frame_sources(extra)
+    let ancestors = if framers.is_empty() { "'none'" } else { framers }
+    out.push("frame-ancestors $ancestors; form-action $forms; base-uri 'self'")
     out
 }
 "## },
@@ -22475,7 +22596,8 @@ pub fn failed(req: http.Request, config: SessionConfig, error: str) -> http.Resp
 "## },
         File { path: "vendor/marrow/http/downloads.blood", text: r##"namespace marrow
 
-// Files the browser saves rather than shows. None of these is ever cached.
+// Files the browser saves rather than shows. None of these is ever cached, and
+// each is marked so that a page or drawing among them cannot run.
 
 /// `text` as a file named `name`, which also picks its content type.
 pub fn download(name: str, move text: str) -> http.Response {
@@ -22552,6 +22674,7 @@ fn inside(path: str) -> bool {
 fn attached(move response: http.Response, name: str) -> http.Response {
     let typed = if response.status == 304 { response } else { response.with_content_type(type_of(name)) }
     typed.with_header("Content-Disposition", content_disposition(name)).with_header("Cache-Control", "private, no-store")
+        .with_header("X-Content-Type-Options", "nosniff").with_header("Content-Security-Policy", FILE_POLICY)
 }
 
 /// `attachment` with a plain ASCII name, and the exact one percent-encoded when
@@ -22592,10 +22715,12 @@ pub fn content_disposition(name: str) -> str {
     "$header; filename*=UTF-8''$exact"
 }
 
+/// The content types downloads are known by: extension, content type.
+const DOWNLOAD_TYPES: [(str, str); 59] = [(".csv", "text/csv; charset=utf-8"), (".txt", "text/plain; charset=utf-8"), (".md", "text/markdown"), (".html", "text/html"), (".htm", "text/html"), (".css", "text/css"), (".js", "text/javascript"), (".mjs", "text/javascript"), (".json", "application/json"), (".xml", "application/xml"), (".ics", "text/calendar"), (".vcf", "text/vcard"), (".pdf", "application/pdf"), (".rtf", "application/rtf"), (".doc", "application/msword"), (".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"), (".xls", "application/vnd.ms-excel"), (".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"), (".ppt", "application/vnd.ms-powerpoint"), (".pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"), (".odt", "application/vnd.oasis.opendocument.text"), (".ods", "application/vnd.oasis.opendocument.spreadsheet"), (".odp", "application/vnd.oasis.opendocument.presentation"), (".epub", "application/epub+zip"), (".zip", "application/zip"), (".gz", "application/gzip"), (".tar", "application/x-tar"), (".7z", "application/x-7z-compressed"), (".rar", "application/vnd.rar"), (".bz2", "application/x-bzip2"), (".png", "image/png"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp"), (".avif", "image/avif"), (".heic", "image/heic"), (".bmp", "image/bmp"), (".tif", "image/tiff"), (".tiff", "image/tiff"), (".ico", "image/x-icon"), (".svg", "image/svg+xml"), (".mp4", "video/mp4"), (".m4v", "video/mp4"), (".mov", "video/quicktime"), (".webm", "video/webm"), (".avi", "video/x-msvideo"), (".mkv", "video/x-matroska"), (".mp3", "audio/mpeg"), (".m4a", "audio/mp4"), (".wav", "audio/wav"), (".ogg", "audio/ogg"), (".flac", "audio/flac"), (".aac", "audio/aac"), (".woff", "font/woff"), (".woff2", "font/woff2"), (".ttf", "font/ttf"), (".otf", "font/otf"), (".wasm", "application/wasm")]
+
 fn type_of(name: str) -> str {
     let lower = std.text.lower(name)
-    let kinds: [(str, str); 9] = [(".csv", "text/csv; charset=utf-8"), (".txt", "text/plain; charset=utf-8"), (".json", "application/json"), (".pdf", "application/pdf"), (".zip", "application/zip"), (".png", "image/png"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif")]
-    for kind in kinds {
+    for kind in DOWNLOAD_TYPES {
         if lower.ends_with(kind.0) { return kind.1.clone() }
     }
     "application/octet-stream"
@@ -25427,12 +25552,38 @@ pub fn cross_site(req: http.Request, trust: Forwarded = Forwarded {}) -> bool {
 
 /// Headers every page should carry: no sniffing, no framing, and only this
 /// site's resources (inline styles allowed for the built-in layout). It also
-/// settles who may keep a copy (see `cache_policy`).
+/// settles who may keep a copy (see `cache_policy`). A response may name who can
+/// frame it with `with_csp`'s `frame_ancestors`.
 pub fn secure(move response: http.Response) -> http.Response {
-    content_policy(cache_policy(response))
+    frame_policy(content_policy(cache_policy(response)))
         .with_header("X-Content-Type-Options", "nosniff")
-        .with_header("X-Frame-Options", "DENY")
         .with_header("Referrer-Policy", "strict-origin-when-cross-origin")
+}
+
+/// `X-Frame-Options`, saying what the content policy's `frame-ancestors` says.
+/// It cannot name another site, so a response framed by one carries none. Stored
+/// files and mail previews are never widened.
+fn frame_policy(move response: http.Response) -> http.Response {
+    let own = response.header("Content-Security-Policy") ?? ""
+    let framers = frame_sources(response.header(CSP_HEADER) ?? "")
+    if own == FILE_POLICY || own == PREVIEW_POLICY || framers.is_empty() {
+        return response.with_header("X-Frame-Options", "DENY")
+    }
+    if framers.split(" ").all({ source => source == "'self'" }) {
+        return response.with_header("X-Frame-Options", "SAMEORIGIN")
+    }
+    // An earlier `secure` of this response may have refused every frame.
+    without_header(response, "x-frame-options:")
+}
+
+/// `response` without the header lines starting with `start`, in lower case.
+fn without_header(move response: http.Response, start: str) -> http.Response {
+    let kept: Vec<str> = []
+    for line in response.headers.split("\n") {
+        if !std.text.lower(line).starts_with(start) { kept.push(line.clone()) }
+    }
+    response.headers = std.text.join(kept, "\n")
+    response
 }
 
 /// The policy of a stored file: nothing in it runs or loads.

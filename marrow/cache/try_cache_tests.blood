@@ -1,0 +1,121 @@
+namespace marrow
+
+@derive(Show)
+struct Unreachable { why: str }
+
+fn load(works: bool) -> i64 fails { Unreachable } {
+    if !works { fail Unreachable { why: "no answer" } }
+    7
+}
+
+test "a value that could not be made is not cached" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(service_migrations(1))?
+        let failed = cache_try_remember("n", 60, { => try load(false) })?
+        assert failed is .Err(e) && e.why == "no answer"
+        assert !cache_has("n")?
+        let made = cache_try_remember("n", 60, { => try load(true) })?
+        assert made is .Ok(n) && n == 7
+        let kept = cache_try_remember("n", 60, { => try load(false) })?
+        assert kept is .Ok(n) && n == 7
+    }
+}
+
+test "the other handles remember what can fail" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, DatabaseStore } {
+        let _ = sql.migrate(service_migrations(1))?
+        let shop = prefixed_cache("shop:")
+        assert shop.try_remember("n", 60, { => try load(false) })? is .Err(_)
+        assert shop.try_remember("n", 60, { => try load(true) })? is .Ok(_)
+        assert cache_has("shop:n")?
+        let memo = cache_memo()
+        assert memo.try_remember("m", 60, { => try load(false) })? is .Err(_)
+        assert memo.try_remember("m", 60, { => try load(true) })? is .Ok(_)
+        assert memo.try_remember("m", 60, { => try load(false) })? is .Ok(_)
+        assert stored_try_remember("s", 60, { => try load(false) })? is .Err(_)
+        assert CacheStore.get("s")? is .None
+        assert stored_try_remember("s", 60, { => try load(true) })? is .Ok(_)
+    }
+}
+
+test "a stale value outlasts a refresh that fails" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+        let _ = sql.migrate(service_migrations(1))?
+        assert cache_try_flexible("n", 60, 600, { => try load(false) })? is .Err(_)
+        assert !cache_has("n")?
+        // A fresh time of zero makes the value stale at once.
+        assert cache_try_flexible("n", 0, 600, { => try load(true) })? is .Ok(_)
+        let stale = cache_try_flexible("n", 0, 600, { => try load(false) })?
+        assert stale is .Ok(n) && n == 7
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("no answer")
+        // The claim to refresh was given back.
+        assert lock_owner("flexible:n")? is .None
+        let shop = prefixed_cache("shop:")
+        assert shop.try_flexible("n", 60, 600, { => try load(true) })? is .Ok(_)
+    }
+}
+
+fn refuses_to_count(key: str) -> bool needs { sql.Db, std.sys.Clock } {
+    try {
+        let _ = cache_increment(key, 60)?
+        false
+    } catch { sql.Error.Decode => true
+        _ => false }
+}
+
+test "counting leaves text alone" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(service_migrations(1))?
+        for text in ["hello", "12abc", "1.5", "", "{}"] {
+            cache_put("word", text, 60)?
+            assert refuses_to_count("word")
+            assert cache_get("word")? is .Some(v) && v == text
+        }
+        cache_put("n", "-4", 60)?
+        assert cache_increment("n", 60)? == -3
+        cache_put("big", "5000000000", 60)?
+        assert cache_increment("big", 60)? == 5000000001
+        cache_put("gone", "hello", -1)?
+        assert cache_increment("gone", 60)? == 1
+    }
+}
+
+test "the memory store does not count over text" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, MemoryStore(10) } {
+        CacheStore.put("word", "hello", 60)?
+        let refused = try {
+            let _ = CacheStore.increment("word", 60, 1)?
+            false
+        } catch { CacheFailed { .. } => true }
+        assert refused
+        assert CacheStore.get("word")? is .Some(v) && v == "hello"
+    }
+}
+
+test "PostgreSQL: counting leaves text alone, and a failed value is not kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_respgaps_cache")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } { provide { std.sys.Clock.Fixed } {
+            let _ = sql.migrate(service_migrations(1))?
+            cache_put("word", "hello", 60)?
+            let refused = try {
+                let _ = cache_increment("word", 60)?
+                false
+            } catch { _ => true }
+            assert refused
+            assert cache_get("word")? is .Some(v) && v == "hello"
+            cache_put("big", "5000000000", 60)?
+            assert cache_increment("big", 60)? == 5000000001
+            cache_put("gone", "hello", -1)?
+            assert cache_increment("gone", 60)? == 1
+            assert cache_try_remember("n", 60, { => try load(false) })? is .Err(_)
+            assert !cache_has("n")?
+            drop_schema("marrow_t_respgaps_cache")?
+        } }
+    } }
+}
