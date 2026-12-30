@@ -12,6 +12,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
+**No "API tokens" link in an app without an API:** in `app.blood`, end `without_environment` with `bare.for_routes(routes.table())` in place of `bare`, as a new app does (or set `api_tokens: false` in the `SessionConfig` of `main.blood`). Without the edit the menu shows the link, as before. Tables and page links are now styled by the built-in layout, and the links are in `<nav class="pages">`; a test that looked for a bare `<nav>` around them needs the class.
+
 **An app made before Blood 0.0.28** also follows [Blood 0.0.28](#blood-0028) below, together with the steps here.
 
 **`model:prune`, `schedule:test`, `--connection`:** copy `console/pruning.blood` and, in `main.blood`, `on_queue_database`, `operate`, `test_schedule`, `prune_models`, their branches and `scheduled_failed` from a new app. A loop of your own around `ScheduleRun.finish` now also needs `std.sys.Env` and `std.sys.Fs`.

@@ -88,7 +88,7 @@ On a server there is no `marrow`: the binary takes the same names, as `./app mig
 
 `--opt 1` is there for password hashing: in an unoptimised build a sign-in takes seconds (1.5 to 4.4 s measured, by the machine's load), and with it about 0.25 s. The price is paid on the first build, which takes about half as much CPU time again (95 s against 60 s, and more wall-clock time on a busy or small machine); rebuilds after an edit take the same. The hashing cost itself is the same in every build. `marrow serve`, `marrow db:seed` and the other app commands go through `blood run`, which has no `--opt`, so hashing stays slow in those.
 
-Run `marrow key:generate` once to stay signed in across restarts, and restart `marrow dev` after changing `.env`. Files in `public/` are read as they are. Islands still need `marrow build --assets`, the scheduler `marrow schedule:work`, and the browser a reload by hand.
+Run `marrow key:generate` once to stay signed in across restarts, and restart `marrow dev` after changing `.env`. Files in `public/` are read as they are. `marrow dev` also compiles [islands](#islands): at start those with no module or one older than their sources, and after a change those of `islands/<name>/` or `ui/` that changed; an app without `islands/` pays nothing for it. They are built without the size optimisation, so `marrow build` (or `--assets`) still makes the ones you deploy. An island that does not build is reported and the server keeps the module it had. The scheduler still needs `marrow schedule:work`, and the browser a reload by hand.
 
 ## In an app
 
@@ -905,7 +905,7 @@ let state = ui.Counter { count: 5 }
 marrow.island_with("counter", state, ui.counter(state), .{ load: .Visible })   // in a view or page
 ```
 
-While developing, compile the islands with `marrow build --assets`, and again after changing one or `ui/`: `marrow dev` does not, and until then the page shows the island's HTML but it does not respond. On a server the binary does it:
+While developing, `marrow dev` compiles them, and again after you change one or `ui/`. On a server the binary does it:
 
 ```bash
 ./app build            # optimised for size
@@ -1934,6 +1934,8 @@ For steps inside a job of your own, `marrow.step_result` and `marrow.finish_step
 
 - `/account` changes name, email and password.
 - `public/app.css` is loaded by every page.
+- The built-in styles cover forms, plain tables and the page links of a list (`<nav class="pages">`); `public/app.css` overrides any of them.
+- The account menu links to **API tokens** only in an app that takes them: one with a route behind `"token"`, `"stateful"` or `"scope:..."`, or with `token_scopes`. `marrow.SessionConfig { api_tokens: false, .. }` leaves the link out anyway; `/tokens` itself stays.
 
 **Apps made earlier** get the `no-store` default and lazy session cookies by copying in the new `vendor/marrow/`. Asset caching, public pages and islands need these edits, as in `starter/`: in `app.blood` pass served files through `marrow.asset_response`, pages through `marrow.stamped` and `marrow.hinted`, and add `App.Pages`, the page cache and the public branch; add `fixed_pages`, `data_pages`, `shared_parts`, `personal_parts` and `page_paths` to `routes/web.blood`. In `main.blood` replace `sql.migrate` with `marrow.migrate`, without which a migration that renames or drops a column fails once a page has been cached.
 
