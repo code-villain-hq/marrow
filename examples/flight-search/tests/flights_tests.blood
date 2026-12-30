@@ -1,0 +1,128 @@
+namespace app
+
+const AIRPORTS: str = "{\"airports\":[{\"code\":\"BER\",\"name\":\"Brandenburg\",\"city\":\"Berlin\",\"country\":\"DE\"},{\"code\":\"LHR\",\"name\":\"Heathrow\",\"city\":\"London\",\"country\":\"GB\"}]}"
+
+const SEARCH: str = "/flights?from=BER&to=LHR&date=2099-01-15"
+
+fn sign_up_ada() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO users(id, name, email, password, role) VALUES(1, 'Ada', 'ada@example.com', '', 'user')".exec()?
+}
+
+/// `count` flights, the dearest first, to show that the app orders them.
+fn replies(count: i64) -> str {
+    let flights: Vec<flight_api.Flight> = []
+    let left = count
+    while left > 0 {
+        flights.push(flight_api.Flight { id: "$left", airline: "Air", number: "XX$left", from: "BER", to: "LHR", departs: "2099-01-15T08:10", arrives: "2099-01-15T09:05", duration_minutes: 115, stops: 0, price_cents: 1000 + left * 100, currency: "EUR" })
+        left -= 1
+    }
+    std.json.encode(flight_api.Flights { flights })
+}
+
+test "a search shows the flights cheapest first, in pages, and is cached" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        sign_up_ada()?
+        http.ClientStubCtrl.on_get("/airports", 200, AIRPORTS)
+        http.ClientStubCtrl.on_get("/flights", 200, replies(12))
+
+        let _ = marrow.tested(marrow.call(.Get, "/", marrow.acting_as(1))).assert_ok().assert_see("Berlin (BER), Brandenburg")
+
+        let first = marrow.tested(marrow.call(.Get, SEARCH, marrow.acting_as(1)))
+        let _ = first.assert_ok().assert_see("12 flight(s)").assert_see("XX1<", false).assert_see("11.00 EUR").assert_see("1h 55m")
+        let _ = first.assert_see_in_order(["XX1<", "XX2<", "XX3<"]).assert_dont_see("XX4<", false)
+        let _ = first.assert_see("page=2").assert_dont_see("demo-flight-key")
+
+        let second = marrow.tested(marrow.call(.Get, "$SEARCH&page=2", marrow.acting_as(1)))
+        let _ = second.assert_see_in_order(["XX4<", "XX5<", "XX6<"]).assert_dont_see("XX3<", false)
+
+        // The airports once and the search once: the rest came from the cache.
+        marrow.assert_http_sent_count(2)
+        marrow.assert_http_sent_where({ r => r.url == "http://127.0.0.1:4100/flights?from=BER&to=LHR&date=2099-01-15" && r.headers.get("x-api-key") is .Some(key) && key == "demo-flight-key" })
+        marrow.assert_http_sent_where({ r => r.url == "http://127.0.0.1:4100/airports" && r.headers.get("x-api-key") is .Some(key) && key == "demo-flight-key" })
+
+        std.sys.Clock.sleep(std.time.millis(301_000))
+        let _ = marrow.call(.Get, SEARCH, marrow.acting_as(1))
+        marrow.assert_http_sent_count(3)
+    }
+}
+
+test "the form says what is wrong, and no search is sent" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        sign_up_ada()?
+        http.ClientStubCtrl.on_get("/airports", 200, AIRPORTS)
+        let empty = marrow.tested(marrow.call(.Get, "/flights", marrow.acting_as(1)))
+        let _ = empty.assert_unprocessable().assert_see("Choose an airport.").assert_see("Choose a date.")
+        let same = marrow.tested(marrow.call(.Get, "/flights?from=BER&to=BER&date=1969-01-01", marrow.acting_as(1)))
+        let _ = same.assert_unprocessable().assert_see("Choose a different airport").assert_see("The date has passed.")
+        let odd = marrow.tested(marrow.call(.Get, "/flights?from=ber&to=%3Cb%3E&date=2099-02-30", marrow.acting_as(1)))
+        let _ = odd.assert_unprocessable().assert_see("three capital letters").assert_see("YYYY-MM-DD").assert_dont_see("<b>", false)
+        marrow.assert_http_not_sent(.Get, "*/flights*")
+    }
+}
+
+test "what the API refuses is shown at the field it names" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        sign_up_ada()?
+        http.ClientStubCtrl.on_get("/airports", 200, AIRPORTS)
+        http.ClientStubCtrl.on_get("/flights", 422, "{\"error\":\"no airport has this code\",\"field\":\"to\"}")
+        let _ = marrow.tested(marrow.call(.Get, SEARCH, marrow.acting_as(1))).assert_unprocessable().assert_see("no airport has this code")
+    }
+}
+
+test "an empty day says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        sign_up_ada()?
+        http.ClientStubCtrl.on_get("/airports", 200, AIRPORTS)
+        http.ClientStubCtrl.on_get("/flights", 200, replies(0))
+        let _ = marrow.tested(marrow.call(.Get, SEARCH, marrow.acting_as(1))).assert_ok().assert_see("No flights on this day.")
+    }
+}
+
+test "an API that is down is tried three times, said politely and not remembered" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        sign_up_ada()?
+        http.ClientStubCtrl.on_get("/airports", 200, AIRPORTS)
+        http.ClientStubCtrl.on_get("/flights", 503, "maintenance")
+        let down = marrow.tested(marrow.call(.Get, SEARCH, marrow.acting_as(1)))
+        let _ = down.assert_status(503).assert_see("The flight service is unavailable").assert_dont_see("maintenance")
+        // One call for the airports, three for the search.
+        marrow.assert_http_sent_count(4)
+        let _ = marrow.call(.Get, SEARCH, marrow.acting_as(1))
+        marrow.assert_http_sent_count(7)
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("status 503")
+    }
+}
+
+test "no connection at all leaves a form to type in" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        sign_up_ada()?
+        // No route answers: every request fails as a lost connection does.
+        let form = marrow.tested(marrow.call(.Get, "/", marrow.acting_as(1)))
+        let _ = form.assert_ok().assert_see("The flight service is unavailable").assert_see("name=\"from\" value=\"\"", false)
+        let _ = marrow.tested(marrow.call(.Get, SEARCH, marrow.acting_as(1))).assert_status(503)
+    }
+}
+
+test "a refused key is not retried, and is in neither the page nor the log" {
+    let config = marrow.testing_config()
+    config.environment = [("FLIGHT_API_KEY", "not-the-key-7f3a"), ("FLIGHT_API_URL", "http://flights.test")]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(config) } {
+        let _ = marrow.migrate(database.migrations())?
+        sign_up_ada()?
+        http.ClientStubCtrl.on_get("/airports", 401, "{\"error\":\"missing or invalid API key\"}")
+        http.ClientStubCtrl.on_get("/flights", 401, "{\"error\":\"missing or invalid API key\"}")
+        let refused = marrow.tested(marrow.call(.Get, SEARCH, marrow.acting_as(1)))
+        let _ = refused.assert_status(503).assert_see("The flight service is unavailable").assert_dont_see("not-the-key-7f3a").assert_dont_see("API key")
+        marrow.assert_http_sent_count(2)
+        marrow.assert_http_sent(.Get, "http://flights.test/flights?*")
+        marrow.assert_http_sent_where({ r => r.headers.get("x-api-key") is .Some(key) && key == "not-the-key-7f3a" })
+        let logged = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert logged.contains("status 401") && !logged.contains("not-the-key-7f3a")
+    }
+}
