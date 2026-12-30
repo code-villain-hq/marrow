@@ -1,0 +1,115 @@
+namespace marrow
+
+fn refused_pool(args: Vec<str>) -> bool needs { std.sys.Clock } {
+    try {
+        let _ = worker(args, true)?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+}
+
+test "a worker that can run several jobs reads --concurrency and the connection" {
+    provide { std.sys.Clock.Fixed } {
+        let plain = worker(["queue:work"], true)?
+        assert plain.concurrency == 1 && plain.connection == ""
+        let pooled = worker(["queue:work", "--concurrency=4", "--connection=mail", "--queue=high"], true)?
+        assert pooled.concurrency == 4 && pooled.connection == "mail" && pooled.queues == ["high"]
+        assert worker(["queue:work", "mail"], true)?.connection == "mail"
+        assert worker(["queue:drain", "--connection=database"], true)?.connection == ""
+        assert refused_pool(["queue:work", "--concurrency=0"])
+        assert refused_pool(["queue:work", "--concurrency=65"])
+        assert refused_pool(["queue:work", "--concurrency=x"])
+        assert refused_pool(["queue:work", "--connection="])
+        assert refused_pool(["queue:work", "--connection=a b"])
+        assert refused_pool(["queue:work", "mail", "--connection=other"])
+        // An app whose main.blood cannot do either still refuses them.
+        assert refused_worker(["queue:work", "--concurrency=2"])
+        assert refused_worker(["queue:work", "--connection=mail"])
+        assert refused_worker(["queue:work", "mail"])
+    }
+}
+
+test "lanes take no more jobs than --max-jobs between them" {
+    provide { std.sys.Clock.Fixed } {
+        let lanes = Lanes.new(worker(["queue:work", "--concurrency=3", "--max-jobs=2"], true)?)
+        defer Lanes.close(move lanes)
+        assert lanes.claim() && lanes.claim() && !lanes.claim()
+        assert lanes.busy()
+        // One that found nothing gives its turn back.
+        lanes.put_back()
+        assert lanes.claim()
+        lanes.ran()
+        lanes.ran()
+        assert !lanes.busy() && !lanes.claim()
+    }
+}
+
+test "lanes are told to stop together and counted out" {
+    provide { std.sys.Clock.Fixed } {
+        let lanes = Lanes.new(worker(["queue:work", "--concurrency=2"], true)?)
+        defer Lanes.close(move lanes)
+        assert !lanes.stopped() && !lanes.all_left()
+        lanes.leave()
+        lanes.leave()
+        assert lanes.all_left()
+        lanes.stop()
+        assert lanes.stopped() && !lanes.claim()
+    }
+}
+
+/// The handler's own database is the default one; its release reaches the
+/// connection the job came from.
+fn handled_beside(job: Job) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if job.name == "later" { release_job(job, 60)? }
+    if job.name == "drop" { fail_job_now(job, "no such thing")? }
+    .None
+}
+
+fn taken_from(connection: str) -> Option<Job> needs { Connections, std.sys.Clock } fails { sql.Error } {
+    let found: Option<Job> = .None
+    provide { On(connection) } {
+        if reserve_from(["default"])? is .Some(job) {
+            job.connection = connection.clone()
+            found = .Some(move job)
+        }
+    }
+    found
+}
+
+fn side_count(wanted: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM jobs WHERE $wanted = '' OR error = $wanted".scalar<i64>()?
+}
+
+fn settled_beside() needs { sql.Db, Connections, std.sys.Clock } fails { sql.Error } {
+    let all = service_migrations(1)
+    all.append_move(queue_migrations(3))
+    all.append_move(queue_name_migrations(5))
+    all.append_move(job_timeout_migrations(6))
+    let _ = sql.migrate(all)?
+    provide { On("side") } {
+        let _ = sql.migrate(all)?
+        dispatch("later", "", 0)?
+        dispatch("drop", "", 0)?
+        dispatch("done", "", 0)?
+    }
+    // A job of the default database with the same id is not touched.
+    dispatch("done", "", 0)?
+    let outcomes: Vec<JobOutcome> = []
+    for _ in 0..3 {
+        let .Some(job) = taken_from("side")? else { break }
+        let error = handled_beside(job)?
+        outcomes.push(settle_queued(job, error)?.outcome)
+    }
+    assert outcomes == [.Released, .Failed, .Succeeded]
+    provide { On("side") } { assert side_count("")? == 2 }
+    assert side_count("")? == 1
+}
+
+test "a job of another connection is settled there, with what its handler asked for" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, Connections.None } {
+        provide { Connections.Hold("side") } {
+            provide { sql.sqlite.Memory } { settled_beside()? }
+        }
+    }
+}

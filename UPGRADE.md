@@ -492,3 +492,14 @@ They write above four comments in `events/listeners.blood`: `// marrow:events` a
 ## Flags switched off
 
 `feature:off` now overrides stored per-scope values and resolvers. A flag that an app switched off earlier, and gave to some users with `activate_feature`, is off for them too: run `feature:on name` or `feature:purge name`.
+
+## Middleware that changes the request, and `queue:work --concurrency`
+
+Both are opt-in: an app keeps working as it is, and its `main.blood` goes on refusing the new flags.
+
+- For `marrow.set_input` and `marrow.set_header` in route middleware: give `run` in `http/middleware/app.blood`, `dispatch` in `routes/web.blood` and `handle` and `dispatch` in `routes/api.blood` `mut req: http.Request`, pass `mut req` to them (in `app.blood` too), and copy the `marrow.received` and `marrow.restore` lines at the top of each `dispatch` from `starter/`.
+- For `queue:work --concurrency` and `--connection`: copy `queue_process`, `beside`, `queued`, `work`, `work_next`, `work_lanes`, `lane_with`, `lane` and `run_job`, and the `queue:work` and `queue:run` branches, from `starter/main.blood`. Add `marrow.Connections` where `blood check` asks and `crypto.Crypto` to `run_console`, `observed_console` and `console`.
+
+## A group's `/` route
+
+It answers both `/prefix` and `/prefix/`. An app that also declares `/prefix/` itself, beside such a group, now has two routes for one path and does not start: remove one.
