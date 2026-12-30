@@ -188,14 +188,10 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
     // A route that opted out of CSRF has no session: its cookie is neither
     // read nor written, so a forged request cannot act for anyone.
     let exempt = table.csrf_exempt(req.route_id())
-    let session = if exempt {
-        marrow.Session.guest()
-    } else {
-        try { marrow.Session.open(req, config)? } catch {
-            e => {
-                marrow.report_error(config, "no random bytes for a session: $e")
-                return marrow.secure(errors.respond(req, config, marrow.server_error()))
-            }
+    let session = try { marrow.route_session(req, config, exempt)? } catch {
+        e => {
+            marrow.report_error(config, "no random bytes for a session: $e")
+            return marrow.secure(errors.respond(req, config, marrow.server_error()))
         }
     }
     if !exempt && !session.allows(req) { return marrow.secure(errors.respond(req, config, marrow.forbidden())) }
@@ -1867,6 +1863,20 @@ pub fn delete_account(id: i64) needs { sql.Db } fails { sql.Error } {
     })?
 }
 
+/// `delete_account` for a signed-in request. False, removing nothing, when the
+/// account's session counter is no longer `version`.
+fn delete_account_while(id: i64, version: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            // Written rather than read, so that on PostgreSQL a reset waits.
+            if sql"UPDATE users SET session_version = $version WHERE id = $id AND session_version = $version".exec()? == 0 { false } else {
+                remove_account(id)?
+                true
+            }
+        }
+    })?
+}
+
 fn remove_account(id: i64) needs { sql.Db } fails { sql.Error } {
     let email = sql"SELECT email FROM users WHERE id = $id".scalar<str>()?
     let plain = normalize_email(email)
@@ -2404,7 +2414,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         }
         if confirm_middleware(req, CONFIRM, mut session) is .Some(asked) { return .Some(asked) }
         if route == AUTH + 29 { return .Some(delete_account_page(session)) }
-        delete_account(user.id)?
+        if !delete_account_while(user.id, session.version())? { return .Some(to_login(req, mut session)) }
         session.logout()?
         session.events.push(AuthEvent.LoggedOut { user: user.id })
         session.flash("Your account has been deleted.")
@@ -2840,7 +2850,7 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
             """
         return session.screen(200, "Two-factor sign-in", ScreenData.VerifyEmail, body, Errors.new(), why)
     }
-    let secret = base32(std.enc.hex_decode_vec(totp_secret(user.id, config)?)?.view_of())
+    let secret = base32(std.enc.hex_decode_vec(totp_secret(user.id, config, session.version())?)?.view_of())
     let uri = "otpauth://totp/Marrow:${escape_segment(user.email)}?secret=$secret&issuer=Marrow"
     let code = text_field("code", session.t("Code from the app"), "")
     // Drawn here, so the secret is never sent to a QR service.
@@ -2874,6 +2884,8 @@ fn challenge_route(req: http.Request, mut session: Session, config: SessionConfi
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let id = session.pending(now)
     if id == 0 { return redirect("/login") }
+    // Reset, changed or disabled since the password was given.
+    if !version_stands(id, session.version())? { return redirect("/login") }
     if req.route_id() == AUTH + 16 {
         let said = session.take_notice()
         let flash = notice(said)
@@ -2886,8 +2898,6 @@ fn challenge_route(req: http.Request, mut session: Session, config: SessionConfi
             """
         return session.screen(200, "Second step", ScreenData.TwoFactorChallenge, body, Errors.new(), said)
     }
-    // Disabled since the password was given.
-    if account_disabled(id)? { return redirect("/login") }
     if codes_limited(mut session.events, id)? { return too_many_attempts(session) }
     if !answer_challenge(id, params(req).text("code"), config, mut session.events)? {
         session.flash("That code is not right.")
@@ -4629,24 +4639,42 @@ fn seal_secret(user: i64, secret: str, config: SessionConfig) -> str needs { std
     seal_value(TOTP_LABEL, config.key, "totp:$user", secret)?
 }
 
+/// What marks a secret still being set up: the account's session counter when
+/// it was made. A password reset or change raises the counter, so one that was
+/// shown before it is not turned on after it.
+fn setup_mark(version: i64) -> str { "at$version:" }
+
+/// `stored` without its setup mark.
+fn unmarked(stored: str) -> str {
+    if !stored.starts_with("at") { return stored.clone() }
+    let colon = match try { Option.Some(stored.find(":")?) } catch { NotFound => .None } {
+        .Some(found) => found
+        .None => return stored.clone()
+    }
+    let rest: view str = stored[colon + 1..stored.len()]
+    rest.to_owned()
+}
+
 /// The secret inside `stored`, or `.None` when it was altered, belongs to
 /// another account or was encrypted under a key that is no longer listed.
 fn open_secret(user: i64, stored: str, config: SessionConfig) -> Option<str> {
-    open_with_keys(TOTP_LABEL, config.key, config.previous_keys, "totp:$user", stored)
+    open_with_keys(TOTP_LABEL, config.key, config.previous_keys, "totp:$user", unmarked(stored))
 }
 
 /// The account's stored secret in the clear. One saved unencrypted, or under a
 /// previous key, is encrypted with the current key as it is read.
 fn read_secret(user: i64, stored: str, config: SessionConfig) -> Option<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
-    let plain = stored.len() == 40 && std.enc.is_lower_hex(stored)
-    if !plain && open_value(TOTP_LABEL, config.key, "totp:$user", stored) is .Some(current) { return .Some(current) }
-    let secret = if plain { stored.clone() } else {
+    let body = unmarked(stored)
+    let plain = body.len() == 40 && std.enc.is_lower_hex(body)
+    if !plain && open_value(TOTP_LABEL, config.key, "totp:$user", body) is .Some(current) { return .Some(current) }
+    let secret = if plain { body.clone() } else {
         match open_secret(user, stored, config) {
             .Some(found) => found
             .None => return .None
         }
     }
-    let sealed = seal_secret(user, secret, config)?
+    let mark: view str = stored[0..stored.len() - body.len()]
+    let sealed = "${mark.to_owned()}${seal_secret(user, secret, config)?}"
     let _ = sql"UPDATE users SET totp_secret = $sealed WHERE id = $user AND totp_secret = $stored".exec()?
     .Some(secret)
 }
@@ -4669,27 +4697,34 @@ pub fn two_factor_enabled(user: i64) -> bool needs { sql.Db } fails { sql.Error 
     }
 }
 
-/// The secret to set up with, made on first use. One that no longer opens is
-/// replaced, but only while two-factor sign-in is off.
-fn totp_secret(user: i64, config: SessionConfig) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
+/// The secret to set up with, made on first use, for a request signed in under
+/// the session counter `version`. One that no longer opens, or was made under
+/// another counter, is replaced, but only while two-factor sign-in is off.
+fn totp_secret(user: i64, config: SessionConfig, version: i64 = 0) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
     let stored = match totp_row(user)? {
         .Some(row) => row.totp_secret.clone()
         .None => ""
     }
-    if read_secret(user, stored, config)? is .Some(found) { return found }
+    let mark = setup_mark(version)
+    if stored.starts_with(mark) && read_secret(user, stored, config)? is .Some(found) { return found }
     let secret = random_hex(20)?
-    let sealed = seal_secret(user, secret, config)?
+    let sealed = "$mark${seal_secret(user, secret, config)?}"
     let _ = sql"UPDATE users SET totp_secret = $sealed WHERE id = $user AND totp_enabled = 0 AND totp_secret = $stored".exec()?
     secret
 }
 
 /// Whether `code` is the current one, allowing a step either side for clock
 /// drift. Each step is accepted once, so a code cannot be replayed. A secret
-/// that cannot be read accepts no code.
+/// that cannot be read accepts no code, nor does one still being set up that was
+/// made before the account's session counter last rose.
 pub fn check_totp(user: i64, code: str, config: SessionConfig) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
     let row = match totp_row(user)? {
         .Some(found) => found
         .None => return false
+    }
+    if row.totp_enabled == 0 {
+        let version = sql"SELECT session_version FROM users WHERE id = $user".scalar<i64>()?
+        if !row.totp_secret.starts_with(setup_mark(version)) { return false }
     }
     let secret = match read_secret(user, row.totp_secret, config)? {
         .Some(found) => found
@@ -26135,6 +26170,13 @@ pub fn Session.open(req: http.Request, config: SessionConfig) -> Session needs {
     session.local_debug = may_debug(req, config)
     session.request = request_state(config)?
     session
+}
+
+/// The session a matched route runs with. A route exempt from CSRF checks gets
+/// a throwaway guest, whatever cookie is sent, so a forged request cannot act
+/// for anyone.
+pub fn route_session(req: http.Request, config: SessionConfig, exempt: bool) -> Session needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    if exempt { Session.guest() } else { Session.open(req, config)? }
 }
 
 fn Session.lifetime(s: Session) -> i64 { if s.data.remember { REMEMBER_SECONDS } else { SESSION_SECONDS } }
