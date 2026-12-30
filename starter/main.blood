@@ -124,16 +124,17 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         if marrow.postgres_url()? is .Some(url) {
             let pool = sql.pg.Pool.open_url(url)?
             defer sql.pg.Pool.close(move pool)
-            provide { sql.pg.Pooled(pool), marrow.Postgres, marrow.Logger(marrow.log_options()?, marrow.LogContext {}) } { console(command)? }
+            provide { sql.pg.Pooled(pool), marrow.Postgres } { observed_console(command)? }
             return
         }
-        provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}), marrow.Logger(marrow.log_options()?, marrow.LogContext {}) } { console(command)? }
+        provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } { observed_console(command)? }
     }
 }
 
 /// Serves the web application on the database already provided.
-fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs { sql.Db, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs { sql.Db, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict, sql.Error } {
     bootstrap.boot()?
+    let log = config.log.clone()
     provide { App.Web(config) } {
         // Which other sites' scripts may call `/api/`: see README, "CORS".
         provide { marrow.CrossOrigin(marrow.Cors {}) } {
@@ -148,10 +149,13 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
                 // A thread cannot share `std.sys.Env`, so it gets a copy.
                 let vars = std.sys.Env.vars()
                 scope {
-                    let worker = fork { work_with(vars, stop) }
+                    let worker = fork { work_with(vars, stop, log.clone()) }
+                    // Sends syslog lines and spans; ends at once without either.
+                    let shipper = fork { marrow.ship_telemetry(log, stop) }
                     defer {
                         stop.store(true, std.sync.Ordering.SeqCst)
                         std.tasks.Task.join_ok(move worker)
+                        std.tasks.Task.join_ok(move shipper)
                     }
                     provide { bootstrap.Ticking } { marrow.serve_ticking(options, bootstrap.ticks())? }
                 }
@@ -161,9 +165,9 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
 }
 
 /// The background worker, reading a thread's own copy of the settings.
-fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     match try std.sys.EnvMap.from(vars) {
-        .Ok(settings) => provide { std.sys.Env.Fixed(settings) } { work_background(stop) }
+        .Ok(settings) => provide { std.sys.Env.Fixed(settings) } { work_background(stop, log) }
         .Err(_) => std.sys.Stdio.eprintln("the settings could not be copied: background jobs stay queued")
     }
 }
@@ -171,23 +175,52 @@ fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>) needs { sql.Db,
 /// A job run here reads the settings as they were when the server started. Mail,
 /// notification and encrypted jobs are refused here, and a job's `timeout` is
 /// not enforced.
-fn work_background(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+fn work_background(stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     while marrow.next_background_job(stop) is .Some(job) {
-        let recorded: Option<()> = try record_background(job)
-        if recorded is .None { std.sys.Stdio.eprintln("background job ${job.id} could not be recorded") }
+        let recorded: Option<()> = try record_background(job, log)
+        if recorded is .None {
+            provide { marrow.Logger(log, marrow.LogContext {}), errors.Reporter } {
+                marrow.report_error(report_keys(), "background job ${job.id} could not be recorded")
+            }
+        }
     }
 }
 
-fn record_background(job: marrow.Job) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
-    jobs.processing(job)
-    let done = match marrow.refuse_background(job)? {
-        .Some(failed) => {
-            std.sys.Stdio.eprintln("background job ${failed.id} failed: ${failed.error}")
-            failed
+fn record_background(job: marrow.Job, log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    // What the job logs, and what stops it, names it.
+    let carried = marrow.job_context(job.id)
+    let run = marrow.begin_job_run(job)
+    provide { marrow.Logger(log, run.context.clone()), marrow.Context.Logged, marrow.Context.Live(carried), marrow.QueryLog(log, run.context.clone()), errors.Reporter } {
+        jobs.processing(job)
+        let done = match marrow.refuse_background(job)? {
+            .Some(failed) => failed
+            .None => marrow.settle_job(job, jobs.handle(job))?
         }
-        .None => marrow.settle_job(job, jobs.handle(job))?
+        marrow.end_job_run(log, report_keys(), run, done)
+        jobs.processed(done)
     }
-    jobs.processed(done)
+}
+
+/// The keys a reported error is scrubbed of.
+fn report_keys() -> marrow.SessionConfig needs { std.sys.Env, std.sys.Fs } {
+    marrow.SessionConfig { key: marrow.setting("APP_KEY", ""), previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")) }
+}
+
+/// A command with its own log lines, query log and span.
+fn observed_console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings } {
+    let log = marrow.log_options()?
+    // `queue:work` and the like trace and log each job instead.
+    let own = log.for_command(command)
+    let run = marrow.begin_command(command)
+    provide { marrow.Logger(own, run.context.clone()), marrow.QueryLog(own, run.context.clone()) } {
+        errdefer {
+            marrow.end_command(own, run, true)
+            marrow.export_telemetry(log)
+        }
+        console(command)?
+        marrow.end_command(own, run, false)
+        marrow.export_telemetry(log)
+    }
 }
 
 /// Every command but `serve` and `build`.
@@ -370,12 +403,19 @@ fn work(mut worker: marrow.Worker) needs { sql.Db, std.sys.Env, std.sys.Fs, std.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer marrow.close_signals(move signals)
     let restarts = marrow.restart_signal()?
+    let log = marrow.log_options()?
     loop {
         if std.sys.Signals.try_recv(signals)? is .Some(_) { break }
         if worker.is_spent() || marrow.restart_signal()? != restarts { break }
         let next = marrow.reserve_from(worker.queues.clone())?
         // Runs that failed without answering: a lost worker, a timeout.
-        for event in marrow.unrun_failures()? { jobs.processed(event) }
+        for event in marrow.unrun_failures()? {
+            provide { marrow.Logger(log, marrow.LogContext { id: "job-${event.id}" }), errors.Reporter } {
+                marrow.report_error(report_keys(), "job ${event.id} failed: ${event.error}")
+            }
+            jobs.processed(event)
+        }
+        marrow.export_telemetry(log)
         if next is .Some(job) {
             // A job with a timeout runs as `queue:run`, so it can be killed.
             let timeout = worker.timeout_of(job)
@@ -394,8 +434,8 @@ fn run_job(job: marrow.Job) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Std
     let log = marrow.log_options()?
     // The context the job was queued with: see `marrow.dispatch_in_context`.
     let carried = marrow.job_context(job.id)
-    let context = marrow.LogContext { id: "job-${job.id}" }
-    provide { marrow.Logger(log, context.clone()), marrow.Context.Logged, marrow.Context.Live(carried), marrow.QueryLog(log, context), errors.Reporter } {
+    let run = marrow.begin_job_run(job)
+    provide { marrow.Logger(log, run.context.clone()), marrow.Context.Logged, marrow.Context.Live(carried), marrow.QueryLog(log, run.context.clone()), errors.Reporter } {
         jobs.processing(job)
         let outcome = if job.name == marrow.MAIL_JOB {
             marrow.deliver_job(job, marrow.mail_config()?)
@@ -405,9 +445,7 @@ fn run_job(job: marrow.Job) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Std
             jobs.handle(job)
         }
         let done = marrow.settle_job(job, outcome)?
-        if !done.error.is_empty() {
-            marrow.report_error(marrow.SessionConfig { key: marrow.setting("APP_KEY", ""), previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")) }, "job ${done.id} failed: ${done.error}")
-        }
+        marrow.end_job_run(log, report_keys(), run, done)
         jobs.processed(done)
     }
 }

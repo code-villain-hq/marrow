@@ -107,6 +107,8 @@ blood run -- migrate:status
 
 To let handlers and jobs do what a new app's can, copy the `needs` and `fails` of `dispatch` and `answer` from `starter/routes/web.blood`, the `IoError` and `Errno` arms from `starter/app.blood`, and the signature of `handle` from `starter/jobs/handle.blood`. An app with a background worker also needs `work_with`, `work_background` and `record_background` from `starter/main.blood`.
 
+For syslog sending (`LOG_SYSLOG_ADDR`), trace export (`OTEL_EXPORTER_OTLP_ENDPOINT`) and spans for jobs and commands, copy from `starter/main.blood`: `observed_console` and the two calls to it in `main`; the `shipper` thread, `std.sys.Dns` and `std.sys.TlsRoots` in `serve_app`; `work_with`, `work_background`, `record_background` and `report_keys`; and `work` and `run_job`. Without them nothing is sent and jobs and commands get no span.
+
 The steps above keep the app behaving as before, with these differences: form fields other than passwords are trimmed, and queued mail is encrypted with `APP_KEY`. Newer features (CORS, trusted hosts, public pages, `_method`, the mail settings check, request logging and so on) need their wiring copied from `starter/`; [README.md](README.md) says what each needs under "Apps made earlier".
 
 ## PostgreSQL
