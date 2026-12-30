@@ -462,7 +462,7 @@ pub fn heard(config: marrow.SessionConfig, happened: Vec<marrow.AuthEvent>) need
         let event = Event.Auth(one.clone())
         try { marrow.deliver_event(event, listeners(event), { name, heard => listen(name, heard)? })? } catch {
             marrow.Abort { message } => marrow.report_error(config, "a listener of a sign-in event failed: $message")
-            _ => marrow.report_error(config, "a listener of a sign-in event could not be queued")
+            e => marrow.report_error(config, "a listener of a sign-in event failed or could not be queued: $e")
         }
     }
 }
@@ -655,14 +655,6 @@ pub struct TaskFailed {}
 @derive(Copy, Show)
 pub struct UnknownJob {}
 
-/// The signing key from `APP_KEY`, or a temporary one for development.
-fn app_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
-    let key = marrow.setting("APP_KEY", "")
-    if key.len() >= 32 { return key }
-    std.sys.Stdio.eprintln("APP_KEY is unset or shorter than 32 bytes: using a temporary key, so sessions end and two-factor codes stop working on restart")
-    marrow.random_hex(32)?
-}
-
 pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BuildRefused, marrow.BadSetting, marrow.BadDatabase, marrow.BadMailSettings } {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, marrow.Events.Live } {
         let command = std.os.args().get_cloned(0) ?? "serve"
@@ -679,7 +671,10 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
             return
         }
         let _ = marrow.unpack(embedded.files())?
-        try { bootstrap.register()? } catch {
+        try {
+            marrow.check_env_file()?
+            bootstrap.register()?
+        } catch {
             marrow.BadSetting { name, reason } => {
                 std.sys.Stdio.eprintln("$name $reason")
                 fail marrow.BadSetting { name, reason }
@@ -730,8 +725,8 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         }
         if command == "serve" {
             marrow.require_mail_settings()?
-            let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", forwarded: marrow.trusted_forwarded(), log_requests: marrow.setting("LOG_REQUESTS", "true") == "true", token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost() }
-            for file in config.languages.broken() { std.sys.Stdio.eprintln("$file is not a JSON object of texts: nothing is read from it") }
+            let config = marrow.SessionConfig { key: marrow.serving_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, print_mail: marrow.developing(), trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", forwarded: marrow.trusted_forwarded(), log_requests: marrow.setting("LOG_REQUESTS", "true") == "true", token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost() }
+            for file in config.languages.broken() { std.sys.Stdio.eprintln("$file cannot be read as texts: nothing is read from it") }
             let options = marrow.server_options(port.to_u16())?
             // `DB_CONNECTION=pgsql` and `DB_URL` pick PostgreSQL. Its pool holds
             // up to ten connections.
@@ -1959,7 +1954,7 @@ fn save_profile(user: User, name: str, email: str, config: SessionConfig, locale
         if sql"UPDATE users SET name = $name, email = $email, verified_at = 0, verify_sent = 0 WHERE id = $id AND totp_enabled = 0".exec()? == 0 { return false }
         // A reset link mailed to the old address must not outlive it.
         let _ = sql"DELETE FROM password_resets WHERE email = $old".exec()?
-        send_account_mail(Mail { to: old.clone(), subject: config.languages.t(locale, "Your email address was changed"), body: config.languages.t(locale, "If this was not you, contact the site's owner.") }, config.queue_mail, config.key)?
+        send_account_mail(Mail { to: old.clone(), subject: config.languages.t(locale, "Your email address was changed"), body: config.languages.t(locale, "If this was not you, contact the site's owner.") }, config.queue_mail, config.key, config.print_mail)?
         send_verification(User { id, name: name.clone(), email: email.clone(), role: user.role.clone() }, config, locale)?
     }
     true
@@ -2942,7 +2937,7 @@ fn forgot(req: http.Request, mut session: Session, config: SessionConfig) -> htt
             }
             if !chosen.is_empty() { locale = chosen }
         }
-        send_account_mail(Mail { to: email.clone(), subject: config.languages.t(locale, "Reset your password"), body: config.languages.t(locale, "Open this link within an hour: :link", [("link", link)]) }, config.queue_mail, config.key)?
+        send_account_mail(Mail { to: email.clone(), subject: config.languages.t(locale, "Reset your password"), body: config.languages.t(locale, "Open this link within an hour: :link", [("link", link)]) }, config.queue_mail, config.key, config.print_mail)?
         if account is .Some(user) { session.events.push(AuthEvent.PasswordResetLinkSent { user: user.id }) }
     }
     // The same answer either way, so it does not tell who has an account.
@@ -4642,7 +4637,7 @@ fn store_verification(user: User, config: SessionConfig, locale: str) needs { sq
     let expires = now + VERIFY_SECONDS
     let signature = verify_signature(config.key, id, user.email, expires)
     let link = "${config.url}/verify?id=$id&expires=$expires&signature=$signature"
-    send_account_mail(Mail { to: user.email.clone(), subject: config.languages.t(locale, "Verify your email address"), body: config.languages.t(locale, "Open this link within a day: :link", [("link", link)]) }, config.queue_mail, config.key)?
+    send_account_mail(Mail { to: user.email.clone(), subject: config.languages.t(locale, "Verify your email address"), body: config.languages.t(locale, "Open this link within a day: :link", [("link", link)]) }, config.queue_mail, config.key, config.print_mail)?
 }
 
 /// Marks the account verified if the link is genuine and still in time.
@@ -8276,8 +8271,9 @@ pub fn lang_publish(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { 
     }
     let file = "lang/$locale.txt"
     let text = if std.sys.Fs.exists(file)? { std.sys.Fs.read_text(file)? } else { "" }
-    let (known, broken) = language_lines(locale)
-    if broken { std.sys.Stdio.eprintln("lang/$locale.json is not a JSON object of texts: its lines were not looked at") }
+    let unread: Vec<str> = []
+    let known = language_lines(locale, mut unread)
+    for one in unread { std.sys.Stdio.eprintln("$one cannot be read as texts: its lines were not looked at") }
     let have = Set<str>.new()
     for line in known { let _ = have.insert(line.0.clone()) }
     // A line published before and still commented out is there already.
@@ -9094,26 +9090,123 @@ fn rule(widths: Vec<u64>, left: str, middle: str, right: str) -> str {
 "## },
         File { path: "vendor/marrow/core/config.blood", text: r##"namespace marrow
 
+/// One line of `.env`.
+enum EnvLine {
+    /// Blank, or a comment.
+    Nothing,
+    Assigns { name: str, value: str },
+    /// Not `NAME=value`, or a quote that does not close.
+    Broken,
+}
+
 /// The value of `name` in `.env` text: `NAME=value` lines, `#` comments, and
-/// optional double quotes around the value.
+/// quotes around a value, as Laravel reads them. A byte order mark, `export `
+/// and spaces around `=` are allowed. The first line with a name wins.
 pub fn dotenv_value(text: str, name: str) -> Option<str> {
+    for line in env_lines(text) {
+        if env_line(line) is .Assigns { name: found, value } && found == name { return .Some(value.clone()) }
+    }
+    .None
+}
+
+fn env_lines(text: str) -> Vec<str> {
+    // A byte order mark is not part of the first name.
+    if text.len() >= 3 && text.byte(0) == 0xEF && text.byte(1) == 0xBB && text.byte(2) == 0xBF {
+        let rest: view str = text[3..]
+        return rest.to_owned().split("\n")
+    }
+    text.split("\n")
+}
+
+fn env_line(line: str) -> EnvLine {
+    let entry = line.trim_view().to_owned()
+    if entry.is_empty() || entry.starts_with("#") { return .Nothing }
+    if entry.starts_with("export ") {
+        let rest: view str = entry[7..]
+        entry = rest.to_owned().trim_view().to_owned()
+    }
     let at: u64 = 0
-    while at < text.len() {
-        let end = at
-        while end < text.len() && text.byte(end) != '\n' { end += 1 }
-        let line: view str = text[at..end]
-        at = end + 1
-        let entry = line.trim_view().to_owned()
-        if entry.starts_with("#") || !entry.starts_with("$name=") { continue }
-        let raw: view str = entry[name.len() + 1..]
-        let value = raw.trim_view().to_owned()
-        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
-            let inner: view str = value[1..value.len() - 1]
-            return .Some(inner.to_owned())
+    while at < entry.len() && entry.byte(at) != '=' { at += 1 }
+    if at == entry.len() { return .Broken }
+    let before: view str = entry[..at]
+    let name = before.to_owned().trim_view().to_owned()
+    if name.is_empty() || name.contains(" ") || name.contains("\t") || name.contains("\"") || name.contains("'") { return .Broken }
+    let after: view str = entry[at + 1..]
+    match env_value(after.to_owned()) {
+        .Some(value) => .Assigns { name, value }
+        .None => .Broken
+    }
+}
+
+/// What follows the `=`. `.None` when a quote does not close, or more than a
+/// comment follows it.
+fn env_value(after: str) -> Option<str> {
+    let value = after.trim_view().to_owned()
+    if !value.starts_with("\"") && !value.starts_with("'") {
+        // A `#` after a space starts a comment.
+        let at: u64 = 1
+        while at < after.len() {
+            let before = after.byte(at - 1)
+            if after.byte(at) == '#' && (before == ' ' || before == '\t') {
+                let kept: view str = after[..at]
+                return .Some(kept.to_owned().trim_view().to_owned())
+            }
+            at += 1
         }
         return .Some(value)
     }
-    .None
+    let single = value.starts_with("'")
+    let quote: u8 = if single { '\'' } else { '"' }
+    let out = ""
+    let from: u64 = 1
+    let at: u64 = 1
+    while at < value.len() && value.byte(at) != quote {
+        // In double quotes `\"`, `\\`, `\$` and `\n` are escapes.
+        if !single && value.byte(at) == '\\' && at + 1 < value.len() {
+            let next = value.byte(at + 1)
+            if next == '"' || next == '\\' || next == '$' || next == 'n' {
+                let plain: view str = value[from..at]
+                out.push(plain.to_owned())
+                at += 1
+                if next == 'n' {
+                    out.push("\n")
+                    at += 1
+                    from = at
+                } else {
+                    from = at
+                    at += 1
+                }
+                continue
+            }
+        }
+        at += 1
+    }
+    if at >= value.len() { return .None }
+    let plain: view str = value[from..at]
+    out.push(plain.to_owned())
+    let tail: view str = value[at + 1..]
+    let rest = tail.to_owned().trim_view().to_owned()
+    if !rest.is_empty() && !rest.starts_with("#") { return .None }
+    .Some(out)
+}
+
+/// Fails when `.env` is there but cannot be read, is not UTF-8, or has a line
+/// that is not `NAME=value`: its settings would otherwise be taken as unset,
+/// and `DB_PATH`, say, fall back to an empty database. No `.env` is fine.
+/// `main` calls it before reading any setting. The reason never quotes the file.
+pub fn check_env_file() needs { std.sys.Fs } fails { BadSetting } {
+    let text = try { std.sys.Fs.read_text(".env")? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return }
+            fail BadSetting { name: ".env", reason: "cannot be read: $kind" }
+        }
+        std.Malformed { .. } => fail BadSetting { name: ".env", reason: "is not UTF-8 text" }
+    }
+    let number: u64 = 0
+    for line in env_lines(text) {
+        number += 1
+        if env_line(line) is .Broken { fail BadSetting { name: ".env", reason: "line $number is not NAME=value" } }
+    }
 }
 
 /// A setting from the environment, else from `.env` in the working directory,
@@ -9132,6 +9225,27 @@ pub fn setting(name: str, fallback: str) -> str needs { std.sys.Env, std.sys.Fs 
 pub fn app_environment() -> str needs { std.sys.Env, std.sys.Fs } {
     let name = setting("APP_ENV", "")
     if name.is_empty() { "production" } else { name }
+}
+
+/// Whether `APP_ENV` names a developer's own machine or a test run. Staging,
+/// an unset `APP_ENV` and every other name are deployed servers.
+pub fn developing() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let env = app_environment()
+    env == "local" || env == "development" || env == "testing"
+}
+
+/// The key `serve` runs with: `APP_KEY`, at least 32 bytes. Without one only a
+/// developing app starts, on a temporary key; a server would seal two-factor
+/// secrets that its next start cannot open.
+pub fn serving_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { BadSetting, std.os.Errno } {
+    let key = setting("APP_KEY", "")
+    if key.len() >= 32 { return key }
+    if !developing() {
+        std.sys.Stdio.eprintln("APP_KEY is unset or shorter than 32 bytes: set it (`key:generate` prints one), or APP_ENV=local on your own machine")
+        fail BadSetting { name: "APP_KEY", reason: "is unset or shorter than 32 bytes" }
+    }
+    std.sys.Stdio.eprintln("APP_KEY is unset or shorter than 32 bytes: using a temporary key, so sessions end and two-factor codes stop working on restart")
+    random_hex(32)?
 }
 
 // Typed settings: an app keeps one struct per area in `configuration/`, filled
@@ -10933,7 +11047,8 @@ fn locale_name(locale: str) -> bool {
 /// The line for `key` in the language files of `locale`. A missing file or key
 /// gives the key back, so nothing is ever blank.
 pub fn translate(locale: str, key: str) -> str needs { std.sys.Fs } {
-    for line in language_lines(locale).0 {
+    let unread: Vec<str> = []
+    for line in language_lines(locale, mut unread) {
         if line.0 == key { return line.1.clone() }
     }
     key.clone()
@@ -10962,8 +11077,7 @@ pub fn languages(locales: [str]) -> Languages needs { std.sys.Fs } {
     let list: Vec<Phrases> = []
     let unread: Vec<str> = []
     for locale in locales {
-        let (lines, broken) = language_lines(locale)
-        if broken { unread.push("lang/$locale.json") }
+        let lines = language_lines(locale, mut unread)
         if list.len() > 0 {
             for line in list[0].lines { lines.push((line.0.clone(), line.1.clone())) }
         }
@@ -10972,8 +11086,9 @@ pub fn languages(locales: [str]) -> Languages needs { std.sys.Fs } {
     Languages { list, unread }
 }
 
-/// The JSON files that could not be read as an object of texts, so that the app
-/// can say so at startup. Nothing is taken from them.
+/// The language files that could not be read (a `.txt` that is not UTF-8, a
+/// `.json` that is not an object of texts), so that the app can say so at
+/// startup. Nothing is taken from them.
 pub fn Languages.broken(l: Languages) -> Vec<str> {
     let found: Vec<str> = []
     for file in l.unread { found.push(file.clone()) }
@@ -10981,19 +11096,32 @@ pub fn Languages.broken(l: Languages) -> Vec<str> {
 }
 
 /// The lines of a language: those of its `.txt` file, which win, then those of
-/// its `.json` file. Whether the JSON one is there and broken comes second.
-fn language_lines(locale: str) -> (Vec<(str, str)>, bool) needs { std.sys.Fs } {
+/// its `.json` file. A file that is there and cannot be read is added to
+/// `unread`.
+fn language_lines(locale: str, mut unread: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } {
     let found: Vec<(str, str)> = []
     // The name becomes part of a path.
-    if !locale_name(locale) { return (found, false) }
+    if !locale_name(locale) { return found }
     let text = try { std.sys.Fs.read_text("lang/$locale.txt")? } catch {
-        std.sys.IoError { .. } => ""
-        std.Malformed { .. } => ""
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { unread.push("lang/$locale.txt") }
+            ""
+        }
+        std.Malformed { .. } => {
+            unread.push("lang/$locale.txt")
+            ""
+        }
     }
     text_lines(text, mut found)
     let json = try { std.sys.Fs.read_text("lang/$locale.json")? } catch {
-        std.sys.IoError { .. } => return (found, false)
-        std.Malformed { .. } => return (found, true)
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { unread.push("lang/$locale.json") }
+            return found
+        }
+        std.Malformed { .. } => {
+            unread.push("lang/$locale.json")
+            return found
+        }
     }
     let nested: Vec<(str, str)> = []
     try {
@@ -11001,10 +11129,13 @@ fn language_lines(locale: str) -> (Vec<(str, str)>, bool) needs { std.sys.Fs } {
         let root = std.json.Cursor.new(bytes.view_of())
         json_lines(mut root, "", mut nested, 0)?
     } catch {
-        std.json.Bad { .. } => return (found, true)
+        std.json.Bad { .. } => {
+            unread.push("lang/$locale.json")
+            return found
+        }
     }
     found.append_move(nested)
-    (found, false)
+    found
 }
 
 /// The `key=text` lines of a `.txt` file. `#` starts a comment line.
@@ -11705,26 +11836,36 @@ pub fn write_log(options: LogOptions, level: std.log.Level, line: str, wire: str
         shown = true
     }
     let lost = false
+    let why = ""
     if syslog && !options.syslog_to.is_empty() {
         let time = std.time.format_rfc3339(std.sys.Clock.wall())
         let sent = for_network(options, if wire.is_empty() { line } else { wire })
         try { append_spool(options, syslog_datagram(options.service, time, level, sent))? } catch {
-            std.sys.IoError { .. } => { lost = true }
+            std.sys.IoError { kind, .. } => {
+                lost = true
+                why = "$kind"
+            }
         }
     }
     if options.single && takes(level, options.min, options.single_min) {
         try { append_single(options, line)? } catch {
-            std.sys.IoError { .. } => { lost = true }
+            std.sys.IoError { kind, .. } => {
+                lost = true
+                why = "$kind"
+            }
         }
     }
     if options.daily && takes(level, options.min, options.daily_min) {
         let time = std.time.format_rfc3339(std.sys.Clock.wall())
         try { append_daily(options, time, line)? } catch {
-            std.sys.IoError { .. } => { lost = true }
+            std.sys.IoError { kind, .. } => {
+                lost = true
+                why = "$kind"
+            }
         }
     }
     if lost {
-        std.sys.Stdio.eprintln("cannot write the log file in ${options.path}")
+        std.sys.Stdio.eprintln("cannot write the log file in ${options.path}: $why")
         if !shown { std.sys.Stdio.eprintln(line) }
     }
 }
@@ -12485,7 +12626,7 @@ pub fn write_span(path: str, line: str) needs { std.sys.Fs, std.sys.Stdio } {
         }
         append_to(path, line)?
     } catch {
-        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot write the trace file $path") }
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("cannot write the trace file $path: $kind") }
     }
 }
 
@@ -12764,7 +12905,7 @@ fn export_spans(log: LogOptions, until: u64) needs { std.sys.Net, std.sys.Clock,
                     .Sent => {}
                     .Refused => { std.sys.Stdio.eprintln("the trace collector refused ${batch.len()} span(s)") }
                     .Unsent => {
-                        std.sys.Stdio.eprintln("cannot reach the trace collector")
+                        std.sys.Stdio.eprintln("cannot send to the trace collector: check that it is up, and OTEL_EXPORTER_OTLP_ENDPOINT and OTEL_EXPORTER_OTLP_HEADERS")
                         stopped = true
                         break
                     }
@@ -13577,9 +13718,10 @@ impl<T: std.Json> sql.Param for Json<T> {
 }
 
 /// A JSON column's text as the value it writes, for an API to send nested. Its
-/// numbers keep every digit. Text that is not JSON reads as `null`.
+/// numbers keep every digit. Text that is not JSON is sent as a string, so a
+/// client that sends the record back does not overwrite it with `null`.
 pub fn json_document(text: str) -> std.json.Value {
-    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Str(text.clone()) }
 }
 
 /// `json_document` of a column that may be empty.
@@ -21042,11 +21184,11 @@ pub fn store_field(req: http.Request, field: str, image: bool = false) -> str ne
     try { if image { keep_upload(file, types.view_of())? } else { store_upload(file)? } } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("could not store an upload: $kind at $path")
-            fail Abort { status: 500 }
+            fail Abort { status: 500, failure: .Some(Failed { kind: "UploadNotStored", detail: "$kind at $path" }) }
         }
         std.os.Errno { .. } => {
             std.sys.Stdio.eprintln("could not name an upload: no random bytes")
-            fail Abort { status: 500 }
+            fail Abort { status: 500, failure: .Some(Failed { kind: "UploadNotStored", detail: "no random bytes for a name" }) }
         }
     }
 }
@@ -25385,6 +25527,10 @@ pub struct SessionConfig {
     pub asset_url: str = ""
     /// Queue mail for `queue:work` to deliver, instead of printing it.
     pub queue_mail: bool = false
+    /// Print the text of account mail that is not queued, with its reset and
+    /// verification links: `marrow.developing()`. Otherwise only the recipient
+    /// and subject are logged.
+    pub print_mail: bool = false
     /// Every request arrives through a proxy of yours that sets
     /// `X-Forwarded-For`: limit sign-in, register and forgot by that address.
     pub trust_proxy: bool = false
@@ -28776,21 +28922,26 @@ fn queued_plain(name: str, payload: str, key: str, previous: Vec<str>) -> Option
 
 /// Sends mail as the web application sees it: queued for `queue:work` when
 /// `queued`, its payload encrypted with `APP_KEY`, otherwise printed to stderr
-/// so a developer can follow its links. Mail that `mail_fault` faults is
+/// so a developer can follow its links; on a server only the recipient and
+/// subject are. Mail that `mail_fault` faults is
 /// neither, and the fault is printed.
 pub fn send_mail(mail: Mail, queued: bool) needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
     let key = if queued { setting("APP_KEY", "") } else { "" }
-    send_mail_with(mail, queued, key)?
+    send_mail_with(mail, queued, key, developing())?
 }
 
 /// `send_mail` for a caller that holds the app key.
-fn send_mail_with(mail: Mail, queued: bool, key: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+fn send_mail_with(mail: Mail, queued: bool, key: str, print_text: bool) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if mail_fault(mail) is .Some(why) {
         std.sys.Stdio.eprintln("mail not sent: $why")
         return
     }
     if queued {
         dispatch_sealed(key, MAIL_JOB, std.json.encode(mail), 0)?
+    } else if !print_text {
+        // A body holds reset and verification links, and headers may too: a
+        // server's log must not.
+        std.sys.Stdio.eprintln("mail to ${mail.to}: ${mail.subject}\n(not sent, and its text not logged: no mail server is set)")
     } else {
         std.sys.Stdio.eprintln("mail to ${mail.to}: ${mail.subject}\n${printed_body(mail.body)}")
         for other in mail.and_to { std.sys.Stdio.eprintln("also to: $other") }
@@ -28818,12 +28969,12 @@ fn printed_body(body: str) -> str {
 
 /// Mail about an account goes to one bare address only: a stored address such as
 /// `a<b@c.d>` would otherwise be delivered to the one in the brackets.
-fn send_account_mail(mail: Mail, queued: bool, key: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+fn send_account_mail(mail: Mail, queued: bool, key: str, print_text: bool) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if !email_address(mail.to) {
         std.sys.Stdio.eprintln("account mail not sent: the stored address is not a bare email address")
         return
     }
-    send_mail_with(mail, queued, key)?
+    send_mail_with(mail, queued, key, print_text)?
 }
 
 /// Delivers a queued message. `.None` means it was accepted. A permanent
@@ -29429,6 +29580,10 @@ fn mail_settings_fault() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys
     let config = try { mail_config()? } catch {
         std.Malformed { .. } => return .Some("MAIL_PORT must be a number up to 65535 and MAIL_ENCRYPTION one of starttls, tls and none")
         std.Overflow { .. } => return .Some("MAIL_PORT must be a number up to 65535")
+    }
+    // Half set up, a server would send nothing and say nothing.
+    if config.port == 0 && !developing() && (!setting("MAIL_HOST", "").is_empty() || !config.username.is_empty() || !config.password.is_empty()) {
+        return .Some("MAIL_PORT is not set, so no mail would be sent: set it, or remove MAIL_HOST, MAIL_USERNAME and MAIL_PASSWORD")
     }
     mail_config_fault(config)
 }
@@ -30222,8 +30377,12 @@ fn settle(job: Job, error: Option<str>) -> Settled needs { sql.Db, std.sys.Clock
         let delay: view str = asked[8..]
         release_reserved(job, std.num.parse_i64(delay.to_owned()) ?? 0)?
         .Released
+    } else if unreadable_chain(job) {
+        why = "the job ran, but the jobs chained after it cannot be read, so none was queued"
+        fresh = fail_for_good(job, why)?
+        .Failed
     } else {
-        let context = followed_context(job)
+        let context = followed_context(job)?
         // Before the batch counts the job, which may be its last.
         if asked == "skip" && batch != 0 { cache_put(skipped_key(batch), "1", 2_592_000)? }
         sql.tx_write(|mut tx: sql.Tx| -> () {
@@ -30316,7 +30475,7 @@ fn record_error(job: Job, reason: str) -> Recorded needs { sql.Db, std.sys.Clock
     let expired = limits.retry_until > 0 && now + retry_delay(job) >= limits.retry_until
     // An empty reason would look like a run that never ended.
     let why = if reason.is_empty() { "failed" } else { reason }
-    let context = followed_context(job)
+    let context = followed_context(job)?
     let fresh = false
     let last = sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } {
@@ -30348,7 +30507,7 @@ struct Recorded {
 
 fn fail_for_good(job: Job, reason: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let id = job.id
-    let context = followed_context(job)
+    let context = followed_context(job)?
     let fresh = sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } { force_failure(job, reason, context)? }
     })?
@@ -31412,9 +31571,21 @@ pub fn finish_job(job: Job) needs { sql.Db, std.sys.Clock } fails { sql.Error } 
 
 /// The context to hand on, read outside the transaction, only for a job that
 /// something may follow.
-fn followed_context(job: Job) -> str needs { sql.Db } {
+fn followed_context(job: Job) -> str needs { sql.Db } fails { sql.Error } {
     if job.chain.is_empty() && job.batch == 0 { return "" }
-    job_context(job.id)
+    // An app may not have the column; any other error is not "no context".
+    if !has_column("jobs", "context")? { return "" }
+    let id = job.id
+    let found = sql"SELECT context FROM jobs WHERE id = $id".query_opt<KeptContext>()?
+    if found is .Some(row) { return row.context.clone() }
+    ""
+}
+
+/// Whether the job has a chain that no `QueuedJob` list can be read from, say
+/// one written by another version of the app.
+fn unreadable_chain(job: Job) -> bool {
+    if job.chain.is_empty() { return false }
+    try { let _ = std.json.decode<Vec<QueuedJob>>(job.chain.clone())?; false } catch { std.json.Bad { .. } => true }
 }
 
 fn complete_job(job: Job, context: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -31429,7 +31600,8 @@ fn complete_job(job: Job, context: str) needs { sql.Db, std.sys.Clock } fails { 
     if !job.unique_key.is_empty() { release_claim(job)? }
     if !job.chain.is_empty() {
         let rest = try { std.json.decode<Vec<QueuedJob>>(job.chain.clone())? } catch {
-            std.json.Bad { .. } => Vec.new()
+            // Kept: the transaction, and so the delete, is rolled back.
+            std.json.Bad { .. } => fail sql.Error.Decode
         }
         if !rest.is_empty() { push_link(rest, job.batch, job.queue, context)? }
     }
@@ -32954,8 +33126,9 @@ fn marker_of(full: str) -> str {
 }
 
 fn marked(full: str) -> bool needs { std.sys.Fs } {
+    // A mark that cannot be looked at may be there: the file stays private.
     try { std.sys.Fs.lstat(marker_of(full))?; true } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { kind, .. } => !absent(kind)
     }
 }
 
@@ -32998,22 +33171,36 @@ pub fn Disk.file_visibility(d: Disk, path: str) -> str needs { std.sys.Fs } fail
 
 /// A file's bytes, or `.None` when there is no such file.
 pub fn Disk.get(d: Disk, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
-    if !d.exists(path)? { return .None }
+    if !file_at(d.place(path)?)? { return .None }
     .Some(std.sys.Fs.read(d.place(path)?)?)
 }
 
 /// Whether `path` is a file on the disk. A folder is not.
 pub fn Disk.exists(d: Disk, path: str) -> bool needs { std.sys.Fs } fails { BadPath } {
     let full = d.place(path)?
-    try { std.sys.Fs.lstat(full)?.kind is .File } catch {
+    try { file_at(full)? } catch {
         std.sys.IoError { .. } => false
+    }
+}
+
+/// Whether the system's answer means there is nothing at the path.
+fn absent(kind: std.sys.IoKind) -> bool { kind is .NotFound || kind is .NotDir }
+
+/// Whether there is a file at `full`; an error that leaves it unknown is passed
+/// on.
+fn file_at(full: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.lstat(full)?.kind is .File } catch {
+        std.sys.IoError { kind, path } => {
+            if absent(kind) { return false }
+            fail std.sys.IoError { kind, path }
+        }
     }
 }
 
 /// Removes a file. One that is not there is not a failure.
 pub fn Disk.delete(d: Disk, path: str) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
     let full = d.place(path)?
-    if d.exists(path)? { std.sys.Fs.remove(full)? }
+    if file_at(d.place(path)?)? { std.sys.Fs.remove(full)? }
     // A mark left behind would make the next file of this name private.
     if !d.directory_exists(path)? { set_mark(full, false)? }
 }
