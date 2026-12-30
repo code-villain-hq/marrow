@@ -1,0 +1,160 @@
+namespace marrow
+
+layer Testing.FramedPages: Pages {
+    fn fixed(visit: Visit) -> Option<PublicPage> { .Some(PublicPage { title: "About", body: [.Html(html"<p>shared</p>")] }) }
+
+    fn data(visit: Visit) -> Option<PublicPage> fails { sql.Error } { .None }
+
+    fn part(visit: Visit) -> Option<html.Html> fails { sql.Error } { .None }
+
+    fn personal(visit: Visit, viewer: Viewer) -> Option<html.Html> fails { sql.Error } {
+        let count = viewer.get("cart") ?? "0"
+        let items = viewer.get_json<Vec<i64>>("items") ?? []
+        let many = items.len()
+        .Some(html"<b>$count:$many</b>")
+    }
+
+    fn paths(route: u32) -> Vec<Vec<str>> fails { sql.Error } { [] }
+}
+
+fn test_frame(f: Frame) -> html.Html {
+    let badge = lazy("/_count", html.Html.empty(), true)
+    let title = f.title.clone()
+    let account = f.account.clone()
+    let flash = f.flash.clone()
+    let body = f.body.clone()
+    html"<header>$title$badge</header>$account$flash<main>$body</main>"
+}
+
+fn framed_routes() -> Routes {
+    let r = Routes.new()
+    r.get("about", "/about", 1)
+    r.fixed_page("about")
+    r.personal_part("count", "/_count", 2)
+    r
+}
+
+layer Testing.FramedApp: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let cache: PageCache = PageCache.new()
+    defer { PageCache.close(move cache) }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        framed_routes().register(mut b)?
+        b.add(.Get, "/put", 3)?
+        b.add(.Get, "/form", 4)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() >= 3 {
+            let session = try { Session.open(req, testing_config())? } catch { std.os.Errno { .. } => return server_error() }
+            if req.route_id() == 3 {
+                let _ = session.put("cart", "3")
+                let _ = session.put("items", "[4,5]")
+                session.flash("Saved.")
+                return session.save(redirect("/about"), testing_config())
+            }
+            session.use_frame(.Some(test_frame))
+            let token = csrf_field(session.token())
+            return session.save(session.page(200, "New", html"<form>$token</form>"), testing_config())
+        }
+        let table = framed_routes()
+        let .Some(visit) = table.visit(req) else { return not_found() }
+        provide { Testing.FramedPages } {
+            try { public_response(req, table, visit, cache, testing_config(), .Some(test_frame))? } catch { e => server_error() }
+        }
+    }
+}
+
+test "framed: a personal part reads the session, and only its own visitor's" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Testing.FramedApp } {
+        let visitor = headers_after(http.call(.Get, "/put"))
+        let part = http.call(.Get, "/_count", "${visitor}Marrow-Part: 1\r\n")
+        assert body_text(part) == "<b>3:2</b>"
+        assert part.header("Cache-Control") is .Some(c) && c == "private, no-store"
+        assert body_text(http.call(.Get, "/_count", "Marrow-Part: 1\r\n")) == "<b>0:0</b>"
+    }
+}
+
+test "framed: the app's frame is around shared pages, which hold nothing of the visitor" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Testing.FramedApp } {
+        let shared = http.call(.Get, "/about")
+        assert shared.header("Cache-Control") is .Some(c) && c.starts_with("public")
+        assert shared.header("Set-Cookie") is .None
+        let text = body_text(shared)
+        assert text.contains("<header>About<div data-part=\"/_count\" data-guests>") && text.contains("<main><p>shared</p></main>")
+        assert text.contains("<script src=\"/marrow.js")
+
+        // A waiting message makes the page the visitor's own.
+        let visitor = headers_after(http.call(.Get, "/put"))
+        let own = http.call(.Get, "/about", visitor)
+        assert own.header("Cache-Control") is .Some(o) && o == "private, no-store"
+        assert body_text(own).contains("Saved.")
+        assert !body_text(http.call(.Get, "/about")).contains("Saved.")
+    }
+}
+
+test "framed: a handler's page gets the frame and the waiting message" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Testing.FramedApp } {
+        let visitor = headers_after(http.call(.Get, "/put"))
+        let form = http.call(.Get, "/form", visitor)
+        let text = body_text(form)
+        assert text.contains("<header>New") && text.contains("Saved.") && text.contains("<main><form>")
+        assert text.contains("data-part=\"/_account\"") && text.contains("<script src=\"/marrow.js")
+    }
+}
+
+layer Testing.FileApp: http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/open", 1)?
+        b.add(.Get, "/guarded", 2)?
+        b.add(.Get, "/closed", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let r = Routes.new()
+        r.get("open", "/open", 1)
+        r.get("guarded", "/guarded", 2)
+        r.protect("guarded", "admin")
+        r.get("closed", "/closed", 3)
+        let response = serve_upload(req, "0123456789abcdef0123456789abcdef.txt", req.route_id() != 3)
+        secure(r.cached(req, response))
+    }
+}
+
+test "framed: a file is shared only when anyone may have it" {
+    provide { std.sys.MemFs, Testing.FileApp } {
+        std.sys.Fs.make_dir_all("storage/uploads")?
+        std.sys.Fs.write_atomic("storage/uploads/0123456789abcdef0123456789abcdef.txt", "hello")?
+        let open = http.call(.Get, "/open")
+        assert open.status == 200
+        assert open.header("Cache-Control") is .Some(c) && c == "public, max-age=0, must-revalidate"
+        assert open.header("Vary") is .Some(v) && v == "Cookie, Authorization"
+        assert open.header("Marrow-Guest-File") is .None
+
+        for headers in ["cookie: marrow_session=x\r\n", "authorization: Bearer x\r\n"] {
+            let own = http.call(.Get, "/open", headers)
+            assert own.header("Cache-Control") is .Some(o) && o == "private, no-store"
+        }
+        for path in ["/guarded", "/closed"] {
+            let kept = http.call(.Get, path)
+            assert kept.header("Cache-Control") is .Some(k) && k == "private, no-store"
+            assert kept.header("Marrow-Guest-File") is .None
+        }
+    }
+}
+
+test "framed: a signed-in visitor can sign out without a script" {
+    let session = Session.new("t", 4_000_000_000)
+    session.assume_user(1)
+    session.flash("Saved.")
+    let text = body_text(session.page(200, "Board", html"<p>x</p>"))
+    assert text.contains("action=\"/logout\"") && text.contains("value=\"t\"") && text.contains("Saved.")
+    assert session.take_notice() == ""
+}
+
+test "framed: a handler's own refusal text is the message a script gets" {
+    let answer = json_error(http.Response.text(422, "Name the card."))
+    assert answer.status == 422
+    assert body_text(answer).contains("Name the card.")
+    assert !body_text(json_error(http.Response.text(500, "secret detail"))).contains("secret")
+}
