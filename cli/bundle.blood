@@ -21083,7 +21083,7 @@ pub fn asset_response(req: http.Request, move response: http.Response) -> http.R
 }
 
 fn asset_headers(assets: Assets, req: http.Request, move response: http.Response) -> http.Response needs { std.sys.Fs } {
-    if response.status != 200 && response.status != 206 && response.status != 304 && !is_file_mark(response) { return response }
+    if response.status != 200 && response.status != 206 && response.status != 304 { return response }
     let path = std.text.from_utf8_slice(req.path()) ?? "/"
     let wanted = query_value(req, "v")
     let current = if wanted.is_empty() || path.len() < 2 { "" } else {
@@ -21976,7 +21976,8 @@ pub fn download_bytes(name: str, move bytes: Vec<u8>) -> http.Response {
 /// Check first that this visitor may have the file.
 ///
 /// A file, or a range, over 16 MiB is streamed by `serve` and
-/// `serve_broadcasting`; under another server it is a 501 that says so.
+/// `serve_broadcasting`, over HTTP/1.1 or newer (HTTP/1.0 gets a 505, so that a
+/// download cut short never looks whole); under another server it is a 500.
 pub fn download_file(req: http.Request, root: str, path: str, name: str = "") -> http.Response needs { std.sys.Fs } {
     let .Some(found) = decode_path(path) else { return not_found() }
     saved_file(req, root, found, name)
@@ -21987,8 +21988,8 @@ fn saved_file(req: http.Request, root: str, path: str, name: str) -> http.Respon
     if !inside(path) { return not_found() }
     let options = http.FileOptions { index: .None, redirect_trailing_slash: false }
     let file = stored_file(req, root, "/${escape_rest(path)}", options)
-    if file.status != 200 && file.status != 206 && file.status != 304 && !is_file_mark(file) {
-        return if file.status == 416 { file } else { not_found() }
+    if file.status != 200 && file.status != 206 && file.status != 304 {
+        return if file.status == 416 || file.status == 505 { file } else { not_found() }
     }
     let saved = if name.is_empty() { last_part(path, '/') } else { name.clone() }
     attached(file, saved)
@@ -22227,15 +22228,18 @@ pub fn body_params_with(req: http.Request, documents: [str]) -> Params fails { A
         File { path: "vendor/marrow/http/file_streams.blood", text: r##"namespace marrow
 
 // A file too large to send whole is sent a piece at a time, so it is never
-// whole in memory. The app answers with a mark saying which file, and `serve`
-// and `serve_broadcasting` put the file in its place. Another server sends the
-// answer as it is: a 501 that says why, not a 404.
+// whole in memory. The app answers with the file's status and headers, no body,
+// and a signed mark naming the file; `serve` and `serve_broadcasting` put the
+// file in its place. The status is the file's own, so error handling leaves the
+// answer alone. Another server cannot send a body it was not given, and answers
+// 500.
 
 /// The largest file, or part of one, that is sent from memory.
 const WHOLE_FILE_BYTES: u64 = 16_777_216
-/// `200 <root> <path>`: the status to send, and the file, both escaped.
+/// `<signature> <root> <path>`: the file, both escaped.
 const FILE_MARK: str = "x-marrow-file"
-const UNSTREAMED: str = "This file is over 16 MiB, and only marrow.serve and marrow.serve_broadcasting can send it."
+const UNSTREAMED: str = "This file is over 16 MiB, and it cannot be sent: there is no /dev/urandom to sign it with."
+const NEEDS_CHUNKS: str = "This file is over 16 MiB and is sent only over HTTP/1.1 or newer. Behind nginx, set proxy_http_version 1.1."
 
 /// `http.serve_file`, but a file too large to send whole is marked. `path` is
 /// percent-encoded and starts with `/`, and the caller has checked it.
@@ -22247,16 +22251,19 @@ fn stored_file(req: http.Request, root: str, path: str, options: http.FileOption
                 return http.StaticReply.into_response(http.StaticReply.File { head, file, offset, len }, WHOLE_FILE_BYTES)
             }
             std.sys.Fs.close_quiet(move file)
+            // HTTP/1.0 has no chunks, so a download cut short would look whole.
+            if req.head.minor == 0 { return http.Response.text(505, NEEDS_CHUNKS.clone()) }
+            let answer = headers_only(head, offset, len)
             // A HEAD sends no body, so it needs no streaming.
-            if head.is_head { return headers_only(head, offset, len) }
-            let answer = http.Response.text(501, UNSTREAMED.clone()).with_content_type(head.content_type)
-            let marked = answer.with_header(FILE_MARK, "${head.status} ${escape_rest(root)} $path")
-            if head.nosniff { marked.with_header("X-Content-Type-Options", "nosniff") } else { marked }
+            if head.is_head { return answer }
+            let .Some(key) = mark_key() else { return http.Response.text(501, UNSTREAMED.clone()) }
+            let folder = escape_rest(root)
+            answer.with_header(FILE_MARK, "${mark_signature(key, folder, path)} $folder $path")
         }
     }
 }
 
-/// The answer to a `HEAD` for a file too large to read.
+/// The answer for a file too large to read, without its body.
 fn headers_only(file: http.FileHead, offset: u64, len: u64) -> http.Response {
     let empty = http.Response { status: file.status, content_type: file.content_type.clone(), headers: "", body: http.Body.SizedEmpty(len) }
     let answer = empty.with_header("Accept-Ranges", "bytes").with_header("ETag", file.etag).with_header("Last-Modified", file.last_modified)
@@ -22265,16 +22272,60 @@ fn headers_only(file: http.FileHead, offset: u64, len: u64) -> http.Response {
     typed.with_header("Content-Range", "bytes $offset-${offset + len - 1}/${file.total_len}")
 }
 
-/// Whether `response` stands for a file the server is to stream.
-fn is_file_mark(response: http.Response) -> bool {
-    response.status == 501 && response.header(FILE_MARK) is .Some(_)
+/// The key that signs marks, one for the process: a header that did not come from
+/// `stored_file`, such as one relayed from another server, names no file.
+/// `.None` without a source of randomness.
+fn mark_key() -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let random = std.bytes.Bytes.new()
+    try {
+        let file = std.sys.Fs.open("/dev/urandom", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let _ = std.sys.Fs.read_at(file, 0, 8, mut random)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if random.len() < 8 { return .None }
+    let candidate: u64 = 0
+    for i in 0..8 { candidate = (candidate << 8) | random.view_of()[i].to_u64() }
+    // The first caller's value is kept until the process ends.
+    let kept = std.sync.latch_process_seed(candidate)
+    let key: Vec<u8> = []
+    for i in 0..8 { key.push(((kept >> (8 * i)) & 255).to_u8()) }
+    .Some(key)
 }
 
-/// The status a marked answer is sent with.
-fn file_status(response: http.Response) -> Option<u16> {
-    if response.status != 501 { return .None }
+fn mark_signature(key: Vec<u8>, folder: str, path: str) -> str {
+    let named = "$folder $path"
+    std.enc.hex_32(std.crypto.hmac_sha256(key.view_of(), named))
+}
+
+/// The folder and path, still escaped, of the file `response` stands for. Only a
+/// mark this process signed, on an answer still without a body, names one.
+fn marked_file(response: http.Response) -> Option<(str, str)> needs { std.sys.Fs } {
+    if !(response.body is .SizedEmpty(_)) { return .None }
     let .Some(mark) = response.header(FILE_MARK) else { return .None }
-    .Some(if mark.starts_with("206 ") { 206 } else { 200 })
+    let parts = mark.split(" ")
+    if parts.len() != 3 { return .None }
+    let .Some(key) = mark_key() else { return .None }
+    let folder: str = parts[1].clone()
+    let path: str = parts[2].clone()
+    let expected = mark_signature(key, folder, path)
+    let given: str = parts[0].clone()
+    if !std.crypto.ct_eq(expected, given) { return .None }
+    .Some((folder, path))
+}
+
+/// Whether `response` stands for a file the server is to stream.
+fn is_file_mark(response: http.Response) -> bool needs { std.sys.Fs } { marked_file(response) is .Some(_) }
+
+/// Whether a part of `path`, decoded, is hidden or goes up: `.well-known` apart.
+fn hidden_part(path: str) -> bool {
+    let .Some(found) = decode_path(path) else { return true }
+    let parts = found.split("/")
+    for i in 0..parts.len() {
+        if parts[i].starts_with(".") && !(i == 1 && parts[i] == ".well-known") { return true }
+    }
+    false
 }
 
 /// What tells that a file is still the one first opened.
@@ -22309,10 +22360,10 @@ fn FileFlights.new() -> FileFlights { FileFlights { open: std.sync.Mutex.new(Map
 
 /// The answer that streams the file `answer` marks, holding what `pull` needs.
 fn FileFlights.start(flights: FileFlights, conn: http.ConnId, req: http.Request, move answer: http.Response) -> http.Outcome needs { std.sys.Fs } {
-    let parts = (answer.header(FILE_MARK) ?? "").split(" ")
-    if parts.len() != 3 { return http.Outcome.Reply(answer) }
-    let root = unescaped(parts[1])
-    let path: str = parts[2].clone()
+    let .Some((folder, path)) = marked_file(answer) else { return http.Outcome.Reply(answer) }
+    if req.head.minor == 0 { return http.Outcome.Reply(http.Response.text(505, NEEDS_CHUNKS.clone())) }
+    if hidden_part(path) { return http.Outcome.Reply(not_found()) }
+    let root = unescaped(folder)
     let options = http.FileOptions {}
     match http.open_static_file(std.path.OsPath.from_str(root), path, req, options) {
         // Gone or changed since the app looked at it.
@@ -24720,9 +24771,7 @@ pub layer RequestLog(write: bool, log: LogOptions, streams: bool): http.App need
         let answer = http.App.handle(mut req)
         // The app's lines named the ID it answered with.
         let id = if answer.header(REQUEST_ID) is .Some(named) { named.clone() } else { request_id_for(incoming, ids) }
-        // A file the server streams is logged with the status it is sent with.
-        let file = if streams { file_status(answer) } else { Option<u16>.None }
-        let status = file ?? answer.status
+        let status = answer.status
         let marked = streams && answer.status == 501 && answer.header(BROADCAST_MARK) is .Some(_)
         let trace_id = ""
         if tracing && !marked {
@@ -35244,8 +35293,8 @@ fn Disk.shown_file(d: Disk, req: http.Request, path: str) -> http.Response needs
     if hidden { return not_found() }
     let options = http.FileOptions { index: .None, redirect_trailing_slash: false, sniff_content_type: false }
     let file = stored_file(req, d.root, "/${escape_rest(path)}", options)
-    if file.status != 200 && file.status != 206 && file.status != 304 && !is_file_mark(file) {
-        return if file.status == 416 { file } else { not_found() }
+    if file.status != 200 && file.status != 206 && file.status != 304 {
+        return if file.status == 416 || file.status == 505 { file } else { not_found() }
     }
     let lower = std.text.lower(path)
     let kind = ""
