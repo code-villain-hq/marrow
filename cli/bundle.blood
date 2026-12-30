@@ -68,13 +68,16 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
     let pages: marrow.PageCache = marrow.PageCache.new()
     defer { marrow.PageCache.close(move pages) }
 
+    // New request IDs, for a request that arrived without one.
+    let ids: marrow.RequestIds = marrow.RequestIds.new()
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         routes.web(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         // Every line `std.Log` writes while handling names the request.
-        let context = marrow.log_context(req)
+        let context = ids.log_context(req)
         let id = context.id.clone()
         // What a handler adds to `marrow.Context` is on its later lines, and
         // is gone when the request ends.
@@ -22701,13 +22704,34 @@ pub fn is_request_id(id: str) -> bool {
     true
 }
 
-/// The ID a request arrived with, as a load balancer sets one, when it is safe
-/// to keep; otherwise a new one of 32 hex digits.
-fn request_id_for(incoming: str) -> str needs { std.sys.Random, std.sys.Clock } {
-    if is_request_id(incoming) { return incoming.clone() }
-    try { std.text.to_hex(std.sys.Random.bytes(16)?) } catch {
-        std.os.Errno { .. } => std.text.fmt_hex_u64(std.sys.Clock.now(), 32)
+/// Makes new request IDs of 32 hex digits: a random prefix, drawn once, then a
+/// count. They differ across the threads that share one and, by the prefix,
+/// across processes. An ID names a request and can be guessed: it is never a
+/// secret. A layer holds one in its state.
+pub struct RequestIds {
+    prefix: str
+    count: std.sync.Atomic<u64>
+}
+
+/// A new source of IDs. Without random bytes its prefix is the clock.
+pub fn RequestIds.new() -> RequestIds needs { std.sys.Random, std.sys.Clock } {
+    let prefix = try { std.text.to_hex(std.sys.Random.bytes(8)?) } catch {
+        std.os.Errno { .. } => std.text.fmt_hex_u64(std.sys.Clock.wall().ns.to_u64() ^ std.sys.Clock.now(), 16)
     }
+    RequestIds { prefix, count: std.sync.Atomic.new<u64>(0) }
+}
+
+/// An ID no earlier call gave.
+pub fn RequestIds.next(ids: RequestIds) -> str {
+    let n = std.sync.Atomic.fetch_add(ids.count, 1, std.sync.Ordering.Relaxed)
+    "${ids.prefix}${std.text.fmt_hex_u64(n, 16)}"
+}
+
+/// The ID a request arrived with, as a load balancer sets one, when it is safe
+/// to keep; otherwise a new one.
+fn request_id_for(incoming: str, ids: RequestIds) -> str {
+    if is_request_id(incoming) { return incoming.clone() }
+    ids.next()
 }
 
 @derive(std.Json)
@@ -22750,10 +22774,23 @@ pub fn request_line(json: bool, time: str, id: str, method: str, path: str, stat
 }
 
 /// The ID, method and path of `req`, for a `Logger`. The app answers with the
-/// ID in `X-Request-Id`, so that the request's line names the same one.
+/// ID in `X-Request-Id`, so that the request's line names the same one. A new ID
+/// comes from `ids`.
+pub fn RequestIds.log_context(ids: RequestIds, req: http.Request) -> LogContext {
+    context_of(req, request_id_for(req.header("x-request-id") ?? "", ids))
+}
+
+/// `RequestIds.log_context` for an app that holds no `RequestIds`: each call
+/// draws random bytes.
 pub fn log_context(req: http.Request) -> LogContext needs { std.sys.Random, std.sys.Clock } {
+    let incoming = req.header("x-request-id") ?? ""
+    let id = if is_request_id(incoming) { incoming.clone() } else { RequestIds.new().next() }
+    context_of(req, id)
+}
+
+fn context_of(req: http.Request, id: str) -> LogContext {
     LogContext {
-        id: request_id_for(req.header("x-request-id") ?? ""),
+        id: id.clone(),
         method: "${req.method().name()}",
         path: std.text.from_utf8_slice(req.path()) ?? "?",
         traceparent: kept_traceparent(req.header("traceparent") ?? ""),
@@ -22776,17 +22813,21 @@ fn log_request(log: LogOptions, id: str, method: str, path: str, status: u16, st
 /// for the broadcast layer is not logged here: that layer logs what it sends.
 /// With `log.trace`, each request is also written as a server span.
 pub layer RequestLog(write: bool, log: LogOptions, streams: bool): http.App needs { http.App, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let ids: RequestIds = RequestIds.new()
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
         let started = std.sys.Clock.now()
-        let context = log_context(req)
+        // The ID is left empty: the app's answer has one, or one is made then.
+        let context = context_of(req, "")
+        let incoming = req.header("x-request-id") ?? ""
         let tracing = !log.trace.is_empty()
         let began: i64 = if tracing { std.sys.Clock.wall().ns } else { 0 }
         // The app may match the path again as it goes, so it is kept from before.
         let answer = http.App.handle(mut req)
         // The app's lines named the ID it answered with.
-        let id = answer.header(REQUEST_ID) ?? context.id.clone()
+        let id = if answer.header(REQUEST_ID) is .Some(named) { named.clone() } else { request_id_for(incoming, ids) }
         let marked = streams && answer.status == 501 && answer.header(BROADCAST_MARK) is .Some(_)
         let trace_id = ""
         if tracing && !marked {
