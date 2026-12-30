@@ -13860,12 +13860,76 @@ fn equal_to<T: sql.ToVal>(table: str, column: str, value: T) -> sql.Query {
     sql"$name = $mark$bound"
 }
 
+/// Where a list goes to the database as one JSON value instead of a
+/// placeholder each: SQLite (`bsqlite`) compares every row it reads with each
+/// placeholder in turn, so 10,000 ids took seconds, but looks a subquery's
+/// values up. The lookup reads the whole table where a short list seeks its
+/// rows, so short lists stay as they are.
+const LONG_LIST: u64 = 500
+
+/// What a long list is written as, up to its placeholder. `marrow.Postgres`
+/// turns it back into placeholders.
+const LIST_OPEN: str = "(SELECT value FROM json_each(/*marrow-list*/"
+
 /// `column IN (values)`, for at least one value.
 fn one_of<T: sql.ToVal>(table: str, column: str, values: [T]) -> sql.Query {
-    let name = column_ref(column)
-    let mark = compared(table, column)
-    let listed = sql.list(values)
+    among(column_ref(column), compared(table, column), values)
+}
+
+/// `one_of` for a column that is already written, with its comment.
+fn among<T: sql.ToVal>(name: sql.Query, mark: sql.Query, values: [T]) -> sql.Query {
+    let .Some(held) = distinct_values(values) else {
+        // Fails the query.
+        let listed = sql.list(values)
+        return sql"$name IN $mark$listed"
+    }
+    if held.len() >= LONG_LIST && json_list(held.view_of()) is .Some(json) {
+        let open = sql.frag(LIST_OPEN)
+        let bound = sql.bind(json)
+        let close = sql.frag("))")
+        return sql"$name IN $mark$open$bound$close"
+    }
+    let listed = sql.list(held.view_of())
     sql"$name IN $mark$listed"
+}
+
+/// The values, each number and text once, where it first comes: `IN` takes them
+/// as a set. `.None` when one cannot be made a value.
+fn distinct_values<T: sql.ToVal>(values: [T]) -> Option<Vec<sql.Val>> {
+    let held: Vec<sql.Val> = []
+    let numbers: Set<i64> = Set.new()
+    let texts: Set<str> = Set.new()
+    for i in 0..values.len() {
+        let made: Result<sql.Val, sql.Error> = try { sql.ToVal.to_val(values[i])? }
+        let .Ok(value) = made else { return .None }
+        let new = match value {
+            .Int(n) => numbers.insert(n)
+            .Text(text) => texts.insert(text.clone())
+            _ => true
+        }
+        if new { held.push(value) }
+    }
+    .Some(held)
+}
+
+/// The values as a JSON array, when numbers, texts and nulls are all there is:
+/// these come back out of `json_each` as they went in.
+fn json_list(values: [sql.Val]) -> Option<str> {
+    let out = "["
+    for i in 0..values.len() {
+        if i > 0 { out.push(",") }
+        match values[i] {
+            .Int(n) => out.push("$n")
+            .Text(text) => {
+                if text.contains("\0") { return .None }
+                out.push(std.json.encode(text.clone()))
+            }
+            .Null => out.push("null")
+            _ => return .None
+        }
+    }
+    out.push("]")
+    .Some(out)
 }
 
 /// Reads the values of a statement's marked conditions as their columns' types.
@@ -16499,9 +16563,11 @@ pub layer Postgres: sql.Db needs { sql.Db } {
 
     fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
         let values = pg_values(params)
-        let text = pg_sql(s)
+        let text = placed_lists(pg_sql(s), mut values)?
+        // A list's length changes the text, which one kept name would not follow.
+        let kept = if s.contains(LIST_OPEN) { 0 } else { kept_as(s, stmt_id) }
         if text.contains(MARK) { fit_values(kinds, tx, text, mut values)? }
-        let out = sql.Db.run(tx, kind, text, values.view_of(), kept_as(s, stmt_id))?
+        let out = sql.Db.run(tx, kind, text, values.view_of(), kept)?
         if changes_schema(s) { forget_kinds(kinds) }
         out
     }
@@ -16510,9 +16576,10 @@ pub layer Postgres: sql.Db needs { sql.Db } {
         let changed: Vec<sql.BatchOp> = []
         for i in 0..ops.len() {
             let values = pg_values(ops[i].params.view_of())
-            let text = pg_sql(ops[i].sql)
+            let text = placed_lists(pg_sql(ops[i].sql), mut values)?
+            let kept = if ops[i].sql.contains(LIST_OPEN) { 0 } else { kept_as(ops[i].sql, ops[i].stmt_id) }
             if text.contains(MARK) { fit_values(kinds, tx, text, mut values)? }
-            changed.push(sql.BatchOp { kind: ops[i].kind, sql: text, params: values, stmt_id: kept_as(ops[i].sql, ops[i].stmt_id) })
+            changed.push(sql.BatchOp { kind: ops[i].kind, sql: text, params: values, stmt_id: kept })
         }
         let out = sql.Db.run_batch(tx, changed.view_of())?
         forget_kinds(kinds)
@@ -16531,6 +16598,54 @@ pub layer Postgres: sql.Db needs { sql.Db } {
     fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
 
     fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(tx_id, op, seq)? }
+}
+
+/// Writes a long list (see `one_of`) as a placeholder for each value again, so
+/// that each is read as its column's type and bound as in a short list.
+fn placed_lists(s: str, mut values: Vec<sql.Val>) -> str fails { sql.Error } {
+    if !s.contains(LIST_OPEN) { return s.clone() }
+    let pieces = s.split(LIST_OPEN)
+    let out = pieces[0].clone()
+    for i in 1..pieces.len() {
+        // `$n))` and what follows.
+        let rest = pieces[i].clone()
+        let n = rest.len()
+        let at: u64 = 1
+        let number: u64 = 0
+        while at < n && rest.byte(at) >= '0' && rest.byte(at) <= '9' {
+            number = number * 10 + (rest.byte(at) - '0').to_u64()
+            at += 1
+        }
+        if number == 0 || number > values.len() || at + 2 > n { fail sql.Error.Usage }
+        let .Text(json) = values[number - 1] else { fail sql.Error.Usage }
+        let parsed = try { std.json.Value.parse(json)? } catch { std.json.Bad { .. } => fail sql.Error.Usage }
+        let .List { items } = parsed else { fail sql.Error.Usage }
+        if items.len() == 0 { fail sql.Error.Usage }
+        out.push("(")
+        for k in 0..items.len() {
+            let value = match items[k] {
+                .Str { value } => sql.text(value)
+                .Null => sql.null()
+                other => match other.as_i64() {
+                    .Some(whole) => sql.int(whole)
+                    .None => fail sql.Error.Usage
+                }
+            }
+            if k == 0 {
+                values[number - 1] = value
+                out.push("$")
+                out.push("$number")
+            } else {
+                values.push(value)
+                out.push(", $")
+                out.push("${values.len()}")
+            }
+        }
+        // Past the first of the two brackets that closed the subquery.
+        let tail: view str = rest[at + 1..n]
+        out.push(tail.to_owned())
+    }
+    out
 }
 
 /// The columns that hold booleans are integers, as SQLite has them.
@@ -18161,9 +18276,7 @@ pub fn Relation.where_pivot<T: sql.ToVal>(move r: Relation, column: str, value: 
 pub fn Relation.where_pivot_in<T: sql.ToVal>(move r: Relation, column: str, values: [T]) -> Relation {
     let condition: Option<sql.Query> = match r.pivot_column(column) {
         .Some(name) => .Some(if values.is_empty() { sql.frag("1 = 0") } else {
-            let mark = compared(r.pivot_table(), column)
-            let listed = sql.list(values)
-            sql"$name IN $mark$listed"
+            among(name, compared(r.pivot_table(), column), values)
         })
         .None => .None
     }
