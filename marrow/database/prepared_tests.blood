@@ -1,0 +1,120 @@
+namespace marrow
+
+// The builder's reads are kept prepared on SQLite. What a connection keeps has to
+// follow the schema, whoever changes it.
+
+@derive(sql.Row)
+struct Thing {
+    id: i64
+    name: str
+}
+
+@derive(sql.Row)
+struct Wider {
+    id: i64
+    name: str
+    extra: str
+}
+
+/// Every kind of read, each twice so that the second runs what the first kept.
+fn read_things(rows: i64) needs { sql.Db } fails { sql.Error } {
+    for _ in 0..2 {
+        assert query("things").order_by("id").all<Thing>()?.len().to_i64() == rows
+        assert query("things").where_eq("id", 1i64).first<Thing>()? is .Some(one) && one.name == "a"
+        assert query("things").count()? == rows
+        assert query("things").where_eq("name", "a").exists()?
+        assert query("things").order_by("id").pluck<str>("name")?.len().to_i64() == rows
+        assert query("things").where_eq("id", 1i64).value<str>("name")? is .Some(found) && found == "a"
+        assert query("things").max<i64>("id")? is .Some(last) && last == rows
+        assert query("things").cursor_page<Thing>("", 10, { t => t.id })?.items.len().to_i64() == rows
+    }
+}
+
+/// The schema changes under statements already kept, made by `change`.
+fn follows_the_schema(change: (str) -> () fails E) needs { sql.Db } fails { sql.Error, E } {
+    change("CREATE TABLE things(id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO things(id, name) VALUES(1, 'a'), (2, 'b')")?
+    read_things(2)?
+
+    change("ALTER TABLE things ADD COLUMN extra TEXT NOT NULL DEFAULT 'x'")?
+    read_things(2)?
+    assert query("things").order_by("id").all<Wider>()?[1].extra == "x"
+
+    change("ALTER TABLE things DROP COLUMN extra")?
+    read_things(2)?
+    assert (try query("things").order_by("id").all<Wider>()).is_err()
+
+    // The same names over columns in another order and of another type.
+    change("DROP TABLE things; CREATE TABLE things(extra INTEGER, name TEXT NOT NULL, id INTEGER PRIMARY KEY); INSERT INTO things(extra, name, id) VALUES(7, 'a', 1)")?
+    read_things(1)?
+    assert query("things").where_eq("id", 1i64).value<i64>("extra")? is .Some(seven) && seven == 7i64
+
+    change("ALTER TABLE things RENAME COLUMN extra TO other")?
+    read_things(1)?
+    assert query("things").where_eq("id", 1i64).value<i64>("other")? is .Some(kept) && kept == 7i64
+}
+
+test "kept statements follow a schema change, from the same pool and from another" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-prepared")?
+        defer dir.close() ?? ()
+        for readers in [0u64, 1, 4] {
+            let own = "${dir.path()}/own-$readers.db"
+            provide { sql.sqlite.Open(own, .{ readers }) } {
+                follows_the_schema({ s => sql.Db.exec_script(s)? })?
+            }
+            // As `migrate` run beside a serving app: through other connections.
+            let shared = "${dir.path()}/shared-$readers.db"
+            provide { sql.sqlite.Open(shared, .{ readers }) } {
+                follows_the_schema({ s => provide { sql.sqlite.Open(shared, .{}) } { sql.Db.exec_script(s)? } })?
+            }
+        }
+    }
+}
+
+
+test "more shapes than the cache holds, and lists of every length, read right" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE things(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+        for id in 1i64..151i64 {
+            let name = "n$id"
+            let _ = sql"INSERT INTO things(id, name) VALUES($id, $name)".exec()?
+        }
+        for round in 0..3 {
+            let ids: Vec<i64> = []
+            for length in 1i64..101i64 {
+                ids.push(length)
+                assert query("things").where_in("id", ids.view_of()).count()? == length
+                assert query("things").where_in("id", ids.view_of()).order_by("id").all<Thing>()?.len().to_i64() == length
+                // A statement of its own for each alias.
+                let alias = "name_$length"
+                assert query("things").where_eq("id", length).select_as("name", alias).count()? == 1
+                assert query("things").where_eq("id", length).select_as("name", alias).value<str>("name")? is .Some(v) && v == "n$length"
+            }
+        }
+    }
+}
+
+test "only short statements are kept" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let short = sql.in_list(sql.ident("id"), [1i64, 2, 3, 4, 5, 6, 7, 8])
+        let long = sql.in_list(sql.ident("id"), [1i64, 2, 3, 4, 5, 6, 7, 8, 9])
+        assert prepared(short).prepare_mode() is .Always
+        assert prepared(long).prepare_mode() is .Auto
+    }
+}
+
+test "PostgreSQL: the builder reads on through a column added under it" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_perf_stmtcache")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            assert prepared(sql.ident("id")).prepare_mode() is .Auto
+            follows_the_schema({ s => sql.Db.exec_script(s)? })?
+            drop_schema("marrow_t_perf_stmtcache")?
+        }
+    } }
+}

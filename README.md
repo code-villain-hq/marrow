@@ -1658,6 +1658,8 @@ Calls that arrive at once make one row: the search and insert share a write tran
 
 **Distinct.** `marrow.query("posts").select(["user_id"]).distinct()` leaves out repeated rows. `count`, `sum`, `min`, `max` and `avg` are then over the rows that remain. `load_by` refuses `distinct` with `take` or `skip`.
 
+**Prepared statements.** On SQLite each connection keeps the builder's reads prepared, so they are not parsed again on every request; a schema change, from `migrate` in another process too, is picked up by itself. A statement with more than 8 bound values, such as a long `where_in`, is prepared each time, so that lists of many lengths do not push the others out of the cache of 64. On PostgreSQL the builder's reads are not kept: there a kept statement fails once when its table's columns have changed.
+
 **Unions.** `marrow.union([first, second])` gives the rows of any of the queries, without repeats; `union_all` keeps them. Each query keeps its own conditions, order and `take`. What you add afterwards applies to the combined rows, which go by the first query's table name. All must give the same columns in the same order.
 
 **Subqueries.** `where_exists`, `where_not_exists`, `where_in_query`, `where_not_in_query` and `marrow.from_sub(query, name)` take another query. `where_column` compares two columns, which ties the two together:
