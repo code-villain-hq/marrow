@@ -120,7 +120,7 @@ Resource names are singular, and their plurals are English ones (`person` has th
 
 `marrow make:resource reply comment:references body:text` adds a `comment_id` column that must point at an existing comment, and is deleted with it. Its forms offer a drop-down of comments, named by their first column that is not a reference; `?comment_id=3` on the create page selects one. A drop-down holds the first 500 by that name that the visitor may see, and the chosen one; for a longer list, replace it with a search in the generated `comment_choices` and views.
 
-For a generated upload, use a [`file` or `image` column](#file-and-image-columns). By hand, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. A route that takes files says so to accept larger requests: `r.resource("posts", "/posts", POSTS, true)`.
+For a generated upload, use a [`file` or `image` column](#file-and-image-columns). By hand, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. `serve_upload(req, name, true)` says anyone may have the file: a shared cache may then keep it and asks again before each use, but only for a request with no session cookie or `Authorization`, on a route with no middleware, in an app without `require_sign_in`. Otherwise it stays `private, no-store`. Generated file routes pass true when a guest may view the record. A route that takes files says so to accept larger requests: `r.resource("posts", "/posts", POSTS, true)`.
 
 ## PostgreSQL
 
@@ -872,7 +872,7 @@ r.personal_part("menu", "/_part/menu", MENU)                          // in rout
 r.personal_part("compose", "/_part/compose", COMPOSE, .{ form: "/" })
 ```
 
-`personal_parts(visit, viewer)` there makes its markup. `marrow.Viewer` holds `user` (`.None` for a guest), the CSRF `token` and `old`, and only Marrow can make one, so code that takes a `Viewer` cannot run while a shared page is built. A part's markup is never stored. Its route takes no middleware, so check `viewer.user` yourself. Put it into a page in one of two ways:
+`personal_parts(visit, viewer)` there makes its markup. `marrow.Viewer` holds `user` (`.None` for a guest), the CSRF `token` and `old`, reads the session with `viewer.get(key)` and `get_json` (a cart count, say), and only Marrow can make one, so code that takes a `Viewer` cannot run while a shared page is built. A part's markup is never stored. Its route takes no middleware, so check `viewer.user` yourself. Put it into a page in one of two ways:
 
 | In the page | Without JavaScript | The page's response |
 |---|---|---|
@@ -893,6 +893,18 @@ let head = marrow.Head { og_type: "article", image: "https://example.com/cover.p
 ```
 
 `Meta` (for `marrow.page_with`) and `PublicPage` take the same `head`. Fields are the `og_*` and `twitter_*` tags, `image` and `image_alt`, `robots` and `json_ld`; an empty one writes nothing. Once an Open Graph field or `image` is set, `og:title` and `og:description` default to the page's; once a Twitter field is set, its title, description and image default to the Open Graph ones. Everything is escaped. A JSON-LD document goes in a `<script type="application/ld+json">` with `<`, `>` and `&` written as `\u003c` and the like, so a value cannot end the element; make it with `std.json.encode`, not by joining text. Give addresses in full: paths are not resolved. A public page's head is shared and cached like its body, so put nothing personal there. `title_template` (`"{title} - My Shop"`) builds the `<title>`, `icons` and `feeds` write `<link>` tags and `theme_color` its meta tag. There are no site-wide defaults: put them in a function that returns a `Head`.
+
+## Your own frame around every page
+
+In `app.blood`, return your own markup from `frame()`:
+
+```blood
+pub fn frame() -> Option<fn(marrow.Frame) -> html.Html> { .Some(views.shell.frame) }
+```
+
+The function gets `title`, `account` (the menu), `flash` (the waiting message) and `body`, and returns what goes in `<body>`, so the menu and message can sit under your header. It goes around public pages, `page_for`, `session.page` (generated create and edit forms use it) and the built-in pages unless `Screens.layout` is set. It is told nothing of the visitor, as shared pages are cached: put what is personal in a `marrow.lazy(url, fallback, true)` [personal part](#personal-parts). Error pages of `http/errors.blood` and `marrow.page` are not framed.
+
+`session.page(status, title, body)` also works without a frame: it is `marrow.page` with the waiting message and a sign-out button, both there without JavaScript. `session.page_or_fragment(req, ..)` is the same for `page_or_fragment`.
 
 ## Prebuild and prefetch
 
