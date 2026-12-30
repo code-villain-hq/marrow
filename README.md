@@ -288,9 +288,9 @@ Apps made earlier keep their handlers as they are. `make:resource` needs the cur
 
 ### Typed URL functions
 
-`marrow make:resource comment ..` adds `comments_index_url()`, `comments_show_url(id)`, and the same for `create`, `store`, `edit`, `update` and `destroy` to `routes/web.blood`. Call them as `routes.comments_show_url(comment.id)`: a misspelt name or a missing id does not compile. An action dropped with `only` or `except` still has its function, which then gives `/missing-route/..`. With `api` it also adds `comments_api_show_url(id)` and the other four. The generator does this only for resources it makes from now on.
+`marrow make:resource comment ..` adds `comments_index_url()`, `comments_show_url(id)`, and the same for `create`, `store`, `edit`, `update` and `destroy` to `routes/web.blood`. Call them as `routes.comments_show_url(comment.id)`: a misspelt name or a missing id does not compile. The functions write the path out, so that a link does not build the route table: if you move a resource's path or put it in a group, change them too. A generated test fails when they stop agreeing. An action dropped with `only` or `except` still has its function, for a path nothing answers. With `api` it also adds `comments_api_show_url(id)` and the other four. The generator does this only for resources it makes from now on.
 
-`marrow route:urls` writes `routes/urls.blood`, with a function for every other named route: `post.publish` with `{id}` becomes `post_publish_url(id)`, an `i64` when the part has `where_number` and a `str` otherwise. Run it again after changing the routes, and delete the file first if the app no longer compiles. An app made earlier needs the `route:urls` branch of `starter/main.blood`.
+`marrow route:urls` writes `routes/urls.blood`, with a function for every other named route: `post.publish` with `{id}` becomes `post_publish_url(id)`, an `i64` when the part has `where_number` and a `str` otherwise. Its functions also write the path out (those for a `*rest` route still ask the table), and the file has a test that says when one is out of date. Run it again after changing the routes, and delete the file first if the app no longer compiles. An app made earlier needs the `route:urls` branch of `starter/main.blood`.
 
 ### Partial and nested resources
 
