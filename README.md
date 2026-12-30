@@ -113,6 +113,8 @@ A `references` column also lists the new records on the parent's page. Generated
 
 Apps made before roles existed need `marrow.role_migrations(n)` in their migration list.
 
+`make:resource` and `make:pivot` write over nothing: they stop before writing anything when a model, view, handler or migration of that name is there. A test file that is there is kept, and the resource's tests go in `tests/<names>_resource_tests.blood`. A resource may not take the name of one of Marrow's own routes or tables, such as `notification`, `session` or `api_token`.
+
 `marrow make:resource reply comment:references body:text` adds a `comment_id` column that must point at an existing comment, and is deleted with it. Its forms offer a drop-down of comments, named by their first column that is not a reference; `?comment_id=3` on the create page selects one.
 
 For a generated upload, use a [`file` or `image` column](#file-and-image-columns). By hand, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. A route that takes files says so to accept larger requests: `r.resource("posts", "/posts", POSTS, true)`.
