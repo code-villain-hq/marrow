@@ -179,7 +179,7 @@ pub fn serve(options: ServerOptions, move signals: Option<std.sys.SignalWatcher>
     let failed = std.sync.Atomic.new<bool>(false)
     std.sys.Stdio.eprintln("serving on http://localhost:${options.port} with ${options.threads} thread(s)")
     provide { PasswordGate(options.password_hashes) } {
-        provide { RequestLog(options.log_requests, options.log, false) } {
+        provide { RequestLog(options.log_requests, options.log, true) } {
             serve_threads(listener, options, 0, stop, failed, watcher)
         }
     }
@@ -308,14 +308,49 @@ fn serve_options(options: ServerOptions) -> http.ServeOptions {
     }
 }
 
-fn serve_thread(listener: std.os.Fd, options: ServerOptions, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let server = serve_options(options)
+fn serve_thread(listener: std.os.Fd, options: ServerOptions, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     try {
-        http.serve_on(listener, server, |_ms: u64| -> http.TickAction {
-            if stop.load(std.sync.Ordering.SeqCst) { http.TickAction.Stop } else { http.TickAction.Continue }
-        })?
+        provide { StreamingFiles(options), StopTicks(stop), http.WorkerLane.None, http.PipeLane.None, http.SseHub.None } {
+            http.serve_exchange_on(listener, serve_options(options))?
+        }
     } catch {
         std.sys.IoError { kind, path } => thread_failed("$kind $path", stop, failed)
         http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => thread_failed("conflicting routes", stop, failed)
+    }
+}
+
+/// The app in scope, with its large files streamed (see file_streams.blood). It
+/// also logs the answer marked for broadcasting, which nothing here streams.
+layer StreamingFiles(options: ServerOptions): http.Exchange needs { http.App, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let flights: FileFlights = FileFlights.new()
+    defer { FileFlights.close(move flights) }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let started = std.sys.Clock.now()
+        let method = "${req.method().name()}"
+        let path = std.text.from_utf8_slice(req.path()) ?? "?"
+        let answer = http.App.handle(mut req)
+        if is_file_mark(answer) { return flights.start(meta.conn_id, req, answer) }
+        if options.log_requests && answer.status == 501 && answer.header(BROADCAST_MARK) is .Some(_) {
+            log_request(options.log, answer.header(REQUEST_ID) ?? "", method, path, answer.status, started, "")
+        }
+        http.Outcome.Reply(answer)
+    }
+
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        flights.pull(meta.conn_id, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        flights.drop_conn(meta.conn_id)
+    }
+}
+
+/// Ends the loop when told to.
+layer StopTicks(stop: view std.sync.Atomic<bool>): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if stopping(stop) { http.TickAction.Stop } else { http.TickAction.Continue }
     }
 }
