@@ -1594,7 +1594,7 @@ Call `marrow.dispatch("report", payload, delay)?` from a handler, after the writ
 
 ### The worker
 
-`queue:work` runs jobs until it is told to stop; `queue:drain` stops once nothing is ready. SIGINT (Ctrl+C) and SIGTERM let the job in hand finish first; `kill -9` does not. Both take `--stop-when-empty`, `--sleep=3` (seconds between looks, 1 unless given), `--max-jobs=500` and `--max-time=3600`; a worker under a supervisor that restarts it can use the last two to start afresh now and then. Apps made earlier copy `work` and `run_job` from `starter/main.blood`.
+`queue:work` runs jobs until it is told to stop; `queue:drain` stops once nothing is ready. SIGINT (Ctrl+C) and SIGTERM let the job in hand finish first; `kill -9` does not. Both take `--stop-when-empty`, `--sleep=3` (seconds between looks, 1 unless given), `--max-jobs=500` and `--max-time=3600`; a worker under a supervisor that restarts it can use the last two to start afresh now and then. Apps made earlier copy `work` and `run_job` from `starter/main.blood`. Under systemd set `KillMode=mixed`, or a stop also reaches the process of a job with a timeout: new apps ignore it there, apps made earlier copy the `queue:run` branch.
 
 **After a deploy**, `queue:restart` tells every worker on the database to stop once its job is done, so that the supervisor starts it on the new code. It does not start anything itself. A worker started after the command is not affected.
 
@@ -1620,7 +1620,7 @@ Needs `marrow.queue_migrations(n)` (two versions); apps made earlier must add it
 - `marrow.dispatch_chain([marrow.QueuedJob { name, payload }, ...])` runs jobs one after another.
 - `marrow.dispatch_batch(jobs, marrow.BatchOptions { then_job: "report" })` counts jobs together; `find_batch`, `cancel_batch`. A cancelled batch's jobs still run unless they check. An empty batch is finished at once: `then_job` and `finally_job` are queued.
 - A job dispatched inside a transaction is queued only if it commits.
-- A worker has a job for 5 minutes. A job whose worker dies is taken again after that; if that was its last try, the next worker to look fails it, which frees its unique claim and counts it against its batch.
+- A worker has a job for 5 minutes, renewed every 15 seconds while it runs (`marrow.keep_reserved(job, { => .. })` in `run_job`), so a long job is not run a second time. Apps made earlier copy `run_job`, `record_background` and their `std.tasks.Tasks` needs from `starter/main.blood`; without it, and in `work_connection`, a job with no timeout that passes 5 minutes is run again. A job whose worker dies is taken again after 5 minutes; if that was its last try, the next worker to look fails it, which frees its unique claim and counts it against its batch.
 - `marrow.lock(name, seconds)` returns an owner token or `.None`; `release_lock(name, owner)`, `force_release_lock(name)`.
 
 ### Typed, encrypted, debounced, immediate and background jobs
@@ -1741,7 +1741,7 @@ pub fn order(mut flow: marrow.Flow) -> str needs { sql.Db, std.sys.Clock } {
 - What runs more than once: the code between steps runs on every pass, so keep effects inside steps. A `step` runs at least once: if its worker stops after it acted and before it was recorded, or it takes longer than `lease` seconds and another worker takes over, it runs again, so give outside services a key such as `"${flow.id}:charge"`. A `transaction` step's database writes are committed with its record, so they happen exactly once.
 - A signal sent before the run waits for it is kept; one that arrives after a wait timed out goes to the next wait of that name. A cancelled run finishes the step in hand without recording it.
 - In tests, see [workflow helpers](#database-time-and-fakes).
-- State is in the database and survives restarts. A lost worker's run is taken up again after its lease. Schedule `recover_workflows` to queue runs again whose job was deleted, as by `queue:flush`.
+- State is in the database and survives restarts. A lost worker's run is taken up again after its lease (and not before its job's 5 minutes are up). A run that fails for good is reported to `errors.Reporter` and reaches `jobs.processed` as `.Failed`; it is listed by `workflow:list failed`, not `queue:failed`. A database error gives the run back with its reason, to be tried again after 1, 10, then 60 seconds, and fails it the tenth time; a step result that cannot be stored counts as a failed try of the step. Schedule `recover_workflows` to queue runs again whose job was deleted, as by `queue:flush`.
 
 For steps inside a job of your own, `marrow.step_result` and `marrow.finish_step` let a retried job skip the finished ones. They need `marrow.workflow_migrations(n)`.
 

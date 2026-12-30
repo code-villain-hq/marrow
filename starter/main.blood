@@ -199,7 +199,7 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
 }
 
 /// The background worker, reading a thread's own copy of the settings.
-fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     match try std.sys.EnvMap.from(vars) {
         .Ok(settings) => provide { std.sys.Env.Fixed(settings) } { work_background(stop, log) }
         .Err(_) => std.sys.Stdio.eprintln("the settings could not be copied: background jobs stay queued")
@@ -209,7 +209,7 @@ fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>, log: marrow.Log
 /// A job run here reads the settings as they were when the server started. Mail,
 /// notification and encrypted jobs are refused here, and a job's `timeout` is
 /// not enforced.
-fn work_background(stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+fn work_background(stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     while marrow.next_background_job(stop) is .Some(job) {
         // A run a panic cut short, which ends the server: reported once.
         let told: Option<()> = try report_lost(log)
@@ -232,7 +232,7 @@ fn report_lost(log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, 
     }
 }
 
-fn record_background(job: marrow.Job, log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+fn record_background(job: marrow.Job, log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { sql.Error } {
     // What the job logs, and what stops it, names it.
     let carried = marrow.job_context(job.id)
     let run = marrow.begin_job_run(job)
@@ -240,7 +240,7 @@ fn record_background(job: marrow.Job, log: marrow.LogOptions) needs { sql.Db, st
         jobs.processing(job)
         let done = match marrow.refuse_background(job)? {
             .Some(failed) => failed
-            .None => marrow.settle_job(job, jobs.handle(job))?
+            .None => marrow.settle_job(job, marrow.keep_reserved(job, { => jobs.handle(job) }))?
         }
         marrow.end_job_run(log, report_keys(), run, done)
         jobs.processed(done)
@@ -253,7 +253,7 @@ fn report_keys() -> marrow.SessionConfig needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// A command with its own log lines, query log and span.
-fn observed_console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument } {
+fn observed_console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument } {
     let log = marrow.log_options()?
     // `queue:work` and the like trace and log each job instead.
     let own = log.for_command(command)
@@ -270,7 +270,7 @@ fn observed_console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.s
 }
 
 /// Every command but `serve` and `build`.
-fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.Log } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument } {
+fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.Log, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument } {
     if command == "migrate" {
         let count = marrow.migrate_from_schema(database.migrations())?
         std.sys.Stdio.eprintln("applied $count migration(s)")
@@ -391,7 +391,10 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         marrow.interrupt_schedule()?
         std.sys.Stdio.eprintln("interrupt signal sent")
     } else if command == "queue:run" {
-        // Started by a worker, for one job it has reserved.
+        // Started by a worker, for one job it has reserved. A stop sent to all
+        // of the worker's processes, as systemd may, lets the job finish.
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer marrow.close_signals(move signals)
         let id = std.num.parse_i64(std.os.args().get_cloned(1) ?? "")?
         if marrow.reserved_job(id)? is .Some(job) { run_job(job)? }
     } else if command == "schedule:run" {
@@ -508,7 +511,7 @@ fn scheduled_failed(mut run: marrow.ScheduleRun, task: marrow.Task) -> bool need
 
 /// Works the queue until it is told to stop. SIGINT (Ctrl+C) and SIGTERM let
 /// the job in hand finish first.
-fn work(mut worker: marrow.Worker) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+fn work(mut worker: marrow.Worker) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
     bootstrap.boot()?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer marrow.close_signals(move signals)
@@ -540,7 +543,7 @@ fn work(mut worker: marrow.Worker) needs { sql.Db, std.sys.Env, std.sys.Fs, std.
 }
 
 /// Runs a reserved job and records how it ended.
-fn run_job(job: marrow.Job) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+fn run_job(job: marrow.Job) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
     // What the job logs, and what stops it, names it.
     let log = marrow.log_options()?
     // The context the job was queued with: see `marrow.dispatch_in_context`.
@@ -548,12 +551,14 @@ fn run_job(job: marrow.Job) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Std
     let run = marrow.begin_job_run(job)
     provide { marrow.Logger(log, run.context.clone()), marrow.Context.Logged, marrow.Context.Live(carried), marrow.QueryLog(log, run.context.clone()), errors.Reporter } {
         jobs.processing(job)
+        // Kept reserved while it runs, however long that is.
         let outcome = if job.name == marrow.MAIL_JOB {
-            marrow.deliver_job(job, marrow.mail_config()?)
+            let config = marrow.mail_config()?
+            marrow.keep_reserved(job, { => marrow.deliver_job(job, config) })
         } else if job.name == marrow.NOTIFICATION_JOB {
-            marrow.deliver_notification(job)?
+            marrow.keep_reserved(job, { => try marrow.deliver_notification(job) })?
         } else {
-            jobs.handle(job)
+            marrow.keep_reserved(job, { => jobs.handle(job) })
         }
         let done = marrow.settle_job(job, outcome)?
         marrow.end_job_run(log, report_keys(), run, done)

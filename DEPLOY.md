@@ -68,7 +68,7 @@ Restart=always
 WantedBy=multi-user.target
 ```
 
-`app-worker.service` is the same with `ExecStart=/srv/app/app queue:work` and, under `[Service]`, a `TimeoutStopSec` longer than your longest job. Enable both with `systemctl enable --now app app-worker`.
+`app-worker.service` is the same with `ExecStart=/srv/app/app queue:work` and, under `[Service]`, `KillMode=mixed` (a stop then goes to the worker alone, which finishes its job, and not to the process of a job with a timeout) and a `TimeoutStopSec` longer than your longest job. Enable both with `systemctl enable --now app app-worker`.
 
 ### nginx
 

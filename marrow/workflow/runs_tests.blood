@@ -76,6 +76,20 @@ fn flows(mut flow: Flow) -> str needs { sql.Db, std.sys.Clock } {
         let .Some(_) = flow.step("after", { => logged("after") }) else { return "" }
         return "ran on"
     }
+    if flow.name == "taken" {
+        let id = flow.id
+        let .Some(_) = flow.step("slow", {
+            =>
+            let ran: Result<str, str> = try {
+                // Another worker reserves the job again and takes the run over.
+                let _ = sql"UPDATE workflow_runs SET owner = 'another' WHERE id = $id".exec()?
+                let _ = sql"UPDATE jobs SET attempts = attempts + 1".exec()?
+                logged("slow")
+            } catch { e => .Err("$e") }
+            ran
+        }) else { return "" }
+        return "slow done"
+    }
     flow.unknown()
 }
 
@@ -250,6 +264,82 @@ fn fresh_tables() needs { sql.Db } fails { sql.Error } {
     let schema = sql"SELECT CAST(current_schema() AS TEXT) AS name".query_one<Named>()?.name
     assert schema.starts_with("marrow_t_workflow_runs_")
     sql.Db.exec_script("DROP SCHEMA $schema CASCADE; CREATE SCHEMA $schema")?
+}
+
+fn one_run() -> JobEvent needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let none = Job { id: 0, name: "", payload: "", attempts: 0, max_tries: 0, backoff: "", unique_key: "", chain: "", batch: 0 }
+    let job = reserve_job()? ?? none
+    assert job.id != 0
+    let outcome = run_workflow(job, { flow => flows(mut flow) })
+    settle_job(job, outcome)?
+}
+
+test "a run that fails for good reaches the worker as a failed job" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(run_tables())?
+        let id = start_workflow("flaky", "", WorkflowOptions { tries: 2 })?
+        let first = one_run()?
+        assert first.outcome == .Succeeded
+        pass_time()?
+        let last = one_run()?
+        assert last.outcome == .Failed && last.error == "workflow run $id (flaky) failed: two: not yet"
+        // It is kept as the run, not as a failed job.
+        assert sql"SELECT COUNT(*) FROM jobs".scalar<i64>()? == 0
+        let _ = start_workflow("nothing")?
+        let unknown = one_run()?
+        assert unknown.outcome == .Failed && unknown.error.contains("no workflow is named")
+        let poison = start_workflow("loop", "", WorkflowOptions { tries: 1 })?
+        let .Some(taken) = reserve_job()? else { return }
+        assert claim_run(taken)? is .Some(_)
+        let _ = sql"UPDATE workflow_runs SET leased_until = 1".exec()?
+        pass_time()?
+        let lost = one_run()?
+        assert state(poison)? == "failed" && lost.outcome == .Failed && lost.error.contains("its worker stopped")
+    }
+}
+
+test "a database error gives the run back, with its reason" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(run_tables())?
+        // The last write of a run whose steps all worked: it costs no try.
+        sql.Db.exec_script("CREATE TRIGGER no_end BEFORE UPDATE ON workflow_runs WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'disk gone'); END")?
+        let id = start_workflow("loop", "", WorkflowOptions { tries: 1 })?
+        let broke = one_run()?
+        assert broke.outcome == .Retrying && state(id)? == "pending"
+        assert (find_workflow(id)?.map({ move row => row.error.clone() }) ?? "").contains("Constraint")
+        sql.Db.exec_script("DROP TRIGGER no_end")?
+        pass_time()?
+        let again = one_run()?
+        assert again.outcome == .Succeeded && state(id)? == "completed" && times("tick 0")? == 1
+        // A result the database will not take is a failed try of its step.
+        sql.Db.exec_script("CREATE TRIGGER no_record BEFORE INSERT ON workflow_steps WHEN NEW.step = 'step:one' BEGIN SELECT RAISE(ABORT, 'bad bytes'); END")?
+        let refused = start_workflow("flaky", "", WorkflowOptions { tries: 2 })?
+        let _ = one_run()?
+        assert state(refused)? == "pending"
+        pass_time()?
+        let last = one_run()?
+        assert state(refused)? == "failed" && last.outcome == .Failed
+        assert last.error.contains("one: ") && last.error.contains("Constraint")
+        // A database that keeps failing elsewhere ends the run in the end.
+        sql.Db.exec_script("CREATE TRIGGER no_end BEFORE UPDATE ON workflow_runs WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'disk gone'); END")?
+        let stuck = start_workflow("loop")?
+        for _ in 0..9 {
+            assert one_run()?.outcome == .Retrying
+            pass_time()?
+        }
+        let ended = one_run()?
+        assert state(stuck)? == "failed" && ended.outcome == .Failed && ended.error.contains("Constraint")
+    }
+}
+
+test "a worker whose run was taken over leaves the job alone" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(run_tables())?
+        let id = start_workflow("taken")?
+        let stale = one_run()?
+        assert stale.outcome == .Released && state(id)? == "running"
+        assert sql"SELECT COUNT(*) FROM jobs".scalar<i64>()? == 1
+    }
 }
 
 test "the run tables can be rolled back" {
