@@ -129,7 +129,7 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
             .Some(refused) => refused
             .None => {
                 let signing: Vec<marrow.AuthEvent> = []
-                let signed = marrow.auth_api_heard(req, config, mut signing)
+                let signed = marrow.auth_api_reported(req, config, mut signing)
                 events.heard(config, signing)
                 match signed {
                     .Some(found) => found
@@ -190,7 +190,7 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
         }
     }
     if !exempt && !session.allows(req) { return marrow.secure(errors.respond(req, config, marrow.forbidden())) }
-    let signed = marrow.auth(req, mut session, config)
+    let signed = marrow.auth_reported(req, mut session, config)
     events.heard(config, session.auth_events())
     let response = match signed {
         .Some(answer) => answer
@@ -812,12 +812,24 @@ fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>, log: marrow.Log
 /// not enforced.
 fn work_background(stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     while marrow.next_background_job(stop) is .Some(job) {
+        // A run a panic cut short, which ends the server: reported once.
+        let told: Option<()> = try report_lost(log)
+        if told is .None { std.sys.Stdio.eprintln("lost background jobs could not be read") }
         let recorded: Option<()> = try record_background(job, log)
         if recorded is .None {
             provide { marrow.Logger(log, marrow.LogContext {}), errors.Reporter } {
                 marrow.report_error(report_keys(), "background job ${job.id} could not be recorded")
             }
         }
+    }
+}
+
+fn report_lost(log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    for event in marrow.unrun_failures()? {
+        provide { marrow.Logger(log, marrow.LogContext { id: "job-${event.id}" }), errors.Reporter } {
+            marrow.report_error(report_keys(), "job ${event.id} failed: ${event.error}")
+        }
+        jobs.processed(event)
     }
 }
 
@@ -963,6 +975,9 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
             if command == "queue:clear" { fail Unconfirmed {} }
             fail UnknownJob {}
         }
+    } else if command == "schedule:clear-cache" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        marrow.clear_schedule_locks(scheduled.tasks())?
     } else if command == "schedule:interrupt" {
         let _ = marrow.migrate_from_schema(database.migrations())?
         marrow.interrupt_schedule()?
@@ -2292,16 +2307,51 @@ pub fn auth_table() -> Routes {
 }
 
 /// Answers a sign-in route, or `.None` when the request is for something else.
-/// A failure is logged and answered with a 500. `config` supplies what mailed links need.
+/// A failure is logged with its cause and answered with a 500. `config` supplies what mailed links need.
+/// `auth_reported` also passes it to the app's `ErrorReporter`.
 pub fn auth(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    // Every web request passes here before its route's middleware runs.
-    session.trust_links(config)
-    try { auth_route(req, mut session, config)? } catch {
-        e => {
-            std.sys.Stdio.eprintln("sign-in failed")
+    match auth_outcome(req, mut session, config) {
+        .Ok(answer) => answer
+        .Err(why) => {
+            log_failure(config, why)
             .Some(server_error())
         }
     }
+}
+
+/// `auth`, with a failure's cause going to the `ErrorReporter`, redacted, as
+/// an app's own errors do.
+pub fn auth_reported(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, ErrorReporter } {
+    match auth_outcome(req, mut session, config) {
+        .Ok(answer) => answer
+        .Err(why) => {
+            report_error(config, why)
+            .Some(server_error())
+        }
+    }
+}
+
+/// What `auth_route` answered, or why it could not.
+fn auth_outcome(req: http.Request, mut session: Session, config: SessionConfig) -> Result<Option<http.Response>, str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    // Every web request passes here before its route's middleware runs.
+    session.trust_links(config)
+    let at = failed_path(req)
+    try { .Ok(auth_route(req, mut session, config)?) } catch {
+        std.os.Errno { code } => .Err("$at failed: system error $code")
+        std.Malformed { .. } => .Err("$at failed: stored data could not be read")
+        std.crypto.Argon2Error.InvalidParallelism | std.crypto.Argon2Error.InvalidIterations | std.crypto.Argon2Error.MemoryTooSmall | std.crypto.Argon2Error.PasswordTooLong | std.crypto.Argon2Error.SaltTooShort | std.crypto.Argon2Error.SaltTooLong | std.crypto.Argon2Error.SecretTooLong | std.crypto.Argon2Error.AssociatedDataTooLong | std.crypto.Argon2Error.TagTooShort | std.crypto.Argon2Error.TagTooLong => .Err("$at failed: the password could not be hashed (check the Argon2 settings)")
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => .Err("$at failed: encryption failed")
+        e => .Err("$at failed: $e")
+    }
+}
+
+/// The path a failure is about: never its query or body, which may hold a
+/// password, a token or a code.
+fn failed_path(req: http.Request) -> str { std.text.from_utf8_slice(req.path()) ?? "a sign-in route" }
+
+/// One line on stderr, with what looks like a secret blanked.
+fn log_failure(config: SessionConfig, why: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(safe_error(single_line(why), config.key, config.previous_keys))
 }
 
 fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError, std.Malformed } {
@@ -4091,19 +4141,47 @@ pub fn auth_api(req: http.Request, config: SessionConfig) -> Option<http.Respons
 
 /// `auth_api`, adding the authentication events of the request to `heard`.
 pub fn auth_api_heard(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEvent>) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let failed = ""
+    let answer = token_routes(req, config, mut heard, mut failed)
+    if !failed.is_empty() { log_failure(config, failed) }
+    answer
+}
+
+/// `auth_api_heard`, with a failure's cause going to the `ErrorReporter`.
+pub fn auth_api_reported(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEvent>) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, ErrorReporter } {
+    let failed = ""
+    let answer = token_routes(req, config, mut heard, mut failed)
+    if !failed.is_empty() { report_error(config, failed) }
+    answer
+}
+
+/// The token routes, with why a 500 was answered put in `failed`.
+fn token_routes(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEvent>, mut failed: str) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let path = std.text.from_utf8_slice(req.path()) ?? ""
     if req.route_id() == AUTH + 32 && req.method() == .Delete && path == "/api/tokens/current" {
         return try { .Some(revoke_current(req)?) } catch {
             e => {
-                std.sys.Stdio.eprintln("token revocation failed")
+                failed = "token revocation failed: $e"
                 .Some(api_error(500, "server error"))
             }
         }
     }
     if req.route_id() != AUTH + 26 || req.method() != .Post || path != "/api/tokens" { return .None }
     try { .Some(token_sign_in(req, config, mut heard)?) } catch {
+        std.os.Errno { code } => {
+            failed = "token sign-in failed: system error $code"
+            .Some(api_error(500, "server error"))
+        }
+        std.crypto.Argon2Error.InvalidParallelism | std.crypto.Argon2Error.InvalidIterations | std.crypto.Argon2Error.MemoryTooSmall | std.crypto.Argon2Error.PasswordTooLong | std.crypto.Argon2Error.SaltTooShort | std.crypto.Argon2Error.SaltTooLong | std.crypto.Argon2Error.SecretTooLong | std.crypto.Argon2Error.AssociatedDataTooLong | std.crypto.Argon2Error.TagTooShort | std.crypto.Argon2Error.TagTooLong => {
+            failed = "token sign-in failed: the password could not be hashed (check the Argon2 settings)"
+            .Some(api_error(500, "server error"))
+        }
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => {
+            failed = "token sign-in failed: encryption failed"
+            .Some(api_error(500, "server error"))
+        }
         e => {
-            std.sys.Stdio.eprintln("token sign-in failed")
+            failed = "token sign-in failed: $e"
             .Some(api_error(500, "server error"))
         }
     }
@@ -8352,6 +8430,7 @@ fn built_in() -> Vec<Signature> {
         signature("queue:work", "Work the queue", [], [("queue=", "Queues to take from, first first, as high,default"), ("sleep=", "Seconds to wait when there is no job"), ("max-jobs=", "Stop after so many jobs"), ("max-time=", "Stop after so many seconds"), ("timeout=", "Seconds a job may run"), ("stop-when-empty", "Stop when no job is waiting")]),
         signature("route:list", "List the routes", [], [("path=", "Only paths containing this"), ("name=", "Only names containing this"), ("method=", "Only this HTTP method"), ("middleware", "Show middleware, also -v"), ("json", "Print as JSON")]),
         signature("route:urls", "Write routes/urls.blood: a typed function for each named route"),
+        signature("schedule:clear-cache", "Release the overlap locks of scheduled tasks"),
         signature("schedule:interrupt", "End the sub-minute repeats of runs in progress"),
         signature("schedule:list", "List the scheduled tasks and their next runs"),
         signature("schedule:run", "Run the tasks that are due"),
@@ -30260,7 +30339,7 @@ fn note_failure(event: JobEvent) needs { sql.Db, std.sys.Clock } fails { sql.Err
 }
 
 /// The runs that failed without answering, since the last call: the job's
-/// worker died on its last try, it ran past its `retry_for`, or it was killed
+/// worker died (a panic ends it), it ran past its `retry_for`, or it was killed
 /// for its timeout. Each is returned once, to whichever worker asks first, for
 /// the hook that `settle_job`'s event goes to. One not asked for is forgotten
 /// after a day. Needs `service_migrations`.
@@ -30279,6 +30358,27 @@ pub fn unrun_failures() -> Vec<JobEvent> needs { sql.Db } fails { sql.Error } {
 
 fn read_unrun_note(text: str) -> Option<UnrunNote> {
     try { .Some(std.json.decode<UnrunNote>(text.clone())?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// A run whose worker stopped, as a panic stops it, with tries left: noted
+/// once for `unrun_failures`, as nothing else would report it. The job stays
+/// ready to be taken again.
+fn note_lost_runs(named: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let lost = if named {
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout FROM jobs WHERE error = '' AND attempts > 0 AND attempts < max_tries AND available <= $now AND available <> 0"
+    } else {
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout FROM jobs WHERE error = '' AND attempts > 0 AND attempts < max_tries AND available <= $now AND available <> 0"
+    }
+    for job in lost.query_as<Job>()? {
+        let id = job.id
+        let attempt = job.attempts
+        let why = "its worker stopped before it finished"
+        if sql"UPDATE jobs SET error = $why WHERE id = $id AND attempts = $attempt AND error = '' AND available <= $now".exec()? == 1 {
+            let queue = if named { job.queue.clone() } else { kept_queue(id)? }
+            note_failure(JobEvent { id, name: job.name.clone(), queue, attempt, outcome: .Retrying, error: why })?
+        }
+    }
 }
 
 /// Only the run that has the job may give it back.
@@ -31311,6 +31411,7 @@ fn fail_lost_jobs(named: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error
         fail_unrun(found, "its worker stopped before it finished")?
     }
     fail_released_and_lost(named)?
+    note_lost_runs(named)?
 }
 
 /// The queue of a job read without it, as an app may not have the column.
@@ -31775,7 +31876,7 @@ pub fn run_isolated(job: Job, seconds: i64) needs { sql.Db, std.sys.Clock, std.s
         command.stderr = .Inherit
         std.sys.timeout(mut command, seconds.to_u64() * 1_000_000_000)
         match std.sys.Process.run_status(command)?.status {
-            .Code { code } => if code == 0 { "its process did not record an outcome: does main.blood have `queue:run`?" } else { "its process ended with code $code" }
+            .Code { code } => if code == 0 { "its process did not record an outcome: does main.blood have `queue:run`?" } else { if code == 101 { "it panicked: its process ended with code $code" } else { "its process ended with code $code" } }
             .Signal { number } => "its process was ended by signal $number"
             .Unknown => "its process ended without a status"
         }
@@ -32500,6 +32601,21 @@ pub fn schedule_list(tasks: Vec<Task>) -> str needs { sql.Db, std.sys.Clock, std
         rows.push(row)
     }
     text_table(headers, rows)
+}
+
+/// `schedule:clear-cache`: gives up the overlap lock of each task that holds
+/// one, for a run that was killed before it could. A run that is still going
+/// is no longer protected. Which server has a `one_server` task's minute, and
+/// every other lock, stays.
+pub fn clear_schedule_locks(tasks: Vec<Task>) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let cleared = false
+    for task in tasks {
+        if task.overlap <= 0 || !cache_has("marrow_lock:${overlap_name(task.name)}")? { continue }
+        force_release_lock(overlap_name(task.name))?
+        std.sys.Stdio.eprintln("Overlap lock cleared for `${task.name}`.")
+        cleared = true
+    }
+    if !cleared { std.sys.Stdio.eprintln("No overlap locks found.") }
 }
 
 fn next_run_text(task: Task, now: i64) -> str needs { std.sys.Fs } {
@@ -33603,6 +33719,8 @@ const SHOWN_BODY: u64 = 1200
 pub struct TestResponse {
     pub response: http.Response
     pub config: SessionConfig
+    /// What `client()` sent, shown when an assertion fails; empty otherwise.
+    pub request: str = ""
 }
 
 pub fn tested(move response: http.Response, move config: SessionConfig = testing_config()) -> TestResponse {
@@ -33616,7 +33734,8 @@ priv fn TestResponse.check(t: TestResponse, problem: Option<str>) needs { std.te
 
 /// The status, the telling headers, the session's errors and the start of the body.
 fn TestResponse.summary(t: TestResponse) -> str {
-    let out = "status ${t.response.status}"
+    let out = if t.request.is_empty() { "" } else { "request: ${t.request}\n" }
+    out.push("status ${t.response.status}")
     if !t.response.content_type.is_empty() { out.push(", ${t.response.content_type}") }
     if t.response.header("Location") is .Some(at) { out.push("\nlocation: $at") }
     if t.session_data() is .Some(data) {
@@ -34177,11 +34296,11 @@ pub fn TestClient.send(c: TestClient, method: http.Method, path: str) -> TestRes
         take_cookies(mut jar, response)
         check_links(response, at)
         let next: Option<str> = if c.follow { redirect_target(response, c.config.url) } else { .None }
-        let .Some(target) = next else { return tested(response, c.config_copy()) }
+        let .Some(target) = next else { return client_response(response, c.config_copy(), method, path, at) }
         hops += 1
         if hops > MAX_REDIRECTS {
             std.test.fail_msg("followed $MAX_REDIRECTS redirects without arriving at a page; the last led to $target")
-            return tested(response, c.config_copy())
+            return client_response(response, c.config_copy(), method, path, at)
         }
         // Only 307 and 308 repeat the method and the body.
         if response.status != 307 && response.status != 308 {
@@ -34190,6 +34309,24 @@ pub fn TestClient.send(c: TestClient, method: http.Method, path: str) -> TestRes
         }
         at = target
     }
+}
+
+/// `tested`, naming the request, so that a failed assertion says which of a
+/// test's requests it was about.
+fn client_response(move response: http.Response, move config: SessionConfig, method: http.Method, path: str, arrived: str) -> TestResponse {
+    let verb = match method {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Patch => "PATCH"
+        .Delete => "DELETE"
+        .Options => "OPTIONS"
+        _ => "request"
+    }
+    let made = tested(response, move config)
+    made.request = if arrived == path { "$verb $path" } else { "$verb $path (redirected to $arrived)" }
+    made
 }
 
 /// Fails the test on what would otherwise pass in silence or without a reason.
