@@ -11,7 +11,7 @@ blood build app.main --release --opt 3 --lto full -o app
 ./app build
 ```
 
-The last two flags made requests about 15% faster than a plain `blood build`.
+The last two flags made requests about 15% faster than a plain `blood build`. `--lto full` is slow to rebuild: in a new app on a busy 12-CPU Mac, a rebuild after a one-line change took over 7 minutes with it and under 30 seconds with `--lto thin`, whose binary was 6% larger (times on an idle machine are much shorter). Use `thin` while you try things out on a release build. Request speed with `thin` has not been measured, so ship `full`.
 
 `./app build` needs no database. It writes fixed public pages to `dist/` and compiles `islands/` into `public/islands/`; for islands it needs `blood` on the `PATH` (or `BLOOD`) and `wasm-ld` (`BLOOD_WASM_LD`) on the build machine. It exits with an error if a page cannot be prebuilt.
 
@@ -38,12 +38,12 @@ Set these in the environment or in `.env` (never commit it):
 
 ## Run
 
-The server listens on localhost only. Put a reverse proxy that terminates HTTPS in front of it. Have it append or set `X-Forwarded-For` (nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, Caddy does it by default) and set `APP_TRUST_PROXY=true`.
+The server listens on localhost only. Put a reverse proxy that terminates HTTPS in front of it. With `APP_URL` set, a request for another host gets a 400, so the proxy must pass the visitor's `Host` through (nginx does not by default: `proxy_set_header Host $host;`; Caddy does), or set `APP_TRUST_FORWARDED` ([Body limits and proxies](README.md#body-limits-and-proxies)). Have it append or set `X-Forwarded-For` (nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, Caddy does it by default) and set `APP_TRUST_PROXY=true`.
 
 - `./app` serves, applies pending migrations as it starts, and builds the public pages with a fixed address (the home page and resource lists) before it listens. SIGTERM lets open requests finish.
 - Let the proxy keep connections to the app open (nginx: an `upstream` with `keepalive`, `proxy_http_version 1.1` and `proxy_set_header Connection ""`).
 - Many new connections at once can be refused by the system's listen queue. Raise it on a busy server (`net.core.somaxconn` on Linux, `kern.ipc.somaxconn` on macOS, where it is 128).
-- Allow memory for sign-ins: each password being checked takes about 19 MiB, and it is not all given back. With 60 threads, expect up to several hundred MB.
+- Allow memory for sign-ins: each password being checked takes about 19 MiB (more if you raise `ARGON_MEMORY`), and it is not all given back. At most `PASSWORD_HASHES` requests with a password are handled at once, the number of CPUs unless set, so allow at least that many times 19 MiB.
 - One serving process uses several CPUs through its threads; there is no need to start several. This has been measured on macOS only.
 - `./app queue:work` delivers queued mail and jobs. Keep it running with your process supervisor, set to restart it when it exits. On SIGTERM it finishes the job in hand first, so give the supervisor's stop timeout more than your longest job (systemd: `TimeoutStopSec`). After deploying a new build run `./app queue:restart`: each worker stops after its job and the supervisor starts the new one (systemd: `Restart=always`).
 - Cron, once a minute: `* * * * * cd /path/to/app && ./app schedule:run`
@@ -66,7 +66,11 @@ location / {
     add_header X-Content-Type-Options nosniff;
     try_files $prebuilt$uri/index.html @app;
 }
-location @app { proxy_pass http://127.0.0.1:3000; }
+location @app {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
 ```
 
 A prebuilt page with an island also needs `script-src 'self' 'wasm-unsafe-eval'` in that policy. Run `./app build` again on every deploy. This configuration has not been tried.

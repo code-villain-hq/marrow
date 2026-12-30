@@ -1,12 +1,24 @@
 # Marrow
 
-A small Rails/Laravel-style web framework written in Blood (first slice).
+A small Rails/Laravel-style web framework written in Blood. It is not at parity with Laravel: [PARITY.md](PARITY.md) lists what Laravel Rust has and Marrow does not. To put an app online, see [DEPLOY.md](DEPLOY.md).
 
-- `marrow/`: the framework: resource routes, form params, validation, auto-escaped layout and form helpers, responses, signed-cookie sessions and CSRF tokens.
+- `marrow/`: the framework: routing, validation, views, sessions and CSRF, accounts, database, cache, queues, scheduling, mail and testing.
 - `cli/` and `starter/`: the `marrow new` command and the files it writes.
 - `blog/`: an example app: a `Post` model on SQLite, a controller, views, migrations and tests.
 
+## Contents
+
+- **Start:** [New project](#new-project) · [Run the example](#run-the-example) · [In an app](#in-an-app) · [Layout](#layout) · [Adding a resource](#adding-a-resource) · [Generators](#generators) · [Command arguments and prompts](#command-arguments-and-prompts)
+- **Routes, requests and responses:** [Routing](#routing) · [Query strings and JSON bodies](#query-strings-and-json-bodies) · [Content negotiation](#content-negotiation) · [Redirects with data, old input and form helpers](#redirects-with-data-old-input-and-form-helpers) · [Cookies](#cookies) · [Content-Security-Policy](#content-security-policy) · [Shared view data and fragments](#shared-view-data-and-fragments) · [Downloads](#downloads) · [Cache headers](#cache-headers) · [CORS](#cors) · [Trusted hosts](#trusted-hosts) · [Body limits and proxies](#body-limits-and-proxies) · [Errors and validation](#errors-and-validation)
+- **Pages:** [Caching and public pages](#caching-and-public-pages) · [Prebuild and prefetch](#prebuild-and-prefetch) · [Islands](#islands) · [Your own markup for the built-in pages](#your-own-markup-for-the-built-in-pages) · [Account page and styles](#account-page-and-styles)
+- **Database:** [PostgreSQL](#postgresql) · [Generated resources](#generated-resources) · [Pagination](#pagination) · [Queries and scopes](#queries-and-scopes) · [Transactions](#transactions) · [Writes that arrive at once](#writes-that-arrive-at-once) · [Migrations and failed jobs](#migrations-and-failed-jobs) · [Schema builder](#schema-builder) · [Factories and seeders](#factories-and-seeders)
+- **Accounts and security:** [Policies](#policies) · [API](#api) · [Accounts and API](#accounts-and-api) · [Authentication events](#authentication-events) · [Two-factor and notifications](#two-factor-and-notifications) · [Sessions and CSRF](#sessions-and-csrf) · [Encryption and key rotation](#encryption-and-key-rotation)
+- **Services:** [File storage](#file-storage) · [Sending mail](#sending-mail) · [Mail extras](#mail-extras) · [Application cache](#application-cache) · [Notifications](#notifications) · [Events](#events) · [Broadcasting](#broadcasting) · [Limits and schedules](#limits-and-schedules) · [Workflows](#workflows) · [Flags, commands, pages and languages](#flags-commands-pages-and-languages) · [Settings, packages, ticks and one binary](#settings-packages-ticks-and-one-binary)
+- **Running and testing:** [Logging](#logging) · [Serving](#serving) · [Helpers](#helpers) · [Testing requests, responses, jobs and mail](#testing-requests-responses-jobs-and-mail) · [Database assertions](#database-assertions)
+
 ## New project
+
+Marrow needs Blood 0.0.26 (`blood toolchain install 0.0.26`, then `blood toolchain default 0.0.26`).
 
 Build the `marrow` command once, from this folder:
 
@@ -18,6 +30,15 @@ Then, anywhere:
 
 ```bash
 marrow new shop
+```
+
+In the new folder, lock its packages once, then test and run it:
+
+```bash
+cd shop
+blood pkg lock
+blood test
+blood run
 ```
 
 [UPGRADE.md](UPGRADE.md) takes an app made by an earlier Marrow to this one.
@@ -51,6 +72,7 @@ The blog listens on http://localhost:3000 and keeps its data in `blog.db` in the
 ## In an app
 
 ```bash
+blood test                       # every test; one of them: see Testing
 blood run                        # serve
 blood run -- migrate             # also: migrate:status, migrate:rollback [--step=N]
 blood run -- db:seed             # or db:seed posts, one seeder; --force in production
@@ -80,11 +102,9 @@ Apps made before roles existed need `marrow.role_migrations(n)` in their migrati
 
 `marrow make:resource reply comment:references body:text` adds a `comment_id` column that must point at an existing comment, and is deleted with it. Its forms offer a drop-down of comments, named by their first column that is not a reference; `?comment_id=3` on the create page selects one.
 
-For a generated upload, use a [`file` or `image` column](#file-and-image-columns). By hand, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. Pass `true` as the last argument of `marrow.resources` to accept larger requests.
+For a generated upload, use a [`file` or `image` column](#file-and-image-columns). By hand, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. A route that takes files says so to accept larger requests: `r.resource("posts", "/posts", POSTS, true)`.
 
 **What a handler may do** is what `needs` and `fails` say on it and on `answer` and `dispatch` in `routes/web.blood`: a new app's allow the database, the clock, files and randomness (`store_upload`). `marrow.send_mail` also needs `std.sys.Env`, so send mail from a [job](#generators) (`marrow.dispatch`) or add it up to the `App.Web` layer and the tests that provide it. Apps made earlier copy the two signatures from `starter/routes/web.blood` and the `IoError` and `Errno` arms from `starter/app.blood`.
-
-[PARITY.md](PARITY.md) lists what Laravel Rust has and Marrow does not.
 
 ## PostgreSQL
 
@@ -690,7 +710,7 @@ The server keeps only that shared part and adds each visitor's own parts per req
 
 **Warming.** `serve` calls `marrow.warm(routes.table())` after migrating: it asks for every public page without `{...}` in its path as a signed-out visitor, so the home page and resource lists are built before the first visitor arrives. A deploy restarts the server, so it warms too.
 
-**When a stored page is dropped.** Triggers count every write in the database (table `marrow_versions`), so a write by any thread, server process, `queue:work`, `db:seed` or a database shell is seen on the next request. Creating, altering or dropping a table counts too. Writes to `login_attempts`, `rate_hits`, `user_sessions`, `jobs` and `schema_migrations` do not: a public page that reads those, or whose query depends on the time, can be up to 60 seconds old. The cache is in memory, per worker: 200 pages, 200 KB a page, 8 MB in all, least recently used dropped first. A public page that writes to the database is shown but not kept. An old page is never shown after a write: the next request builds the new one while it waits, which takes well under a millisecond for the generated pages with 2,000 records.
+**When a stored page is dropped.** Triggers count every write in the database (table `marrow_versions`), so a write by any thread, server process, `queue:work`, `db:seed` or a database shell is seen on the next request. Creating, altering or dropping a table counts too. Writes to `login_attempts`, `rate_hits`, `user_sessions`, `jobs` and `schema_migrations` do not: a public page that reads those, or whose query depends on the time, can be up to 60 seconds old. The cache is in memory, one for each server process: 200 pages, 200 KB a page, 8 MB in all, least recently used dropped first. A public page that writes to the database is shown but not kept. An old page is never shown after a write: the next request builds the new one while it waits, which takes well under a millisecond for the generated pages with 2,000 records.
 
 Run migrations with `marrow.migrate`, not `sql.migrate`. Blood 0.0.26 refuses `ALTER TABLE ... RENAME` and `DROP COLUMN` while the database holds triggers; `marrow.migrate` and `migrate:rollback` remove them first (`marrow.unwatch`) and the next cached page puts them back.
 
@@ -1042,6 +1062,8 @@ Apps made earlier add `http/abilities.blood` as in `starter/`, and the `can:` br
 
 **Shared pages and policies.** A generated model also has `open()`, true at first: every guest may see every record, so its list and record pages are built once and shared. **When `can_view` refuses anyone, make `open()` return false.** The pages are then built for each visitor, sent `private, no-store`, and filtered by `can_view`; the list is filtered before it is split into pages, which reads every matching record, so for large tables put the rule into the model's `count` and `page` too. If you forget, nothing leaks into a shared page, because a shared page is built as a guest and leaves out what a guest may not see; but its owner cannot see it there either, and the page count still includes it.
 
+**A parent's page is shared by the parent's `open()`, not the child's.** While it is shared, its child list is the guest's, so children only their owner may see are missing there, even for the owner, and the list can look empty. Make the parent's `open()` return false too.
+
 `can_view` also filters what other resources show of the record: the children on a parent's page, parent names in lists and reference drop-downs. Not covered: `make:pivot` accessors, your own queries, and "is already taken" on a unique column, which tells that a value exists. Pages you make public yourself with `public_live` are yours to check; a route with middleware is never public.
 
 Resources made earlier have `can_change` returning `bool` and keep working. Adding policies to one means editing it by hand, as a fresh resource shows; a child generated later filters it only if the parent has `can_view` (and then needs `open` and `visible` too).
@@ -1090,7 +1112,7 @@ A token is shown once, when it is made; only its digest is stored. There are thr
   ```
 
   The answer is 201 with `{"token": "mt_..", "scopes": [..]}`. `code` is an authenticator or recovery code and is needed only when two-factor sign-in is on; without `scopes` the token has full access, and without `expires_in_days` (1 to 3650) it does not expire. Wrong input is a 422 and too many tries a 429. It shares the sign-in page's limits, 5 tries a minute for an address (and by client address behind a trusted proxy), and the second step's 5 codes a minute.
-- On the server: `blood run -- token:create <email> <name> [days] [scopes]`.
+- On the server: `blood run -- token:create <email> <name> [days] [scopes]`. `token:revoke <email>` removes all of an account's tokens.
 
 **Scopes** limit what a token may do. They are names of your choosing: declare them in the `SessionConfig` as `token_scopes: ["posts.read", "posts.write"]`, so `/tokens` can offer them and `/api/tokens` accept them, and ask for one with route middleware:
 
@@ -1461,6 +1483,10 @@ marrow.query("posts").select(["user_id"]).select_count("total").select_sum("view
 - `marrow make:migration <name> [column...]` adds a numbered file to `database/migrations/` and lists it. `create_tags name:string:unique` makes a table; `add_slug_to_posts slug:string:nullable:unique` adds columns, each of which must be nullable or have a default. Without columns, any other name gives a blank file whose line in `database/migrations.blood` is commented out until you have written it. It does not change your models: add the fields yourself.
 - `queue:failed` lists jobs that used up their tries. `queue:retry` queues all of them again, `queue:retry 4 9` those two. `queue:forget 4` deletes one for good and `queue:flush` all of them; `queue:flush --hours=48` only those that failed at least 48 hours ago, and `queue:prune-failed` (for cron) those older than a day, or `--hours=N`. A job on its last try that a worker still has is left out of all of these. Going by age needs `all.append_move(marrow.failed_time_migrations(n))` (one version); jobs that failed before it count as old. Apps made earlier copy the failed-jobs branch of `starter/main.blood`.
 
+### Dispatching a job
+
+Call `marrow.dispatch("report", payload, delay)?` from a handler, after the write it follows, and add `std.sys.Clock` to that handler's `needs`. To queue it only if the write commits, dispatch inside [`marrow.transaction`](#deadlock-retries-nesting-and-work-after-the-commit). A generated model hook such as `created` cannot dispatch as it stands: `dispatch` needs the clock, so the hook's `needs` would have to be added to `create` and every generated signature that calls it.
+
 ### The worker
 
 `queue:work` runs jobs until it is told to stop; `queue:drain` stops once nothing is ready. SIGINT (Ctrl+C) and SIGTERM let the job in hand finish first; `kill -9` does not. Both take `--stop-when-empty`, `--sleep=3` (seconds between looks, 1 unless given), `--max-jobs=500` and `--max-time=3600`; a worker under a supervisor that restarts it can use the last two to start afresh now and then. Apps made earlier copy `work` and `run_job` from `starter/main.blood`.
@@ -1482,10 +1508,6 @@ Needs `marrow.queue_migrations(n)` (two versions); apps made earlier must add it
 - A job dispatched inside a transaction is queued only if it commits.
 - A worker has a job for 5 minutes. A job whose worker dies is taken again after that; if that was its last try, the next worker to look fails it, which frees its unique claim and counts it against its batch.
 - `marrow.lock(name, seconds)` returns an owner token or `.None`; `release_lock(name, owner)`, `force_release_lock(name)`.
-
-Needs Blood 0.0.26 (`blood toolchain install 0.0.26`, then `blood toolchain default 0.0.26`).
-
-See [DEPLOY.md](DEPLOY.md) to put an app online.
 
 ### Typed, encrypted, debounced, immediate and background jobs
 
@@ -1529,7 +1551,7 @@ The jobs stay in the table until they run. A thread cannot share `std.sys.Env`, 
 
 **Sync.** `marrow.dispatch_or_run("report", "7", { job => jobs.handle(job) })?` queues the job, or, with `QUEUE_CONNECTION=sync`, runs it at once: no delay, one try, `marrow.SyncJobFailed` if it fails or calls `fail_job_now`, and nothing recorded. As in Laravel Rust, a job released, deleted or stopped by middleware is a successful dispatch and is not run again. Each sync run has its own negative `job.id` (0 without the `cache` table). Inside a transaction a sync one fails instead of running for writes not yet committed; call it from the `run` of `marrow.transaction` (`work.after_commit`). A plain `dispatch`, mail and notifications are still queued: Blood cannot keep the handler in a value for them to call.
 
-There is no Redis or SQS driver. A **queue connection** is another database that holds jobs, such as a second SQLite file: hold it as [below](#more-than-one-database) under a name, migrate it with the queue's migrations (and `service_migrations`, for locks and the cache), and dispatch with `marrow.dispatch_on("mail", name, payload)`, or put any dispatch inside `provide { marrow.On("mail") } { .. }`. A dispatch there is not part of a transaction of the default database. `queue:work` does not choose a connection; `marrow.work_connection("mail", { job => jobs.handle(job) })?`, from a command of your own, runs what is ready and returns. It applies no per-job timeout, and a handler that calls `release_job` or `fail_job_now` must do so inside `provide { marrow.On("mail") }`.
+There is no Redis or SQS driver. A **queue connection** is another database that holds jobs, such as a second SQLite file: hold it as [below](#several-databases) under a name, migrate it with the queue's migrations (and `service_migrations`, for locks and the cache), and dispatch with `marrow.dispatch_on("mail", name, payload)`, or put any dispatch inside `provide { marrow.On("mail") } { .. }`. A dispatch there is not part of a transaction of the default database. `queue:work` does not choose a connection; `marrow.work_connection("mail", { job => jobs.handle(job) })?`, from a command of your own, runs what is ready and returns. It applies no per-job timeout, and a handler that calls `release_job` or `fail_job_now` must do so inside `provide { marrow.On("mail") }`.
 
 ### Job control: release, middleware, limits, events, pruning
 
@@ -1543,7 +1565,7 @@ Needs `marrow.job_control_migrations(n)` (two versions, after `queue_name_migrat
 - `jobs.processing(job)` before each run, and `marrow.unrun_failures()` for runs that failed without answering (worker lost, `retry_for` passed, killed for its timeout), are wired in `main.blood` of new apps; earlier apps need these lines there: `jobs.processing(job)` before `let outcome` in `run_job`, and in `work`, `let next = marrow.reserve_from(..)?`, then `for event in marrow.unrun_failures()? { jobs.processed(event) }`, then `if next is .Some(job)`.
 - `queue:prune-batches` (for cron) deletes batches that ended over 24 hours ago (`--hours=N`); `--unfinished=N` and `--cancelled=N` also those made that long ago.
 
-## Schema and workflows
+## Schema builder
 
 ```blood
 marrow.create_table("notes").id().string("title").date("due").nullable().boolean("done").timestamps().build()
@@ -1551,35 +1573,10 @@ marrow.alter_table("notes").string("state").default_text("open").rename_column("
 ```
 
 - Columns: `id`, `string`, `text`, `long_text`, `char(name, n)`, `integer`, `big_integer`, `float`, `binary`, `boolean` (`false` unless told otherwise), `date`, `time`, `year`, `timestamp`, `ulid`, `ip_address`, `references`, `timestamps` for `created_at` and `updated_at`, and `soft_deletes` for a nullable `deleted_at`.
-- `api` also adds a JSON API at `/api/<names>`: `GET` and `POST` on the list, `GET`, `PUT` and `DELETE` on one record, behind the `token` middleware, with the same validation and policies as the pages, and a test of it. `PUT` replaces the whole record. The API has no `deleted_at` or timestamp fields. Apps made earlier need a `// marrow:api` line in `routes/api.blood`, above its final 404.
 - Change the column just added with `nullable`, `default_text`, `default_int`, `default_bool` or `default_now`. A nullable reference is emptied, not deleted, when its parent goes.
 - Table: `unique`, `index`, `drop_index`, `rename_column`, `drop_column`, `rename`. Indexes are named `<table>_<columns>_index` or `_unique`. Drop a column's index before the column.
 - On an existing table an added column must be `nullable` or have a default (SQLite refuses `default_now` there), and `timestamps` adds two nullable columns.
 - Do not edit a migration once it has run. `marrow.nullable(name, kind)` is gone: use `.string(name).nullable()`.
-
-- `marrow.step_result` and `marrow.finish_step` let a retried job skip finished steps. Needs `marrow.workflow_migrations(n)`.
-
-### Running workflows
-
-A workflow is a function that is run from its top each time the run moves on. Finished steps return their recorded result instead of running again, so it must take the same steps in the same order. Where it has to stop, a call answers `.None` or `false` and the function returns.
-
-```blood
-pub fn order(mut flow: marrow.Flow) -> str needs { sql.Db, std.sys.Clock } {
-    let .Some(receipt) = flow.step("charge", { => charge(flow.input) }) else { return "" }
-    if !flow.sleep("cooling off", 3600) { return "" }
-    let .Some(answer) = flow.wait_for("approval", 86400) else { return "" }
-    let .Some(_) = flow.transaction("ship", { tx => provide { sql.InTx(tx.id()) } { ship(flow.input) } }) else { return "" }
-    receipt
-}
-```
-
-- Opt in: add `all.append_move(marrow.workflow_run_migrations(n))` (two versions; also `workflow_migrations` and `queue_migrations`) and, in `jobs/handle.blood`, `if job.name == marrow.WORKFLOW_JOB { return marrow.run_workflow(job, { flow => if flow.name == "order" { workflows.order(mut flow) } else { flow.unknown() } }) }`, adding `sql.Db` and `std.sys.Clock` to `handle`'s `needs`. A queue worker moves runs along.
-- `marrow.start_workflow("order", input, marrow.WorkflowOptions { tries: 3, lease: 300 })` returns the run's id. `find_workflow`, `list_workflows`, `cancel_workflow`, `signal_workflow(id, "approval", payload)`, `retry_workflow`, `recover_workflows` and `prune_workflows` manage runs. Once those migrations are added, new apps have the commands `workflow:list [status]`, `show`, `cancel`, `retry`, `signal <id> <name> [payload]`, `recover` and `prune [hours]`; an app made earlier calls `marrow.workflow_command(std.os.args())` for them from `main.blood`.
-- A step returns `.Ok(result)` or `.Err(reason)`. `.Err` is tried again after 10 seconds, then 20 and so on; after `tries` the run is `failed`, and `retry_workflow` carries on from that step.
-- What runs more than once: the code between steps runs on every pass, so keep effects inside steps. A `step` runs at least once: if its worker stops after it acted and before it was recorded, or it takes longer than `lease` seconds and another worker takes over, it runs again, so give outside services a key such as `"${flow.id}:charge"`. A `transaction` step's database writes are committed with its record, so they happen exactly once.
-- A signal sent before the run waits for it is kept; one that arrives after a wait timed out goes to the next wait of that name. A cancelled run finishes the step in hand without recording it.
-- In tests, see [workflow helpers](#database-time-and-fakes).
-- State is in the database and survives restarts. A lost worker's run is taken up again after its lease. Schedule `recover_workflows` to queue runs again whose job was deleted, as by `queue:flush`.
 
 ### Column types and changes
 
@@ -1639,6 +1636,30 @@ provide { marrow.On("reports") } { let total = monthly_total()? }
 
 For PostgreSQL, hold `sql.pg.Pooled(pool), marrow.Postgres`. A second name is held by providing its database and `Connections.Hold` again inside the first. A name that is not held fails with `sql.Error.Usage`, and each connection has its own transactions. Code that needs `marrow.Connections` passes it up to `app.blood` and `main.blood` like any service, so tests of those provide `marrow.Connections.None`.
 
+## Workflows
+
+A workflow is a function that is run from its top each time the run moves on. Finished steps return their recorded result instead of running again, so it must take the same steps in the same order. Where it has to stop, a call answers `.None` or `false` and the function returns.
+
+```blood
+pub fn order(mut flow: marrow.Flow) -> str needs { sql.Db, std.sys.Clock } {
+    let .Some(receipt) = flow.step("charge", { => charge(flow.input) }) else { return "" }
+    if !flow.sleep("cooling off", 3600) { return "" }
+    let .Some(answer) = flow.wait_for("approval", 86400) else { return "" }
+    let .Some(_) = flow.transaction("ship", { tx => provide { sql.InTx(tx.id()) } { ship(flow.input) } }) else { return "" }
+    receipt
+}
+```
+
+- Opt in: add `all.append_move(marrow.workflow_run_migrations(n))` (two versions; also `workflow_migrations` and `queue_migrations`) and, in `jobs/handle.blood`, `if job.name == marrow.WORKFLOW_JOB { return marrow.run_workflow(job, { flow => if flow.name == "order" { workflows.order(mut flow) } else { flow.unknown() } }) }`, adding `sql.Db` and `std.sys.Clock` to `handle`'s `needs`. A queue worker moves runs along.
+- `marrow.start_workflow("order", input, marrow.WorkflowOptions { tries: 3, lease: 300 })` returns the run's id. `find_workflow`, `list_workflows`, `cancel_workflow`, `signal_workflow(id, "approval", payload)`, `retry_workflow`, `recover_workflows` and `prune_workflows` manage runs. Once those migrations are added, new apps have the commands `workflow:list [status]`, `show`, `cancel`, `retry`, `signal <id> <name> [payload]`, `recover` and `prune [hours]`; an app made earlier calls `marrow.workflow_command(std.os.args())` for them from `main.blood`.
+- A step returns `.Ok(result)` or `.Err(reason)`. `.Err` is tried again after 10 seconds, then 20 and so on; after `tries` the run is `failed`, and `retry_workflow` carries on from that step.
+- What runs more than once: the code between steps runs on every pass, so keep effects inside steps. A `step` runs at least once: if its worker stops after it acted and before it was recorded, or it takes longer than `lease` seconds and another worker takes over, it runs again, so give outside services a key such as `"${flow.id}:charge"`. A `transaction` step's database writes are committed with its record, so they happen exactly once.
+- A signal sent before the run waits for it is kept; one that arrives after a wait timed out goes to the next wait of that name. A cancelled run finishes the step in hand without recording it.
+- In tests, see [workflow helpers](#database-time-and-fakes).
+- State is in the database and survives restarts. A lost worker's run is taken up again after its lease. Schedule `recover_workflows` to queue runs again whose job was deleted, as by `queue:flush`.
+
+For steps inside a job of your own, `marrow.step_result` and `marrow.finish_step` let a retried job skip the finished ones. They need `marrow.workflow_migrations(n)`.
+
 ## Account page and styles
 
 - `/account` changes name, email and password.
@@ -1657,6 +1678,7 @@ marrow make:resource event title:string venue:references:nullable done:boolean d
 - A column is `name:type` (`string`, `text`, `integer`, `boolean`, `date`, `timestamp`, `file`, `image`) or `other:references`, followed by `:nullable`, `:unique`, `:hidden` and, last, `:default=value`. `timestamps` adds `created_at` and `updated_at`.
 - `name:uuid` or `name:ulid` adds a unique key the model fills when a record is saved; see [UUID and ULID keys](#uuid-and-ulid-keys).
 - Forms use number, checkbox, date and date-and-time inputs, and each value is validated. Nullable columns are `Option` fields in the model, and may be left blank. A default fills the new-record form and the database column.
+- `api` also adds a JSON API at `/api/<names>`: `GET` and `POST` on the list, `GET`, `PUT` and `DELETE` on one record, behind the `token` middleware, with the same validation and policies as the pages, and a test of it. `PUT` replaces the whole record. The API has no `deleted_at` or timestamp fields. Apps made earlier need a `// marrow:api` line in `routes/api.blood`, above its final 404.
 - Times are UTC, stored as `YYYY-MM-DD HH:MM:SS`; the form says so and does not convert from the visitor's time zone.
 - With `timestamps`, `update` moves `updated_at` and leaves `created_at` alone, whatever the struct holds. (This changed: new models have no `revise`, and older ones keep theirs.)
 - A boolean cannot be nullable or unique, and SQL keywords such as `order` or `on` cannot name columns. A default may not contain quotes, backslashes, `$`, braces, `;`, `?` or `__`.
@@ -1965,6 +1987,8 @@ let result = marrow.Process.new("git", ["log", "-1"]).in_dir(repo).timeout(30).r
 
 ## Testing requests, responses, jobs and mail
 
+**One test.** A failure ends with a `rerun:` line naming the test in full, quoted: `blood test 'app.a visitor can register, sign out and sign in again' --engine native`. Copy the whole name, namespace and all. `blood test -k 'register'` runs every test whose name contains the text.
+
 `marrow.tested(response)` wraps what `http.call` returned. Its assertions chain, and a failure says what was expected and what the response held instead: the status, `Location`, session errors and the start of the body.
 
 ```blood
@@ -2018,12 +2042,22 @@ There are no view-data assertions: a handler calls a typed view function and the
 
 ### One job, commands and notifications
 
+A test that runs a job provides what `jobs.handle` needs: `std.sys.Env.Test`, `std.sys.MemFs`, `std.sys.Clock.Fixed`, `std.sys.Stdio.Capture` and `sql.sqlite.Memory`, and migrates first:
+
 ```blood
-marrow.dispatch("report", "7", 0)?
-let job = marrow.take_job("report")?          // ignores its delay
-let outcome = jobs.handle(job)
-marrow.record_job(job, outcome)?.assert_succeeded()
+test "the report job runs" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+        let _ = marrow.migrate(database.migrations())?
+        marrow.dispatch("report", "7", 0)?
+        let job = marrow.take_job("report")?          // ignores its delay
+        let outcome = jobs.handle(job)
+        marrow.record_job(job, outcome)?.assert_succeeded()
+    }
+}
 ```
+
+A job that needs more (`std.sys.Random`, an HTTP client) needs that provided too.
+
 
 `marrow.run_job("report", { job => jobs.handle(job) })?` does all three. `take_job` counts a try and `record_job` finishes or fails the job as a worker does; then `assert_succeeded`, `assert_released` or `assert_failed("reason")`. `marrow.test_job(name, payload, attempt)` makes a job to hand straight to a handler.
 
@@ -2099,6 +2133,9 @@ shop/
   jobs/handle.blood        queued jobs
   events/listeners.blood   events and their listeners
   models/                  table structs, queries, validation
+  bootstrap/providers.blood   where the app is put together
+  configuration/           your own typed settings
+  embedded/                files carried in the binary (`embed`)
   database/migrations/     one file per migration, listed in database/migrations.blood
   resources/views/         one module per resource
   public/                  files served as they are
