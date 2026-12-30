@@ -1701,7 +1701,7 @@ comments.of_key<str>(post.id.clone())
 models.Post.query().cursor_page_text<models.Post>(asked, 20, { p => p.id.clone() })?
 ```
 
-Also `load_below_keys`, `load_linked` and `load_via` (two kinds of key), `load_with_pivot_linked`, `of_with_pivot_linked`, `Select.load_keys`, `count_keys`, `load_through_keys`, `chunk_by_key`, `cursor_window_text`, `sync_keys`, `sync_keys_with`, `toggle_keys`, `KeyTally`, `TextChoice` with `select_field_text`, `within_keys` and `next_number`. `Select.keyed_by("code")` names a key column other than `id`; put it in the model's `query()`, and `latest`, cursors and relationships use it. `cursor_page_by`, `update_or_create` and `next_id` still need a numbered `id`.
+Also `load_below_keys`, `load_linked` and `load_via` (two kinds of key), `load_with_pivot_linked`, `of_with_pivot_linked`, `Select.load_keys`, `count_keys`, `load_through_keys`, `chunk_by_key`, `cursor_window_text`, `sync_keys`, `sync_keys_with`, `toggle_keys`, `KeyTally`, `TextChoice` with `select_field_text`, `within_keys` and `next_number`. `Select.keyed_by("code")` names a key column other than `id`; put it in the model's `query()`, and `latest`, cursors and relationships use it. `cursor_page_by` needs that key to be numbered; `update_or_create` and `next_id` still need a numbered `id`.
 
 **Generated resources** take `primary=uuid` (version 7) or `primary=ulid`: `marrow make:resource story title:string primary=uuid`. The `id` column is then text, made by the model when the record is saved, and both kinds sort by the time they were made. A later `story:references` or `make:pivot` sees the key in the model and uses text for that column, in routes, forms, the API, factories and tests; a pivot may link a text key to a numbered one, and its `sync` and `toggle` then return `marrow.KeyChanges`. Add `primary=` when the resource is made: an existing table is not converted. It cannot be combined with `route_key=`. The generated upload test is left out of a resource that points at a text key.
 
@@ -1870,7 +1870,7 @@ page.items; page.next; page.previous; page.links("/posts")
 
 `cursor_page` orders by `id`, newest first (pass `true` last for oldest first), and replaces the query's own `order_by`, `take` and `skip`. A cursor is `n` or `p` and an id. It comes from the visitor, so anything not written exactly that way reads as the first page, and the id is only ever bound as a number. It is not signed (nor is Laravel's): a visitor can start at any id, which shows nothing they could not page to, as the query's filters still apply.
 
-`cursor_page_by` pages in the order of other columns, `-` for downwards, with `id` settling ties:
+`cursor_page_by` pages in the order of other columns, `-` for downwards, with `id` (or the numbered column `keyed_by` names) settling ties:
 
 ```blood
 let page = marrow.query("posts").cursor_page_by(["-published_at"], marrow.query_value(req, "cursor"), 20, { post => post.id })?
