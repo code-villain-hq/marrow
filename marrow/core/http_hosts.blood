@@ -78,11 +78,41 @@ fn listed_origin(allowed: [AllowedHost], url: str) -> Option<bool> {
     .None
 }
 
+/// How long the system's trust roots are kept, so that a certificate the system
+/// stops trusting is refused within the hour.
+const ROOTS_KEPT_NS: i64 = 3_600_000_000_000
+
+struct SystemRoots {
+    read: i64 = 0
+    source: Option<std.sys.RootSource> = .None
+}
+
+/// The system's trust roots, read once an hour. Reading them takes far longer
+/// than a request to a service of your own, and each transport reads them anew.
+layer KeptRoots(kept: std.sync.Mutex<SystemRoots>): std.sys.TlsRoots needs { std.sys.TlsRoots, std.sys.Clock } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let now = std.sys.Clock.wall().ns
+        let found: Option<std.sys.RootSource> = .None
+        std.sync.Mutex.with(kept, |mut held: SystemRoots| {
+            if now - held.read < ROOTS_KEPT_NS { found = held.source.clone() }
+        })
+        if found is .Some(source) { return source.clone() }
+        let source = std.sys.TlsRoots.system_roots()?
+        std.sync.Mutex.with(kept, |mut held: SystemRoots| {
+            held.read = now
+            held.source = .Some(source.clone())
+        })
+        source
+    }
+}
+
 /// One exchange with a listed origin, on a transport of its own that follows no
 /// redirect.
-fn send_listed(reqs: [http.ClientRequest], https: bool) -> Vec<std.Result<http.ClientResponse, http.ClientError>> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
-    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: !https, allow_private_ips: true }) } {
-        http.Client.execute_all(reqs, 1)
+fn send_listed(roots: std.sync.Mutex<SystemRoots>, reqs: [http.ClientRequest], https: bool) -> Vec<std.Result<http.ClientResponse, http.ClientError>> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    provide { KeptRoots(roots) } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: !https, allow_private_ips: true }) } {
+            http.Client.execute_all(reqs, 1)
+        }
     }
 }
 
@@ -93,8 +123,8 @@ struct OpenBodies {
 }
 
 /// Sends `req` to its listed origin and keeps the answer for `read_body`.
-fn keep(bodies: std.sync.Mutex<OpenBodies>, cap: http.BodyMintCap, req: http.ClientRequest, https: bool) -> http.OpenedResponse needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { http.ClientError } {
-    let sent = send_listed([req.clone()], https)
+fn keep(bodies: std.sync.Mutex<OpenBodies>, roots: std.sync.Mutex<SystemRoots>, cap: http.BodyMintCap, req: http.ClientRequest, https: bool) -> http.OpenedResponse needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { http.ClientError } {
+    let sent = send_listed(roots, [req.clone()], https)
     let .Some(answer) = sent.get_cloned(0) else { fail http.invalid_body_handle_error(req.method, req.url, "the request was not sent") }
     let response = answer?
     let slot: u32 = 0
@@ -134,10 +164,11 @@ fn drop_kept(bodies: std.sync.Mutex<OpenBodies>, slot: u32) {
 pub layer marrow.AllowHosts(move allowed: Vec<AllowedHost>): http.Client needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let cap: http.BodyMintCap = http.next_client_issuer()
     let bodies: std.sync.Mutex<OpenBodies> = std.sync.Mutex.new(OpenBodies {})
+    let roots: std.sync.Mutex<SystemRoots> = std.sync.Mutex.new(SystemRoots {})
 
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
         let .Some(https) = listed_origin(allowed.view_of(), req.url) else { return http.Client.open(req)? }
-        keep(bodies, cap, req, https)?
+        keep(bodies, roots, cap, req, https)?
     }
 
     fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
@@ -161,7 +192,7 @@ pub layer marrow.AllowHosts(move allowed: Vec<AllowedHost>): http.Client needs {
         for i in 0..reqs.len() {
             let .Some(https) = listed_origin(allowed.view_of(), reqs[i].url) else { continue }
             if from < i { results.append_move(http.Client.execute_all(reqs[from..i], max_in_flight)) }
-            results.append_move(send_listed(reqs[i..i + 1], https))
+            results.append_move(send_listed(roots, reqs[i..i + 1], https))
             from = i + 1
         }
         if from < reqs.len() { results.append_move(http.Client.execute_all(reqs[from..reqs.len()], max_in_flight)) }
