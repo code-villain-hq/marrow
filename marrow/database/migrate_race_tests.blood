@@ -1,7 +1,8 @@
 namespace marrow
 
-// Servers started together on one SQLite file all find the same migrations
-// pending. Each thread here opens the file for itself, as each process would.
+// Servers started together on one SQLite file all open it and all find the same
+// migrations pending. Each thread here opens the file for itself, as each
+// process would.
 
 fn race_migrations() -> Vec<sql.Migration> {
     let all = auth_migrations(1)
@@ -11,6 +12,9 @@ fn race_migrations() -> Vec<sql.Migration> {
 }
 
 fn start_one(file: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    // A short busy timeout, so that openers stuck on each other are soon out.
+    let tries: u64 = 0
+    while start_again(try { provide { sql.sqlite.Open(file, busy_ms: 100) } {} }, mut tries)? {}
     provide { sql.sqlite.Open(file, .{}) } {
         let _ = migrate(race_migrations())?
     }
@@ -39,10 +43,58 @@ test "servers that start together on a SQLite file all migrate it" {
     }
 }
 
+/// Holds the lock of a file not yet switched to WAL for a moment, as another
+/// server does while it opens a new one.
+fn hold(file: str, held: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(file, .{}) } {
+        sql.Db.exec_script("PRAGMA journal_mode = DELETE; CREATE TABLE held (n INTEGER)")?
+        let id = sql.Db.begin(.Immediate)?
+        held.store(1, .SeqCst)
+        std.sys.Clock.sleep(std.time.millis(500))
+        sql.Db.commit(id)?
+    }
+}
+
+test "a start waits out another one that holds a new file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-held")?
+        defer dir.close() ?? ()
+        let file = "${dir.path()}/new.db"
+        let held = std.sync.Atomic.new<u64>(0)
+        scope {
+            let holder = fork { try hold(file, held) }
+            while held.load(.SeqCst) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+            // Each try's busy timeout is shorter than the lock is held.
+            let started = try start_one(file)
+            assert std.tasks.Task.join_ok(move holder) is .Ok(_)
+            assert started is .Ok(_)
+        }
+    }
+}
+
 test "a migration that fails on its own is still reported" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let broken: Vec<sql.Migration> = [sql.Migration { version: 101, name: "broken", up: "CREATE TABLE (" }]
         assert (try migrate(broken)) is .Err(_)
         assert recorded()? == 0
+    }
+}
+
+test "a start that stays busy is tried again, and given up on in the end" {
+    provide { std.sys.Clock.Fixed } {
+        let tries: u64 = 0
+        for _ in 1..START_TRIES {
+            assert start_again(.Err(.Busy), mut tries)?
+        }
+        assert (try start_again(.Err(.Busy), mut tries)) is .Err(.Busy)
+        assert tries == START_TRIES
+    }
+}
+
+test "a start that fails otherwise, or not at all, is not tried again" {
+    provide { std.sys.Clock.Fixed } {
+        let tries: u64 = 0
+        assert !start_again(.Ok(()), mut tries)?
+        assert (try start_again(.Err(.Usage), mut tries)) is .Err(.Usage)
     }
 }
