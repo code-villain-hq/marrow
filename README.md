@@ -1148,7 +1148,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - "Remember me" keeps a visitor signed in for 30 days. Signing out ends that device's sign-in; `/sessions` lists them and signs out the others. A sign-in lasts at most 90 days. Apps made earlier need `marrow.sign_in_migrations(n)`.
 - `/account/delete`, linked from `/account`, asks for the password again and then removes the account, its sign-ins, API tokens, reset link and recovery codes. Your own tables lose its rows where their foreign key cascades. `marrow.delete_account(id)` does the same from code.
 - Signing in stores the password again when its hash was made at a lower Argon2id cost than now. A costlier hash is left alone.
-- `/forgot` makes a one-hour reset link. A link that is used up or expired shows no form. Set `APP_URL` to the address visitors use. A reset for an address that was never verified also turns two-factor sign-in off, so whoever registered with someone else's address cannot keep them out. A verified account keeps it. Changing the email makes the account unverified until the new address is verified.
+- `/forgot` makes a one-hour reset link. A link that is used up or expired shows no form. Set `APP_URL` to the address visitors use. A reset never turns two-factor sign-in off. Changing the email makes the account unverified until the new address is verified.
 - Registering and changing the email take one bare address only, not `Name <address>`. Verification, reset and change-notice mail is not sent to a stored address that is not bare, and no reset link is made for it. `Name <address>` is for mail your own code builds.
 - Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
@@ -1292,7 +1292,7 @@ New apps give them to listeners like any event: `events.heard` wraps each as `ev
 
 ## Two-factor and notifications
 
-- Signed-in users turn on two-factor sign-in at `/two-factor`. The setup page shows a QR code, drawn by Marrow itself, and the key to type instead. Recovery codes are shown once; the same page makes new ones after asking for the password. Turning it off signs out the account's other sessions.
+- Signed-in users turn on two-factor sign-in at `/two-factor`, once their email address is verified; until then the page offers to send the verification link. This keeps someone who registered with another person's address from locking them out. `marrow.enable_two_factor` in your own code does not check it. The setup page shows a QR code, drawn by Marrow itself, and the key to type instead. Recovery codes are shown once; the same page makes new ones after asking for the password. Turning it off signs out the account's other sessions.
 - Secrets are stored encrypted under a key derived from `APP_KEY`, so set it to something permanent. After it changes without the old key in `APP_PREVIOUS_KEYS`, codes from the app are refused (the second step is still asked for): sign in with a recovery code, turn two-factor off and set it up again.
 - A secret saved by an earlier version still works and is encrypted the first time it is used.
 - `marrow.notify(user_id, message, url)` adds to the user's `/notifications` page.

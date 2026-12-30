@@ -2055,9 +2055,8 @@ pub fn reset_link_stands(email: str, token: str) -> bool needs { sql.Db, std.sys
 
 /// Sets a new password if `token` is this account's live reset token. The token
 /// is used up, every session of the account ends and its API tokens are removed.
-/// An account that never verified its address also loses two-factor sign-in:
-/// whoever registered with someone else's address must not keep them out. `cost`
-/// is the app's `SessionConfig.hashing`.
+/// Two-factor sign-in stays on: it can only be turned on with a verified
+/// address. `cost` is the app's `SessionConfig.hashing`.
 pub fn reset_password(email: str, token: str, password: str, cost: HashCost) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let stored = match stored_email(email)? {
@@ -2079,8 +2078,6 @@ fn use_reset(email: str, hash: str, now: i64, hashed: str) -> bool needs { sql.D
     if sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE email = $email AND session_version >= 0".exec()? == 0 { return false }
     let _ = sql"DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM users WHERE email = $email)".exec()?
     let _ = sql"DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email = $email)".exec()?
-    let id = sql"SELECT id FROM users WHERE email = $email".scalar<i64>()?
-    if !verified(id)? { disable_two_factor(id)? }
     let plain = normalize_email(email)
     let _ = sql"DELETE FROM login_attempts WHERE email = $plain".exec()?
     true
@@ -2736,7 +2733,7 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
                 .None => redirect("/two-factor")
             }
         }
-        if enabled { return redirect("/two-factor") }
+        if enabled || !verified(id)? { return redirect("/two-factor") }
         if !check_totp(id, form.text("code"), config)? {
             session.flash("That code is not right. Check your device's clock.")
             return redirect("/two-factor")
@@ -2763,6 +2760,15 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
             <h2>$off</h2><form method="post" action="/two-factor/disable">$csrf$password<button>$off</button></form>
             """
         return session.screen(200, "Two-factor sign-in", ScreenData.TwoFactorOn { codes_left: left }, body, Errors.new(), said)
+    }
+    // Turned on only with a proven address, so a password reset can leave it on.
+    if !verified(user.id)? {
+        let why = session.t("Verify your email address before turning on two-factor sign-in.")
+        let again = session.t("Send the verification link")
+        let body = html"""
+            $flash<p>$why</p><form method="post" action="/verify">$csrf<button>$again</button></form>
+            """
+        return session.screen(200, "Two-factor sign-in", ScreenData.VerifyEmail, body, Errors.new(), why)
     }
     let secret = base32(std.enc.hex_decode_vec(totp_secret(user.id, config)?)?.view_of())
     let uri = "otpauth://totp/Marrow:${escape_segment(user.email)}?secret=$secret&issuer=Marrow"
@@ -3809,13 +3815,15 @@ pub fn sign_out_others(req: http.Request, mut session: Session, user: i64) needs
     sign_in(req, mut session, user, version, session.remembered())?
 }
 
-/// Whether the session's sign-in still stands. A session without a record was
-/// made by a test or before sign-ins were recorded.
+/// Whether the session's sign-in still stands: recorded, not ended and made no
+/// more than 90 days before the session was read. A session without a record
+/// was made by a test or before sign-ins were recorded.
 pub fn sign_in_stands(session: Session) -> bool needs { sql.Db } fails { sql.Error } {
     let sid = session.sid()
     if sid.is_empty() { return true }
     let user = session.user_id()
-    sql"SELECT COUNT(*) FROM user_sessions WHERE sid = $sid AND user_id = $user".scalar<i64>()? > 0
+    let oldest = session.seen - SIGN_IN_SECONDS
+    sql"SELECT COUNT(*) FROM user_sessions WHERE sid = $sid AND user_id = $user AND created >= $oldest".scalar<i64>()? > 0
 }
 
 @derive(sql.Row)
@@ -3828,9 +3836,10 @@ fn sign_in_page(session: Session) -> http.Response needs { sql.Db } fails { sql.
     let user = session.user_id()
     let current = session.sid()
     let here = session.t("this one")
+    let oldest = session.seen - SIGN_IN_SECONDS
     let items: Vec<html.Html> = []
     let list: Vec<ShownSignIn> = []
-    for s in sql"SELECT sid, agent FROM user_sessions WHERE user_id = $user ORDER BY created DESC".query_as<SignIn>()? {
+    for s in sql"SELECT sid, agent FROM user_sessions WHERE user_id = $user AND created >= $oldest ORDER BY created DESC".query_as<SignIn>()? {
         let mark = if s.sid == current { " ($here)" } else { "" }
         items.push(html"<li>${s.agent}$mark</li>")
         list.push(ShownSignIn { agent: s.agent.clone(), current: s.sid == current })
@@ -24882,6 +24891,9 @@ pub struct Session {
     priv stored: bool = false
     /// `SessionConfig.forwarded.host`. Never saved.
     priv forwarded_host: bool = false
+    /// The time the session was made or read, which a sign-in's age is judged
+    /// against. 0 for a guest's or a token's. Never saved.
+    priv seen: i64 = 0
     /// The scopes of the API token that signed this request in. `.None` for a
     /// session that no token made. Never saved.
     priv scopes: Option<str> = .None
@@ -24930,7 +24942,7 @@ pub fn Old.text(o: Old, name: str, fallback: str) -> str {
 
 /// A session with a known CSRF token.
 pub fn Session.new(token: str, now: i64) -> Session {
-    Session { data: SessionData { token: token.clone(), expires: now + SESSION_SECONDS } }
+    Session { data: SessionData { token: token.clone(), expires: now + SESSION_SECONDS }, seen: now }
 }
 
 /// A session for a request that has no cookie to trust: signed in as nobody,
@@ -24986,7 +24998,7 @@ pub fn Session.load(req: http.Request, config: SessionConfig, now: i64) -> Optio
     let payload = session_payload(config, signed)
     let data = try { std.json.decode<SessionData>(payload)? } catch { std.json.Bad { .. } => return .None }
     if data.expires < now { return .None }
-    .Some(Session { data, stored: true, forwarded_host: config.forwarded.host })
+    .Some(Session { data, stored: true, seen: now, forwarded_host: config.forwarded.host })
 }
 
 /// What a session cookie holds, or "" when no listed key made it.
