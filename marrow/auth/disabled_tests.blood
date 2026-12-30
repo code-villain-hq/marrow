@@ -1,0 +1,320 @@
+namespace marrow
+
+// A disabled account is found by no path, one test for each.
+
+fn disabled_config(username: bool) -> SessionConfig {
+    let config = testing_config()
+    if username { config.login_field = .Some(RegisterField { name: "username", label: "Username", max: 20 }) }
+    config
+}
+
+/// The sign-in pages, and one route for each way a request names its account.
+/// A request with `x-by-username` signs in by username.
+layer DisabledPages: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth_routes(mut b)?
+        b.add(.Get, "/api/basic", 1)?
+        b.add(.Get, "/api/stateful", 2)?
+        b.add(.Get, "/api/token", 3)?
+        b.add(.Get, "/api/key", 4)?
+        b.add(.Get, "/private", 5)?
+        b.add(.Get, "/api/who", 6)?
+        b.add(.Get, "/sign-out-others", 7)?
+        b.add(.Get, "/sign-in", 8)?
+        b.add(.Get, "/stream", 9)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = disabled_config(req.header("x-by-username") is .Some(_))
+        if auth_api(req, config) is .Some(answer) { return answer }
+        let route = req.route_id()
+        if route == 6 {
+            return try {
+                match token_user(req)? {
+                    .Some(user) => created(ApiError { message: user.name.clone() })
+                    .None => api_error(401, "unauthenticated")
+                }
+            } catch { e => server_error() }
+        }
+        if route >= 7 && route <= 9 {
+            let session = Session.new("t", TEST_EXPIRY)
+            return try { probe(req, mut session)? } catch { e => server_error() }
+        }
+        if route >= 1 && route <= 4 {
+            let session = api_session(config)
+            return try {
+                let refused = if route == 4 {
+                    // A key that still names Ada, as a guard of the app's own
+                    // might from a record it kept.
+                    request_guard(req, "auth:key", .Some(User { id: 1, name: "Ada", email: "ada@example.com", role: "user" }), mut session)?
+                } else {
+                    let name = if route == 1 { "auth.basic" } else if route == 2 { "stateful" } else { "token" }
+                    route_middleware(req, name, mut session)?
+                }
+                if refused is .Some(answer) { return answer }
+                created(ApiError { message: signed_in(session)?.name })
+            } catch {
+                Abort { status, message, errors } => abort_response(req, status, message, errors)
+                e => server_error()
+            }
+        }
+        let session = try { Session.open(req, config)? } catch {
+            e => return server_error()
+        }
+        if !session.allows(req) { return forbidden() }
+        if route == 5 {
+            return try {
+                if route_middleware(req, "auth", mut session)? is .Some(refused) { return session.save(refused, config) }
+                created(ApiError { message: "private" })
+            } catch { e => server_error() }
+        }
+        match auth(req, mut session, config) {
+            .Some(answer) => session.save(answer, config)
+            .None => not_found()
+        }
+    }
+}
+
+/// What only a request can be given to: each answers with what it found for
+/// account 1, which is disabled or not.
+fn probe(req: http.Request, mut session: Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let route = req.route_id()
+    if route == 7 {
+        session.data.user = 1
+        sign_out_others(req, mut session, 1)?
+        return created(ApiError { message: "${database_count("user_sessions")?}" })
+    }
+    if route == 8 {
+        sign_in(req, mut session, 1, -1)?
+        return created(ApiError { message: "${session.user_id()} ${database_count("user_sessions")?}" })
+    }
+    // A stream opened before the account was disabled, its record kept so that
+    // the account alone decides.
+    sign_in(req, mut session, 1, 0)?
+    let stream = Listening { id: http.ConnId { slot: 0, gen: 0 }, channels: [], user: 1, version: 0, sid: session.sid(), after: 0, until: 0 }
+    let before = stream.signed_in()? is .Some(_)
+    let _ = sql"UPDATE users SET session_version = -1 WHERE id = 1".exec()?
+    let after = stream.signed_in()? is .Some(_)
+    stream.version = -1
+    let matching = stream.signed_in()? is .Some(_)
+    created(ApiError { message: "$before $after $matching" })
+}
+
+fn disabled_migrations() -> Vec<sql.Migration> {
+    let all = token_setup_migrations()
+    all.append_move(token_migrations(20))
+    all.append_move(username_migrations(50))
+    all
+}
+
+/// Ada (1) and Bob (2), whose password is "long enough pass".
+priv fn disabled_setup() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let _ = sql.migrate(disabled_migrations())?
+    disabled_accounts()?
+}
+
+priv fn disabled_accounts() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let hashed = hash_password("long enough pass")?
+    let _ = sql"INSERT INTO users(name, email, password, username) VALUES('Ada', 'ada@example.com', $hashed, 'ada'), ('Bob', 'bob@example.com', $hashed, 'bob')".exec()?
+}
+
+/// Where the sign-in form sends this attempt, and what it then says.
+fn sign_in_answer(headers: str, body: str) -> str needs { http.App } {
+    let answer = http.call(.Post, "/login", headers, body)
+    let to = answer.header("Location") ?? ""
+    let page = body_text(http.call(.Get, "/login", headers_after(answer)))
+    "${answer.status} $to ${page.contains("and password do not match")} ${page.contains("Too many")}"
+}
+
+fn ada_login() -> str { "_token=t&email=ada%40example.com&password=long+enough+pass" }
+
+test "disabled: the sign-in page answers as for a wrong password, by email or username" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, DisabledPages } {
+        disabled_setup()?
+        let by_name = "${guest_headers()}x-by-username: 1\r\n"
+        assert disable_account(1)?
+        let off = sign_in_answer(guest_headers(), ada_login())
+        assert off == sign_in_answer(guest_headers(), "_token=t&email=bob%40example.com&password=guess")
+        assert off.starts_with("303 /login true")
+        assert sign_in_answer(by_name, "_token=t&username=ada&password=long+enough+pass").starts_with("303 /login true")
+        assert database_count("user_sessions")? == 0
+        // Tries are limited as for anyone.
+        for _ in 0..4 { let _ = http.call(.Post, "/login", guest_headers(), ada_login()) }
+        assert http.call(.Post, "/login", guest_headers(), ada_login()).status == 429
+    }
+}
+
+test "disabled: POST /api/tokens issues nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, DisabledPages } {
+        disabled_setup()?
+        assert disable_account(1)?
+        let body = "{\"email\":\"ada@example.com\",\"password\":\"long enough pass\",\"device_name\":\"p\"}"
+        let answer = http.call(.Post, "/api/tokens", "content-type: application/json\r\n", body)
+        assert answer.status == 422 && body_text(answer).contains("and password do not match")
+        let by_name = "{\"username\":\"ada\",\"password\":\"long enough pass\",\"device_name\":\"p\"}"
+        assert http.call(.Post, "/api/tokens", "content-type: application/json\r\nx-by-username: 1\r\n", by_name).status == 422
+        assert database_count("api_tokens")? == 0
+    }
+}
+
+test "disabled: once and auth.basic refuse" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, DisabledPages } {
+        disabled_setup()?
+        let ada = basic_header("ada@example.com:long enough pass")
+        assert http.call(.Get, "/api/basic", ada).status == 201
+        assert disable_account(1)?
+        assert http.call(.Get, "/api/basic", ada).status == 401
+        assert http.call(.Get, "/api/basic", "${basic_header("ada:long enough pass")}x-by-username: 1\r\n").status == 401
+        assert once("ada@example.com", "long enough pass", HashCost {})? is .Refused
+        assert once("ada", "long enough pass", HashCost {}, "username")? is .Refused
+        assert once("bob@example.com", "long enough pass", HashCost {})? is .Right(_)
+    }
+}
+
+/// Every path that takes a sign-in's cookie, remembered or not.
+fn check_cookie_paths() needs { sql.Db, http.App, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { sql.Error, std.os.Errno } {
+    let ada = headers_after(http.call(.Post, "/login", guest_headers(), "${ada_login()}&remember=on"))
+    assert http.call(.Get, "/private", ada).status == 201
+    assert http.call(.Get, "/account", ada).status == 200
+    assert http.call(.Get, "/api/stateful", ada).status == 201
+    let kept = acting_as(1)
+    assert http.call(.Get, "/private", kept).status == 201
+    assert disable_account(1)? && !disable_account(1)? && !disable_account(99)?
+    assert account_disabled(1)? && database_count("user_sessions")? == 0
+    for headers in [ada.clone(), kept.clone()] {
+        assert http.call(.Get, "/private", headers).status == 303
+        assert http.call(.Get, "/account", headers).status == 303
+        assert http.call(.Get, "/api/stateful", headers).status == 401
+    }
+    // A session made from what the database holds now is nobody's either.
+    let user = User { id: 1, name: "Ada", email: "ada@example.com", role: "user" }
+    assert current_user(token_session(user)?)? is .None
+    // Raising the counter does not enable the account.
+    assert body_text(http.call(.Get, "/sign-out-others")).contains("\"0\"")
+    assert account_disabled(1)?
+
+    assert enable_account(1)? && !enable_account(1)? && !account_disabled(1)?
+    assert http.call(.Get, "/private", ada).status == 303
+    assert http.call(.Get, "/private", kept).status == 303
+    let again = headers_after(http.call(.Post, "/login", guest_headers(), ada_login()))
+    assert http.call(.Get, "/private", again).status == 201
+}
+
+test "disabled: sessions and remember-me cookies end, and enabling restores none" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, DisabledPages } {
+        disabled_setup()?
+        check_cookie_paths()?
+    }
+}
+
+/// Bearer tokens, token routes and guards of the app's own.
+fn check_token_paths() needs { sql.Db, http.App, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { sql.Error, std.os.Errno } {
+    let token = create_token(1, "cli")?
+    let bearer = "authorization: Bearer $token\r\n"
+    assert http.call(.Get, "/api/token", bearer).status == 201
+    assert http.call(.Get, "/api/key").status == 201
+    assert disable_account(1)? && database_count("api_tokens")? == 0
+    // Made by the app while the account is disabled.
+    let late = create_token(1, "late")?
+    let later = "authorization: Bearer $late\r\n"
+    for headers in [bearer.clone(), later.clone()] {
+        assert http.call(.Get, "/api/token", headers).status == 401
+        assert http.call(.Get, "/api/stateful", headers).status == 401
+        assert http.call(.Get, "/api/who", headers).status == 401
+    }
+    assert http.call(.Get, "/api/key").status == 401
+    assert enable_account(1)?
+    assert http.call(.Get, "/api/token", later).status == 401 && database_count("api_tokens")? == 0
+    assert http.call(.Get, "/api/key").status == 201
+}
+
+test "disabled: bearer tokens and request guards find nobody" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, DisabledPages } {
+        disabled_setup()?
+        check_token_paths()?
+    }
+}
+
+test "disabled: user_by_id, user_by_email and user_record find nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        disabled_setup()?
+        let .Some(ada) = user_by_id(1)? else { assert false; return }
+        assert disable_account(1)?
+        assert user_by_id(1)? is .None && user_by_email("ADA@example.com")? is .None
+        assert user_record<EmailRow>(ada, ["email"])? is .None
+        assert user_by_id(2)? is .Some(_)
+        // Still found by the functions that manage it, and its address is taken.
+        assert account_id("ADA@example.com")? is .Some(id) && id == 1
+        assert account_id("nobody@example.com")? is .None
+        assert stored_email("ada@example.com")? is .Some(_)
+    }
+}
+
+test "disabled: sign_in signs nobody in" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, DisabledPages } {
+        disabled_setup()?
+        assert disable_account(1)?
+        assert body_text(http.call(.Get, "/sign-in")).contains("\"0 0\"")
+    }
+}
+
+test "disabled: a waiting second step cannot be finished" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, DisabledPages } {
+        disabled_setup()?
+        let _ = sql"UPDATE users SET totp_enabled = 1, totp_secret = 'x' WHERE id = 1".exec()?
+        let _ = sql"INSERT INTO recovery_codes(user_id, hash) VALUES(1, ${token_digest("spare")})".exec()?
+        let first = http.call(.Post, "/login", guest_headers(), ada_login())
+        assert first.header("Location") is .Some(at) && at == "/two-factor/challenge"
+        let waiting = headers_after(first)
+        let page = http.call(.Get, "/two-factor/challenge", waiting)
+        let csrf = body_token(body_text(page))
+        assert disable_account(1)?
+        let answer = http.call(.Post, "/two-factor/challenge", headers_after(page), "_token=$csrf&code=spare")
+        assert answer.header("Location") is .Some(to) && to == "/login"
+        assert database_count("user_sessions")? == 0 && database_count("recovery_codes")? == 1
+    }
+}
+
+test "disabled: no reset link is sent or honoured, and /forgot answers the same" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, DisabledPages } {
+        disabled_setup()?
+        assert disable_account(1)?
+        let off = http.call(.Post, "/forgot", guest_headers(), "_token=t&email=ada%40example.com")
+        let none = http.call(.Post, "/forgot", guest_headers(), "_token=t&email=eve%40example.com")
+        assert off.status == none.status && (off.header("Location") ?? "") == (none.header("Location") ?? "")
+        assert create_reset("ada@example.com")? is .None
+        assert database_count("password_resets")? == 0
+        // A link written by a request that was under way.
+        let expires = std.sys.Clock.wall().ns / 1_000_000_000 + 60
+        let _ = sql"INSERT INTO password_resets(email, hash, expires) VALUES('ada@example.com', ${token_digest("k")}, $expires)".exec()?
+        assert !reset_link_stands("ada@example.com", "k")?
+        assert !reset_password("ada@example.com", "k", "another long pass", HashCost {})?
+        assert account_disabled(1)?
+    }
+}
+
+test "disabled: an open broadcast stream has no user" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, DisabledPages } {
+        disabled_setup()?
+        assert body_text(http.call(.Get, "/stream")).contains("true false false")
+    }
+}
+
+test "PostgreSQL: disabled accounts have no session or token" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_providers_disabled")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres, DisabledPages } {
+            let _ = migrate(disabled_migrations())?
+            disabled_accounts()?
+            check_cookie_paths()?
+            assert disable_account(2)? && enable_account(2)?
+            check_token_paths()?
+            drop_schema("marrow_t_providers_disabled")?
+        }
+    } }
+}

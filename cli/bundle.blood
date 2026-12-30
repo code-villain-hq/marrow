@@ -1950,7 +1950,7 @@ fn update_password(req: http.Request, mut session: Session, user: User, config: 
 /// The writes of a password change, run in one transaction. Returns the new
 /// session version.
 fn save_password(id: i64, email: str, hashed: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE id = $id".exec()?
+    let _ = sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE id = $id AND session_version >= 0".exec()?
     let _ = sql"DELETE FROM user_sessions WHERE user_id = $id".exec()?
     let _ = sql"DELETE FROM api_tokens WHERE user_id = $id".exec()?
     let _ = sql"DELETE FROM password_resets WHERE email = $email".exec()?
@@ -2007,6 +2007,7 @@ pub fn create_reset(email: str) -> Option<str> needs { sql.Db, std.sys.Clock, st
         .None => return .None
     }
     if !email_address(stored) { return .None }
+    if sql"SELECT COUNT(*) FROM users WHERE email = $stored AND session_version >= 0".scalar<i64>()? == 0 { return .None }
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let recent = now + RESET_SECONDS - RESET_PAUSE_SECONDS
     if sql"SELECT COUNT(*) FROM password_resets WHERE email = $stored AND expires > $recent".scalar<i64>()? > 0 { return .None }
@@ -2026,7 +2027,7 @@ pub fn reset_link_stands(email: str, token: str) -> bool needs { sql.Db, std.sys
         .None => return false
     }
     let hash = token_digest(token)
-    sql"SELECT COUNT(*) FROM password_resets WHERE email = $stored AND hash = $hash AND expires > $now".scalar<i64>()? > 0
+    sql"SELECT COUNT(*) FROM password_resets WHERE email = $stored AND hash = $hash AND expires > $now AND EXISTS (SELECT 1 FROM users WHERE users.email = $stored AND users.session_version >= 0)".scalar<i64>()? > 0
 }
 
 /// Sets a new password if `token` is this account's live reset token. The token
@@ -2052,7 +2053,7 @@ pub fn reset_password(email: str, token: str, password: str, cost: HashCost) -> 
 fn use_reset(email: str, hash: str, now: i64, hashed: str) -> bool needs { sql.Db } fails { sql.Error } {
     // The token is used up first, so one link cannot be used twice at once.
     if sql"DELETE FROM password_resets WHERE email = $email AND hash = $hash AND expires > $now".exec()? == 0 { return false }
-    let _ = sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE email = $email".exec()?
+    if sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE email = $email AND session_version >= 0".exec()? == 0 { return false }
     let _ = sql"DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM users WHERE email = $email)".exec()?
     let _ = sql"DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email = $email)".exec()?
     let id = sql"SELECT id FROM users WHERE email = $email".scalar<i64>()?
@@ -2062,19 +2063,19 @@ fn use_reset(email: str, hash: str, now: i64, hashed: str) -> bool needs { sql.D
     true
 }
 
-/// The account with this id, or `.None`: a queued job or a scheduled task has
+/// The account with this id, or `.None` when there is none or it is disabled: a queued job or a scheduled task has
 /// a record's `user_id` and no session.
 pub fn user_by_id(id: i64) -> Option<User> needs { sql.Db } fails { sql.Error } {
-    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE id = $id".query_opt<Account>()? {
+    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE id = $id AND session_version >= 0".query_opt<Account>()? {
         .Some(a) => .Some(a.user())
         .None => .None
     }
 }
 
-/// The account with this email, or `.None`.
+/// The account with this email, or `.None` when there is none or it is disabled.
 pub fn user_by_email(email: str) -> Option<User> needs { sql.Db } fails { sql.Error } {
     let stored = stored_email(email)? ?? ""
-    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $stored".query_opt<Account>()? {
+    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $stored AND session_version >= 0".query_opt<Account>()? {
         .Some(a) => .Some(a.user())
         .None => .None
     }
@@ -2094,7 +2095,7 @@ pub fn user_record<T: sql.Row>(user: User, columns: [str]) -> Option<T> needs { 
     for column in columns { named.push(sql.ident(column)) }
     let wanted = sql.join_queries(named, ", ")
     let id = user.id
-    sql"SELECT $wanted FROM users WHERE id = $id".query_opt<T>()?
+    sql"SELECT $wanted FROM users WHERE id = $id AND session_version >= 0".query_opt<T>()?
 }
 
 @derive(std.Json)
@@ -2386,7 +2387,7 @@ fn too_many_attempts(session: Session) -> http.Response {
 pub fn current_user(session: Session) -> Option<User> needs { sql.Db } fails { sql.Error } {
     let id = session.user_id()
     if id == 0 || !sign_in_stands(session)? { return .None }
-    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE id = $id".query_opt<Account>()? {
+    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE id = $id AND session_version >= 0".query_opt<Account>()? {
         // A password reset raises the counter, which ends older sessions.
         .Some(a) => if a.session_version == session.version() { .Some(a.user()) } else { .None }
         .None => .None
@@ -2613,6 +2614,11 @@ priv fn verify_credentials(typed: str, password: str, remember: bool, cost: Hash
     } else {
         account_by_login(column, plain)?
     }
+    // A disabled account is taken for one that does not exist: the same answer
+    // after the same work.
+    if account is .Some(found) {
+        if found.session_version < 0 { account = .None }
+    }
     let stored = match account {
         .Some(found) => found.password.clone()
         .None => absent_hash(cost)
@@ -2781,6 +2787,8 @@ fn challenge_route(req: http.Request, mut session: Session, config: SessionConfi
             """
         return session.screen(200, "Second step", ScreenData.TwoFactorChallenge, body, Errors.new(), said)
     }
+    // Disabled since the password was given.
+    if account_disabled(id)? { return redirect("/login") }
     if codes_limited(mut session.events, id)? { return too_many_attempts(session) }
     if !answer_challenge(id, params(req).text("code"), config, mut session.events)? {
         session.flash("That code is not right.")
@@ -3020,6 +3028,67 @@ fn confirm_password(req: http.Request, mut session: Session, user: User) -> http
     redirect(session.take_intended("/"))
 }
 "## },
+        File { path: "vendor/marrow/auth/disabled.blood", text: r##"namespace marrow
+
+// Suspending accounts, the "active users only" of a sign-in condition. A
+// disabled account's session counter is negative, which every place that finds
+// a user checks, so the column is the one auth already has and there is nothing
+// to migrate. A counter that is raised must leave a negative one alone.
+
+/// Whether the account is disabled.
+pub fn account_disabled(user: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM users WHERE id = $user AND session_version < 0".scalar<i64>()? > 0
+}
+
+/// The id of the account with this email, disabled or not, to give
+/// `disable_account` or `enable_account`. It does not say who may sign in: use
+/// `user_by_email` for that.
+pub fn account_id(email: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let stored = match stored_email(email)? {
+        .Some(found) => found
+        .None => return .None
+    }
+    .Some(sql"SELECT id FROM users WHERE email = $stored".scalar<i64>()?)
+}
+
+/// Stops an account from being used until `enable_account`: it cannot sign in,
+/// by password, Basic header, token, request guard or reset link, and
+/// `current_user`, `user_by_id` and `user_by_email` do not find it. Its
+/// sessions, API tokens and reset link are removed. False when there is no
+/// such account or it is disabled already.
+pub fn disable_account(user: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            if sql"UPDATE users SET session_version = -(session_version + 1) WHERE id = $user AND session_version >= 0".exec()? == 0 { false } else {
+                forget_access(user)?
+                true
+            }
+        }
+    })?
+}
+
+/// Lets a disabled account sign in again, with the password it had. Nothing
+/// signed in or made before is restored. False when it was not disabled.
+pub fn enable_account(user: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            if sql"UPDATE users SET session_version = -session_version WHERE id = $user AND session_version < 0".exec()? == 0 { false } else {
+                // Again, for a token made while the account was disabled.
+                forget_access(user)?
+                true
+            }
+        }
+    })?
+}
+
+/// Removes what lets an account in without its password.
+fn forget_access(user: i64) needs { sql.Db } fails { sql.Error } {
+    let email = sql"SELECT email FROM users WHERE id = $user".scalar<str>()?
+    let _ = sql"DELETE FROM api_tokens WHERE user_id = $user".exec()?
+    let _ = sql"DELETE FROM user_sessions WHERE user_id = $user".exec()?
+    let _ = sql"DELETE FROM password_resets WHERE email = $email".exec()?
+}
+"## },
         File { path: "vendor/marrow/auth/events.blood", text: r##"namespace marrow
 
 /// What happened at sign-in, for `Session.auth_events`. No event carries a
@@ -3253,11 +3322,11 @@ pub fn request_guard(req: http.Request, name: str, found: Option<User>, mut sess
     let config = SessionConfig { key: "", trust_proxy: links.trust_proxy }
     // The key has been judged already, so only a wrong one needs counting:
     // counting a right one until it is judged would refuse a busy client.
-    // An account that has since been deleted signs nobody in.
+    // An account that has since been deleted or disabled signs nobody in.
     let account: Option<User> = match found {
         .Some(user) => {
             let id = user.id
-            if sql"SELECT COUNT(*) FROM users WHERE id = $id".scalar<i64>()? == 0 { .None } else { .Some(user.clone()) }
+            if sql"SELECT COUNT(*) FROM users WHERE id = $id AND session_version >= 0".scalar<i64>()? == 0 { .None } else { .Some(user.clone()) }
         }
         .None => .None
     }
@@ -3675,8 +3744,10 @@ pub fn sign_in_migrations(first: i64) -> Vec<sql.Migration> {
     [sql.Migration { version: first, name: "create_user_sessions", up: "CREATE TABLE user_sessions(sid TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, agent TEXT NOT NULL, created INTEGER NOT NULL)" }]
 }
 
-/// Signs a user in and records it, so it can be ended from the server.
+/// Signs a user in and records it, so it can be ended from the server. A
+/// disabled account is not signed in, and the session is left as it was.
 pub fn sign_in(req: http.Request, mut session: Session, user: i64, version: i64, remember: bool = false) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    if account_disabled(user)? { return }
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let oldest = now - SIGN_IN_SECONDS
     let _ = sql"DELETE FROM user_sessions WHERE user_id = $user AND created < $oldest".exec()?
@@ -3709,7 +3780,7 @@ pub fn end_other_sign_ins(session: Session) needs { sql.Db } fails { sql.Error }
 /// Ends every other sign-in of `user`, unrecorded ones included, and signs
 /// this session in afresh.
 pub fn sign_out_others(req: http.Request, mut session: Session, user: i64) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
-    let _ = sql"UPDATE users SET session_version = session_version + 1 WHERE id = $user".exec()?
+    let _ = sql"UPDATE users SET session_version = session_version + 1 WHERE id = $user AND session_version >= 0".exec()?
     let _ = sql"DELETE FROM user_sessions WHERE user_id = $user".exec()?
     let version = sql"SELECT session_version FROM users WHERE id = $user".scalar<i64>()?
     sign_in(req, mut session, user, version, session.remembered())?
@@ -4186,7 +4257,7 @@ fn bearer(req: http.Request) -> Option<Bearer> needs { sql.Db, std.sys.Clock } f
     let token: view str = header[7..]
     let hash = token_digest(token.to_owned())
     let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let row = match sql"SELECT users.id, users.name, users.email, users.password, users.role, users.session_version, api_tokens.id AS token_id, api_tokens.scopes, api_tokens.last_used_at FROM users JOIN api_tokens ON api_tokens.user_id = users.id WHERE api_tokens.hash = $hash AND (api_tokens.expires = 0 OR api_tokens.expires > $now)".query_opt<BearerRow>()? {
+    let row = match sql"SELECT users.id, users.name, users.email, users.password, users.role, users.session_version, api_tokens.id AS token_id, api_tokens.scopes, api_tokens.last_used_at FROM users JOIN api_tokens ON api_tokens.user_id = users.id WHERE api_tokens.hash = $hash AND (api_tokens.expires = 0 OR api_tokens.expires > $now) AND users.session_version >= 0".query_opt<BearerRow>()? {
         .Some(found) => found
         .None => return .None
     }
