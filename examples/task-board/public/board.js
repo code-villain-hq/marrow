@@ -36,7 +36,8 @@
       const response = await fetch(url, {
         credentials: 'same-origin',
         ...options,
-        headers: { 'X-Requested-With': 'XMLHttpRequest', ...options.headers },
+        // Accept html: Marrow would otherwise replace the text of a 422 with its own JSON.
+        headers: { Accept: 'text/html', 'X-Requested-With': 'XMLHttpRequest', ...options.headers },
       });
       // Sent to sign in: the session has ended.
       if (response.redirected && new URL(response.url).pathname === '/login') {
