@@ -1,0 +1,144 @@
+namespace app
+
+const PUBLIC: str = "public, max-age=0, must-revalidate"
+
+/// One category, a product with 3 in stock, two accounts with a password.
+fn stocked() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let _ = marrow.migrate(database.migrations())?
+    let hashed = marrow.hash_password("correct horse", marrow.testing_config().hashing)?
+    let _ = sql"INSERT INTO users(id, name, email, password, role) VALUES(1, 'Ada', 'ada@example.com', $hashed, 'admin'), (2, 'Sam', 'sam@example.com', $hashed, 'user')".exec()?
+    let _ = sql"INSERT INTO categories(id, name, slug) VALUES(1, 'Desk', 'desk')".exec()?
+    let _ = sql"INSERT INTO products(id, name, slug, description, price_cents, stock, category_id) VALUES(1, 'Brass tray', 'brass-tray', 'A tray.', 1250, 3, 1), (2, 'Oak board', 'oak-board', 'A board.', 4000, 0, 1)".exec()?
+}
+
+test "catalogue pages are shared copies for guests, and private for a signed-in visitor" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        stocked()?
+        for path in ["/", "/categories", "/categories/desk", "/products", "/products/brass-tray"] {
+            let guest = marrow.call(.Get, path)
+            assert guest.status == 200
+            assert guest.header("Cache-Control") is .Some(value) && value == PUBLIC
+            assert guest.header("Set-Cookie") is .None
+            assert !marrow.body_text(guest).contains("_token")
+            let mine = marrow.call(.Get, path, marrow.acting_as(2))
+            assert mine.header("Cache-Control") is .Some(own) && own == "private, no-store"
+            assert marrow.body_text(mine).contains("Signed in as Sam.")
+        }
+        // The buy form holds the token, so it is fetched on its own.
+        let part = marrow.call(.Get, "/_part/buy/brass-tray")
+        assert part.status == 200
+        assert part.header("Cache-Control") is .Some(value) && value == "private, no-store"
+        assert marrow.body_text(part).contains("name=\"_token\"")
+        assert marrow.body_text(marrow.call(.Get, "/_part/buy/oak-board")).contains("Sold out")
+    }
+}
+
+test "the list filters, sorts and keeps its filters in the page links" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        stocked()?
+        let cheap = marrow.body_text(marrow.call(.Get, "/products?sort=price_asc"))
+        assert cheap.split("Brass tray")[0].contains("Oak board") == false
+        let dear = marrow.body_text(marrow.call(.Get, "/categories/desk?sort=price_desc"))
+        assert dear.split("Oak board")[0].contains("Brass tray") == false
+        assert !marrow.body_text(marrow.call(.Get, "/products?stock=1")).contains("Oak board")
+        assert !marrow.body_text(marrow.call(.Get, "/products?max=20")).contains("Oak board")
+        assert !marrow.body_text(marrow.call(.Get, "/products?q=oak")).contains("Brass tray")
+        assert marrow.call(.Get, "/products?max=999999999999999999999&page=nope").status == 200
+        assert !marrow.body_text(marrow.call(.Get, "/products?q=%3Cscript%3Ex")).contains("<script>x")
+        for n in 3..12i64 {
+            let slug = "extra-$n"
+            let _ = sql"INSERT INTO products(id, name, slug, description, price_cents, stock, category_id) VALUES($n, $slug, $slug, 'x', 100, 1, 1)".exec()?
+        }
+        assert marrow.body_text(marrow.call(.Get, "/products?sort=name")).contains("/products?sort=name&amp;page=2")
+        assert marrow.body_text(marrow.call(.Get, "/products?page=2")).contains("aria-current=\"page\">2<")
+    }
+}
+
+test "a guest's cart survives signing in, and the order is theirs alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        stocked()?
+        // More than there is: cut down to the stock.
+        let added = marrow.call(.Post, "/cart/add", marrow.guest_headers(), "_token=t&product=1&quantity=5")
+        assert added.header("Location") is .Some(to) && to == "/cart"
+        let guest = marrow.headers_after(added)
+        let shown = marrow.body_text(marrow.call(.Get, "/cart", guest))
+        assert shown.contains("Only 3 of Brass tray in stock.")
+        assert shown.contains("€37.50")
+
+        let asked = marrow.call(.Get, "/checkout", guest)
+        assert asked.header("Location") is .Some(login) && login == "/login"
+        let page = marrow.call(.Get, "/login", marrow.headers_after(asked))
+        let token = marrow.body_token(marrow.body_text(page))
+        let signed = marrow.call(.Post, "/login", marrow.headers_after(page), "_token=$token&email=sam%40example.com&password=correct+horse")
+        assert signed.header("Location") is .Some(back) && back == "/checkout"
+        let sam = marrow.headers_after(signed)
+        let checkout_page = marrow.body_text(marrow.call(.Get, "/checkout", sam))
+        assert checkout_page.contains("3 × Brass tray")
+        // No payment: nothing asks for a card.
+        assert !checkout_page.contains("cc-number") && !checkout_page.contains("name=\"card")
+
+        let token2 = marrow.body_token(checkout_page)
+        let empty = marrow.call(.Post, "/checkout", sam, "_token=$token2&name=&address=&city=&postcode=")
+        assert empty.header("Location") is .Some(again) && again == "/checkout"
+        assert marrow.database_count("orders")? == 0
+
+        let placed = marrow.call(.Post, "/checkout", sam, "_token=$token2&name=Sam&address=1+Road&city=Town&postcode=123")
+        assert placed.header("Location") is .Some(order) && order == "/orders/1"
+        assert marrow.database_has("orders", [("user_id", sql.int(2)), ("total_cents", sql.int(3750))])?
+        assert marrow.database_has("products", [("id", sql.int(1)), ("stock", sql.int(0))])?
+        assert marrow.queued_jobs("order_confirmation")?.len() == 1
+        // The public page tells of the new stock at once.
+        assert marrow.body_text(marrow.call(.Get, "/_part/buy/brass-tray")).contains("Sold out")
+
+        let after = marrow.headers_after(placed)
+        assert marrow.body_text(marrow.call(.Get, "/orders/1", after)).contains("€37.50")
+        assert marrow.body_text(marrow.call(.Get, "/cart", after)).contains("Your cart is empty")
+        assert marrow.call(.Get, "/orders/1", marrow.acting_as(1)).status == 404
+        assert !marrow.body_text(marrow.call(.Get, "/orders", marrow.acting_as(1))).contains("/orders/1")
+        assert marrow.call(.Get, "/orders").header("Location") is .Some(away) && away == "/login"
+    }
+}
+
+test "the cart refuses bad writes and checkout refuses what is gone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        stocked()?
+        // Without the token nothing changes.
+        assert marrow.call(.Post, "/cart/add", marrow.guest_headers(), "product=1&quantity=1").status == 403
+        assert marrow.call(.Post, "/cart/add", marrow.guest_headers(), "_token=t&product=99&quantity=1").status == 404
+        let odd = marrow.call(.Post, "/cart/add", "${marrow.guest_headers()}x-shop: drawer\r\n", "_token=t&product=1&quantity=-4")
+        assert marrow.body_text(odd).contains("Your cart is empty")
+        let drawer = marrow.call(.Post, "/cart/add", "${marrow.guest_headers()}x-shop: drawer\r\n", "_token=t&product=1&quantity=2")
+        assert drawer.status == 200
+        assert marrow.body_text(drawer).contains("data-count=\"2\"")
+        let removed = marrow.call(.Post, "/cart/set", "${marrow.headers_after(drawer)}x-shop: drawer\r\n", "_token=t&product=1&quantity=0")
+        assert marrow.body_text(removed).contains("Your cart is empty")
+
+        let sam = marrow.acting_as(2)
+        let added = marrow.call(.Post, "/cart/add", sam, "_token=t&product=1&quantity=3")
+        let _ = sql"UPDATE products SET stock = 1 WHERE id = 1".exec()?
+        let refused = marrow.call(.Post, "/checkout", marrow.headers_after(added), "_token=t&name=Sam&address=a&city=b&postcode=c")
+        assert refused.header("Location") is .Some(back) && back == "/checkout"
+        assert marrow.database_count("orders")? == 0
+        assert marrow.database_has("products", [("id", sql.int(1)), ("stock", sql.int(1))])?
+        assert marrow.body_text(marrow.call(.Get, "/checkout", marrow.headers_after(refused))).contains("Only 1 of Brass tray")
+    }
+}
+
+test "only an admin adds a photo, and the picture may be kept by a browser" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        stocked()?
+        let body = "--XX\r\nContent-Disposition: form-data; name=\"_token\"\r\n\r\nt\r\n--XX\r\nContent-Disposition: form-data; name=\"alt\"\r\n\r\nFrom above\r\n--XX\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"a.gif\"\r\n\r\nGIF89a-picture\r\n--XX--\r\n"
+        assert marrow.call(.Post, "/products/brass-tray/photos", products_sending(marrow.acting_as(2)), body).status == 403
+        assert marrow.database_count("product_photos")? == 0
+        let added = marrow.call(.Post, "/products/brass-tray/photos", products_sending(marrow.acting_as(1)), body)
+        assert added.status == 303
+        let name = sql"SELECT image FROM product_photos".scalar<str>()?
+        let picture = marrow.call(.Get, "/media/$name")
+        assert picture.status == 200
+        assert picture.header("Cache-Control") is .Some(value) && value == "public, max-age=31536000, immutable"
+        assert picture.header("Set-Cookie") is .None
+        assert marrow.call(.Get, "/media/nothing.gif").status == 404
+        assert marrow.call(.Post, "/photos/1/delete", marrow.acting_as(1), "_token=t").status == 303
+        assert marrow.call(.Get, "/media/$name").status == 404
+    }
+}

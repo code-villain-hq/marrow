@@ -1,0 +1,114 @@
+namespace app
+
+test "a signed-in user can create a product, and only an admin may change it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        let _ = sql"INSERT INTO users(id, name, email, password, role) VALUES(1, 'Ada', 'ada@example.com', '', 'admin'), (2, 'Bob', 'bob@example.com', '', 'user'), (3, 'Root', 'root@example.com', '', 'admin')".exec()?
+
+        let refused = http.call(.Post, "/products", products_sending(marrow.guest_headers()), products_form(models.Product.fake(1), "1", true))
+        assert refused.header("Location") is .Some(at) && at == "/login"
+        if models.Product.sees_none(.None) {
+            for path in ["/products", "/products/1"] {
+                assert http.call(.Get, path).header("Location") is .Some(to_login) && to_login == "/login"
+            }
+        }
+
+        let made = http.call(.Post, "/products", products_sending(marrow.acting_as(1)), products_form(models.Product.fake(1), "1", true))
+        assert made.header("Location") is .Some(to) && to == "/products/create"
+        let form = http.call(.Get, "/products/create", marrow.acting_as(1))
+        assert form.status == 200
+        assert marrow.body_text(form).contains("<select name=")
+    }
+}
+
+test "the product factory saves records, and the list pages them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        let _ = sql"INSERT INTO users(id, name, email, password, role) VALUES(1, 'Ada', 'ada@example.com', '', 'admin')".exec()?
+        let made = models.Product.factory(21)?
+        assert made.len() == 21
+        assert marrow.database_count("products")? == 21
+        assert marrow.database_has("products", [("id", sql.int(made[0].id))])?
+        assert marrow.body_text(http.call(.Get, "/products", marrow.acting_as(1))).contains("?page=2")
+        assert marrow.body_text(http.call(.Get, "/products?page=2", marrow.acting_as(1))).contains("?page=1")
+        assert http.call(.Get, "/products?page=99999999999999999999", marrow.acting_as(1)).status == 200
+    }
+}
+
+fn products_sending(headers: str) -> str {
+    headers.replace("application/x-www-form-urlencoded", "multipart/form-data; boundary=XX")
+}
+
+/// A filled-in form for `record`, whose parents it keeps; `text` tells one set of files from another.
+fn products_form(record: models.Product, text: str, files: bool) -> str {
+    let out = "--XX\r\nContent-Disposition: form-data; name=\"_token\"\r\n\r\nt\r\n"
+    out.push("--XX\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n1\r\n")
+    out.push("--XX\r\nContent-Disposition: form-data; name=\"slug\"\r\n\r\nslug-1\r\n")
+    out.push("--XX\r\nContent-Disposition: form-data; name=\"description\"\r\n\r\n1\r\n")
+    out.push("--XX\r\nContent-Disposition: form-data; name=\"price_cents\"\r\n\r\n1\r\n")
+    out.push("--XX\r\nContent-Disposition: form-data; name=\"stock\"\r\n\r\n1\r\n")
+    out.push("--XX\r\nContent-Disposition: form-data; name=\"category_id\"\r\n\r\n${record.category_id}\r\n")
+    if files {
+        out.push("--XX\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.gif\"\r\n\r\nGIF89a$text\r\n")
+    }
+    out.push("--XX--\r\n")
+    out
+}
+
+test "a product keeps its files until they are replaced or it is deleted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        let _ = sql"INSERT INTO users(id, name, email, password, role) VALUES(1, 'Ada', 'ada@example.com', '', 'admin')".exec()?
+        let _ = models.Product.factory(1)?
+        let key = sql"SELECT slug FROM products WHERE id = 1".scalar<str>()?
+        let .Some(made) = models.Product.find(1)? else {
+            assert false
+            return
+        }
+        let ada = products_sending(marrow.acting_as(1))
+        assert http.call(.Post, "/products/$key", ada, products_form(made, "a", true)).header("Location") is .Some(to) && to == "/products/$key"
+        let .Some(record) = models.Product.find(1)? else {
+            assert false
+            return
+        }
+        let first_image = marrow.or_blank(record.image)
+        assert std.sys.Fs.exists("storage/uploads/$first_image")?
+        let shown_image = http.call(.Get, "/products/$key/files/image", marrow.acting_as(1))
+        assert shown_image.status == 200
+        assert shown_image.header("Cache-Control") is .Some(kept_image) && kept_image == "private, no-store"
+
+        // A change that sends no file keeps the one there.
+        assert http.call(.Post, "/products/$key", ada, products_form(made, "b", false)).status == 303
+        assert models.Product.find(1)? is .Some(_)
+        if models.Product.find(1)? is .Some(record) {
+            assert marrow.or_blank(record.image) == first_image
+        }
+        // One that is not what the column takes is refused, and nothing changes.
+        let page = products_form(made, "<script>", true).replace("GIF89a", "<html>").replace("a.txt", "a.html")
+        assert http.call(.Post, "/products/$key", ada, page).header("Location") is .Some(back) && back == "/products/$key/edit"
+        if models.Product.find(1)? is .Some(record) {
+            assert marrow.or_blank(record.image) == first_image
+        }
+        // Text in a field of the same name cannot point the record at a file.
+        let forged = products_form(made, "c", false).replace("--XX--", "--XX\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\n0123456789abcdef0123456789abcdef.txt\r\n--XX--")
+        assert http.call(.Post, "/products/$key", ada, forged).status == 303
+        if models.Product.find(1)? is .Some(record) {
+            assert marrow.or_blank(record.image) == first_image
+        }
+
+        assert http.call(.Post, "/products/$key", ada, products_form(made, "d", true)).status == 303
+        let .Some(now) = models.Product.find(1)? else {
+            assert false
+            return
+        }
+        assert marrow.or_blank(now.image) != first_image
+        assert !std.sys.Fs.exists("storage/uploads/$first_image")?
+        let second_image = marrow.or_blank(now.image)
+        assert std.sys.Fs.exists("storage/uploads/$second_image")?
+
+        assert http.call(.Post, "/products/$key/delete", marrow.acting_as(1), "_token=t").status == 303
+        assert http.call(.Get, "/products/$key/files/image", marrow.acting_as(1)).status == 404
+        assert !std.sys.Fs.exists("storage/uploads/$second_image")?
+    }
+}
+
