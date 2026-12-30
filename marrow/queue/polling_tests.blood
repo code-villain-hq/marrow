@@ -1,0 +1,159 @@
+namespace marrow
+
+// What waiting for background jobs, which asks several times a second, does
+// between its looks for lost ones, and after one.
+
+fn polling_tables() -> Vec<sql.Migration> {
+    let all = control_tables()
+    all.append_move(job_index_migrations(11))
+    all
+}
+
+/// One look of a caller that last looked for lost jobs at `looked`.
+fn polled(mut looked: i64) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    reserve_polled(BACKGROUND_QUEUE, mut looked)?.map({ move job => "${job.name} ${job.attempts}" })
+}
+
+fn failed_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM jobs WHERE attempts >= max_tries AND available = 0".scalar<i64>()?
+}
+
+fn a_lost_job_waits_for_the_look() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let background = JobOptions { queue: BACKGROUND_QUEUE }
+    let looked: i64 = 0
+    dispatch_with("lost", "", background.clone())?
+    assert polled(mut looked)? is .Some(first) && first == "lost 1"
+    // Its worker dies.
+    make_ready()?
+    dispatch_with("fresh", "", background.clone())?
+    assert polled(mut looked)? is .Some(next) && next == "fresh 1"
+    assert polled(mut looked)?.is_none()
+    // The few seconds pass.
+    looked -= SWEEP_SECONDS
+    assert polled(mut looked)? is .Some(again) && again == "lost 2"
+}
+
+fn lost_runs_are_counted_before_the_job_is_taken() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let looked: i64 = 0
+    let _ = polled(mut looked)?
+    dispatch_with("fragile", "", JobOptions { queue: BACKGROUND_QUEUE, tries: 5, max_exceptions: 1 })?
+    dispatch_with("last", "", JobOptions { queue: BACKGROUND_QUEUE, tries: 1 })?
+    assert polled(mut looked)?.is_some() && polled(mut looked)?.is_some()
+    make_ready()?
+    assert polled(mut looked)?.is_none()
+    assert failed_count()? == 0
+    looked -= SWEEP_SECONDS
+    assert polled(mut looked)?.is_none()
+    assert failed_count()? == 2
+    assert unrun_failures()?.len() == 2
+}
+
+fn a_paused_queue_stays_paused() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let looked: i64 = 0
+    dispatch_with("held", "", JobOptions { queue: BACKGROUND_QUEUE })?
+    dispatch("open", "", 0)?
+    assert pause_queue(BACKGROUND_QUEUE)?
+    assert polled(mut looked)?.is_none()
+    assert reserve_from([BACKGROUND_QUEUE])?.is_none()
+    assert reserve_job()? is .Some(other) && other.name == "open"
+    assert reserve_job()?.is_none()
+    pause_all_queues()?
+    assert continue_queue(BACKGROUND_QUEUE)?
+    looked -= SWEEP_SECONDS
+    assert polled(mut looked)?.is_none() && reserve_job()?.is_none()
+    continue_all_queues()?
+    assert polled(mut looked)? is .Some(held) && held == "held 1"
+}
+
+test "a paused queue is left alone by waiting and by workers" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(polling_tables())?
+        a_paused_queue_stays_paused()?
+    }
+}
+
+fn a_worker_looks_every_time() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let looked: i64 = 0
+    let _ = polled(mut looked)?
+    dispatch_with("lost", "", JobOptions { queue: BACKGROUND_QUEUE, tries: 1 })?
+    assert polled(mut looked)?.is_some()
+    make_ready()?
+    assert reserve_from([BACKGROUND_QUEUE])?.is_none()
+    assert failed_count()? == 1
+}
+
+test "waiting for background jobs takes a lost one again only after looking for lost ones" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(polling_tables())?
+        a_lost_job_waits_for_the_look()?
+    }
+}
+
+test "lost background runs are counted before their jobs could be taken" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(polling_tables())?
+        lost_runs_are_counted_before_the_job_is_taken()?
+    }
+}
+
+test "queue:work looks for lost jobs before every job" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(polling_tables())?
+        a_worker_looks_every_time()?
+    }
+}
+
+test "PostgreSQL: jobs are taken with the indexes, and lost ones after a look" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(url) = scratch_schema("marrow_port_take")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let _ = migrate(polling_tables())?
+            a_lost_job_waits_for_the_look()?
+            let _ = sql"DELETE FROM jobs".exec()?
+            // The first part left a note of its lost run.
+            assert unrun_failures()?.len() == 1
+            lost_runs_are_counted_before_the_job_is_taken()?
+            let _ = sql"DELETE FROM jobs".exec()?
+            a_paused_queue_stays_paused()?
+            drop_schema("marrow_port_take")?
+        }
+    }
+}
+
+/// Workers that pick the same job: the `UPDATE` gives it to one of them.
+test "SQLite: workers taking at once never get the same job" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-taking")?
+        defer dir.close() ?? ()
+        let file = "${dir.path()}/app.db"
+        provide { sql.sqlite.Open(file, .{}) } {
+            let _ = migrate(polling_tables())?
+        }
+        provide { sql.sqlite.Open(file, .{ readers: 4 }) } {
+            for _ in 0..25 {
+                for _ in 0..3 { dispatch("job", "", 0)? }
+                scope {
+                    let a = fork { try reserve_job() }
+                    let b = fork { try reserve_from(["default"]) }
+                    let c = fork { try reserve_from(["default"]) }
+                    let d = fork { try reserve_job() }
+                    let taken: Vec<i64> = []
+                    for answer in [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move d)] {
+                        assert answer.is_ok()
+                        if answer.clone().ok() is .Some(.Some(job)) {
+                            assert !taken.contains(job.id) && job.attempts == 1
+                            taken.push(job.id)
+                        }
+                    }
+                    assert taken.len() == 3
+                }
+                let _ = sql"DELETE FROM jobs".exec()?
+            }
+        }
+    }
+}

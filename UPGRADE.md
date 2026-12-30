@@ -18,6 +18,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **Faster, smaller starts:** in `serve` of `main.blood`, pass `build: marrow.serving_identity()` in place of `marrow.build_identity()` (`build` keeps the latter), and put the `start_again` loop inside `if marrow.needs_wal_switch(path) { ... }`, as in a new app. Without these edits an app works as before.
 
+**A long queue:** add `all.append_move(marrow.job_index_migrations(34))` to `database/migrations.blood` and run `migrate`, so that taking a job does not read the whole `jobs` table. It needs the queue and queue name migrations. Building the indexes holds up writes while it runs.
+
 ## 1. Back up and stop
 
 Stop the server, the `queue:work` workers and cron, then copy the database:
@@ -314,6 +316,7 @@ Under `all.append_move(marrow.service_migrations(3))`, make the list of Marrow's
     all.append_move(marrow.job_control_migrations(30))
     all.append_move(marrow.job_context_migrations(32))
     all.append_move(marrow.locale_migrations(33))
+    all.append_move(marrow.job_index_migrations(34))
     all.append_move(marrow.limit_index_migrations(35))
     all.append_move(marrow.limit_cleanup_migrations(37))
 ```
@@ -329,7 +332,7 @@ marrow migrate
 marrow migrate:status
 ```
 
-`migrate` reports how many migrations were missing: 31 for an app made by the first Marrow. Then start the server and workers again.
+`migrate` reports how many migrations were missing: 32 for an app made by the first Marrow. Then start the server and workers again.
 
 `migrate:rollback` undoes the highest version, which is one of **your** tables, not the upgrade, and deletes its rows. To go back, restore the backup and the old `vendor/marrow/`.
 

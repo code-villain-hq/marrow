@@ -447,6 +447,7 @@ pub fn migrations() -> Vec<sql.Migration> {
     all.append_move(marrow.job_control_migrations(30))
     all.append_move(marrow.job_context_migrations(32))
     all.append_move(marrow.locale_migrations(33))
+    all.append_move(marrow.job_index_migrations(34))
     all.append_move(marrow.limit_index_migrations(35))
     all.append_move(marrow.limit_cleanup_migrations(37))
     // marrow:migrations
@@ -23026,7 +23027,7 @@ fn is_marrows(name: str) -> bool {
         "create_cache", "create_jobs", "create_rate_hits", "add_token_expiry", "create_features", "create_feature_values",
         "create_notifications", "create_broadcasts", "create_workflow_steps", "create_workflow_runs", "create_workflow_signals",
         "add_job_options", "create_job_batches", "add_job_queue", "add_job_timeout", "add_job_context", "add_job_failed_at",
-        "add_job_limits", "add_batch_times", "add_limit_indexes", "add_limit_cleanup_indexes",
+        "add_job_limits", "add_batch_times", "add_limit_indexes", "add_limit_cleanup_indexes", "add_job_indexes",
     ]
     // `username_migrations` names its two after the app's column.
     names.contains(name) || name.starts_with("add_user_") || name.starts_with("unique_user_")
@@ -23062,6 +23063,7 @@ fn missing_migrations(migrations: Vec<sql.Migration>) -> Vec<str> {
         ("add_job_limits", "job_control_migrations(30)"),
         ("add_job_context", "job_context_migrations(32)"),
         ("add_user_locale", "locale_migrations(33)"),
+        ("add_job_indexes", "job_index_migrations(34)"),
         ("add_limit_indexes", "limit_index_migrations(35)"),
         ("add_limit_cleanup_indexes", "limit_cleanup_migrations(37)"),
     ]
@@ -35763,14 +35765,17 @@ const BACKGROUND_IDLE_NS: u64 = 250_000_000
 
 /// Waits for a job on `queue` and reserves it, or answers `.None` once `stop`
 /// is set. A database that cannot be read is reported and tried again. A job's
-/// own `timeout` is not enforced on a thread. Needs `queue_name_migrations`
-/// and `job_timeout_migrations`.
+/// own `timeout` is not enforced on a thread. Jobs whose worker died, on any
+/// queue, are looked for as a call starts and then every few seconds while it
+/// waits. Needs `queue_name_migrations` and `job_timeout_migrations`.
 pub fn next_background_job(stop: std.sync.Atomic<bool>, queue: str = BACKGROUND_QUEUE) -> Option<Job> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     // Said once, not four times a second.
     let said = false
+    // Each call looks for lost jobs at once, and then every few seconds.
+    let looked: i64 = 0
     while !stop.load(std.sync.Ordering.SeqCst) {
         try {
-            if reserve_from([queue.clone()])? is .Some(job) { return .Some(job) }
+            if reserve_polled(queue, mut looked)? is .Some(job) { return .Some(job) }
             said = false
         } catch {
             e => {
@@ -36990,6 +36995,18 @@ fn Job.read(move job: Job) -> Job {
     job
 }
 
+/// Indexes that keep a look for a ready job, or for a lost one, from reading
+/// the whole `jobs` table. They are plain ones: Blood's SQLite does not use a
+/// partial index to find rows. Uses version `first`, after `queue_migrations`
+/// and `queue_name_migrations`.
+pub fn job_index_migrations(first: i64) -> Vec<sql.Migration> {
+    [sql.Migration {
+        version: first,
+        name: "add_job_indexes",
+        up: "CREATE INDEX jobs_queue_available ON jobs(queue, available); CREATE INDEX jobs_error_attempts ON jobs(error, attempts)",
+    }]
+}
+
 /// Queues a job to run after `delay` seconds. Inside a transaction the job is
 /// seen by workers only once it commits, and is dropped if it rolls back.
 pub fn dispatch(name: str, payload: str, delay: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -37239,9 +37256,9 @@ pub fn cancel_batch(id: i64) needs { sql.Db } fails { sql.Error } {
 fn fail_lost_jobs(named: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let look = if named {
-        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout, '' AS connection FROM jobs WHERE attempts >= max_tries AND available <= $now AND available <> 0 AND error = ''"
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout, '' AS connection FROM jobs WHERE error = '' AND attempts > 0 AND attempts >= max_tries AND available <= $now AND available <> 0"
     } else {
-        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout, '' AS connection FROM jobs WHERE attempts >= max_tries AND available <= $now AND available <> 0 AND error = ''"
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout, '' AS connection FROM jobs WHERE error = '' AND attempts > 0 AND attempts >= max_tries AND available <= $now AND available <> 0"
     }
     let lost = look.query_as<Job>()?
     for job in lost {
@@ -37291,31 +37308,33 @@ fn next_ready() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error
     fail_lost_jobs(false)?
     let paused = paused_queues()?
     if paused.all { return .None }
-    if !paused.queues.is_empty() { return next_ready_outside(paused.queues)? }
-    let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let until = now + RESERVE_SECONDS
     // PostgreSQL has to be told that workers skip each other's job, or two
     // would take the same one.
-    let take = if on_postgres() {
-        sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE available <= $now AND attempts < max_tries ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout, '' AS connection"
-    } else {
-        sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE available <= $now AND attempts < max_tries ORDER BY id LIMIT 1) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout, '' AS connection"
+    if on_postgres() && paused.queues.is_empty() {
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let until = now + RESERVE_SECONDS
+        return sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE available <= $now AND attempts < max_tries ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout, '' AS connection".returning_opt<Job>()?
     }
-    take.returning_opt<Job>()?
+    next_ready_outside(paused.queues)?
 }
 
-/// `next_ready` while the queues of `held` are paused: the oldest ready job of
-/// the others.
+/// The oldest ready job of the queues not in `held`, on SQLite whether any is
+/// paused or not. Two statements: in one, Blood's SQLite reads the whole table
+/// for each row of it. The second takes the job only if it is still there to be
+/// taken, so of two workers one gets it and the other looks again.
 fn next_ready_outside(held: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     // An app without the column has the one queue.
-    let named = has_column("jobs", "queue")?
+    let named = !held.is_empty() && has_column("jobs", "queue")?
     if !named && held.contains("default") { return .None }
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let until = now + RESERVE_SECONDS
     loop {
         let paused = if named { sql.in_list(sql.ident("queue"), held.view_of()) } else { sql"1 = 0" }
         let .Some(id) = sql"SELECT id FROM jobs WHERE available <= $now AND attempts < max_tries AND NOT ($paused) ORDER BY id LIMIT 1".scalar_opt<i64>()? else { return .None }
-        if sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = $id AND available <= $now AND attempts < max_tries RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout, '' AS connection".returning_opt<Job>()? is .Some(job) { return .Some(job) }
+        // The id of a job deleted meanwhile may be a new one's, on a queue
+        // that is paused.
+        let still = if named { sql.in_list(sql.ident("queue"), held.view_of()) } else { sql"1 = 0" }
+        if sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = $id AND available <= $now AND attempts < max_tries AND NOT ($still) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout, '' AS connection".returning_opt<Job>()? is .Some(job) { return .Some(job) }
     }
 }
 
@@ -37331,18 +37350,56 @@ pub fn reserve_from(queues: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Clo
 
 fn next_ready_from(queues: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     fail_lost_jobs(true)?
+    claim_from(queues, true)?
+}
+
+/// Seconds between the looks for lost jobs that waiting for background jobs
+/// makes.
+const SWEEP_SECONDS: i64 = 5
+
+/// `reserve_from` for a caller that asks several times a second: it looks for
+/// lost jobs only when `looked`, the second it last did and 0 at first, is a
+/// few old. In between it leaves a job whose worker died where it is, as taking
+/// it again before the look would leave that run uncounted by `max_exceptions`.
+/// The time is not kept in the database: a write every few seconds to the
+/// `cache` table would drop every stored page.
+fn reserve_polled(queue: str, mut looked: i64) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    // Or the clock was set back.
+    let due = now - looked >= SWEEP_SECONDS || now < looked
+    if due {
+        fail_lost_jobs(true)?
+        looked = now
+    }
+    loop {
+        let .Some(job) = claim_from([queue.clone()], due)? else { return .None }
+        if begin_or_give_back(move job)? is .Some(ready) { return .Some(ready) }
+    }
+}
+
+/// The oldest ready job of the first of `queues` that has one and is not
+/// paused. Without `lost_too`, a job reserved by a worker that never said how it
+/// ended is passed over.
+fn claim_from(queues: Vec<str>, lost_too: bool) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let until = now + RESERVE_SECONDS
+    let all: i64 = if lost_too { 1 } else { 0 }
     let paused = paused_queues()?
     if paused.all { return .None }
     for queue in queues {
         if paused.queues.contains(queue) { continue }
-        let take = if on_postgres() {
-            sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE queue = $queue AND available <= $now AND attempts < max_tries ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout, '' AS connection"
-        } else {
-            sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE queue = $queue AND available <= $now AND attempts < max_tries ORDER BY id LIMIT 1) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout, '' AS connection"
+        if on_postgres() {
+            let take = sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE queue = $queue AND available <= $now AND attempts < max_tries AND ($all = 1 OR attempts = 0 OR error <> '') ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout, '' AS connection"
+            if take.returning_opt<Job>()? is .Some(job) { return .Some(job) }
+            continue
         }
-        if take.returning_opt<Job>()? is .Some(job) { return .Some(job) }
+        // As in `next_ready_outside`. A look that finds nothing only reads, and
+        // so does not wait for SQLite's one writer.
+        loop {
+            let .Some(id) = sql"SELECT id FROM jobs WHERE queue = $queue AND available <= $now AND attempts < max_tries AND ($all = 1 OR attempts = 0 OR error <> '') ORDER BY id LIMIT 1".scalar_opt<i64>()? else { break }
+            let take = sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = $id AND queue = $queue AND available <= $now AND attempts < max_tries AND ($all = 1 OR attempts = 0 OR error <> '') RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout, '' AS connection"
+            if take.returning_opt<Job>()? is .Some(job) { return .Some(job) }
+        }
     }
     .None
 }

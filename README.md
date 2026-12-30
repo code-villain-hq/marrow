@@ -1770,6 +1770,8 @@ Call `marrow.dispatch("report", payload, delay)?` from a handler, after the writ
 
 **After a deploy**, `queue:restart` tells every worker on the database to stop once its job is done, so that the supervisor starts it on the new code. It does not start anything itself. A worker started after the command is not affected.
 
+**A long queue.** `all.append_move(marrow.job_index_migrations(34))`, after the queue and queue name migrations, adds indexes so that taking a job does not read the whole `jobs` table. New apps have it; without it everything works, more slowly as the table grows.
+
 **Another connection's queue.** `queue:failed`, `retry`, `forget`, `flush`, `prune-failed`, `prune-batches`, `retry-batch`, `clear`, `pause` and `continue` take `--connection=mail`; `queue:clear mail` and `queue:pause mail:default` work too. `queue:restart` already reaches every worker.
 
 **Pause, clear, retry a batch.**
@@ -1810,7 +1812,7 @@ See [DEPLOY.md](DEPLOY.md) to put an app online.
 - **Batches.** `marrow.add_to_batch(id, jobs)` adds to a batch that has not ended or been cancelled; `batch.progress()`, `processed()`, `is_finished()`, `is_cancelled()`.
 - **Background (after the response).** Dispatch with `marrow.JobOptions { queue: marrow.BACKGROUND_QUEUE }` and `serve` works that queue on a thread of its own (new apps have this). Earlier apps copy `work_with`, `work_background`, `record_background` and the thread around `marrow.serve` in `serve_app` from `starter/main.blood`.
 
-The jobs stay in the table until they run. A thread cannot share `std.sys.Env`, so a handler run here reads a copy of the settings taken when the server started; a job's `timeout` is not enforced. `marrow.refuse_background` fails a mail, notification or encrypted job on that queue at once, saying why, instead of letting it use up its tries.
+The jobs stay in the table until they run. A thread cannot share `std.sys.Env`, so a handler run here reads a copy of the settings taken when the server started; a job's `timeout` is not enforced. A job whose worker died is looked for every 5 seconds here, not at each of the four looks a second (`queue:work` still looks before every job), so it is failed or taken again up to a few seconds after its reservation ends. `marrow.refuse_background` fails a mail, notification or encrypted job on that queue at once, saying why, instead of letting it use up its tries.
 
 **Sync.** `marrow.dispatch_or_run("report", "7", { job => jobs.handle(job) })?` queues the job, or, with `QUEUE_CONNECTION=sync`, runs it at once: no delay, one try, `marrow.SyncJobFailed` if it fails or calls `fail_job_now`, and nothing recorded. As in Laravel Rust, a job released, deleted or stopped by middleware is a successful dispatch and is not run again. Each sync run has its own negative `job.id` (0 without the `cache` table). Inside a transaction a sync one fails instead of running for writes not yet committed; call it from the `run` of `marrow.transaction` (`work.after_commit`). A plain `dispatch`, mail and notifications are still queued: Blood cannot keep the handler in a value for them to call.
 
