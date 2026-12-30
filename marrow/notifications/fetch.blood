@@ -17,11 +17,17 @@ struct FetchFailed {
 /// The longest a download takes, and the most redirects it follows.
 const FETCH_MILLIS: u64 = 30_000
 const FETCH_REDIRECTS: u32 = 5
+/// The most URL attachments of one message, and the longest all their downloads
+/// take together. A queued job is taken again after 300 seconds, which would
+/// send its mail twice, so this leaves time to send it.
+const FETCH_FILES: u64 = 10
+const FETCH_ALL_MILLIS: u64 = 120_000
 
 /// Attaches the file at an `https` URL, downloaded when the mail is delivered:
 /// by `queue:work`, or by `smtp_send`. It is sent as `name`, by default the
 /// last part of the URL's path, with the type that name's ending suggests. All
-/// of a message's files share its 25 MiB. A URL with a user name or password,
+/// of a message's files share its 25 MiB. A message has at most 10 of them, and
+/// they download within 120 seconds together. A URL with a user name or password,
 /// one that leads to a private or local address, and any answer but 200 are
 /// refused, and the mail is not sent. Printed mail downloads nothing.
 pub fn attach_url(url: str, name: str = "", content_type: str = "") -> Attachment {
@@ -55,25 +61,59 @@ fn has_urls(mail: Mail) -> bool {
 
 /// The bytes at `url`, at most `limit` of them. `config` is the client's rule
 /// about where it may go: delivery passes the strict default, and only tests
-/// pass another, to reach a fake on this machine.
-fn fetch_url(url: str, limit: u64, config: http.ClientFetchConfig) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
-    let timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: FETCH_MILLIS, total_ms: FETCH_MILLIS, idle_ms: FETCH_MILLIS }
-    // Compressed bytes would be attached as they came, so none are asked for.
-    let request = try { http.ClientRequest.get(url).with_header("Accept-Encoding", "identity")? } catch {
-        _ => fail FetchFailed { why: "the request could not be made", forever: true }
-    }
-    let bounded = request.with_timeout(timeout).with_max_response_bytes(limit)
+/// pass another, to reach a fake on this machine. It takes at most `millis`,
+/// redirects included.
+fn fetch_url(url: str, limit: u64, config: http.ClientFetchConfig, millis: u64 = FETCH_MILLIS) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
+    let deadline = std.sys.Clock.now() + millis * 1_000_000
     provide { http.DnsLookup, http.ClientFetch(config) } {
-        let response = try { http.execute_with_redirects(bounded, http.RedirectConfig { max_redirects: FETCH_REDIRECTS })? } catch {
-            http.ClientError.Request { kind, .. } => fail request_failure(kind)
-            http.ClientError.Response { kind, status, .. } => fail response_failure(kind, status)
-        }
+        let response = fetch_following(url, limit, deadline)?
         if response.status != 200 { fail status_failure(response.status) }
         let encoding = response.headers.get("content-encoding") ?? ""
         if !encoding.is_empty() && std.text.lower(encoding) != "identity" { fail FetchFailed { why: "the server compressed the file", forever: true } }
         if response.body.len() > limit { fail too_large() }
         response.body.clone()
     }
+}
+
+/// A `GET` for an attachment. Compressed bytes would be attached as they came,
+/// so none are asked for.
+fn file_request(url: str, limit: u64) -> http.ClientRequest fails { FetchFailed } {
+    let request = try { http.ClientRequest.get(url).with_header("Accept-Encoding", "identity")? } catch {
+        _ => fail FetchFailed { why: "the request could not be made", forever: true }
+    }
+    request.with_max_response_bytes(limit)
+}
+
+/// The answer to a `GET` of `url` once its redirects are followed, all by
+/// `deadline`, a `Clock.now` time. The client's own redirect helper would time
+/// each hop afresh.
+fn fetch_following(url: str, limit: u64, deadline: u64) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { FetchFailed } {
+    let refused = FetchFailed { why: "its URL or redirect is not allowed", forever: true }
+    let at = url.clone()
+    for _ in 0..FETCH_REDIRECTS + 1 {
+        let now = std.sys.Clock.now()
+        let left = if now < deadline { (deadline - now) / 1_000_000 } else { 0 }
+        if left == 0 { fail FetchFailed { why: "it took too long", forever: false } }
+        let connect = if left < 10_000 { left } else { 10_000 }
+        let timeout = http.ClientTimeout { connect_ms: connect, headers_ms: left, total_ms: left, idle_ms: left }
+        let request = file_request(at, limit)?.with_timeout(timeout)
+        let response = try { http.Client.execute(request)? } catch {
+            http.ClientError.Request { kind, .. } => fail request_failure(kind)
+            http.ClientError.Response { kind, status, .. } => fail response_failure(kind, status)
+        }
+        if !http.is_redirect(response.status) { return response }
+        let location = response.headers.get("location") ?? ""
+        if location.is_empty() { return response }
+        let from = try { http.parse_url(at)? } catch { http.BadUrl { .. } => fail refused }
+        let previous = file_request(at, limit)?
+        let next = try { http.redirect_next_request(response.status, from.scheme, from.host, from.port, location, previous)? } catch {
+            http.ClientError.Request { kind, .. } => fail request_failure(kind)
+            http.ClientError.Response { .. } => fail refused
+        }
+        let .Some(found) = next else { fail refused }
+        at = found.url.clone()
+    }
+    fail refused
 }
 
 fn too_large() -> FetchFailed { FetchFailed { why: "the attached files are over 25 MiB together", forever: true } }
@@ -104,22 +144,40 @@ fn request_failure(kind: http.RequestError) -> FetchFailed {
     }
 }
 
+fn too_many_urls(mail: Mail) -> bool {
+    let count: u64 = 0
+    for file in mail.attachments { if !file.url.is_empty() { count += 1 } }
+    for file in mail.inline { if !file.url.is_empty() { count += 1 } }
+    count > FETCH_FILES
+}
+
+/// How long the next download may take when all must end by `deadline`, a
+/// `Clock.now` time.
+fn fetch_millis(deadline: u64) -> u64 needs { std.sys.Clock } fails { FetchFailed } {
+    let now = std.sys.Clock.now()
+    let left = if now < deadline { (deadline - now) / 1_000_000 } else { 0 }
+    if left == 0 { fail FetchFailed { why: "the downloads took too long together", forever: false } }
+    if left < FETCH_MILLIS { left } else { FETCH_MILLIS }
+}
+
 /// Downloads every URL attachment of `mail` into it, within what its other
-/// files leave of the 25 MiB.
-fn fetch_attachments(mut mail: Mail, config: http.ClientFetchConfig) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
+/// files leave of the 25 MiB and within `millis` for all of them.
+fn fetch_attachments(mut mail: Mail, config: http.ClientFetchConfig, millis: u64 = FETCH_ALL_MILLIS) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
+    if too_many_urls(mail) { fail FetchFailed { why: "there are more than 10 attached URLs", forever: true } }
+    let deadline = std.sys.Clock.now() + millis * 1_000_000
     let held: u64 = 0
     for file in mail.inline { held += file.data.len() / 4 * 3 }
     for file in mail.attachments { held += file.data.len() / 4 * 3 }
     let left = if held < ATTACHMENT_LIMIT { ATTACHMENT_LIMIT - held } else { 0 }
     for i in 0..mail.attachments.len() {
         if mail.attachments[i].url.is_empty() { continue }
-        let bytes = fetch_url(mail.attachments[i].url, left, config)?
+        let bytes = fetch_url(mail.attachments[i].url, left, config, fetch_millis(deadline)?)?
         left -= bytes.len()
         mail.attachments[i] = attach(mail.attachments[i].name, bytes.view_of(), mail.attachments[i].content_type)
     }
     for i in 0..mail.inline.len() {
         if mail.inline[i].url.is_empty() { continue }
-        let bytes = fetch_url(mail.inline[i].url, left, config)?
+        let bytes = fetch_url(mail.inline[i].url, left, config, fetch_millis(deadline)?)?
         left -= bytes.len()
         mail.inline[i] = attach(mail.inline[i].name, bytes.view_of(), mail.inline[i].content_type)
     }

@@ -1,0 +1,191 @@
+namespace marrow
+
+// Sign-ins, sessions, password resets, tokens and second factors kept in the
+// database, on SQLite and PostgreSQL. Skipped on PostgreSQL without
+// `MARROW_TEST_PG`.
+
+const ACCOUNT_ROUNDS: u64 = 8
+
+fn stored_account_migrations() -> Vec<sql.Migration> {
+    let all = all_migrations()
+    all.push(sql.Migration { version: 31, name: "add_company", up: "ALTER TABLE users ADD COLUMN company TEXT NOT NULL DEFAULT ''" })
+    all
+}
+
+/// Signs in as a browser would, returning the headers it sends from then on.
+fn signed_in_headers(email: str, password: str) -> str needs { http.App, std.test.Asserts } {
+    let guest = headers_for(test_cookie(Session.new("t", TEST_EXPIRY)))
+    let typed = email.replace("@", "%40")
+    let answer = http.call(.Post, "/login", guest, "_token=t&email=$typed&password=$password")
+    assert answer.status == 303
+    headers_after(answer)
+}
+
+fn check_sign_ins() needs { sql.Db, http.App, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { sql.Error, std.os.Errno } {
+    let phone = signed_in_headers("ada@example.com", "long+enough+pass")
+    let laptop = signed_in_headers("ada@example.com", "long+enough+pass")
+    assert database_count("user_sessions")? == 2
+    let page = http.call(.Get, "/sessions", laptop)
+    assert page.status == 200 && body_text(page).contains("this one")
+
+    let token = body_token(body_text(page))
+    assert http.call(.Post, "/sessions", laptop, "_token=$token").status == 303
+    assert database_count("user_sessions")? == 1
+    assert http.call(.Get, "/sessions", phone).status == 303
+    assert http.call(.Get, "/sessions", laptop).status == 200
+
+    // A password change ends every other sign-in and every token.
+    let first = signed_in_headers("ada@example.com", "long+enough+pass")
+    let second = signed_in_headers("ada@example.com", "long+enough+pass")
+    let api = create_token(1, "cli", 1, "read write")?
+    assert tokens_of(1)?.len() == 1
+    let account = http.call(.Get, "/account", second)
+    assert account.status == 200
+    let csrf = body_token(body_text(account))
+    let changed = http.call(.Post, "/account/password", second, "_token=$csrf&current_password=long+enough+pass&password=another+long+pass&password_confirmation=another+long+pass")
+    assert changed.status == 303
+    assert http.call(.Get, "/account", headers_after(changed)).status == 200
+    assert http.call(.Get, "/account", first).status == 303
+    assert tokens_of(1)?.is_empty() && database_count("user_sessions", [("user_id", sql.int(1))])? == 1
+    assert !api.is_empty()
+
+    // Signing out ends only this one.
+    let bob = signed_in_headers("bob@example.com", "long+enough+pass")
+    let bob_page = http.call(.Get, "/sessions", bob)
+    let bob_csrf = body_token(body_text(bob_page))
+    assert http.call(.Post, "/logout", bob, "_token=$bob_csrf").status == 303
+    assert database_count("user_sessions", [("user_id", sql.int(2))])? == 0
+    assert http.call(.Get, "/sessions", bob).status == 303
+
+    let cli = create_token(2, "cli", 1)?
+    let _ = sql"UPDATE api_tokens SET expires = -999999999".exec()?
+    assert !cli.is_empty() && prune_tokens()? == 1
+    let kept = create_token(2, "kept")?
+    let id = tokens_of(2)?[0].id
+    assert !kept.is_empty() && !revoke_token(1, id)? && revoke_token(2, id)?
+}
+
+test "sign-ins and tokens are ended from the database" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, GuardPages } {
+        let _ = migrate(stored_account_migrations())?
+        guard_accounts()?
+        check_sign_ins()?
+    }
+}
+
+test "PostgreSQL: sign-ins and tokens are ended from the database" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pgcover_signins")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres, GuardPages } {
+            let _ = migrate(stored_account_migrations())?
+            guard_accounts()?
+            check_sign_ins()?
+            drop_schema("marrow_t_pgcover_signins")?
+        }
+    } }
+}
+
+@derive(Copy)
+enum AccountRace {
+    ResetLink
+    UseReset
+    Recovery
+    Code
+    Enable
+    Register
+}
+
+/// What the four attempts share.
+struct Shared {
+    given: str
+    hashed: str
+}
+
+fn race_once(what: AccountRace, given: str, hashed: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    match what {
+        .ResetLink => try { create_reset("ada@example.com")?.is_some() } catch {
+            std.os.Errno { .. } => false
+            _ => ?
+        }
+        .UseReset => sql.tx_write(|mut tx: sql.Tx| -> bool {
+            provide { sql.InTx(tx.id()) } { use_reset("ada@example.com", token_digest(given), now, hashed)? }
+        })?
+        .Recovery => sql"DELETE FROM recovery_codes WHERE user_id = 1 AND hash = $hashed".exec()? > 0
+        .Code => try { check_totp(1, given, testing_config())? } catch {
+            std.os.Errno { .. } => false
+            std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => false
+            _ => ?
+        }
+        .Enable => try { !enable_two_factor(1)?.is_empty() } catch {
+            std.os.Errno { .. } => false
+            _ => ?
+        }
+        .Register => insert_or_ignore("users", [[("name", sql.text("Cy")), ("email", sql.text(given)), ("password", sql.text(""))]])? == 1
+    }
+}
+
+fn race(what: AccountRace, given: str, hashed: str) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let a = fork { try race_once(what, given, hashed) }
+        let b = fork { try race_once(what, given, hashed) }
+        let c = fork { try race_once(what, given, hashed) }
+        let d = fork { try race_once(what, given, hashed) }
+        let yes: u64 = 0
+        for answer in [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move d)] {
+            assert answer.is_ok()
+            if answer.ok() ?? false { yes += 1 }
+        }
+        yes
+    }
+}
+
+test "PostgreSQL: one reset link, one use of it, of a recovery code and of an app code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pgcover_once")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let _ = migrate(stored_account_migrations())?
+            guard_accounts()?
+            for round in 0..ACCOUNT_ROUNDS {
+                let _ = sql"DELETE FROM password_resets".exec()?
+                assert race(.ResetLink, "", "") == 1
+                assert database_count("password_resets")? == 1
+
+                let token = "token$round"
+                let _ = sql"DELETE FROM password_resets".exec()?
+                let digest = token_digest(token)
+                let expires = std.sys.Clock.wall().ns / 1_000_000_000 + 60
+                let _ = sql"INSERT INTO password_resets(email, hash, expires) VALUES('ada@example.com', $digest, $expires)".exec()?
+                assert race(.UseReset, token, "changed") == 1
+
+                // Turned on by four requests at once, there are eight codes.
+                assert race(.Enable, "", "") == 4
+                assert database_count("recovery_codes")? == 8
+                let codes = regenerate_recovery_codes(1)? ?? Vec.new()
+                assert codes.len() == 8
+                assert race(.Recovery, "", token_digest(codes[0])) == 1
+
+                // Turned off, it is set up again with a new secret.
+                disable_two_factor(1)?
+                assert database_count("recovery_codes")? == 0 && !two_factor_enabled(1)?
+                let secret = totp_secret(1, testing_config())?
+                let key = std.enc.hex_decode_vec(secret)?
+                let code = totp_code(key.view_of(), std.sys.Clock.wall().ns / 1_000_000_000 / 30)
+                assert race(.Code, code, "") == 1
+
+                assert race(.Register, "cy$round@example.com", "") == 1
+            }
+            drop_schema("marrow_t_pgcover_once")?
+        }
+    } }
+}

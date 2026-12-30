@@ -172,3 +172,65 @@ test "a queued URL that leads to a private address fails the job for good" {
         assert failed_jobs()?.len() == 1
     }
 }
+
+test "a message has at most 10 URL attachments" {
+    let file = attach_url("https://example.com/a.pdf")
+    let files: Vec<Attachment> = []
+    for _ in 0..10 { files.push(attach_url("https://example.com/a.pdf")) }
+    let mail = Mail { to: "a@b.co", subject: "s", body: "b", attachments: files, inline: [] }
+    assert mail_fault(mail) is .None
+    mail.inline.push(file)
+    assert mail_fault(mail) == .Some("there are more than 10 attached URLs")
+    provide { std.sys.Host } {
+        let got = try { fetch_attachments(mut mail, http.ClientFetchConfig {})? }
+        assert got is .Err(failure) && failure.why == "there are more than 10 attached URLs" && failure.forever
+    }
+}
+
+/// Takes one request per entry of `answers`, giving each after `wait` ms.
+fn slow_files(listener: std.os.Fd, wait: u64, answers: Vec<str>) needs { std.sys.Net, std.sys.Clock } {
+    for one in answers {
+        try {
+            let fd = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move fd)
+            let seen = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv(fd, mut seen)?
+            std.sys.Clock.sleep(std.time.nanos(wait * 1_000_000))
+            try { std.sys.Net.send(fd, std.bytes.of_str(one))? } catch { std.sys.IoError { .. } => {} }
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+    }
+}
+
+test "the downloads of one message share one deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "http://127.0.0.1:$port/a.txt"
+        // Each file alone would be in time; the two together are not.
+        let mail = Mail { to: "a@b.co", subject: "s", body: "b", attachments: [attach_url(url), attach_url(url)] }
+        scope {
+            let server = fork { slow_files(listener, 700, [answer("200 OK", "", "one"), answer("200 OK", "", "two")]) }
+            let got = try { fetch_attachments(mut mail, local_client(), 1_000)? }
+            assert got is .Err(failure) && failure.why == "it took too long" && !failure.forever
+            assert mail.attachments[0].url.is_empty() && !mail.attachments[1].url.is_empty()
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "redirects do not restart the deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { slow_files(listener, 700, [answer("302 Found", "Location: /again\r\n", ""), answer("200 OK", "", "late")]) }
+            let got = try { fetch_url("http://127.0.0.1:$port/a.txt", 100, local_client(), 1_000)? }
+            assert got is .Err(failure) && failure.why == "it took too long"
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}

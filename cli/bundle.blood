@@ -45,6 +45,8 @@ Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep 
 
 Commands: `blood run -- migrate`, `migrate:status`, `migrate:rollback [--step=N]`, `migrate:refresh --force`, `db:seed [name]`, `queue:work`, `queue:drain`, `schedule:run`, `schedule:work`, `schedule:list`, `token:create`, `token:revoke`, `token:prune`. `blood run -- list` names them all.
 
+`APP_ENV` unset counts as `production`, where `db:seed`, `migrate:rollback` and `queue:flush` ask or need `--force`. `marrow new` wrote `APP_ENV=local` to `.env`, which git ignores: add that line again on another development machine, and never on a server.
+
 Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource, add `cursor` to page its list by cursor and `soft_deletes` to keep deleted rows. Models have `factory(count, user_id)` for tests and seeders.
 
 Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `DB_PATH`. SQLite is used unless `DB_CONNECTION=pgsql` and `DB_URL=postgres://user:password@host:5432/database` are set. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`blood run -- user:admin <email>`). Each generated model has a policy (`can_view`, `can_create`, `can_change`, `can_delete`); before `can_view` refuses anyone, make the model's `open()` return false so its pages are no longer shared.
@@ -188,6 +190,14 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
         .Some(answer) => answer
         .None => try { routes.dispatch(req, mut session)? } catch {
             marrow.Abort { status, message, errors, failure } => session.failed_page(req, status, message, errors, failure)
+            std.sys.IoError { path, kind } => {
+                marrow.report_error(config, "file error: $kind at $path")
+                marrow.failed(req, config, "file error: $kind at $path")
+            }
+            std.os.Errno { .. } => {
+                marrow.report_error(config, "no random bytes")
+                marrow.failed(req, config, "no random bytes")
+            }
             e => {
                 marrow.report_error(config, "$e")
                 marrow.failed(req, config, "$e")
@@ -592,7 +602,8 @@ pub fn after_global(name: str, req: http.Request, move response: http.Response) 
         File { path: "jobs/handle.blood", text: r##"namespace jobs
 
 /// Runs one queued job. `.None` means it worked; `.Some` says why it did not.
-pub fn handle(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
+/// A job may read the database, send mail and use files.
+pub fn handle(job: marrow.Job) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if job.name == marrow.LISTENER_JOB { return events.run_queued(job) }
     if job.name == "log" {
         std.sys.Stdio.eprintln(job.payload)
@@ -703,6 +714,11 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
             std.sys.Stdio.write_out(marrow.route_list(routes.table(), std.os.args()))?
             return
         }
+        // Typed functions for the named routes, in routes/urls.blood.
+        if command == "route:urls" {
+            marrow.write_url_functions(routes.table())?
+            return
+        }
         if command == "serve" {
             marrow.require_mail_settings()?
             let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", log_requests: marrow.setting("LOG_REQUESTS", "true") == "true", token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost() }
@@ -755,8 +771,10 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
             provide { marrow.AssetHost(marrow.setting("ASSET_URL", "")), marrow.TrustHosts(marrow.app_hosts()) } {
                 // Jobs of `marrow.BACKGROUND_QUEUE` run on a thread here.
                 let stop = std.sync.Atomic.new<bool>(false)
+                // A thread cannot share `std.sys.Env`, so it gets a copy.
+                let vars = std.sys.Env.vars()
                 scope {
-                    let worker = fork { work_background(stop) }
+                    let worker = fork { work_with(vars, stop) }
                     defer {
                         stop.store(true, std.sync.Ordering.SeqCst)
                         std.tasks.Task.join_ok(move worker)
@@ -768,18 +786,33 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
     }
 }
 
-/// Blood cannot hand `std.sys.Env` to a thread, so a job run here cannot read
-/// settings, mail is not queued here and a job's `timeout` is not enforced.
-fn work_background(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Stdio, std.sys.Clock } {
+/// The background worker, reading a thread's own copy of the settings.
+fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    match try std.sys.EnvMap.from(vars) {
+        .Ok(settings) => provide { std.sys.Env.Fixed(settings) } { work_background(stop) }
+        .Err(_) => std.sys.Stdio.eprintln("the settings could not be copied: background jobs stay queued")
+    }
+}
+
+/// A job run here reads the settings as they were when the server started. Mail,
+/// notification and encrypted jobs are refused here, and a job's `timeout` is
+/// not enforced.
+fn work_background(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     while marrow.next_background_job(stop) is .Some(job) {
         let recorded: Option<()> = try record_background(job)
         if recorded is .None { std.sys.Stdio.eprintln("background job ${job.id} could not be recorded") }
     }
 }
 
-fn record_background(job: marrow.Job) needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+fn record_background(job: marrow.Job) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
     jobs.processing(job)
-    let done = marrow.settle_job(job, jobs.handle(job))?
+    let done = match marrow.refuse_background(job)? {
+        .Some(failed) => {
+            std.sys.Stdio.eprintln("background job ${failed.id} failed: ${failed.error}")
+            failed
+        }
+        .None => marrow.settle_job(job, jobs.handle(job))?
+    }
     jobs.processed(done)
 }
 
@@ -1168,7 +1201,7 @@ pub fn web(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 /// the way out: `middleware.after`, last first, for each that let the request
 /// through. They also see an error status from a refusal or an `abort`, but not
 /// a failed database query.
-pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Fs, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort } {
+pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort, std.sys.IoError, std.os.Errno } {
     let names = table().middleware(req.route_id())
     let passed: u64 = 0
     let refused: Option<http.Response> = .None
@@ -1192,8 +1225,9 @@ pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response
     marrow.no_wider_cache(public, response)
 }
 
-/// The handler of the request's route.
-fn answer(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Fs, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort } {
+/// The handler of the request's route. A handler may use what `needs` and
+/// `fails` name here, such as `marrow.upload` with `marrow.store_upload`.
+fn answer(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort, std.sys.IoError, std.os.Errno } {
     if table().redirected(req) is .Some(moved) { return moved }
     if req.route_id() == HEALTH { return home.up()? }
     // marrow:dispatch
@@ -1954,6 +1988,15 @@ fn use_reset(email: str, hash: str, now: i64, hashed: str) -> bool needs { sql.D
     let plain = normalize_email(email)
     let _ = sql"DELETE FROM login_attempts WHERE email = $plain".exec()?
     true
+}
+
+/// The account with this id, or `.None`: a queued job or a scheduled task has
+/// a record's `user_id` and no session.
+pub fn user_by_id(id: i64) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE id = $id".query_opt<Account>()? {
+        .Some(a) => .Some(a.user())
+        .None => .None
+    }
 }
 
 /// The account with this email, or `.None`.
@@ -7522,6 +7565,10 @@ pub fn migration_status(migrations: Vec<sql.Migration>) -> Vec<str> needs { sql.
         let state = if ran { "ran    " } else { "pending" }
         lines.push("$state  ${m.version}  ${m.name}")
     }
+    // An existing database may belong to an app made by an earlier Marrow.
+    if !applied.is_empty() {
+        for line in missing_migrations(migrations) { lines.push(line.clone()) }
+    }
     lines
 }
 "## },
@@ -7566,7 +7613,7 @@ pub fn event_list(events: Vec<(str, Vec<Listener>)>, args: Vec<str>) -> str {
         File { path: "vendor/marrow/console/guard.blood", text: r##"namespace marrow
 
 /// Whether `APP_ENV` says this is production.
-pub fn in_production() -> bool needs { std.sys.Env, std.sys.Fs } { setting("APP_ENV", "") == "production" }
+pub fn in_production() -> bool needs { std.sys.Env, std.sys.Fs } { app_environment() == "production" }
 
 /// Laravel's guard on commands that delete or make up data, given the
 /// program's arguments. Outside production, or with `--force`, the command may
@@ -7576,6 +7623,9 @@ pub fn confirm_to_proceed(args: Vec<str>) -> bool needs { std.sys.Env, std.sys.F
     if args.contains("--force") || !in_production() { return true }
     let command = args.get_cloned(0) ?? ""
     std.sys.Stdio.eprintln("The application is in production.")
+    if setting("APP_ENV", "").is_empty() {
+        std.sys.Stdio.eprintln("APP_ENV is not set, which counts as production. On your own machine, add the line APP_ENV=local to .env.")
+    }
     if !std.sys.Stdio.is_tty(0) {
         std.sys.Stdio.eprintln("Run `$command --force` if you mean it.")
         return false
@@ -7928,6 +7978,7 @@ fn built_in() -> Vec<Signature> {
         signature("queue:retry", "Queue failed jobs again", [("ids", "The jobs, or all (the default)")]),
         signature("queue:work", "Work the queue", [], [("queue=", "Queues to take from, first first, as high,default"), ("sleep=", "Seconds to wait when there is no job"), ("max-jobs=", "Stop after so many jobs"), ("max-time=", "Stop after so many seconds"), ("timeout=", "Seconds a job may run"), ("stop-when-empty", "Stop when no job is waiting")]),
         signature("route:list", "List the routes", [], [("path=", "Only paths containing this"), ("name=", "Only names containing this"), ("method=", "Only this HTTP method"), ("middleware", "Show middleware, also -v"), ("json", "Print as JSON")]),
+        signature("route:urls", "Write routes/urls.blood: a typed function for each named route"),
         signature("schedule:list", "List the scheduled tasks and their next runs"),
         signature("schedule:run", "Run the tasks that are due"),
         signature("schedule:work", "Run schedule:run every minute, without cron"),
@@ -8701,6 +8752,13 @@ pub fn setting(name: str, fallback: str) -> str needs { std.sys.Env, std.sys.Fs 
     dotenv_value(text, name) ?? fallback.clone()
 }
 
+/// The environment the app runs in: `APP_ENV`, or `production` if it is unset
+/// or empty, as in Laravel.
+pub fn app_environment() -> str needs { std.sys.Env, std.sys.Fs } {
+    let name = setting("APP_ENV", "")
+    if name.is_empty() { "production" } else { name }
+}
+
 // Typed settings: an app keeps one struct per area in `configuration/`, filled
 // by these readers, so a wrong value stops the app at startup instead of being
 // read as the default.
@@ -9212,10 +9270,16 @@ const EMBEDDED_SOURCE: str = "embedded/files.blood"
 /// ones that were changed by hand.
 const UNPACKED: str = "storage/embedded.txt"
 
-/// Whether a file or folder may be embedded. Hidden names and anything that
-/// looks like an environment file, which holds secrets, never are.
+/// Whether a file or folder may be embedded. Hidden names and environment files
+/// (`.env`, `.env.*`, `*.env`), which hold secrets, never are.
 fn embeddable(name: str) -> bool {
-    !name.is_empty() && !name.starts_with(".") && !std.text.ascii_lower_str(name).contains(".env")
+    let lower = std.text.ascii_lower_str(name)
+    !name.is_empty() && !name.starts_with(".") && !lower.ends_with(".env")
+}
+
+/// `embeddable`, and `public/.well-known`, the one hidden folder that is.
+fn embeddable_folder(path: str, name: str) -> bool {
+    embeddable(name) || (path == "public/.well-known" && name == ".well-known")
 }
 
 /// Whether the name can be written inside a Blood string as it is.
@@ -9231,8 +9295,13 @@ fn plain_name(name: str) -> bool {
 fn unpackable(path: str) -> bool {
     let parts = path.split("/")
     if parts.len() < 2 { return false }
-    for part in parts {
-        if !embeddable(part) || part.contains("\\") { return false }
+    let at = ""
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if i > 0 { at.push("/") }
+        at.push(part)
+        let allowed = if i + 1 < parts.len() { embeddable_folder(at, part) } else { embeddable(part) }
+        if !allowed || part.contains("\\") { return false }
     }
     let root = parts[0].clone()
     for folder in EMBEDDED_FOLDERS {
@@ -9241,35 +9310,45 @@ fn unpackable(path: str) -> bool {
     false
 }
 
-/// Every file under `folder` that may be embedded, in a stable order. Links
-/// are not followed, so nothing outside the folder is taken.
-fn embeddable_files(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Every file under `folder` that may be embedded, in a stable order, and what
+/// was left out. Links are not followed, so nothing outside the folder is taken.
+fn embeddable_files(folder: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let found: Vec<str> = []
-    if !std.sys.Fs.exists(folder)? { return found }
+    let skipped: Vec<str> = []
+    if !std.sys.Fs.exists(folder)? { return (found, skipped) }
     let folders: Vec<str> = [folder.clone()]
     loop (next: u64 = 0) {
         if next >= folders.len() { break }
         let at = folders[next].clone()
         for entry in std.sys.Fs.list(at)? {
-            if !embeddable(entry.name) { continue }
-            if entry.kind is .Dir { folders.push("$at/${entry.name}") }
-            if entry.kind is .File { found.push("$at/${entry.name}") }
+            let path = "$at/${entry.name}"
+            if entry.kind is .Dir && embeddable_folder(path, entry.name) {
+                folders.push(path)
+            } else if entry.kind is .File && embeddable(entry.name) {
+                found.push(path)
+            } else {
+                skipped.push(if entry.kind is .Dir { "$path/" } else { path })
+            }
         }
         continue(next + 1)
     }
     found.sort()
-    found
+    skipped.sort()
+    (found, skipped)
 }
 
 /// Writes `embedded/files.blood` with every file of `public/` and `lang/`, and
-/// returns their paths. With `clear`, writes it empty. Hidden files, `.env`
-/// files and links are left out.
-pub fn embed_assets(clear: bool = false) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, BuildRefused } {
+/// returns their paths. With `clear`, writes it empty. Hidden files (but for
+/// `public/.well-known/`), env files and links are left out, and each is named
+/// on standard error.
+pub fn embed_assets(clear: bool = false) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, BuildRefused } {
     let written: Vec<str> = []
     let out = "namespace embedded\n\n/// Written by `blood run -- embed`; do not edit. Each file of public/ and\n/// lang/ as a path and its bytes in base64.\npub fn files() -> Vec<(str, str)> {\n    ["
     for folder in EMBEDDED_FOLDERS {
         if clear { break }
-        for path in embeddable_files(folder)? {
+        let (found, skipped) = embeddable_files(folder)?
+        for path in skipped { std.sys.Stdio.eprintln("skipped $path") }
+        for path in found {
             if !plain_name(path) { fail BuildRefused { reason: "cannot embed `$path`: rename it" } }
             let bytes = std.sys.Fs.read(path)?
             out.push("\n        (\"$path\", \"")
@@ -9297,9 +9376,52 @@ fn unpacked_hash(manifest: str, path: str) -> str {
     ""
 }
 
+/// Whether `path` is a file reached through no link below its first folder.
+fn plain_file(path: str) -> bool needs { std.sys.Fs } {
+    let parts = path.split("/")
+    let at = parts[0].clone()
+    for i in 1..parts.len() {
+        at.push("/")
+        at.push(parts[i])
+        let right = try {
+            let kind = std.sys.Fs.lstat(at)?.kind
+            if i + 1 < parts.len() { kind is .Dir } else { kind is .File }
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !right { return false }
+    }
+    parts.len() > 1
+}
+
+/// Removes the files an earlier binary wrote that `files` no longer holds, and
+/// the folders that empties. A file changed since is left, as is anything
+/// outside the embedded folders.
+fn remove_dropped(manifest: str, files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let carried: Set<str> = Set.new()
+    for file in files { let _ = carried.insert(file.0.clone()) }
+    for line in manifest.lines() {
+        // A 16 character hash, a space, the path.
+        if line.len() <= 17 || line.byte(16) != ' ' { continue }
+        let hash: view str = line[0..16]
+        let rest: view str = line[17..]
+        let path = rest.to_owned()
+        if carried.contains(path) || !unpackable(path) || !plain_file(path) { continue }
+        if fingerprint(std.sys.Fs.read(path)?.view_of()) != hash.to_owned() { continue }
+        std.sys.Fs.remove(path)?
+        // A file may take a folder's name in the newer binary.
+        let folder = folder_of(path)
+        while folder.contains("/") && std.sys.Fs.list(folder)?.is_empty() {
+            std.sys.Fs.remove_tree(folder)?
+            folder = folder_of(folder)
+        }
+    }
+}
+
 /// Writes the embedded files that are missing, and those it wrote before that a
-/// newer binary has changed; returns how many. A file changed since, or one it
-/// did not write, is left alone. Does nothing when nothing is embedded.
+/// newer binary has changed; returns how many. Those it wrote before that the
+/// binary no longer holds are removed. A file changed since, or one it did not
+/// write, is left alone. Does nothing when nothing is embedded.
 pub fn unpack(files: Vec<(str, str)>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     if files.is_empty() { return 0 }
     let manifest = ""
@@ -9307,11 +9429,14 @@ pub fn unpack(files: Vec<(str, str)>) -> u64 needs { std.sys.Fs } fails { std.sy
         let text: Option<str> = try std.sys.Fs.read_text(UNPACKED)
         manifest = text ?? ""
     }
+    for file in files {
+        if !unpackable(file.0) { fail std.Malformed { at: 0 } }
+    }
+    remove_dropped(manifest, files)?
     let kept = ""
     let count: u64 = 0
     for file in files {
         let path = file.0.clone()
-        if !unpackable(path) { fail std.Malformed { at: 0 } }
         let bytes = std.enc.base64_decode_vec(std.bytes.of_str(file.1), .Standard)?
         let wanted = fingerprint(bytes.view_of())
         let before = unpacked_hash(manifest, path)
@@ -10768,6 +10893,9 @@ fn Session.translated(s: Session, errors: Errors) -> Errors {
 // and `LOG_DAILY_DAYS`, with `LOG_<CHANNEL>_LEVEL` for one channel.
 // `Logger` is a `std.Log`, so the app logs with `std.Log.info` and the like.
 // Every line is one line: control characters in what is logged become spaces.
+// With `LOG_SYSLOG_ADDR` (`ip:port`) the `syslog` channel keeps each line, as
+// an RFC 5424 datagram with secrets blanked, for `export_telemetry` to send
+// over UDP: see `core/tracing`. Logging itself never touches the network.
 
 /// The mode of a new log file: its owner only.
 const LOG_FILE_MODE: u32 = 384
@@ -10775,6 +10903,12 @@ const LOG_PREFIX: str = "app."
 const LOG_SUFFIX: str = ".log"
 /// The `single` channel's file.
 const SINGLE_FILE: str = "app.log"
+/// The most of a line one syslog datagram carries.
+const MAX_DATAGRAM_LINE: u64 = 8000
+/// Where datagrams wait to be sent, in the log folder.
+const SYSLOG_SPOOL: str = "syslog.spool"
+/// Where spans wait to be exported when `TRACE_FILE` names no file.
+const SPOOL_FILE: str = "storage/traces/spans.jsonl"
 
 /// Where log lines go. `log_options` fills it in from the settings.
 pub struct LogOptions {
@@ -10792,6 +10926,10 @@ pub struct LogOptions {
     /// Lines on stderr with a `<severity>` prefix, as systemd's journal and
     /// syslog daemons read it.
     pub syslog: bool = false
+    /// The syslog server, `ip:port`, sent to over UDP; empty is stderr.
+    pub syslog_to: str = ""
+    /// Keys blanked in whatever is sent over the network.
+    pub secrets: Vec<str> = []
     /// A channel's own level, instead of `min`.
     pub stderr_min: Option<std.log.Level> = .None
     pub daily_min: Option<std.log.Level> = .None
@@ -10805,6 +10943,10 @@ pub struct LogOptions {
     pub trace: str = ""
     /// The `service.name` of the spans.
     pub service: str = "marrow"
+    /// The collector's OTLP/HTTP traces URL; empty exports nothing.
+    pub trace_url: str = ""
+    /// Headers for the collector, `name=value,name=value`.
+    pub trace_headers: str = ""
 }
 
 /// The request or job a line belongs to; empty outside one.
@@ -10871,7 +11013,9 @@ fn channel_level(name: str) -> Option<std.log.Level> fails { std.Malformed } {
 
 /// The options from `LOG_LEVEL`, `LOG_CHANNEL`, `LOG_FORMAT`, `LOG_PATH`,
 /// `LOG_DAILY_DAYS`, the `LOG_<CHANNEL>_LEVEL` of each channel, `LOG_QUERIES`,
-/// `LOG_SLOW_QUERIES_MS`, `TRACE_FILE` and `OTEL_SERVICE_NAME`.
+/// `LOG_SLOW_QUERIES_MS`, `LOG_SYSLOG_ADDR`, `TRACE_FILE`, `OTEL_SERVICE_NAME`,
+/// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`, and
+/// `OTEL_EXPORTER_OTLP_HEADERS`.
 pub fn log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, std.Overflow } {
     let options = parse_log_options(setting("LOG_LEVEL", ""), setting("LOG_CHANNEL", ""), setting("LOG_FORMAT", ""), setting("LOG_PATH", ""), setting("LOG_DAILY_DAYS", ""))?
     options.stderr_min = channel_level(setting("LOG_STDERR_LEVEL", ""))?
@@ -10883,6 +11027,20 @@ pub fn log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs } fails { std
     if !slow.is_empty() { options.slow_ms = std.num.parse_u64(slow)? }
     options.trace = setting("TRACE_FILE", "")
     options.service = setting("OTEL_SERVICE_NAME", "marrow")
+    let server = setting("LOG_SYSLOG_ADDR", "")
+    if !server.is_empty() {
+        // Refused at start, not dropped line by line.
+        let _ = std.sys.SocketAddr.parse(server)?
+        options.syslog_to = server
+        options.secrets = parse_keys(setting("APP_PREVIOUS_KEYS", ""))
+        let key = setting("APP_KEY", "")
+        if !key.is_empty() { options.secrets.push(key) }
+    }
+    options.trace_url = traces_url(setting("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", ""), setting("OTEL_EXPORTER_OTLP_ENDPOINT", ""))?
+    if !options.trace_url.is_empty() {
+        options.trace_headers = setting("OTEL_EXPORTER_OTLP_HEADERS", "")
+        if options.trace.is_empty() { options.trace = SPOOL_FILE.clone() }
+    }
     options
 }
 
@@ -10927,9 +11085,21 @@ fn text_value(value: str) -> str {
     std.json.encode(value.clone())
 }
 
+fn scrubbed(text: str, keys: Option<Vec<str>>) -> str {
+    if keys is .Some(own) { safe_error(text, "", own) } else { text.clone() }
+}
+
+/// A path, with what is long enough to be a token blanked when it is to leave
+/// the machine.
+fn wire_path(path: str, keys: Option<Vec<str>>) -> str {
+    if keys is .Some(_) { without_tokens(path) } else { path.clone() }
+}
+
 /// One record as a line of text, or of JSON. A field named like a secret keeps
-/// its name and loses its value.
-pub fn log_line(json: bool, time: str, level: std.log.Level, message: str, fields: [std.log.Field], context: LogContext) -> str {
+/// its name and loses its value. For a line that leaves the machine, `keys` are
+/// the app's, and whatever reads as a secret in the message or a value is
+/// blanked too, as in a reported error.
+pub fn log_line(json: bool, time: str, level: std.log.Level, message: str, fields: [std.log.Field], context: LogContext, keys: Option<Vec<str>> = .None) -> str {
     let named: Vec<(str, str)> = []
     for field in fields {
         let pair = match field {
@@ -10940,17 +11110,22 @@ pub fn log_line(json: bool, time: str, level: std.log.Level, message: str, field
             .Bool(key, value) => (key.to_owned(), "$value")
         }
         let key = single_line(pair.0)
-        let value = if names_secret(key) { REDACTED.clone() } else { single_line(pair.1) }
+        let value = if names_secret(key) { REDACTED.clone() } else if key == "sql" && keys is .Some(_) {
+            // Masked rather than blanked, so that the statement still reads.
+            masked_sql(single_line(pair.1))
+        } else {
+            scrubbed(single_line(pair.1), keys)
+        }
         named.push((key, value))
     }
     let name = level.as_str()
-    let text = single_line(message)
+    let text = scrubbed(single_line(message), keys)
     if !json {
         let line = "$time $name $text"
         for pair in named { line.push(" ${text_value(pair.0)}=${text_value(pair.1)}") }
         if !context.id.is_empty() { line.push(" id=${text_value(single_line(context.id))}") }
         if !context.method.is_empty() { line.push(" method=${text_value(single_line(context.method))}") }
-        if !context.path.is_empty() { line.push(" path=${text_value(single_line(context.path))}") }
+        if !context.path.is_empty() { line.push(" path=${text_value(wire_path(single_line(context.path), keys))}") }
         if !context.trace_id.is_empty() { line.push(" trace_id=${text_value(single_line(context.trace_id))}") }
         return line
     }
@@ -10961,7 +11136,7 @@ pub fn log_line(json: bool, time: str, level: std.log.Level, message: str, field
         line.push(",\"context\":{${std.text.join(entries, ",")}}")
     }
     if !context.id.is_empty() {
-        line.push(",\"request\":{\"id\":${std.json.encode(single_line(context.id))},\"method\":${std.json.encode(single_line(context.method))},\"path\":${std.json.encode(single_line(context.path))}}")
+        line.push(",\"request\":{\"id\":${std.json.encode(single_line(context.id))},\"method\":${std.json.encode(single_line(context.method))},\"path\":${std.json.encode(wire_path(single_line(context.path), keys))}}")
     }
     if !context.trace_id.is_empty() { line.push(",\"trace_id\":${std.json.encode(single_line(context.trace_id))}") }
     line.push("}")
@@ -11027,6 +11202,15 @@ fn append_single(options: LogOptions, line: str) needs { std.sys.Fs } fails { st
     append_to(file, line)?
 }
 
+/// The file of datagrams not yet sent.
+pub fn LogOptions.syslog_spool(o: LogOptions) -> str { "${o.path}/$SYSLOG_SPOOL" }
+
+fn append_spool(options: LogOptions, datagram: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = options.syslog_spool()
+    if !std.sys.Fs.exists(file)? { std.sys.Fs.make_dir_all(options.path)? }
+    append_to(file, datagram)?
+}
+
 /// The syslog severity of a level.
 fn syslog_severity(level: std.log.Level) -> str {
     match level {
@@ -11037,12 +11221,38 @@ fn syslog_severity(level: std.log.Level) -> str {
     }
 }
 
-/// Writes a finished line to the channels that take its level. A file that
+/// `text` as it may leave the machine: the app's keys blanked. What reads as a
+/// secret was blanked part by part, as the line was made, so that trace IDs
+/// are kept.
+fn for_network(options: LogOptions, text: str) -> str {
+    let clean = text.clone()
+    for key in options.secrets {
+        if !key.is_empty() { clean = clean.replace(key, REDACTED) }
+    }
+    clean
+}
+
+/// One line as an RFC 5424 datagram of the `user` facility.
+fn syslog_datagram(service: str, time: str, level: std.log.Level, line: str) -> str {
+    let severity: u64 = match level {
+        .Error => 3
+        .Warn => 4
+        .Info => 6
+        _ => 7
+    }
+    let name = clipped(single_line(service).replace(" ", "_"), 48)
+    let app = if name.is_empty() { "-" } else { name }
+    "<${8 + severity}>1 $time - $app - - - ${clipped(line, MAX_DATAGRAM_LINE)}"
+}
+
+/// Writes a finished line to the channels that take its level, sending `wire`
+/// instead over the network when it is given. A file that
 /// cannot be written is reported on stderr with the line, and never fails the
 /// caller.
-pub fn write_log(options: LogOptions, level: std.log.Level, line: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+pub fn write_log(options: LogOptions, level: std.log.Level, line: str, wire: str = "") needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let shown = false
-    if options.syslog && takes(level, options.min, options.syslog_min) {
+    let syslog = options.syslog && takes(level, options.min, options.syslog_min)
+    if syslog && options.syslog_to.is_empty() {
         std.sys.Stdio.eprintln("<${syslog_severity(level)}>$line")
         shown = true
     } else if options.stderr && takes(level, options.min, options.stderr_min) {
@@ -11050,6 +11260,13 @@ pub fn write_log(options: LogOptions, level: std.log.Level, line: str) needs { s
         shown = true
     }
     let lost = false
+    if syslog && !options.syslog_to.is_empty() {
+        let time = std.time.format_rfc3339(std.sys.Clock.wall())
+        let sent = for_network(options, if wire.is_empty() { line } else { wire })
+        try { append_spool(options, syslog_datagram(options.service, time, level, sent))? } catch {
+            std.sys.IoError { .. } => { lost = true }
+        }
+    }
     if options.single && takes(level, options.min, options.single_min) {
         try { append_single(options, line)? } catch {
             std.sys.IoError { .. } => { lost = true }
@@ -11077,7 +11294,8 @@ pub layer Logger(options: LogOptions, context: LogContext): std.Log needs { std.
         let time = std.time.format_rfc3339(std.sys.Clock.wall())
         let shown = context.clone()
         if !options.trace.is_empty() { shown.trace_id = trace_of(context.id, context.traceparent).trace_id }
-        write_log(options, level, log_line(options.json, time, level, msg, fields, shown))
+        let wire = if options.syslog && !options.syslog_to.is_empty() { log_line(options.json, time, level, msg, fields, shown, .Some(options.secrets.clone())) } else { "" }
+        write_log(options, level, log_line(options.json, time, level, msg, fields, shown), wire)
     }
 
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
@@ -11712,10 +11930,15 @@ pub fn together<T: std.Portable>(count: u64, limit: u64, work: |u64| -> T from {
 "## },
         File { path: "vendor/marrow/core/tracing.blood", text: r##"namespace marrow
 
-// Tracing, narrow: with `TRACE_FILE` set, each request and database statement
-// is written there as one line of OTLP JSON, which the OpenTelemetry Collector's
-// `otlpjsonfile` receiver reads. A request's W3C `traceparent` is continued.
-// Marrow sends nothing over the network.
+// Tracing, narrow: with `TRACE_FILE` set, each request, job, command and
+// database statement is written there as one line of OTLP JSON, which the
+// OpenTelemetry Collector's `otlpjsonfile` receiver reads. A request's W3C
+// `traceparent` is continued.
+//
+// With `OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._TRACES_ENDPOINT`) the same lines
+// are also posted there over OTLP/HTTP with JSON, never by the request itself:
+// the file holds them until `export_telemetry` sends them, so a collector that
+// is down slows nothing. Syslog lines wait and are sent the same way.
 
 /// Where a request is in a trace.
 pub struct TraceRef {
@@ -11782,8 +12005,10 @@ struct OtlpSpan {
 }
 
 /// OTLP's span kinds.
+const SPAN_INTERNAL: u64 = 1
 const SPAN_SERVER: u64 = 2
 const SPAN_CLIENT: u64 = 3
+const SPAN_CONSUMER: u64 = 5
 
 /// One finished span as a line of OTLP JSON.
 pub fn span_line(service: str, trace_id: str, span_id: str, parent_id: str, name: str, kind: u64, start: i64, end: i64, attributes: Vec<(str, str)>, failed: bool) -> str {
@@ -11826,6 +12051,244 @@ fn write_request_span(log: LogOptions, span: TraceRef, method: str, path: str, r
     let attributes: Vec<(str, str)> = [("http.request.method", method.clone()), ("url.path", path.clone()), ("http.response.status_code", "$status")]
     if !route.is_empty() { attributes.push(("http.route", route.clone())) }
     write_span(log.trace, span_line(log.service, span.trace_id, span.span_id, span.parent_id, name, SPAN_SERVER, began, std.sys.Clock.wall().ns, attributes, status >= 500))
+}
+
+/// A job's or command's run: the `context` its lines and statements name, and
+/// when it began.
+pub struct TracedRun {
+    pub context: LogContext
+    pub name: str
+    began: i64
+}
+
+/// A run with a trace of its own, so that a second try of a job is another trace.
+fn traced_run(id: str, name: str) -> TracedRun needs { std.sys.Clock } {
+    let began: i64 = std.sys.Clock.wall().ns
+    let seed = "$id:$began:${std.sys.Clock.now()}"
+    let traceparent = "00-${digest_hex("trace:$seed", 0, 16)}-${digest_hex("parent:$seed", 0, 8)}-01"
+    TracedRun { context: LogContext { id: id.clone(), traceparent }, name: name.clone(), began }
+}
+
+/// The run of a job. Provide `Logger` and `QueryLog` with its `context`.
+pub fn begin_job_run(job: Job) -> TracedRun needs { std.sys.Clock } {
+    traced_run("job-${job.id}", job.name)
+}
+
+/// The run of a console command, named without its arguments.
+pub fn begin_command(command: str) -> TracedRun needs { std.sys.Clock } {
+    traced_run("command-$command", command)
+}
+
+/// The run's own span, which has no parent.
+fn write_run_span(log: LogOptions, run: TracedRun, name: str, kind: u64, attributes: Vec<(str, str)>, failed: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if log.trace.is_empty() { return }
+    let span = trace_of(run.context.id, run.context.traceparent)
+    write_span(log.trace, span_line(log.service, span.trace_id, span.span_id, "", name, kind, run.began, std.sys.Clock.wall().ns, attributes, failed))
+}
+
+/// The span of a command that has ended.
+pub fn end_command(log: LogOptions, run: TracedRun, failed: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    write_run_span(log, run, "command ${run.name}", SPAN_INTERNAL, [("process.command", run.name.clone())], failed)
+}
+
+/// The commands whose jobs are traced and logged one by one, and which would
+/// otherwise log every look at an empty queue.
+pub fn LogOptions.for_command(o: LogOptions, command: str) -> LogOptions {
+    let own = o.clone()
+    if command == "queue:work" || command == "queue:drain" || command == "queue:run" || command == "schedule:work" {
+        own.queries = false
+        own.slow_ms = 0
+        own.trace = ""
+    }
+    own
+}
+
+/// The URL spans are posted to: the traces one as given, else the general one
+/// with `/v1/traces`. Anything but `http://` and `https://` is refused.
+pub fn traces_url(traces: str, general: str) -> str fails { std.Malformed } {
+    let url = traces.clone()
+    if url.is_empty() && !general.is_empty() {
+        let base = general.clone()
+        if base.ends_with("/") { base = Str.before_last(base, "/") }
+        url = "$base/v1/traces"
+    }
+    if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") { fail std.Malformed { at: 0 } }
+    url
+}
+
+const EXPORT_HEAD: str = "{\"resourceSpans\":["
+const EXPORT_TAIL: str = "]}"
+/// The most spans in one request.
+const EXPORT_BATCH: u64 = 100
+/// The most files of unsent lines kept; past it the oldest are dropped.
+const MAX_UNSENT_FILES: u64 = 20
+/// While something is unsent, the size the next file grows to before it is
+/// taken too: an outage keeps about `MAX_UNSENT_FILES` times this.
+const UNSENT_FILE_BYTES: u64 = 1_000_000
+const EXPORT_SUFFIX: str = ".sending"
+
+/// Several span lines as one export request.
+fn export_body(lines: [str]) -> str {
+    let parts: Vec<str> = []
+    for line in lines {
+        if line.starts_with(EXPORT_HEAD) && line.ends_with(EXPORT_TAIL) {
+            let inner: view str = line[EXPORT_HEAD.len()..line.len() - EXPORT_TAIL.len()]
+            parts.push(inner.to_owned())
+        }
+    }
+    "$EXPORT_HEAD${std.text.join(parts, ",")}$EXPORT_TAIL"
+}
+
+/// What became of one request to the collector.
+enum Exported {
+    Sent
+    /// The collector will never take it.
+    Refused
+    /// Worth another try.
+    Unsent
+}
+
+fn post_spans(log: LogOptions, body: str) -> Exported needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    provide { http.DnsLookup } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            try {
+                let request = http.ClientRequest.new(.Post, log.trace_url)
+                for pair in log.trace_headers.split(",") {
+                    let parts = pair.split("=")
+                    if parts.len() < 2 { continue }
+                    let name = parts[0].trim()
+                    let value: view str = pair[parts[0].len() + 1..]
+                    let _ = try request.headers.append(name, value.to_owned().trim())
+                }
+                request = request.with_text_body(body)
+                let _ = request.headers.remove("content-type")
+                let _ = try request.headers.append("content-type", "application/json")
+                request = request.with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 2000, total_ms: 2000, idle_ms: 2000 })
+                let status = http.Client.execute(request)?.status
+                if status < 300 { Exported.Sent } else if status == 429 || status >= 500 { Exported.Unsent } else { Exported.Refused }
+            } catch {
+                _ => Exported.Unsent
+            }
+        }
+    }
+}
+
+/// Takes what is in `path` under a new name, so that what is written meanwhile
+/// waits its turn, and answers every file taken and not yet sent, oldest first.
+/// While some are unsent, `path` is left until it has grown to
+/// `UNSENT_FILE_BYTES`. Only the newest `MAX_UNSENT_FILES` are kept.
+fn claim_files(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let parent = if std.path.parent_view(path) is .Some(found) { found.to_owned() } else { "" }
+    let dir = if parent.is_empty() { "." } else { parent }
+    if !std.sys.Fs.exists(dir)? { return [] }
+    let prefix = "${std.path.file_name(path) ?? ""}."
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        let name = entry.name.clone()
+        if name.starts_with(prefix) && name.ends_with(EXPORT_SUFFIX) { names.push(name) }
+    }
+    if std.sys.Fs.exists(path)? && (names.is_empty() || std.sys.Fs.stat(path)?.len >= UNSENT_FILE_BYTES) {
+        let name = "$prefix${std.sys.Clock.wall().ns}$EXPORT_SUFFIX"
+        std.sys.Fs.rename(path, "$dir/$name")?
+        names.push(name)
+    }
+    names.sort()
+    let files: Vec<str> = []
+    let dropped = if names.len() > MAX_UNSENT_FILES { names.len() - MAX_UNSENT_FILES } else { 0 }
+    for i in 0..names.len() {
+        let file = "$dir/${names[i]}"
+        if i < dropped { std.sys.Fs.remove(file)? } else { files.push(file) }
+    }
+    files
+}
+
+/// The lines of a file, the empty ones left out.
+fn file_lines(file: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lines: Vec<str> = []
+    for line in std.sys.Fs.read_text(file)?.split("\n") {
+        if !line.is_empty() { lines.push(line.clone()) }
+    }
+    lines
+}
+
+/// Posts the spans written so far to the collector. Does nothing without an
+/// endpoint. What cannot be sent stays on disk for the next call.
+fn export_spans(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
+    if log.trace_url.is_empty() || log.trace.is_empty() { return }
+    try {
+        for file in claim_files(log.trace)? {
+            let lines = file_lines(file)?
+            let at: u64 = 0
+            while at < lines.len() {
+                let batch: Vec<str> = []
+                while at < lines.len() && batch.len() < EXPORT_BATCH {
+                    batch.push(lines[at].clone())
+                    at += 1
+                }
+                match post_spans(log, export_body(batch.view_of())) {
+                    .Sent => {}
+                    .Refused => { std.sys.Stdio.eprintln("the trace collector refused ${batch.len()} span(s)") }
+                    .Unsent => {
+                        std.sys.Stdio.eprintln("cannot reach the trace collector")
+                        return
+                    }
+                }
+            }
+            std.sys.Fs.remove(file)?
+        }
+    } catch {
+        // Another process exporting the same file may have taken it first.
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot export the trace file ${log.trace}") }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("cannot export the trace file ${log.trace}") }
+    }
+}
+
+/// Sends the syslog lines kept so far, a datagram each. UDP says nothing of a
+/// server that is not there: those lines are lost, as with any syslog client.
+fn export_syslog(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if log.syslog_to.is_empty() { return }
+    try {
+        let server = std.sys.SocketAddr.parse(log.syslog_to)?
+        for file in claim_files(log.syslog_spool())? {
+            let fd = std.sys.Net.socket(server.family(), .Datagram)?
+            defer std.sys.Net.close_quiet(move fd)
+            for line in file_lines(file)? {
+                let _ = std.sys.Net.send_to(fd, server, std.bytes.of_str(line).view_of())?
+            }
+            std.sys.Fs.remove(file)?
+        }
+    } catch {
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("LOG_SYSLOG_ADDR is not ip:port") }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot send to the syslog server") }
+    }
+}
+
+/// Sends what is waiting for the network: syslog lines and spans. Does nothing
+/// without `LOG_SYSLOG_ADDR` or a collector.
+pub fn export_telemetry(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
+    export_syslog(log)
+    export_spans(log)
+}
+
+/// How long the exporting thread waits between looks, and how many looks pass
+/// between exports.
+const SHIP_STEP_NS: i64 = 200_000_000
+const SHIP_STEPS: u64 = 10
+
+/// Exports every two seconds until `stop` is set, then once more: the thread the
+/// server forks. It ends at once when nothing is to be sent anywhere.
+pub fn ship_telemetry(log: LogOptions, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
+    if log.trace_url.is_empty() && log.syslog_to.is_empty() { return }
+    let steps: u64 = 0
+    while !stop.load(std.sync.Ordering.SeqCst) {
+        std.sys.Clock.sleep(std.time.Duration { ns: SHIP_STEP_NS })
+        steps += 1
+        if steps == SHIP_STEPS {
+            export_telemetry(log)
+            steps = 0
+        }
+    }
+    export_telemetry(log)
 }
 "## },
         File { path: "vendor/marrow/database/alter.blood", text: r##"namespace marrow
@@ -12697,6 +13160,41 @@ pub fn Select.each_by_id<T: sql.Row + Clone>(move q: Select, size: i64, id_of: (
     q.chunk_by_id<T>(size, id_of, { rows => give(rows, each)? }, newest_first)?
 }
 
+/// Calls `each` with one row at a time until none are left or `each` returns
+/// false; false when it did. It needs a sort.
+///
+/// On PostgreSQL the rows come from one query read through a server cursor,
+/// `size` at a time, in a transaction that stays open meanwhile: they are the
+/// rows as they were when it started. SQLite has no cursor to offer (Blood's
+/// `sql` returns a whole result), so there it is `each`, with its limits.
+///
+///     let _ = marrow.query("users").order_by("id").cursor<models.User>(500, { user => greet(user)? })?
+pub fn Select.cursor<T: sql.Row + Clone>(move q: Select, size: i64, each: (T) -> bool fails E) -> bool needs { sql.Db } fails { sql.Error, E } {
+    if size < 1 || q.orders.is_empty() { fail sql.Error.Usage }
+    if !on_postgres() { return q.each<T>(size, each)? }
+    let query = q.locked(q.rows(q.limit))
+    sql.tx(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } { read_cursor<T>(query.clone(), size, each)? }
+    })?
+}
+
+fn read_cursor<T: sql.Row + Clone>(query: sql.Query, size: i64, each: (T) -> bool fails E) -> bool needs { sql.Db } fails { sql.Error, E } {
+    // A cursor read inside another one needs a name of its own.
+    let open = sql"SELECT COUNT(*) FROM pg_cursors".scalar<i64>()?
+    let name = "marrow_cursor_$open"
+    let cursor = sql.frag(name)
+    let _ = sql"DECLARE $cursor NO SCROLL CURSOR FOR $query".exec()?
+    let finished = true
+    while finished {
+        // Not prepared: the same text names a different query every time.
+        let rows = sql.frag("FETCH FORWARD $size FROM $name").with_prepare(.Never).query_as<T>()?
+        if rows.is_empty() { break }
+        finished = give(rows, each)?
+    }
+    let _ = sql.frag("CLOSE $name").with_prepare(.Never).exec()?
+    finished
+}
+
 fn give<T: Clone>(rows: Vec<T>, each: (T) -> bool fails E) -> bool fails E {
     for row in rows {
         if !each(row.clone())? { return false }
@@ -12708,6 +13206,272 @@ fn give<T: Clone>(rows: Vec<T>, each: (T) -> bool fails E) -> bool fails E {
 fn smaller(left: Option<i64>, size: i64) -> i64 {
     let n = left ?? size
     if n < size { n } else { size }
+}
+"## },
+        File { path: "vendor/marrow/database/comparisons.blood", text: r##"namespace marrow
+
+// A value compared with a column of another type. SQLite converts it, or finds
+// no row. PostgreSQL fails the whole query, so there the builder's conditions
+// carry a comment that names their column, and `marrow.Postgres` reads each
+// value as that column's type before it is bound. One that no value of the type
+// can equal is bound as a null, which matches no row. The builder has no
+// condition that negates a comparison with a value, so this never widens what a
+// query reads, updates or deletes; `NOT EXISTS` and `NOT IN` of a subquery that
+// finds nothing hold, as on SQLite.
+
+/// What opens the comment.
+const MARK: str = "/*marrow:"
+
+/// The comment for the values that `column`, `name` or `table.name`, is compared
+/// with. `table` is that of a column given without one. It goes right before the
+/// placeholder, or the list of them.
+fn compared(table: str, column: str) -> sql.Query {
+    let parts = column.split(".")
+    let owner = if parts.len() == 2 { parts[0].clone() } else { table.clone() }
+    let name = parts[parts.len() - 1].clone()
+    // Anything else fails the query, and must not reach the comment.
+    let named: Result<(), sql.Error> = try {
+        sql.validate_ident(owner)?
+        sql.validate_ident(name)?
+    }
+    if parts.len() > 2 || named.is_err() { return sql.frag("") }
+    sql.frag("$MARK$owner.$name*/")
+}
+
+/// `column = value`.
+fn equal_to<T: sql.ToVal>(table: str, column: str, value: T) -> sql.Query {
+    let name = column_ref(column)
+    let mark = compared(table, column)
+    let bound = sql.bind(value)
+    sql"$name = $mark$bound"
+}
+
+/// `column IN (values)`, for at least one value.
+fn one_of<T: sql.ToVal>(table: str, column: str, values: [T]) -> sql.Query {
+    let name = column_ref(column)
+    let mark = compared(table, column)
+    let listed = sql.list(values)
+    sql"$name IN $mark$listed"
+}
+
+/// Reads the values of a statement's marked conditions as their columns' types.
+/// `kinds` keeps what the schema said, under `table.column`, and `table.` for a
+/// table that has been read.
+fn fit_values(kinds: std.sync.Mutex<Map<str, str>>, tx: sql.TxScope, s: str, mut values: Vec<sql.Val>) needs { sql.Db } fails { sql.Error } {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let past = skipped(s, i)
+        if past == i {
+            i += 1
+            continue
+        }
+        let span: view str = s[i..past]
+        let quoted = span.to_owned()
+        i = past
+        if !quoted.starts_with(MARK) { continue }
+        let named: view str = quoted[MARK.len()..quoted.len() - 2]
+        let parts = named.to_owned().split(".")
+        if parts.len() != 2 { continue }
+        let .Some(kind) = column_kind(kinds, tx, s, parts[0], parts[1])? else { continue }
+        // The placeholder, or each in the list, that follows.
+        let at = past
+        if at < n && s.byte(at) == '(' { at += 1 }
+        while at < n && s.byte(at) == '$' {
+            at += 1
+            let number: u64 = 0
+            while at < n && s.byte(at) >= '0' && s.byte(at) <= '9' {
+                number = number * 10 + (s.byte(at) - '0').to_u64()
+                at += 1
+            }
+            if number > 0 && number <= values.len() {
+                let fitted = read_as(kind, values[number - 1])
+                values[number - 1] = fitted
+            }
+            if at + 1 < n && s.byte(at) == ',' && s.byte(at + 1) == ' ' { at += 2 } else { break }
+        }
+    }
+}
+
+/// The type of a column of `table`, or else of a table that the statement joins.
+fn column_kind(kinds: std.sync.Mutex<Map<str, str>>, tx: sql.TxScope, s: str, table: str, column: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if table_column(kinds, tx, table, column)? is .Some(kind) { return .Some(kind) }
+    let pieces = s.split(" JOIN \"")
+    for i in 1..pieces.len() {
+        let names = pieces[i].split("\"")
+        if table_column(kinds, tx, names[0], column)? is .Some(kind) { return .Some(kind) }
+    }
+    .None
+}
+
+fn known_kind(kinds: std.sync.Mutex<Map<str, str>>, table: str, column: str) -> (bool, Option<str>) {
+    std.sync.Mutex.with(kinds, |mut all: Map<str, str>| (all.lookup("$table.") is .Some(_), all.lookup("$table.$column")))
+}
+
+fn table_column(kinds: std.sync.Mutex<Map<str, str>>, tx: sql.TxScope, table: str, column: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let (read, kind) = known_kind(kinds, table, column)
+    if read { return kind }
+    let found = match tx {
+        .In(id) => provide { sql.InTx(id) } { columns(quoted_id(table))? }
+        .Auto => columns(quoted_id(table))?
+    }
+    // A table that is not there may yet be made.
+    if found.is_empty() { return .None }
+    std.sync.Mutex.with(kinds, |mut all: Map<str, str>| {
+        for c in found { all.insert("$table.${c.name}", c.type_name.clone()) }
+        all.insert("$table.", "")
+    })
+    known_kind(kinds, table, column).1
+}
+
+/// Forgets what the schema said, after a statement that may change it.
+fn forget_kinds(kinds: std.sync.Mutex<Map<str, str>>) {
+    std.sync.Mutex.with(kinds, |mut all: Map<str, str>| { all = Map.new() })
+}
+
+fn changes_schema(s: str) -> bool {
+    let (first, _) = following(s, 0)
+    first == "ALTER" || first == "CREATE" || first == "DROP"
+}
+
+/// `value` as a column of this type reads it, and a null when no value of the
+/// type equals it. Types not named here are left to the database.
+fn read_as(kind: str, value: sql.Val) -> sql.Val {
+    // PostgreSQL holds no text with a NUL in it.
+    if value is .Text(text) && text.contains("\0") { return sql.Val.Null }
+    if kind == "bigint" { return whole_number(value, std.i64.MIN, std.i64.MAX) }
+    if kind == "integer" { return whole_number(value, -2147483648, 2147483647) }
+    if kind == "smallint" { return whole_number(value, -32768, 32767) }
+    if kind == "double precision" || kind == "real" || kind.starts_with("numeric") {
+        if value is .Text(text) && finite(text.trim()) is .None { return sql.Val.Null }
+        return value.clone()
+    }
+    if kind == "text" || kind.starts_with("character") {
+        return match value {
+            .Int(n) => sql.text("$n")
+            .Real(f) => {
+                let written = "$f"
+                sql.text(if written.contains(".") { written } else { "$written.0" })
+            }
+            _ => value.clone()
+        }
+    }
+    let fits = match value {
+        .Null => true
+        .Text(text) => text_fits(kind, text)
+        .Int(n) => kind == "boolean" && (n == 0 || n == 1) || !typed_text(kind)
+        .Real(_) => !typed_text(kind)
+        _ => true
+    }
+    if !fits { return sql.Val.Null }
+    // PostgreSQL takes `1` and `0` for a boolean only as text.
+    if kind == "boolean" && value is .Int(n) { return sql.text("$n") }
+    value.clone()
+}
+
+/// The types checked here that no number stands for.
+fn typed_text(kind: str) -> bool {
+    kind == "uuid" || kind == "boolean" || kind == "date" || kind.starts_with("timestamp") || kind.starts_with("time ")
+}
+
+fn text_fits(kind: str, text: str) -> bool {
+    if kind == "uuid" { return (try std.Uuid.parse(text)).is_ok() }
+    if kind == "boolean" {
+        let word = std.text.ascii_lower_str(text.trim())
+        let words: Vec<str> = ["0", "1", "t", "f", "true", "false", "y", "n", "yes", "no", "on", "off"]
+        return words.contains(word)
+    }
+    if kind == "date" || kind.starts_with("timestamp") { return is_moment(text.trim()) }
+    if kind.starts_with("time ") { return is_clock(text.trim()) }
+    true
+}
+
+/// `YYYY-MM-DD`, alone or with a time, and the words PostgreSQL reads as one.
+fn is_moment(text: str) -> bool {
+    let words: Vec<str> = ["now", "today", "tomorrow", "yesterday", "epoch", "infinity", "-infinity"]
+    if words.contains(std.text.ascii_lower_str(text)) { return true }
+    if text.len() < 10 { return false }
+    let day: view str = text[0..10]
+    let date = day.to_owned()
+    if !is_day(date) { return false }
+    let year = digit_pair(date, 0) * 100 + digit_pair(date, 2)
+    let month = digit_pair(date, 5)
+    let in_month = digit_pair(date, 8)
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let last = if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+    if year == 0 || month < 1 || month > 12 || in_month < 1 || in_month > last { return false }
+    if text.len() == 10 { return true }
+    let mark = text.byte(10)
+    let rest: view str = text[11..text.len()]
+    (mark == ' ' || mark == 'T') && is_clock(rest.to_owned())
+}
+
+/// `HH:MM`, with seconds, a fraction and an offset if given.
+fn is_clock(text: str) -> bool {
+    let n = text.len()
+    if n < 5 || digit_pair(text, 0) > 23 || text.byte(2) != ':' || digit_pair(text, 3) > 59 { return false }
+    let at: u64 = 5
+    if at + 2 < n && text.byte(at) == ':' {
+        if digit_pair(text, at + 1) > 60 { return false }
+        at += 3
+        if at < n && text.byte(at) == '.' {
+            at += 1
+            while at < n && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+        }
+    }
+    if at == n || (at + 1 == n && text.byte(at) == 'Z') { return true }
+    if text.byte(at) != '+' && text.byte(at) != '-' { return false }
+    let left = n - at - 1
+    if left != 2 && left != 5 { return false }
+    digit_pair(text, at + 1) <= 15 && (left == 2 || (text.byte(at + 3) == ':' && digit_pair(text, at + 4) <= 59))
+}
+
+/// The number the two digits at `at` write; 100 when they are not digits.
+fn digit_pair(text: str, at: u64) -> u64 {
+    if at + 2 > text.len() { return 100 }
+    let first = text.byte(at)
+    let second = text.byte(at + 1)
+    if first < '0' || first > '9' || second < '0' || second > '9' { return 100 }
+    (first - '0').to_u64() * 10 + (second - '0').to_u64()
+}
+
+fn finite(text: str) -> Option<f64> {
+    let parsed = try std.num.parse_f64(text)
+    let .Ok(number) = parsed else { return .None }
+    if number - number != 0.0 { return .None }
+    .Some(number)
+}
+
+/// A whole number between `least` and `most`, also when written as `7.0`, which
+/// SQLite takes for 7.
+fn whole_number(value: sql.Val, least: i64, most: i64) -> sql.Val {
+    let number: Option<i64> = match value {
+        .Int(n) => .Some(n)
+        .Real(f) => whole_part(f)
+        .Text(text) => {
+            let exact: Option<i64> = try std.num.parse_i64(text.trim())
+            match exact {
+                .Some(n) => .Some(n)
+                .None => match finite(text.trim()) {
+                    .Some(f) => whole_part(f)
+                    .None => .None
+                }
+            }
+        }
+        _ => return value.clone()
+    }
+    match number {
+        .Some(n) => if n >= least && n <= most { sql.Val.Int(n) } else { sql.Val.Null }
+        .None => sql.Val.Null
+    }
+}
+
+/// `number` when it has no fraction and every `i64` near it can be told apart.
+fn whole_part(number: f64) -> Option<i64> {
+    if !(number >= -9007199254740992.0 && number <= 9007199254740992.0) { return .None }
+    let whole = number.to_i64()
+    if whole.to_f64() != number { return .None }
+    .Some(whole)
 }
 "## },
         File { path: "vendor/marrow/database/conditions.blood", text: r##"namespace marrow
@@ -12757,7 +13521,7 @@ pub fn Select.or_where(move q: Select, apply: (move Select) -> Select from { app
 
 /// As `or_where`, for one equal value.
 pub fn Select.or_where_eq<T: sql.ToVal>(move q: Select, column: str, value: T) -> Select {
-    let condition = sql.eq(column_ref(column), value)
+    let condition = equal_to(q.table, column, value)
     q.either(condition)
 }
 
@@ -13001,6 +13765,108 @@ fn connection_name(name: str) -> bool {
         if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
     }
     true
+}
+
+// Held connections: a named database that stays open and is used beside the
+// default one. Open each where the program starts, hold it, and provide the
+// default database inside:
+//
+//     let reports = marrow.named_connection("reports")?
+//     provide { sql.sqlite.Open(reports.target, .{}), marrow.Connections.None } {
+//         provide { marrow.Connections.Hold("reports") } {
+//             provide { sql.sqlite.Open("app.db", .{}) } { serve()? }
+//         }
+//     }
+//
+// Then `provide { marrow.On("reports") } { .. }` runs what is inside on it,
+// from the pool opened at the start. For PostgreSQL hold
+// `sql.pg.Pooled(pool), marrow.Postgres`. To hold another one, provide its
+// database and `Connections.Hold` again inside the block that holds the first.
+
+/// The named databases held open. `marrow.On` uses one.
+pub service Connections {
+    fn dialect(name: str) -> sql.Dialect;
+    fn run(name: str, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error };
+    fn run_batch(name: str, tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error };
+    fn exec_script(name: str, s: str) fails { sql.Error };
+    fn begin(name: str, mode: sql.TxMode) -> u64 fails { sql.Error };
+    fn commit(name: str, tx_id: u64) fails { sql.Error };
+    fn rollback(name: str, tx_id: u64) fails { sql.Error };
+    fn run_savepoint(name: str, tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error };
+}
+
+/// Holds nothing: every name fails with `sql.Error.Usage`. It goes under the
+/// first `Connections.Hold`.
+pub layer Connections.None: Connections {
+    fn dialect(name: str) -> sql.Dialect { .Sqlite }
+    fn run(name: str, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { fail sql.Error.Usage }
+    fn run_batch(name: str, tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { fail sql.Error.Usage }
+    fn exec_script(name: str, s: str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin(name: str, mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Usage }
+    fn commit(name: str, tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn rollback(name: str, tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn run_savepoint(name: str, tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { fail sql.Error.Usage }
+}
+
+/// Holds the database in use here under `held`, beside those held already.
+pub layer Connections.Hold(held: str): Connections needs { sql.Db, Connections } {
+    fn dialect(name: str) -> sql.Dialect {
+        if name == held { sql.Db.dialect() } else { Connections.dialect(name) }
+    }
+
+    fn run(name: str, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if name == held { sql.Db.run(tx, kind, s, params, stmt_id)? } else { Connections.run(name, tx, kind, s, params, stmt_id)? }
+    }
+
+    fn run_batch(name: str, tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        if name == held { sql.Db.run_batch(tx, ops)? } else { Connections.run_batch(name, tx, ops)? }
+    }
+
+    fn exec_script(name: str, s: str) fails { sql.Error } {
+        if name == held { sql.Db.exec_script(s)? } else { Connections.exec_script(name, s)? }
+    }
+
+    fn begin(name: str, mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if name == held { sql.Db.begin(mode)? } else { Connections.begin(name, mode)? }
+    }
+
+    fn commit(name: str, tx_id: u64) fails { sql.Error } {
+        if name == held { sql.Db.commit(tx_id)? } else { Connections.commit(name, tx_id)? }
+    }
+
+    fn rollback(name: str, tx_id: u64) fails { sql.Error } {
+        if name == held { sql.Db.rollback(tx_id)? } else { Connections.rollback(name, tx_id)? }
+    }
+
+    fn run_savepoint(name: str, tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        if name == held { sql.Db.run_savepoint(tx_id, op, seq)? } else { Connections.run_savepoint(name, tx_id, op, seq)? }
+    }
+}
+
+/// The held connection `name` as the database. A name that is not held fails
+/// with `sql.Error.Usage` at the first query. As with any second database, call
+/// a function inside the block: a closure written outside keeps the database it
+/// was written with.
+pub layer On(name: str): sql.Db needs { Connections } {
+    fn dialect() -> sql.Dialect { Connections.dialect(name) }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        Connections.run(name, tx, kind, s, params, stmt_id)?
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        Connections.run_batch(name, tx, ops)?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } { Connections.exec_script(name, s)? }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { Connections.begin(name, mode)? }
+
+    fn commit(tx_id: u64) fails { sql.Error } { Connections.commit(name, tx_id)? }
+
+    fn rollback(tx_id: u64) fails { sql.Error } { Connections.rollback(name, tx_id)? }
+
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { Connections.run_savepoint(name, tx_id, op, seq)? }
 }
 "## },
         File { path: "vendor/marrow/database/cursors.blood", text: r##"namespace marrow
@@ -13329,8 +14195,34 @@ fn sqlite_dump() -> str needs { sql.Db } fails { sql.Error } {
 
 /// A URL without its password, and the password, which goes to the client
 /// programs in the environment: every user of the machine can read arguments.
+/// `?password=` wins over the one before the `@`, as it does in libpq.
 fn without_password(url: str) -> (str, Option<str>) {
     if !url.contains("://") { return (url.clone(), .None) }
+    let parts = url.split("?")
+    if parts.len() < 2 { return without_user_password(url) }
+    let tail: view str = url[parts[0].len() + 1..]
+    let query = tail.to_owned()
+    let kept: Vec<str> = []
+    let asked: Option<str> = .None
+    for pair in query.split("&") {
+        let halves = pair.split("=")
+        let name = ""
+        std.enc.push_percent_decode_lossy(mut name, halves[0])
+        if name != "password" {
+            kept.push(pair.clone())
+            continue
+        }
+        let value = ""
+        if pair.len() > halves[0].len() { std.enc.push_percent_decode_lossy(mut value, text_of(pair, halves[0].len() + 1, pair.len())) }
+        asked = .Some(value)
+    }
+    let (address, password) = without_user_password(parts[0].clone())
+    let rest = if kept.is_empty() { "" } else { "?${std.text.join(kept, "&")}" }
+    ("$address$rest", if asked is .Some(found) { .Some(found.clone()) } else { password })
+}
+
+/// `without_password` for the part before any `?`.
+fn without_user_password(url: str) -> (str, Option<str>) {
     let from: u64 = 0
     while from + 3 < url.len() && text_of(url, from, from + 3) != "://" { from += 1 }
     from += 3
@@ -14098,6 +14990,14 @@ fn push_base32(mut out: str, value: u64, count: u64) {
         out.push(letter.to_owned())
     }
 }
+
+/// The last `{..}` of the request's path: what names the record on a route of a
+/// resource made with `route_key=`, whose URLs hold a column in place of the id.
+pub fn last_param(req: http.Request) -> str {
+    let last: u64 = 0
+    while req.param(last + 1) is .Some(_) { last += 1 }
+    req.param(last) ?? ""
+}
 "## },
         File { path: "vendor/marrow/database/links.blood", text: r##"namespace marrow
 
@@ -14227,7 +15127,9 @@ fn apply_links(table: str, own: str, id: i64, other: str, ids: [i64], toggle: bo
 // It rewrites, outside quotes and comments, the few things the two write
 // differently (see `pg_sql`), and sends booleans as 0 and 1, which is how the
 // columns hold them. Migrations are recorded with the checksum of the text you
-// wrote, not of the rewritten one.
+// wrote, not of the rewritten one. It also reads the values that the builder
+// compares with a column as that column's type (see `comparisons.blood`); what
+// you write yourself in `sql"..."` is sent as it is.
 
 /// The database picked by the settings was not one Marrow knows, or lacks its
 /// address.
@@ -14275,22 +15177,35 @@ pub fn lock_for_transaction(name: str) needs { sql.Db } fails { sql.Error } {
 
 /// The wrapper that runs SQLite-flavoured SQL on PostgreSQL.
 pub layer Postgres: sql.Db needs { sql.Db } {
+    // The column types read so far, shared by all who run under this layer.
+    let kinds: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new(Map.new())
+
     fn dialect() -> sql.Dialect { sql.Db.dialect() }
 
     fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
         let values = pg_values(params)
-        sql.Db.run(tx, kind, pg_sql(s), values.view_of(), stmt_id)?
+        let text = pg_sql(s)
+        if text.contains(MARK) { fit_values(kinds, tx, text, mut values)? }
+        let out = sql.Db.run(tx, kind, text, values.view_of(), stmt_id)?
+        if changes_schema(s) { forget_kinds(kinds) }
+        out
     }
 
     fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
         let changed: Vec<sql.BatchOp> = []
         for i in 0..ops.len() {
-            changed.push(sql.BatchOp { kind: ops[i].kind, sql: pg_sql(ops[i].sql), params: pg_values(ops[i].params.view_of()), stmt_id: ops[i].stmt_id })
+            let values = pg_values(ops[i].params.view_of())
+            let text = pg_sql(ops[i].sql)
+            if text.contains(MARK) { fit_values(kinds, tx, text, mut values)? }
+            changed.push(sql.BatchOp { kind: ops[i].kind, sql: text, params: values, stmt_id: ops[i].stmt_id })
         }
         sql.Db.run_batch(tx, changed.view_of())?
     }
 
-    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(pg_sql(s))? }
+    fn exec_script(s: str) fails { sql.Error } {
+        sql.Db.exec_script(pg_sql(s))?
+        forget_kinds(kinds)
+    }
 
     fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
 
@@ -14467,6 +15382,11 @@ pub fn pg_sql(s: str) -> str {
 // A small builder for the common reads. Column and table names, `column` or
 // `table.column`, are checked and quoted, and values are sent as bound
 // parameters. For anything else, write `sql"..."`.
+//
+// A value that its column cannot hold, such as `"seven"` for a number, matches
+// no row, on PostgreSQL as on SQLite. That is so for the values given to the
+// builder's own methods: in `sql"..."`, `sql.eq` and the like passed to `filter`
+// or `having`, PostgreSQL fails the query, so check such a value first.
 //
 //     marrow.query("posts").where_eq("user_id", id).latest().take(5).all<models.Post>()?
 //
@@ -14784,7 +15704,8 @@ pub fn Select.filter(move q: Select, condition: sql.Query) -> Select {
 }
 
 pub fn Select.where_eq<T: sql.ToVal>(move q: Select, column: str, value: T) -> Select {
-    q.filter(sql.eq(column_ref(column), value))
+    let condition = equal_to(q.table, column, value)
+    q.filter(condition)
 }
 
 /// The row with this key, of one column or several, for a table whose key is not
@@ -14804,8 +15725,9 @@ pub fn Select.where_key(move q: Select, key: [(str, sql.Val)]) -> Select {
             continue
         }
         let name = column_ref(column)
+        let mark = compared(next.table, column)
         let bound = sql.bind(value.clone())
-        next.fixed.push(sql"$name = $bound")
+        next.fixed.push(sql"$name = $mark$bound")
     }
     next
 }
@@ -14813,7 +15735,8 @@ pub fn Select.where_key(move q: Select, key: [(str, sql.Val)]) -> Select {
 /// Rows whose column holds one of `values`; none when the list is empty.
 pub fn Select.where_in<T: sql.ToVal>(move q: Select, column: str, values: [T]) -> Select {
     if values.is_empty() { return q.filter(sql.frag("1 = 0")) }
-    q.filter(sql.in_list(column_ref(column), values))
+    let condition = one_of(q.table, column, values)
+    q.filter(condition)
 }
 
 /// Rows where the two columns are equal. It ties a subquery to the query
@@ -15434,7 +16357,7 @@ pub fn count_by(table: str, column: str, ids: [i64], live: bool = false) -> Map<
     if ids.is_empty() { return counts }
     let from = sql.ident(table)
     let name = sql.ident(column)
-    let listed = sql.in_list(sql.ident(column), ids)
+    let listed = one_of(table, column, ids)
     if live { listed = sql.and_all([listed, sql.frag("deleted_at IS NULL")]) }
     for row in sql"SELECT $name AS parent, COUNT(*) AS total FROM $from WHERE $listed GROUP BY $name".query_as<Counted>()? {
         counts.insert(row.parent, row.total)
@@ -15531,7 +16454,7 @@ pub fn Select.load_through<T: sql.Row + Clone>(move q: Select, middle: str, far_
     let parents: Map<i64, i64> = Map.new()
     let from = sql.ident(middle)
     let near = sql.ident(near_key)
-    let listed = sql.in_list(sql.ident(near_key), ids)
+    let listed = one_of(middle, near_key, ids)
     for row in sql"SELECT id AS parent, $near AS total FROM $from WHERE $listed".query_as<Counted>()? {
         parents.insert(row.parent, row.total)
     }
@@ -15582,6 +16505,9 @@ pub fn masked_sql(statement: str) -> str {
             continue
         } else if b == '\'' {
             end = at + 1
+            // Only `E'...'` has backslash escapes: elsewhere `'\'` is a whole string.
+            let marker = if at > 0 { statement.byte(at - 1) } else { 0 }
+            let escapes = (marker == 'E' || marker == 'e') && (at < 2 || !name_byte(statement.byte(at - 2)))
             while end < size {
                 if statement.byte(end) == '\'' {
                     if end + 1 < size && statement.byte(end + 1) == '\'' {
@@ -15591,8 +16517,7 @@ pub fn masked_sql(statement: str) -> str {
                     end += 1
                     break
                 }
-                // A backslash escape, as PostgreSQL's E'...' has.
-                end += if statement.byte(end) == '\\' { 2 } else { 1 }
+                end += if escapes && statement.byte(end) == '\\' { 2 } else { 1 }
             }
         } else if b == '$' && !(next >= '0' && next <= '9') {
             // A dollar-quoted string, or a lone `$`.
@@ -15840,6 +16765,12 @@ fn Relation.pivot_column(r: Relation, column: str) -> Option<sql.Query> {
     .Some(column_ref("$table.$column"))
 }
 
+/// The join table's name; empty without one.
+fn Relation.pivot_table(r: Relation) -> str {
+    let .Pivot { table, .. } = r.link else { return "" }
+    table.clone()
+}
+
 fn Relation.pivot_filter(move r: Relation, move condition: Option<sql.Query>) -> Relation {
     let next = r
     match condition {
@@ -15859,7 +16790,11 @@ fn Relation.pivot_filter(move r: Relation, move condition: Option<sql.Query>) ->
 ///     post.tags_relation().where_pivot("pinned", true).of(post.id)
 pub fn Relation.where_pivot<T: sql.ToVal>(move r: Relation, column: str, value: T) -> Relation {
     let condition: Option<sql.Query> = match r.pivot_column(column) {
-        .Some(name) => .Some(sql.eq(name, value))
+        .Some(name) => .Some({
+            let mark = compared(r.pivot_table(), column)
+            let bound = sql.bind(value)
+            sql"$name = $mark$bound"
+        })
         .None => .None
     }
     r.pivot_filter(condition)
@@ -15868,7 +16803,11 @@ pub fn Relation.where_pivot<T: sql.ToVal>(move r: Relation, column: str, value: 
 /// As `where_pivot`, any of `values`; none when the list is empty.
 pub fn Relation.where_pivot_in<T: sql.ToVal>(move r: Relation, column: str, values: [T]) -> Relation {
     let condition: Option<sql.Query> = match r.pivot_column(column) {
-        .Some(name) => .Some(if values.is_empty() { sql.frag("1 = 0") } else { sql.in_list(name, values) })
+        .Some(name) => .Some(if values.is_empty() { sql.frag("1 = 0") } else {
+            let mark = compared(r.pivot_table(), column)
+            let listed = sql.list(values)
+            sql"$name IN $mark$listed"
+        })
         .None => .None
     }
     r.pivot_filter(condition)
@@ -16157,6 +17096,64 @@ pub fn Relation.load<T: sql.Row + Clone>(r: Relation, ids: [i64], key: (T) -> i6
     }
 }
 
+/// A row of a `belongs_to_many` relationship with the row of the join table
+/// that links it.
+pub struct Pivoted<T, P> {
+    pub row: T
+    pub pivot: P
+}
+
+/// As `load`, each row with its link, read into a struct of your own for the
+/// join table: the pivot model, which can have methods. It takes one more
+/// query. `link` gives the parent's id and the related row's id of a link. Of a
+/// pair linked twice, the link first in `order_by_pivot` is given. On another
+/// kind of relationship it fails with `sql.Error.Usage`.
+///
+///     @derive(sql.Row)
+///     struct Membership { user_id: i64, role_id: i64, note: str }
+///     let roles = marrow.belongs_to_many(models.Role.query(), "role_user", "user_id", "role_id")
+///         .load_with_pivot<models.Role, Membership>(ids, { r => r.id }, { m => (m.user_id, m.role_id) })?
+pub fn Relation.load_with_pivot<T: sql.Row + Clone, P: sql.Row + Clone>(r: Relation, ids: [i64], key: (T) -> i64, link: (P) -> (i64, i64)) -> Map<i64, Vec<Pivoted<T, P>>> needs { sql.Db } fails { sql.Error } {
+    let .Pivot { table, own_key, .. } = r.link else { fail sql.Error.Usage }
+    let found: Map<i64, Vec<Pivoted<T, P>>> = Map.new()
+    let rows = r.load<T>(ids, key)?
+    if ids.is_empty() { return found }
+    let links = r.links(table).where_in("$table.$own_key", ids)
+    for order in r.pivot_orders {
+        let by = column_ref("$table.${order.column}")
+        links.orders.push(if order.descending { sql.desc(by) } else { sql.asc(by) })
+    }
+    let held: Map<str, P> = Map.new()
+    for pivot in links.all<P>()? {
+        let (parent, related) = link(pivot.clone())
+        let pair = "$parent:$related"
+        if held.lookup(pair).is_none() { held.insert(pair, pivot.clone()) }
+    }
+    let done: Set<i64> = Set.new()
+    for parent in ids {
+        if !done.insert(parent) { continue }
+        let .Some(list) = rows.lookup(parent) else { continue }
+        let joined: Vec<Pivoted<T, P>> = []
+        for row in list {
+            let id = key(row.clone())
+            if held.lookup("$parent:$id") is .Some(pivot) { joined.push(Pivoted { row: row.clone(), pivot: pivot.clone() }) }
+        }
+        found.insert(parent, joined)
+    }
+    found
+}
+
+/// The rows linked to one parent, each with its link, as `load_with_pivot`.
+pub fn Relation.of_with_pivot<T: sql.Row + Clone, P: sql.Row + Clone>(r: Relation, parent: i64, key: (T) -> i64, link: (P) -> (i64, i64)) -> Vec<Pivoted<T, P>> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<i64> = [parent]
+    let found = r.load_with_pivot<T, P>(ids, key, link)?
+    let out: Vec<Pivoted<T, P>> = []
+    if found.lookup(parent) is .Some(list) {
+        for entry in list { out.push(Pivoted { row: entry.row.clone(), pivot: entry.pivot.clone() }) }
+    }
+    out
+}
+
 /// Loads the relationship of every row of a level loaded before, in the same
 /// few queries as `load`: how relationships nest to any depth without a query
 /// for each row. `id_of` gives what `load` takes for each row above: its id, or
@@ -16430,9 +17427,9 @@ pub fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { s
 /// `sql.migrate`, with the migrations it cannot run done here.
 fn apply(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
     let postgres = on_postgres()
+    let count = catch_up(migrations)?
     let done: Vec<Applied> = if !migrations_table()? { [] } else { applied()? }
     let before: Vec<sql.Migration> = []
-    let count: u64 = 0
     for m in migrations {
         if !has_run(done, m.version) && needs_marrow(m.up, postgres) {
             count += sql.migrate(before)?
@@ -17237,6 +18234,67 @@ fn undo_nested(mut work: Work, mark: u64, seq: u64) needs { sql.Db } {
     let _ = (try sql.Db.run_savepoint(work.tx, .Rollback, seq)).ok()
     let _ = (try sql.Db.run_savepoint(work.tx, .Release, seq)).ok()
     work.deferred.truncate(mark)
+}
+"## },
+        File { path: "vendor/marrow/database/upgrades.blood", text: r##"namespace marrow
+
+/// Marrow's migrations are numbered below this; an app's own start here.
+const APP_VERSIONS: i64 = 101
+
+/// Runs the pending migrations of Marrow's that `sql.migrate` refuses because
+/// the app's own, numbered from 101, ran before them: an upgrade adds them to
+/// an app that already has tables of its own. Returns how many ran.
+fn catch_up(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
+    if !migrations_table()? { return 0 }
+    let done = applied()?
+    let count: u64 = 0
+    for m in migrations {
+        if m.version >= APP_VERSIONS || has_run(done, m.version) || !only_app_ran_after(done, m.version) { continue }
+        run_steps([Step { version: m.version, name: m.name.clone(), script: m.up.clone(), checksum: sql.Migration.checksum(m.up) }], false)?
+        count += 1
+    }
+    count
+}
+
+/// Whether something ran after `version`, and all of it was the app's own.
+fn only_app_ran_after(done: Vec<Applied>, version: i64) -> bool {
+    let later = false
+    for a in done {
+        if a.version > version {
+            if a.version < APP_VERSIONS { return false }
+            later = true
+        }
+    }
+    later
+}
+
+/// The `database/migrations.blood` lines that an app made by an earlier Marrow
+/// lacks: each is named after its first migration.
+fn missing_migrations(migrations: Vec<sql.Migration>) -> Vec<str> {
+    let lines: Vec<str> = []
+    if !has_name(migrations, "create_users") { return lines }
+    let added = [
+        ("add_token_scopes", "token_migrations(21)"),
+        ("add_job_options", "queue_migrations(24)"),
+        ("create_feature_values", "feature_scope_migrations(26)"),
+        ("add_job_queue", "queue_name_migrations(27)"),
+        ("add_job_timeout", "job_timeout_migrations(28)"),
+        ("add_job_failed_at", "failed_time_migrations(29)"),
+        ("add_job_limits", "job_control_migrations(30)"),
+        ("add_job_context", "job_context_migrations(32)"),
+        ("add_user_locale", "locale_migrations(33)"),
+    ]
+    for (name, call) in added {
+        if !has_name(migrations, name) { lines.push("missing  add `all.append_move(marrow.$call)` to database/migrations.blood (see UPGRADE.md)") }
+    }
+    lines
+}
+
+fn has_name(migrations: Vec<sql.Migration>, name: str) -> bool {
+    for m in migrations {
+        if m.name == name { return true }
+    }
+    false
 }
 "## },
         File { path: "vendor/marrow/http/abort.blood", text: r##"namespace marrow
@@ -18222,10 +19280,10 @@ const REDACTED: str = "[redacted]"
 const MAX_ERROR_BYTES: u64 = 2000
 
 /// `SessionConfig.debug` from the settings: `APP_DEBUG=true`, unless `APP_ENV`
-/// names something other than local development.
+/// is anything but local development. Unset counts as `production`.
 pub fn debug_setting() -> bool needs { std.sys.Env, std.sys.Fs } {
-    let env = setting("APP_ENV", "")
-    setting("APP_DEBUG", "false") == "true" && (env.is_empty() || env == "local" || env == "development")
+    let env = app_environment()
+    setting("APP_DEBUG", "false") == "true" && (env == "local" || env == "development")
 }
 
 /// Whether `host`, with or without a port, is this machine.
@@ -18664,6 +19722,63 @@ pub fn Session.failed_page(session: Session, req: http.Request, status: u16, mes
         return answer.with_header(EXPLAINED, "1")
     }
     abort_page(req, session, status, message, errors)
+}
+"## },
+        File { path: "vendor/marrow/http/file_columns.blood", text: r##"namespace marrow
+
+// What the `file` and `image` columns of a generated resource use. The record
+// keeps only the name `store_field` made: a form or a JSON body never sets it.
+
+/// What an `image` column takes. SVG can carry scripts, so it is not one.
+const IMAGE_TYPES: [str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+
+fn image_types() -> Vec<str> {
+    let types: Vec<str> = []
+    for kind in IMAGE_TYPES { types.push(kind.clone()) }
+    types
+}
+
+/// The rules of the file sent in `field`: those of `Errors.file`, only
+/// pictures when `image`, and `required` when one must be chosen.
+pub fn Errors.upload_field(mut e: Errors, req: http.Request, field: str, required: bool = false, image: bool = false) {
+    match upload(req, field) {
+        .Some(file) => {
+            if image {
+                e.file_within(field, file, UploadRules { max_bytes: MAX_UPLOAD_BYTES, types: image_types() })
+            } else {
+                e.file(field, file)
+            }
+        }
+        .None => {
+            if required { e.presence(field, "") }
+        }
+    }
+}
+
+/// Stores the file sent in `field` as `store_upload` does and returns its
+/// name, or empty text when none was chosen. Check it with `upload_field`
+/// first. An `image` keeps a picture's extension, whatever it was called. A
+/// file that cannot be written is logged and ends the request with a 500.
+pub fn store_field(req: http.Request, field: str, image: bool = false) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Abort } {
+    let .Some(file) = upload(req, field) else { return "" }
+    let types = image_types()
+    try { if image { keep_upload(file, types.view_of())? } else { store_upload(file)? } } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("could not store an upload: $kind at $path")
+            fail Abort { status: 500 }
+        }
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("could not name an upload: no random bytes")
+            fail Abort { status: 500 }
+        }
+    }
+}
+
+/// The fields of an API request that may carry files: a
+/// `multipart/form-data` body, otherwise JSON as `json_params` reads it.
+pub fn body_params(req: http.Request) -> Params fails { Abort } {
+    if boundary_of(req.header("content-type") ?? "").is_empty() { return json_params(req)? }
+    params(req)
 }
 "## },
         File { path: "vendor/marrow/http/form_request.blood", text: r##"namespace marrow
@@ -19831,6 +20946,110 @@ pub fn CursorPage.json<T, U>(page: CursorPage<T>, move data: Vec<U>, path: str, 
     }
     JsonCursorPage { data, path: path_only(path), per_page, next_cursor, next_page_url, prev_cursor, prev_page_url }
 }
+
+/// A numbered page that counts nothing: it knows only whether another page
+/// follows. For large tables and "older" links.
+pub struct SimplePage<T> {
+    pub items: Vec<T>
+    pub number: i64
+    pub per_page: i64
+    pub has_more: bool
+    /// Whether the query value was absent, or names this page and the page has
+    /// rows or is the first. Set `PublicPage.keep` to this.
+    pub exact: bool
+}
+
+/// The page the query value `asked` names, read in one query of one row more
+/// than the page holds. It replaces the query's `skip` and `take`; give it a
+/// sort.
+///
+///     let page = marrow.query("posts").latest().simple_page<models.Post>(marrow.query_value(req, "page"), 20)?
+pub fn Select.simple_page<T: sql.Row + Clone>(move q: Select, asked: str, per_page: i64) -> SimplePage<T> needs { sql.Db } fails { sql.Error } {
+    // High enough for any list, low enough that the offset cannot overflow.
+    let number = std.num.min(std.num.max(std.num.parse_i64(asked) ?? 1, 1), 4_294_967_295)
+    let size = std.num.min(std.num.max(per_page, 1), 1_000_000)
+    let rows = q.skip((number - 1) * size).take(size + 1).all<T>()?
+    let items: Vec<T> = []
+    let has_more = false
+    for row in rows {
+        if items.len().to_i64() == size {
+            has_more = true
+        } else {
+            items.push(row.clone())
+        }
+    }
+    let exact = asked.is_empty() || (asked == "$number" && (number == 1 || !items.is_empty()))
+    SimplePage { items, number, per_page: size, has_more, exact }
+}
+
+/// Previous and next links for the list at `path`, which may carry a query.
+/// Nothing for a single page.
+pub fn SimplePage.links<T>(page: SimplePage<T>, path: str, name: str = "page") -> html.Html {
+    let parts: Vec<html.Html> = []
+    let joint = if path.contains("?") { "&" } else { "?" }
+    let start = "$path$joint$name="
+    let before = page.number - 1
+    let after = page.number + 1
+    if page.number > 1 {
+        parts.push(html"""
+            <a href="$start$before" rel="prev">Previous</a>
+            """)
+    }
+    if page.has_more {
+        parts.push(html"""
+            <a href="$start$after" rel="next">Next</a>
+            """)
+    }
+    if parts.is_empty() { return html.Html.empty() }
+    html"""
+        <nav>$parts</nav>
+        """
+}
+
+/// A simple page as an API sends it, in the shape of Laravel's paginator.
+@derive(std.Json)
+pub struct JsonSimplePage<T> {
+    pub current_page: i64
+    pub current_page_url: str
+    pub data: Vec<T>
+    pub first_page_url: str
+    /// The positions of the first and last item, or null on an empty page.
+    pub from: Option<i64>
+    pub next_page_url: Option<str>
+    pub path: str
+    pub per_page: i64
+    pub prev_page_url: Option<str>
+    pub to: Option<i64>
+}
+
+/// `data`, made from the items of `page`, as the JSON of that page of the list
+/// at `path`.
+pub fn SimplePage.json<T, U>(page: SimplePage<T>, move data: Vec<U>, path: str) -> JsonSimplePage<U> {
+    let count = data.len().to_i64()
+    let before = (page.number - 1) * page.per_page
+    let from: Option<i64> = .None
+    let to: Option<i64> = .None
+    if count > 0 {
+        from = .Some(before + 1)
+        to = .Some(before + count)
+    }
+    let previous: Option<str> = .None
+    let next: Option<str> = .None
+    if page.number > 1 { previous = .Some(page_url(path, "page", "${page.number - 1}")) }
+    if page.has_more { next = .Some(page_url(path, "page", "${page.number + 1}")) }
+    JsonSimplePage {
+        current_page: page.number,
+        current_page_url: page_url(path, "page", "${page.number}"),
+        data,
+        first_page_url: page_url(path, "page", "1"),
+        from,
+        next_page_url: next,
+        path: path_only(path),
+        per_page: page.per_page,
+        prev_page_url: previous,
+        to,
+    }
+}
 "## },
         File { path: "vendor/marrow/http/params.blood", text: r##"namespace marrow
 
@@ -19903,8 +21122,9 @@ const PRECOGNITION: str = "Precognition"
 /// when it is not. Call it after `group` and `resource`, with the full name.
 ///
 /// **The route's handler must read its input with `validated` or
-/// `validated_with`**, which answer such a request before the handler goes on.
-/// A handler that checks its input some other way would act on it.
+/// `validated_with`**, which answer such a request before the handler goes on,
+/// or return `precognition_answer` itself before it saves anything, as the
+/// handlers of `make:resource` do. Any other handler would act on it.
 pub fn Routes.precognitive(mut r: Routes, name: str) {
     let found = false
     for i in 0..r.list.len() {
@@ -19952,6 +21172,13 @@ pub fn precognition_response(req: http.Request, errors: Errors) -> http.Response
         invalid(wanted)
     }
     answer.with_header(PRECOGNITION, "true").with_header("Vary", PRECOGNITION)
+}
+
+/// `precognition_response` in the session's language, for a handler that checks
+/// its input itself, as generated `store` and `update` do: return it when
+/// `is_precognitive`, before anything is saved.
+pub fn precognition_answer(req: http.Request, session: Session, errors: Errors) -> http.Response {
+    precognition_response(req, session.translated(errors))
 }
 
 /// Whether the dotted `field` is the one `pattern` names, where a `*` part
@@ -20590,7 +21817,8 @@ fn log_request(log: LogOptions, id: str, method: str, path: str, status: u16, st
     if !log.wants(level) { return }
     let time = std.time.format_rfc3339(std.sys.Clock.wall())
     let ms = (std.sys.Clock.now() - started) / 1_000_000
-    write_log(log, level, request_line(log.json, time, id, method, path, status, ms, trace_id))
+    let wire = if log.syslog_to.is_empty() { "" } else { request_line(log.json, time, id, method, without_tokens(path), status, ms, trace_id) }
+    write_log(log, level, request_line(log.json, time, id, method, path, status, ms, trace_id), wire)
 }
 
 /// The app in scope, giving each response its request's ID and, when `write`,
@@ -23736,7 +24964,12 @@ pub fn Errors.file_within(mut e: Errors, field: str, file: Upload, rules: Upload
 /// its extension is kept only when allowed and the content fits it. One that would not pass is
 /// kept as `.bin`, which is only ever downloaded.
 pub fn store_upload(file: Upload) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    let kind = stored_kind(file, SAFE_TYPES)
+    keep_upload(file, SAFE_TYPES)?
+}
+
+/// `store_upload`, keeping an extension of `types`, which are safe ones.
+fn keep_upload(file: Upload, types: [str]) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let kind = stored_kind(file, types)
     let name = "${random_hex(16)?}${if kind.is_empty() { ".bin" } else { kind }}"
     std.sys.Fs.make_dir_all("storage/uploads")?
     std.sys.Fs.write_atomic("storage/uploads/$name", file.bytes.view_of())?
@@ -23855,6 +25088,78 @@ pub fn Session.receive_upload(s: Session, req: http.Request, disk: Disk) -> http
             abort_response(req, 500, "The file could not be stored.", [])
         }
     }
+}
+"## },
+        File { path: "vendor/marrow/http/url_functions.blood", text: r##"namespace marrow
+
+/// Words that cannot name a parameter.
+const NOT_NAMES: [str; 25] = ["type", "break", "const", "continue", "else", "ensures", "enum", "false", "fn", "for", "if", "is", "let", "loop", "match", "move", "mut", "namespace", "priv", "pub", "return", "self", "struct", "true", "while"]
+
+/// Lowercase letters, digits and `_` of a route or parameter name.
+fn function_word(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') {
+            let one: view str = name[i..i + 1]
+            out.push(std.text.ascii_lower_str(one.to_owned()))
+        } else {
+            out.push("_")
+        }
+    }
+    if out.is_empty() || out.byte(0) == '_' || (out.byte(0) >= '0' && out.byte(0) <= '9') { return "route_$out" }
+    for word in NOT_NAMES {
+        if word == out { return "${out}_" }
+    }
+    out
+}
+
+/// The `routes/urls.blood` that `route:urls` writes: a typed function for each
+/// named route of `table`, so that a misspelt route or a missing part does not
+/// compile. `post.show` becomes `post_show_url`. A part constrained with
+/// `where_number` is an `i64`, any other a `str`. A function `written` already
+/// defines is left out.
+pub fn url_functions(table: Routes, written: str) -> str {
+    let out = "namespace routes\n\n// Written by `blood run -- route:urls`. Run it again after changing the routes;\n// delete this file first if it no longer compiles. Do not edit.\n"
+    let made: Vec<str> = []
+    for route in table.list {
+        if route.name.is_empty() || route.fallback || route.status != 0 || route.alias_of is .Some(_) { continue }
+        let name = "${function_word(route.name)}_url"
+        if made.contains(name.clone()) || written.contains("fn $name(") { continue }
+        // `make:resource` names the API's `posts_api_show_url`.
+        let parts = route.name.split(".")
+        if parts.len() == 3 && parts[0] == "api" && written.contains("fn ${parts[1]}_api_${parts[2]}_url(") { continue }
+        made.push(name.clone())
+        let params: Vec<str> = []
+        let args: Vec<str> = []
+        let used: Vec<str> = []
+        for part in param_names(route.pattern) {
+            let word = function_word(part)
+            while used.contains(word.clone()) { word = "${word}_" }
+            used.push(word.clone())
+            let number = false
+            for c in route.constraints {
+                if c.param == part && c.pattern == "[0-9]+" { number = true }
+            }
+            params.push("$word: ${if number { "i64" } else { "str" }}")
+            args.push(if number { "\"$$$word\"" } else { "$word.clone()" })
+        }
+        // A name is written into source: one that could end the string is left out.
+        if route.name.contains("\"") || route.name.contains("$$") || route.name.contains("\\") { continue }
+        out.push("\npub fn $name(${std.text.join(params, ", ")}) -> str { url(\"${route.name}\", [${std.text.join(args, ", ")}]) }\n")
+    }
+    out
+}
+
+/// Writes `routes/urls.blood`, leaving out what the other files of routes/
+/// already define.
+pub fn write_url_functions(table: Routes) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let written = ""
+    for entry in std.sys.Fs.list("routes")? {
+        if entry.name == "urls.blood" || !entry.name.ends_with(".blood") { continue }
+        written.push(std.sys.Fs.read_text("routes/${entry.name}")?)
+    }
+    std.sys.Fs.write_atomic("routes/urls.blood", url_functions(table, written))?
 }
 "## },
         File { path: "vendor/marrow/http/urls.blood", text: r##"namespace marrow
@@ -24130,6 +25435,7 @@ const STYLE: str = """
     input, textarea, select { display: block; width: 100%; box-sizing: border-box; margin: .25rem 0 1rem; padding: .5rem; font: inherit; }
     .errors { color: #a4161a; }
     .notice { color: #1b6b32; }
+    img { max-width: 100%; height: auto; }
     </style>
     """
 
@@ -24693,6 +25999,7 @@ fn extras_fault(mail: Mail) -> Option<str> {
             if !file.url.is_empty() && !fetchable_url(file.url) { return .Some("an attached URL must be https, without a user name or password") }
         }
     }
+    if too_many_urls(mail) { return .Some("there are more than 10 attached URLs") }
     if files_too_large(mail) { return .Some("the attached files are over 25 MiB together") }
     .None
 }
@@ -24947,11 +26254,17 @@ struct FetchFailed {
 /// The longest a download takes, and the most redirects it follows.
 const FETCH_MILLIS: u64 = 30_000
 const FETCH_REDIRECTS: u32 = 5
+/// The most URL attachments of one message, and the longest all their downloads
+/// take together. A queued job is taken again after 300 seconds, which would
+/// send its mail twice, so this leaves time to send it.
+const FETCH_FILES: u64 = 10
+const FETCH_ALL_MILLIS: u64 = 120_000
 
 /// Attaches the file at an `https` URL, downloaded when the mail is delivered:
 /// by `queue:work`, or by `smtp_send`. It is sent as `name`, by default the
 /// last part of the URL's path, with the type that name's ending suggests. All
-/// of a message's files share its 25 MiB. A URL with a user name or password,
+/// of a message's files share its 25 MiB. A message has at most 10 of them, and
+/// they download within 120 seconds together. A URL with a user name or password,
 /// one that leads to a private or local address, and any answer but 200 are
 /// refused, and the mail is not sent. Printed mail downloads nothing.
 pub fn attach_url(url: str, name: str = "", content_type: str = "") -> Attachment {
@@ -24985,25 +26298,59 @@ fn has_urls(mail: Mail) -> bool {
 
 /// The bytes at `url`, at most `limit` of them. `config` is the client's rule
 /// about where it may go: delivery passes the strict default, and only tests
-/// pass another, to reach a fake on this machine.
-fn fetch_url(url: str, limit: u64, config: http.ClientFetchConfig) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
-    let timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: FETCH_MILLIS, total_ms: FETCH_MILLIS, idle_ms: FETCH_MILLIS }
-    // Compressed bytes would be attached as they came, so none are asked for.
-    let request = try { http.ClientRequest.get(url).with_header("Accept-Encoding", "identity")? } catch {
-        _ => fail FetchFailed { why: "the request could not be made", forever: true }
-    }
-    let bounded = request.with_timeout(timeout).with_max_response_bytes(limit)
+/// pass another, to reach a fake on this machine. It takes at most `millis`,
+/// redirects included.
+fn fetch_url(url: str, limit: u64, config: http.ClientFetchConfig, millis: u64 = FETCH_MILLIS) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
+    let deadline = std.sys.Clock.now() + millis * 1_000_000
     provide { http.DnsLookup, http.ClientFetch(config) } {
-        let response = try { http.execute_with_redirects(bounded, http.RedirectConfig { max_redirects: FETCH_REDIRECTS })? } catch {
-            http.ClientError.Request { kind, .. } => fail request_failure(kind)
-            http.ClientError.Response { kind, status, .. } => fail response_failure(kind, status)
-        }
+        let response = fetch_following(url, limit, deadline)?
         if response.status != 200 { fail status_failure(response.status) }
         let encoding = response.headers.get("content-encoding") ?? ""
         if !encoding.is_empty() && std.text.lower(encoding) != "identity" { fail FetchFailed { why: "the server compressed the file", forever: true } }
         if response.body.len() > limit { fail too_large() }
         response.body.clone()
     }
+}
+
+/// A `GET` for an attachment. Compressed bytes would be attached as they came,
+/// so none are asked for.
+fn file_request(url: str, limit: u64) -> http.ClientRequest fails { FetchFailed } {
+    let request = try { http.ClientRequest.get(url).with_header("Accept-Encoding", "identity")? } catch {
+        _ => fail FetchFailed { why: "the request could not be made", forever: true }
+    }
+    request.with_max_response_bytes(limit)
+}
+
+/// The answer to a `GET` of `url` once its redirects are followed, all by
+/// `deadline`, a `Clock.now` time. The client's own redirect helper would time
+/// each hop afresh.
+fn fetch_following(url: str, limit: u64, deadline: u64) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { FetchFailed } {
+    let refused = FetchFailed { why: "its URL or redirect is not allowed", forever: true }
+    let at = url.clone()
+    for _ in 0..FETCH_REDIRECTS + 1 {
+        let now = std.sys.Clock.now()
+        let left = if now < deadline { (deadline - now) / 1_000_000 } else { 0 }
+        if left == 0 { fail FetchFailed { why: "it took too long", forever: false } }
+        let connect = if left < 10_000 { left } else { 10_000 }
+        let timeout = http.ClientTimeout { connect_ms: connect, headers_ms: left, total_ms: left, idle_ms: left }
+        let request = file_request(at, limit)?.with_timeout(timeout)
+        let response = try { http.Client.execute(request)? } catch {
+            http.ClientError.Request { kind, .. } => fail request_failure(kind)
+            http.ClientError.Response { kind, status, .. } => fail response_failure(kind, status)
+        }
+        if !http.is_redirect(response.status) { return response }
+        let location = response.headers.get("location") ?? ""
+        if location.is_empty() { return response }
+        let from = try { http.parse_url(at)? } catch { http.BadUrl { .. } => fail refused }
+        let previous = file_request(at, limit)?
+        let next = try { http.redirect_next_request(response.status, from.scheme, from.host, from.port, location, previous)? } catch {
+            http.ClientError.Request { kind, .. } => fail request_failure(kind)
+            http.ClientError.Response { .. } => fail refused
+        }
+        let .Some(found) = next else { fail refused }
+        at = found.url.clone()
+    }
+    fail refused
 }
 
 fn too_large() -> FetchFailed { FetchFailed { why: "the attached files are over 25 MiB together", forever: true } }
@@ -25034,22 +26381,40 @@ fn request_failure(kind: http.RequestError) -> FetchFailed {
     }
 }
 
+fn too_many_urls(mail: Mail) -> bool {
+    let count: u64 = 0
+    for file in mail.attachments { if !file.url.is_empty() { count += 1 } }
+    for file in mail.inline { if !file.url.is_empty() { count += 1 } }
+    count > FETCH_FILES
+}
+
+/// How long the next download may take when all must end by `deadline`, a
+/// `Clock.now` time.
+fn fetch_millis(deadline: u64) -> u64 needs { std.sys.Clock } fails { FetchFailed } {
+    let now = std.sys.Clock.now()
+    let left = if now < deadline { (deadline - now) / 1_000_000 } else { 0 }
+    if left == 0 { fail FetchFailed { why: "the downloads took too long together", forever: false } }
+    if left < FETCH_MILLIS { left } else { FETCH_MILLIS }
+}
+
 /// Downloads every URL attachment of `mail` into it, within what its other
-/// files leave of the 25 MiB.
-fn fetch_attachments(mut mail: Mail, config: http.ClientFetchConfig) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
+/// files leave of the 25 MiB and within `millis` for all of them.
+fn fetch_attachments(mut mail: Mail, config: http.ClientFetchConfig, millis: u64 = FETCH_ALL_MILLIS) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchFailed } {
+    if too_many_urls(mail) { fail FetchFailed { why: "there are more than 10 attached URLs", forever: true } }
+    let deadline = std.sys.Clock.now() + millis * 1_000_000
     let held: u64 = 0
     for file in mail.inline { held += file.data.len() / 4 * 3 }
     for file in mail.attachments { held += file.data.len() / 4 * 3 }
     let left = if held < ATTACHMENT_LIMIT { ATTACHMENT_LIMIT - held } else { 0 }
     for i in 0..mail.attachments.len() {
         if mail.attachments[i].url.is_empty() { continue }
-        let bytes = fetch_url(mail.attachments[i].url, left, config)?
+        let bytes = fetch_url(mail.attachments[i].url, left, config, fetch_millis(deadline)?)?
         left -= bytes.len()
         mail.attachments[i] = attach(mail.attachments[i].name, bytes.view_of(), mail.attachments[i].content_type)
     }
     for i in 0..mail.inline.len() {
         if mail.inline[i].url.is_empty() { continue }
-        let bytes = fetch_url(mail.inline[i].url, left, config)?
+        let bytes = fetch_url(mail.inline[i].url, left, config, fetch_millis(deadline)?)?
         left -= bytes.len()
         mail.inline[i] = attach(mail.inline[i].name, bytes.view_of(), mail.inline[i].content_type)
     }
@@ -26961,6 +28326,28 @@ pub fn job_payload(job: Job, e: Encrypter) -> Option<str> {
     let parts = job.payload.clone().split(SEALED_PAYLOAD)
     open_with_keys(PAYLOAD_LABEL, e.key, e.previous.clone(), job.name, parts.get_cloned(1) ?? "")
 }
+
+/// Fails `job` for good when the server's own worker cannot run it: mail,
+/// notifications and encrypted payloads need settings, which its thread does not
+/// have. `.None`, with nothing done, for any other job. `run` it otherwise:
+///
+///     let done = match marrow.refuse_background(job)? {
+///         .Some(failed) => failed
+///         .None => marrow.settle_job(job, jobs.handle(job))?
+///     }
+pub fn refuse_background(job: Job) -> Option<JobEvent> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let what = if job.name == MAIL_JOB {
+        "mail"
+    } else if job.name == NOTIFICATION_JOB {
+        "notifications"
+    } else if job.payload.starts_with(SEALED_PAYLOAD) {
+        "encrypted jobs"
+    } else {
+        return .None
+    }
+    fail_job_now(job, "$what cannot run on the background queue: its thread does not send them or open sealed payloads. Dispatch to a queue that `queue:work` takes, then `queue:retry ${job.id}`.")?
+    .Some(settle_job(job, .None)?)
+}
 "## },
         File { path: "vendor/marrow/queue/queue.blood", text: r##"namespace marrow
 
@@ -27128,6 +28515,49 @@ pub fn failed_time_migrations(first: i64) -> Vec<sql.Migration> {
 pub fn dispatch(name: str, payload: str, delay: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let available = std.sys.Clock.wall().ns / 1_000_000_000 + delay
     let _ = sql"INSERT INTO jobs(name, payload, available, attempts, error) VALUES($name, $payload, $available, 0, '')".exec()?
+}
+
+// A queue connection is a database that holds jobs: a second SQLite file, say,
+// or another PostgreSQL, held open as `marrow.Connections` says and migrated
+// with the queue's tables. `provide { marrow.On("mail") } { .. }` puts any
+// `dispatch` inside it there, and `work_connection` works it.
+
+/// `dispatch` to a held connection. It is not part of a transaction of the
+/// database in use.
+pub fn dispatch_on(connection: str, name: str, payload: str, delay: i64 = 0) needs { Connections, std.sys.Clock } fails { sql.Error } {
+    provide { On(connection) } { dispatch(name, payload, delay)? }
+}
+
+/// Runs the ready jobs of a held connection until none are left, or `max_jobs`
+/// were run, and returns how many. `handle` runs on the database around the
+/// call and gives the error of a job that failed; retries, chains and batches
+/// stay on the connection. With `queues` it takes those, the first named first
+/// (`queue_name_migrations` and `job_timeout_migrations`); a job's own timeout
+/// is not applied. To release or fail a job from `handle`, call `release_job`
+/// or `fail_job_now` inside `provide { marrow.On(connection) }`.
+///
+///     let ran = marrow.work_connection("mail", { job => jobs.handle(job) })?
+pub fn work_connection(connection: str, handle: (Job) -> Option<str> fails E, queues: Vec<str> = [], max_jobs: i64 = 0) -> i64 needs { Connections, std.sys.Clock } fails { sql.Error, E } {
+    let ran: i64 = 0
+    while max_jobs < 1 || ran < max_jobs {
+        let .Some(job) = take_on(connection, queues)? else { break }
+        let outcome = handle(job)?
+        settle_on(connection, job, outcome)?
+        ran += 1
+    }
+    ran
+}
+
+fn take_on(connection: str, queues: Vec<str>) -> Option<Job> needs { Connections, std.sys.Clock } fails { sql.Error } {
+    provide { On(connection) } {
+        if queues.is_empty() { reserve_job()? } else { reserve_from(queues)? }
+    }
+}
+
+fn settle_on(connection: str, job: Job, error: Option<str>) needs { Connections, std.sys.Clock } fails { sql.Error } {
+    provide { On(connection) } {
+        let _ = settle_job(job, error)?
+    }
 }
 
 fn push_job(name: str, payload: str, options: JobOptions, unique_key: str, chain: str, batch: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -27757,6 +29187,15 @@ pub fn restart_signal() -> str needs { sql.Db, std.sys.Clock } fails { sql.Error
 pub fn close_signals(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
     try { std.sys.Signals.close(move watcher)? } catch { e => std.sys.Stdio.eprintln("closing the signal watcher: $e") }
 }
+
+/// Ends a job's run, as `settle_job` recorded it: a failure reaches the app's
+/// `ErrorReporter`, and a span is written while tracing. The span names the job
+/// and its queue, never its payload or what it failed with.
+pub fn end_job_run(log: LogOptions, config: SessionConfig, run: TracedRun, done: JobEvent) needs { ErrorReporter, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !done.error.is_empty() { report_error(config, "job ${done.id} failed: ${done.error}") }
+    let attributes: Vec<(str, str)> = [("messaging.destination.name", done.queue.clone()), ("job.name", done.name.clone()), ("job.id", "${done.id}"), ("job.attempt", "${done.attempt}")]
+    write_run_span(log, run, "job ${done.name}", SPAN_CONSUMER, attributes, !done.error.is_empty())
+}
 "## },
         File { path: "vendor/marrow/schedule/run.blood", text: r##"namespace marrow
 
@@ -27786,12 +29225,6 @@ pub struct ScheduleRun {
 
 const NEVER: i64 = 9_000_000_000_000_000_000
 const SECOND: i64 = 1_000_000_000
-
-/// The environment the app runs in: `APP_ENV`, or `production` if unset.
-fn app_environment() -> str needs { std.sys.Env, std.sys.Fs } {
-    let name = setting("APP_ENV", "")
-    if name.is_empty() { "production" } else { name }
-}
 
 /// Picks out what is due now: by expression and windows, on each task's own
 /// clock, in this environment. A task that can never be judged is named on
@@ -29048,7 +30481,9 @@ pub fn Disk.move_to(d: Disk, from: str, to: str) needs { std.sys.Fs } fails { Ba
     set_mark(source, false)?
 }
 
-/// `copy` onto `other`, such as from a private disk to a public one.
+/// `copy` onto `other`, such as from a private disk to a public one. A private
+/// source file stays private. A file of a private disk that was not marked
+/// leaves the target's mark as it is.
 pub fn Disk.copy_to_disk(d: Disk, other: Disk, from: str, to: str) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
     let source = d.other_file(other, from, to)?
     let target = other.place(to)?
@@ -29057,7 +30492,8 @@ pub fn Disk.copy_to_disk(d: Disk, other: Disk, from: str, to: str) needs { std.s
         other.put_private(to, std.sys.Fs.read(source)?.view_of())?
     } else {
         other.put(to, std.sys.Fs.read(source)?.view_of())?
-        set_mark(target, false)?
+        // A private disk marks no file, so it has no say in what may be shown.
+        if !d.base_url.is_empty() { set_mark(target, false)? }
     }
 }
 
@@ -29645,6 +31081,30 @@ pub fn TestResponse.assert_dont_see_text(t: TestResponse, text: str) -> view Tes
     let seen = visible_text(body_text(t.response))
     t.check(if seen.contains(text) { .Some("expected the page's text not to contain `$text`") } else { .None })
     t
+}
+
+// Views. A view is a function that returns markup, so a test names the view and
+// its data by calling it: `.assert_view(views.posts.show(record))`. Nothing is
+// recorded while the app serves. Laravel's `assertViewIs` and `assertViewHas`.
+
+/// The body holds the markup of `view`, exactly as that view renders it.
+pub fn TestResponse.assert_view(t: TestResponse, view_: html.Html) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(view_problem(body_text(t.response), view_.clone().into_str(), true))
+    t
+}
+
+/// The body does not hold the markup of `view`.
+pub fn TestResponse.assert_view_missing(t: TestResponse, view_: html.Html) -> view TestResponse from { t } needs { std.test.Asserts } {
+    t.check(view_problem(body_text(t.response), view_.clone().into_str(), false))
+    t
+}
+
+/// An empty view is in every body, so it is refused either way.
+fn view_problem(body: str, markup: str, wanted: bool) -> Option<str> {
+    if markup.trim().is_empty() { return .Some("the expected view is empty") }
+    if body.contains(markup) == wanted { return .None }
+    let expected = if wanted { "expected the response to show this view" } else { "expected the response not to show this view" }
+    .Some("$expected:\n$markup")
 }
 
 fn escaped(text: str) -> str { html"$text".into_str() }
@@ -32205,8 +33665,9 @@ pub fn Errors.unique_where<T: sql.ToVal + Clone>(mut e: Errors, field: str, valu
     let parts = target.split(".")
     let table = sql.ident(parts.get_cloned(0) ?? "")
     let column = sql.ident(parts.get_cloned(1) ?? field.clone())
+    let mark = compared(parts.get_cloned(0) ?? "", parts.get_cloned(1) ?? field.clone())
     let held = sql.bind(value.clone())
-    if sql"SELECT COUNT(*) FROM $table WHERE $column = $held AND id != $ignore AND ($condition)".scalar<i64>()? > 0 {
+    if sql"SELECT COUNT(*) FROM $table WHERE $column = $mark$held AND id != $ignore AND ($condition)".scalar<i64>()? > 0 {
         e.reject(field, "unique", "is already taken")
     }
 }
@@ -33096,6 +34557,7 @@ pub fn Errors.exists(mut e: Errors, field: str, value: str, target: str) needs {
     query.lit(" WHERE ")
     query.push_ident(column)
     query.lit(" = ")
+    query.push_query(compared(table, column))
     if column == "id" {
         let id = std.num.parse_i64(value) ?? -1
         if id < 0 {

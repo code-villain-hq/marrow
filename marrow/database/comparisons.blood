@@ -1,0 +1,265 @@
+namespace marrow
+
+// A value compared with a column of another type. SQLite converts it, or finds
+// no row. PostgreSQL fails the whole query, so there the builder's conditions
+// carry a comment that names their column, and `marrow.Postgres` reads each
+// value as that column's type before it is bound. One that no value of the type
+// can equal is bound as a null, which matches no row. The builder has no
+// condition that negates a comparison with a value, so this never widens what a
+// query reads, updates or deletes; `NOT EXISTS` and `NOT IN` of a subquery that
+// finds nothing hold, as on SQLite.
+
+/// What opens the comment.
+const MARK: str = "/*marrow:"
+
+/// The comment for the values that `column`, `name` or `table.name`, is compared
+/// with. `table` is that of a column given without one. It goes right before the
+/// placeholder, or the list of them.
+fn compared(table: str, column: str) -> sql.Query {
+    let parts = column.split(".")
+    let owner = if parts.len() == 2 { parts[0].clone() } else { table.clone() }
+    let name = parts[parts.len() - 1].clone()
+    // Anything else fails the query, and must not reach the comment.
+    let named: Result<(), sql.Error> = try {
+        sql.validate_ident(owner)?
+        sql.validate_ident(name)?
+    }
+    if parts.len() > 2 || named.is_err() { return sql.frag("") }
+    sql.frag("$MARK$owner.$name*/")
+}
+
+/// `column = value`.
+fn equal_to<T: sql.ToVal>(table: str, column: str, value: T) -> sql.Query {
+    let name = column_ref(column)
+    let mark = compared(table, column)
+    let bound = sql.bind(value)
+    sql"$name = $mark$bound"
+}
+
+/// `column IN (values)`, for at least one value.
+fn one_of<T: sql.ToVal>(table: str, column: str, values: [T]) -> sql.Query {
+    let name = column_ref(column)
+    let mark = compared(table, column)
+    let listed = sql.list(values)
+    sql"$name IN $mark$listed"
+}
+
+/// Reads the values of a statement's marked conditions as their columns' types.
+/// `kinds` keeps what the schema said, under `table.column`, and `table.` for a
+/// table that has been read.
+fn fit_values(kinds: std.sync.Mutex<Map<str, str>>, tx: sql.TxScope, s: str, mut values: Vec<sql.Val>) needs { sql.Db } fails { sql.Error } {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let past = skipped(s, i)
+        if past == i {
+            i += 1
+            continue
+        }
+        let span: view str = s[i..past]
+        let quoted = span.to_owned()
+        i = past
+        if !quoted.starts_with(MARK) { continue }
+        let named: view str = quoted[MARK.len()..quoted.len() - 2]
+        let parts = named.to_owned().split(".")
+        if parts.len() != 2 { continue }
+        let .Some(kind) = column_kind(kinds, tx, s, parts[0], parts[1])? else { continue }
+        // The placeholder, or each in the list, that follows.
+        let at = past
+        if at < n && s.byte(at) == '(' { at += 1 }
+        while at < n && s.byte(at) == '$' {
+            at += 1
+            let number: u64 = 0
+            while at < n && s.byte(at) >= '0' && s.byte(at) <= '9' {
+                number = number * 10 + (s.byte(at) - '0').to_u64()
+                at += 1
+            }
+            if number > 0 && number <= values.len() {
+                let fitted = read_as(kind, values[number - 1])
+                values[number - 1] = fitted
+            }
+            if at + 1 < n && s.byte(at) == ',' && s.byte(at + 1) == ' ' { at += 2 } else { break }
+        }
+    }
+}
+
+/// The type of a column of `table`, or else of a table that the statement joins.
+fn column_kind(kinds: std.sync.Mutex<Map<str, str>>, tx: sql.TxScope, s: str, table: str, column: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if table_column(kinds, tx, table, column)? is .Some(kind) { return .Some(kind) }
+    let pieces = s.split(" JOIN \"")
+    for i in 1..pieces.len() {
+        let names = pieces[i].split("\"")
+        if table_column(kinds, tx, names[0], column)? is .Some(kind) { return .Some(kind) }
+    }
+    .None
+}
+
+fn known_kind(kinds: std.sync.Mutex<Map<str, str>>, table: str, column: str) -> (bool, Option<str>) {
+    std.sync.Mutex.with(kinds, |mut all: Map<str, str>| (all.lookup("$table.") is .Some(_), all.lookup("$table.$column")))
+}
+
+fn table_column(kinds: std.sync.Mutex<Map<str, str>>, tx: sql.TxScope, table: str, column: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let (read, kind) = known_kind(kinds, table, column)
+    if read { return kind }
+    let found = match tx {
+        .In(id) => provide { sql.InTx(id) } { columns(quoted_id(table))? }
+        .Auto => columns(quoted_id(table))?
+    }
+    // A table that is not there may yet be made.
+    if found.is_empty() { return .None }
+    std.sync.Mutex.with(kinds, |mut all: Map<str, str>| {
+        for c in found { all.insert("$table.${c.name}", c.type_name.clone()) }
+        all.insert("$table.", "")
+    })
+    known_kind(kinds, table, column).1
+}
+
+/// Forgets what the schema said, after a statement that may change it.
+fn forget_kinds(kinds: std.sync.Mutex<Map<str, str>>) {
+    std.sync.Mutex.with(kinds, |mut all: Map<str, str>| { all = Map.new() })
+}
+
+fn changes_schema(s: str) -> bool {
+    let (first, _) = following(s, 0)
+    first == "ALTER" || first == "CREATE" || first == "DROP"
+}
+
+/// `value` as a column of this type reads it, and a null when no value of the
+/// type equals it. Types not named here are left to the database.
+fn read_as(kind: str, value: sql.Val) -> sql.Val {
+    // PostgreSQL holds no text with a NUL in it.
+    if value is .Text(text) && text.contains("\0") { return sql.Val.Null }
+    if kind == "bigint" { return whole_number(value, std.i64.MIN, std.i64.MAX) }
+    if kind == "integer" { return whole_number(value, -2147483648, 2147483647) }
+    if kind == "smallint" { return whole_number(value, -32768, 32767) }
+    if kind == "double precision" || kind == "real" || kind.starts_with("numeric") {
+        if value is .Text(text) && finite(text.trim()) is .None { return sql.Val.Null }
+        return value.clone()
+    }
+    if kind == "text" || kind.starts_with("character") {
+        return match value {
+            .Int(n) => sql.text("$n")
+            .Real(f) => {
+                let written = "$f"
+                sql.text(if written.contains(".") { written } else { "$written.0" })
+            }
+            _ => value.clone()
+        }
+    }
+    let fits = match value {
+        .Null => true
+        .Text(text) => text_fits(kind, text)
+        .Int(n) => kind == "boolean" && (n == 0 || n == 1) || !typed_text(kind)
+        .Real(_) => !typed_text(kind)
+        _ => true
+    }
+    if !fits { return sql.Val.Null }
+    // PostgreSQL takes `1` and `0` for a boolean only as text.
+    if kind == "boolean" && value is .Int(n) { return sql.text("$n") }
+    value.clone()
+}
+
+/// The types checked here that no number stands for.
+fn typed_text(kind: str) -> bool {
+    kind == "uuid" || kind == "boolean" || kind == "date" || kind.starts_with("timestamp") || kind.starts_with("time ")
+}
+
+fn text_fits(kind: str, text: str) -> bool {
+    if kind == "uuid" { return (try std.Uuid.parse(text)).is_ok() }
+    if kind == "boolean" {
+        let word = std.text.ascii_lower_str(text.trim())
+        let words: Vec<str> = ["0", "1", "t", "f", "true", "false", "y", "n", "yes", "no", "on", "off"]
+        return words.contains(word)
+    }
+    if kind == "date" || kind.starts_with("timestamp") { return is_moment(text.trim()) }
+    if kind.starts_with("time ") { return is_clock(text.trim()) }
+    true
+}
+
+/// `YYYY-MM-DD`, alone or with a time, and the words PostgreSQL reads as one.
+fn is_moment(text: str) -> bool {
+    let words: Vec<str> = ["now", "today", "tomorrow", "yesterday", "epoch", "infinity", "-infinity"]
+    if words.contains(std.text.ascii_lower_str(text)) { return true }
+    if text.len() < 10 { return false }
+    let day: view str = text[0..10]
+    let date = day.to_owned()
+    if !is_day(date) { return false }
+    let year = digit_pair(date, 0) * 100 + digit_pair(date, 2)
+    let month = digit_pair(date, 5)
+    let in_month = digit_pair(date, 8)
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let last = if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+    if year == 0 || month < 1 || month > 12 || in_month < 1 || in_month > last { return false }
+    if text.len() == 10 { return true }
+    let mark = text.byte(10)
+    let rest: view str = text[11..text.len()]
+    (mark == ' ' || mark == 'T') && is_clock(rest.to_owned())
+}
+
+/// `HH:MM`, with seconds, a fraction and an offset if given.
+fn is_clock(text: str) -> bool {
+    let n = text.len()
+    if n < 5 || digit_pair(text, 0) > 23 || text.byte(2) != ':' || digit_pair(text, 3) > 59 { return false }
+    let at: u64 = 5
+    if at + 2 < n && text.byte(at) == ':' {
+        if digit_pair(text, at + 1) > 60 { return false }
+        at += 3
+        if at < n && text.byte(at) == '.' {
+            at += 1
+            while at < n && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+        }
+    }
+    if at == n || (at + 1 == n && text.byte(at) == 'Z') { return true }
+    if text.byte(at) != '+' && text.byte(at) != '-' { return false }
+    let left = n - at - 1
+    if left != 2 && left != 5 { return false }
+    digit_pair(text, at + 1) <= 15 && (left == 2 || (text.byte(at + 3) == ':' && digit_pair(text, at + 4) <= 59))
+}
+
+/// The number the two digits at `at` write; 100 when they are not digits.
+fn digit_pair(text: str, at: u64) -> u64 {
+    if at + 2 > text.len() { return 100 }
+    let first = text.byte(at)
+    let second = text.byte(at + 1)
+    if first < '0' || first > '9' || second < '0' || second > '9' { return 100 }
+    (first - '0').to_u64() * 10 + (second - '0').to_u64()
+}
+
+fn finite(text: str) -> Option<f64> {
+    let parsed = try std.num.parse_f64(text)
+    let .Ok(number) = parsed else { return .None }
+    if number - number != 0.0 { return .None }
+    .Some(number)
+}
+
+/// A whole number between `least` and `most`, also when written as `7.0`, which
+/// SQLite takes for 7.
+fn whole_number(value: sql.Val, least: i64, most: i64) -> sql.Val {
+    let number: Option<i64> = match value {
+        .Int(n) => .Some(n)
+        .Real(f) => whole_part(f)
+        .Text(text) => {
+            let exact: Option<i64> = try std.num.parse_i64(text.trim())
+            match exact {
+                .Some(n) => .Some(n)
+                .None => match finite(text.trim()) {
+                    .Some(f) => whole_part(f)
+                    .None => .None
+                }
+            }
+        }
+        _ => return value.clone()
+    }
+    match number {
+        .Some(n) => if n >= least && n <= most { sql.Val.Int(n) } else { sql.Val.Null }
+        .None => sql.Val.Null
+    }
+}
+
+/// `number` when it has no fraction and every `i64` near it can be told apart.
+fn whole_part(number: f64) -> Option<i64> {
+    if !(number >= -9007199254740992.0 && number <= 9007199254740992.0) { return .None }
+    let whole = number.to_i64()
+    if whole.to_f64() != number { return .None }
+    .Some(whole)
+}

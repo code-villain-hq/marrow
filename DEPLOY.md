@@ -23,6 +23,7 @@ Set these in the environment or in `.env` (never commit it):
 
 | Name | Value |
 |---|---|
+| `APP_ENV` | `production`, or leave it unset, which means the same. Do not copy your development `.env`, which says `local` |
 | `APP_KEY` | 32 or more random characters, kept the same across restarts: `openssl rand -hex 32`. It encrypts sessions, two-factor secrets and your encrypted values, and signs links. To replace it, put the old one in `APP_PREVIOUS_KEYS` |
 | `APP_HTTPS` | `true`, so the cookie is only sent over HTTPS |
 | `APP_TRUST_PROXY` | `true` once your proxy sets `X-Forwarded-For`, to limit sign-in, register and forgot-password by client address |
@@ -79,5 +80,7 @@ Keep `APP_KEY` too, apart from the database. If it is lost, or changed without l
 ## Upgrading
 
 Apps made before mail had TLS need two edits to build: remove the `["http", "tls"]` and `["http", "tls.io"]` grants from `workspace.blood` (then `blood pkg lock`); and in `main.blood` call `marrow.deliver_job(job, marrow.mail_config()?)`, add `std.sys.TlsRoots` to the `needs` of the functions that run jobs, and use `marrow.mail_config()?.port != 0` for `queue_mail`.
+
+An unset `APP_ENV` now counts as `production`: a server that is not one (staging, say) needs its name set, or `db:seed`, `migrate:rollback` and `queue:flush` there ask or need `--force`.
 
 Back up, replace the binary, restart. Two-factor secrets saved unencrypted are encrypted as they are next used, so have the permanent `APP_KEY` set first. Check `./app migrate:status`. `migrate:rollback` deletes data, so restore the backup instead.

@@ -1,0 +1,111 @@
+namespace marrow
+
+// A value its column cannot hold, the same on SQLite and PostgreSQL.
+
+@derive(sql.Row)
+struct SeatNumber {
+    id: i64
+    number: i64
+}
+
+fn seats() -> Select { query("seats") }
+
+fn seats_numbered<T: sql.ToVal>(value: T) -> i64 needs { sql.Db } fails { sql.Error } {
+    seats().where_eq("number", value).count()?
+}
+
+fn seats_labelled<T: sql.ToVal>(value: T) -> i64 needs { sql.Db } fails { sql.Error } {
+    seats().where_eq("label", value).count()?
+}
+
+fn check_comparisons() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE seats(id INTEGER PRIMARY KEY, number INTEGER NOT NULL, label TEXT NOT NULL, price REAL, code UUID_TEXT); CREATE TABLE rows_of(id INTEGER PRIMARY KEY, seat_id INTEGER NOT NULL, letter TEXT NOT NULL)")?
+    sql.exec_script("INSERT INTO seats(id, number, label, price, code) VALUES(1, 7, '7', 1.5, '0190b5f4-7c2e-7d31-9a4b-2f6c1e8d9a10'), (2, 8, 'b', 2, NULL); INSERT INTO rows_of(id, seat_id, letter) VALUES(1, 1, 'a')")?
+
+    // Numbers, however they are written, and what is none.
+    assert seats_numbered("7")? == 1 && seats_numbered(" 7 ")? == 1 && seats_numbered("7.0")? == 1 && seats_numbered(7.0f64)? == 1
+    for odd in ["seven", "7.5", "", "99999999999999999999", "nan"] { assert seats_numbered(odd)? == 0 }
+    assert seats().where_eq("seats.price", "1.5").count()? == 1 && seats().where_eq("price", "cheap").count()? == 0
+    // A number compared with text is its text.
+    assert seats_labelled(7i64)? == 1 && seats_labelled(8i64)? == 0 && seats_labelled("b")? == 1 && seats_labelled("b\0")? == 0
+    assert seats().where_eq("code", "0190b5f4-7c2e-7d31-9a4b-2f6c1e8d9a10").count()? == 1
+    assert seats().where_eq("code", "x").count()? == 0 && seats().where_eq("code", 1i64).count()? == 0
+
+    // Lists and keys.
+    assert seats().where_in("number", ["seven", "8", "7"]).count()? == 2
+    assert seats().where_in("number", ["seven"]).count()? == 0
+    assert seats().where_in("label", [7i64, 9]).count()? == 1
+    assert seats().where_key([("id", sql.text("one"))]).first<SeatNumber>()? is .None
+    assert seats().where_key([("id", sql.text("1")), ("number", sql.text("7"))]).count()? == 1
+    assert seats().where_eq("id", "one").first<SeatNumber>()? is .None
+    assert seats().where_eq("number", "seven").or_where_eq("number", "8").count()? == 1
+    assert seats().where_eq("number", "8").or_where_eq("number", "seven").count()? == 1
+
+    // A column of a joined table, named without it.
+    assert seats().join("rows_of", "rows_of.seat_id", "seats.id").where_eq("letter", "a").count()? == 1
+    assert seats().join("rows_of", "rows_of.seat_id", "seats.id").where_eq("seat_id", "one").count()? == 0
+
+    // Negated subqueries keep every row, as the one inside finds none.
+    let none = query("rows_of").where_column("rows_of.seat_id", "seats.id").where_eq("rows_of.seat_id", "one")
+    assert seats().where_not_exists(none).count()? == 2
+    assert seats().where_not_in_query("id", query("rows_of").select(["seat_id"]).where_eq("seat_id", "one")).count()? == 2
+
+    // Writes never reach further than the reads.
+    assert seats().where_eq("number", "seven").update([("label", sql.text("lost"))])? == 0
+    assert seats().where_in("number", ["seven"]).increment("number")? == 0
+    assert seats().where_eq("number", "seven").delete()? == 0
+    assert seats().where_key([("id", sql.text("all"))]).force_delete()? == 0
+    assert seats().count()? == 2 && seats_labelled("lost")? == 0
+
+    // In a transaction, which a failed statement would end.
+    let found = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } { seats_numbered("seven")? + seats_numbered("8")? }
+    })?
+    assert found == 1
+    assert count_by("rows_of", "letter", [1])?.lookup(1) is .None
+
+    // A column that changes its type is read anew.
+    sql.exec_script("ALTER TABLE seats ADD COLUMN note TEXT")?
+    assert seats().where_eq("note", 1i64).count()? == 0 && seats_numbered("8")? == 1
+}
+
+test "a value its column cannot hold matches no row" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } { check_comparisons()? }
+}
+
+test "PostgreSQL: a value its column cannot hold matches no row" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pgtypes")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            check_comparisons()?
+            drop_schema("marrow_t_pgtypes")?
+        }
+    } }
+}
+
+test "PostgreSQL's own types read what they can hold" {
+    let null = sql.Val.Null
+    for kind in ["date", "timestamp without time zone", "timestamp with time zone"] {
+        for odd in ["soon", "2026-02-30", "2026-13-01", "2026-01-01 25:00", "2026-01-01x"] { assert read_as(kind, sql.text(odd)).is_null() }
+        for fine in ["2026-02-28", "2024-02-29", "2026-01-02 03:04:05", "2026-01-02T03:04:05.5Z", "2026-01-02 03:04+02:00", "now"] { assert !read_as(kind, sql.text(fine)).is_null() }
+        assert read_as(kind, sql.int(1)).is_null()
+    }
+    assert read_as("boolean", sql.int(1)) is .Text(one) && one == "1"
+    assert read_as("boolean", sql.int(2)).is_null() && read_as("boolean", sql.text("maybe")).is_null()
+    assert !read_as("boolean", sql.text("true")).is_null()
+    assert read_as("integer", sql.text("3000000000")).is_null() && read_as("smallint", sql.int(40000)).is_null()
+    assert read_as("character varying(20)", sql.real(7.0)) is .Text(written) && written == "7.0"
+    assert read_as("numeric(10,2)", sql.text("1.50")) is .Text(kept) && kept == "1.50"
+    assert read_as("jsonb", sql.text("x")) is .Text(_) && read_as("bigint", null).is_null()
+}
+
+test "only column names reach the comment" {
+    assert (try equal_to("t", "a*/b", 1i64).build(sql.Dialect.Sqlite)).is_err()
+    let (written, _) = equal_to("t", "u.a", 1i64).build(sql.Dialect.Sqlite)?
+    assert written.contains("= /*marrow:u.a*/")
+}
