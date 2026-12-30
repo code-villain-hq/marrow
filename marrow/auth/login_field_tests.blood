@@ -15,6 +15,8 @@ layer UsernamePages: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std
 
     fn handle(mut req: http.Request) -> http.Response {
         let config = username_config()
+        // For the limit on each visitor, which needs the address a proxy gives.
+        config.trust_proxy = req.header("x-forwarded-for").is_some()
         if auth_api(req, config) is .Some(answer) { return answer }
         if req.route_id() == 1 {
             let session = api_session(config)
@@ -30,7 +32,13 @@ layer UsernamePages: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std
             e => return server_error()
         }
         if !session.allows(req) { return forbidden() }
-        match auth(req, mut session, config) {
+        let answer = auth(req, mut session, config)
+        for event in session.auth_events() {
+            if event is .LoginThrottled { login } {
+                let _ = try { sql"INSERT INTO throttled(login) VALUES($login)".exec()? } catch { e => return server_error() }
+            }
+        }
+        match answer {
             .Some(answer) => session.save(answer, config)
             .None => not_found()
         }
@@ -47,6 +55,8 @@ fn username_setup_migrations() -> Vec<sql.Migration> {
 /// Ada signs in as "ada"; account 2 has no username.
 priv fn username_accounts() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let hashed = hash_password("long enough pass")?
+    // What `UsernamePages` heard the limit stop.
+    let _ = sql"CREATE TABLE throttled(login TEXT)".exec()?
     let _ = sql"INSERT INTO users(name, email, password, username) VALUES('Ada', 'ada@example.com', $hashed, 'ada'), ('Bob', 'bob@example.com', $hashed, NULL)".exec()?
 }
 
@@ -140,4 +150,15 @@ test "PostgreSQL: sign-in by a username" {
             assert tries("ada@example.com")? == 1
         }
     } }
+}
+
+test "a throttled client is heard with the name it typed in the sign-in field" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, UsernamePages } {
+        let _ = sql.migrate(username_setup_migrations())?
+        username_accounts()?
+        let guest = "${headers_for(test_cookie(Session.new("t", TEST_EXPIRY)))}x-forwarded-for: 203.0.113.9\r\n"
+        for i in 0..CLIENT_LOGINS { let _ = http.call(.Post, "/login", guest, signing_in("nobody$i", "guess")) }
+        assert http.call(.Post, "/login", guest, signing_in("late", "guess")).status == 429
+        assert sql"SELECT login FROM throttled".scalar<str>()? == "late"
+    }
 }
