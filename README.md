@@ -622,7 +622,7 @@ Code that dispatches lists `marrow.Events` in its `needs`, and so does everythin
 
 The server can push events to open pages on public, private and presence channels, over [server-sent events](https://developer.mozilla.org/docs/Web/API/EventSource) or WebSockets (presence needs WebSockets). It is off until three things are done.
 
-1. Add the table to `database/migrations.blood`, after the last `marrow.` line: `all.append_move(marrow.broadcast_migrations(36))`. A new app's list ends at 35. Marrow's numbers stay below 101, where your own start, and `migrate` runs this one even after yours have run.
+1. Add the table to `database/migrations.blood`, after the last `marrow.` line: `all.append_move(marrow.broadcast_migrations(36))`. A new app's list ends at 37 and leaves 36 for this one. Marrow's numbers stay below 101, where your own start, and `migrate` runs this one even after yours have run.
 2. Say who may listen to private channels, and who may join presence channels. `channel` is the name without `private-` or `presence-`, and anything not allowed is refused:
 
 ```blood
@@ -1602,7 +1602,7 @@ Call `marrow.dispatch("report", payload, delay)?` from a handler, after the writ
 - `queue:retry-batch 3 4` queues the failed jobs of those batches again. As in Laravel Rust, a cancelled batch is refused, and without `allow_failures` the first failure cancels one (`queue:retry <id>` still works on its jobs).
 - None takes a connection: they act on the database in use. For a held connection call the functions inside `provide { marrow.On("mail") } { .. }`. Apps made earlier copy these commands' branch from `starter/main.blood`.
 
-**Rate limits and sign-in under load.** `all.append_move(marrow.limit_index_migrations(35))`, after `limit_migrations`, adds indexes to `rate_hits` and `login_attempts`, so counting a use does not read the whole table. New apps have it; without it the limits are the same, only slower as the tables grow.
+**Rate limits and sign-in under load.** `all.append_move(marrow.limit_index_migrations(35))`, after `limit_migrations`, adds indexes to `rate_hits` and `login_attempts`, so counting a use does not read the whole table. New apps have it; without it the limits are the same, only slower as the tables grow. `all.append_move(marrow.limit_cleanup_migrations(37))` does the same for the removal of expired rows that throttles and sign-in limits do on each request; on SQLite the sign-in limits' removal still reads the whole table.
 
 **Named queues.** `marrow.dispatch_with(name, payload, marrow.JobOptions { queue: "high" })` puts a job on the queue `high`; `dispatch_unique(name, payload, id, 0, 0, "high")`, `dispatch_chain(jobs, "high")` and `BatchOptions { queue: "high" }` do the same, and a chain's later jobs and a batch's callbacks stay there. `queue:work --queue=high,default` takes everything ready on `high` before anything on `default`. Without `--queue` a worker works only `default`, where `dispatch` and queued mail and notifications go, so name every queue you use in some worker. Apps made earlier add `all.append_move(marrow.queue_name_migrations(n))` and `all.append_move(marrow.job_timeout_migrations(n + 1))` to their migrations before they use this worker.
 

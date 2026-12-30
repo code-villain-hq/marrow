@@ -186,6 +186,7 @@ Under `all.append_move(marrow.service_migrations(3))`, make the list of Marrow's
     all.append_move(marrow.job_context_migrations(32))
     all.append_move(marrow.locale_migrations(33))
     all.append_move(marrow.limit_index_migrations(35))
+    all.append_move(marrow.limit_cleanup_migrations(37))
 ```
 
 Some of these change tables that others make. With the earlier ones missing, `blood test` and `migrate` stop with only `sql.Error`. `blood run -- migrate:status` lists any that are still missing from the file. A line added later, even after the others have run, is run by the next `migrate`.
@@ -199,7 +200,7 @@ blood run -- migrate
 blood run -- migrate:status
 ```
 
-`migrate` reports how many migrations were missing: 30 for an app made by the first Marrow. Then start the server and workers again.
+`migrate` reports how many migrations were missing: 31 for an app made by the first Marrow. Then start the server and workers again.
 
 `migrate:rollback` undoes the highest version, which is one of **your** tables, not the upgrade, and deletes its rows. To go back, restore the backup and the old `vendor/marrow/`.
 
