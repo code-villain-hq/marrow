@@ -786,6 +786,8 @@ provide { marrow.CrossOrigin(marrow.Cors { origins, max_age: .Some(600) }) } { .
 
 ## Trusted hosts
 
+**HSTS** (`Strict-Transport-Security`) is off by default. `HSTS_MAX_AGE=300` sends it with every response, and `HSTS_INCLUDE_SUBDOMAINS=true` covers the subdomains too. A browser that has seen it over HTTPS refuses plain HTTP to the host until the time runs out, so start short and raise it (31536000 is a year) once HTTPS works everywhere it covers; `HSTS_MAX_AGE=0` tells browsers to forget. Apps made earlier add `marrow.Hsts(marrow.hsts_setting()?)`, read as `allowed_hosts` is, last in the `provide` of `TrustHosts` in `main.blood`. A proxy that already sends the header needs none of this.
+
 With `APP_URL` set, only requests for its host or a subdomain of it are answered; others get a 400, as Laravel's `TrustHosts` does. Without `APP_URL` any host is served, which stands in for Laravel's `local` environment. Name hosts yourself with `marrow.TrustHosts(["example.com", "*.example.com"])`. `X-Forwarded-Host` is read only as under [Body limits and proxies](#body-limits-and-proxies), so otherwise a proxy must pass `Host` through. **Apps made before this** check nothing until they add the wrapper in `serve_app`.
 
 ## Body limits and proxies

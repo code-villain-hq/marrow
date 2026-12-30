@@ -24,6 +24,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **Catch a mistyped middleware name at start** (optional): add `pub fn names() -> Vec<str>` from `starter/http/middleware/app.blood` to `http/middleware/app.blood`, list in it every name of your own that `run` handles (`"tenant"` for `tenant:north`, those of packages included), and end `routes.table()` with `r.own_middleware(middleware.names())`. Without these an app works as before.
 
+**HSTS** (optional, off unless `HSTS_MAX_AGE` is set): in `serve_app` of `main.blood`, add `let hsts = marrow.hsts_setting()?` beside `allowed_hosts`, and `marrow.Hsts(hsts)` after `marrow.TrustHosts(..)` in its `provide`.
+
 **Faster, smaller starts:** in `serve` of `main.blood`, pass `build: marrow.serving_identity()` in place of `marrow.build_identity()` (`build` keeps the latter), and put the `start_again` loop inside `if marrow.needs_wal_switch(path) { ... }`, as in a new app. Without these edits an app works as before.
 
 **A faster start on SQLite:** copy the `serve` lines of `main.blood` from `let path` through the opening of the pool with `readers` from a new app: a database that is already there is then migrated on the serving pool, not on one of its own that is closed again. Without the edit an app works as before.

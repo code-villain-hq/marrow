@@ -28,6 +28,7 @@ Set these in the environment or in `.env` (never commit it):
 | `APP_ENV` | `production`, or leave it unset, which means the same. Do not copy your development `.env`, which says `local` |
 | `APP_KEY` | `serve` will not start without it. 32 or more random characters, kept the same across restarts. `./app key:generate` writes one to `.env`; `./app key:generate --show` only prints one, for a server that takes it from the environment. It encrypts sessions, two-factor secrets and your encrypted values, and signs links. To replace it, put the old one in `APP_PREVIOUS_KEYS` |
 | `APP_HTTPS` | whether the cookie is only sent over HTTPS. Unset, it is when `APP_URL` starts with `https://`; `false` turns it off |
+| `HSTS_MAX_AGE` | seconds browsers are to use only HTTPS; unset sends nothing. `HSTS_INCLUDE_SUBDOMAINS=true` covers subdomains. Start short |
 | `APP_TRUST_PROXY` | `true` once your proxy sets `X-Forwarded-For`, to limit sign-in, register and forgot-password by client address |
 | `APP_URL` | the address visitors use, for mailed links |
 | `APP_PORT` | the local port, 3000 unless set |
