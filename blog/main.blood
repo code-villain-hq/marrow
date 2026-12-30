@@ -10,6 +10,14 @@ pub struct Unconfirmed {}
 @derive(Copy, Show)
 pub struct UnknownSeeder {}
 
+/// A command that no branch of `console` and no `commands.list()` names.
+@derive(Copy, Show)
+pub struct UnknownCommand {}
+
+/// A command was given an argument it cannot use, or named no account.
+@derive(Copy, Show)
+pub struct BadArgument {}
+
 /// The signing key from `APP_KEY`, or a temporary one for development.
 fn app_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
     let key = marrow.setting("APP_KEY", "")
@@ -18,17 +26,49 @@ fn app_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Std
     marrow.random_hex(32)?
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, marrow.BadMailSettings, Unconfirmed, UnknownSeeder } {
+/// `marrow.flag_setting`, saying which setting is wrong.
+fn flag(name: str, fallback: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { marrow.BadSetting } {
+    try { marrow.flag_setting(name, fallback)? } catch {
+        marrow.BadSetting { name, reason } => {
+            std.sys.Stdio.eprintln("$name $reason")
+            fail marrow.BadSetting { name, reason }
+        }
+    }
+}
+
+/// `APP_PORT`, saying what is wrong with it.
+fn app_port() -> i64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { marrow.BadSetting } {
+    try { marrow.number_setting("APP_PORT", 3000, 1, 65535)? } catch {
+        marrow.BadSetting { name, reason } => {
+            std.sys.Stdio.eprintln("$name $reason")
+            fail marrow.BadSetting { name, reason }
+        }
+    }
+}
+
+/// The days `token:create` was asked for: 0, which never expires, only when
+/// left out or written as 0. `.None` for anything but 0 to 3650.
+fn token_days(given: Option<str>) -> Option<i64> {
+    let .Some(text) = given else { return .Some(0) }
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    let .Some(days) = parsed else { return .None }
+    if days >= 0 && days <= 3650 { .Some(days) } else { .None }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, marrow.BadMailSettings, marrow.BadSetting, Unconfirmed, UnknownSeeder, UnknownCommand, BadArgument } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let command = std.os.args().get_cloned(0) ?? "serve"
-        let port_text = marrow.setting("APP_PORT", "3000")
-        let port = std.num.parse_u64(port_text)?
-        if port == 0 || port > 65535 { fail std.Overflow {} }
+        let port = app_port()?
         // Set APP_HTTPS=true behind HTTPS so the cookie is only sent there.
-        let secure = marrow.setting("APP_HTTPS", "false") == "true"
+        let secure = flag("APP_HTTPS", false)?
+        // Asking about a command never runs it.
+        if command == "help" || command == "list" || asks_for_help(std.os.args()) {
+            std.sys.Stdio.eprintln(USAGE)
+            return
+        }
         if command == "serve" {
             marrow.require_mail_settings()?
-            let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: marrow.mail_config()?.port != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", forwarded: marrow.trusted_forwarded(), log_requests: marrow.setting("LOG_REQUESTS", "true") == "true", token_scopes: ["posts.write"] }
+            let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), queue_mail: marrow.mail_config()?.port != 0, trust_proxy: flag("APP_TRUST_PROXY", false)?, forwarded: marrow.trusted_forwarded(), log_requests: flag("LOG_REQUESTS", true)?, token_scopes: ["posts.write"], hashing: marrow.hash_cost() }
             // Migrated first, on a pool of its own: readers can only be opened
             // once the database file is there.
             provide { sql.sqlite.Open(marrow.setting("DB_PATH", "blog.db"), .{}) } {
@@ -66,19 +106,27 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                     std.sys.Stdio.eprintln("$email is now an admin")
                 } else {
                     std.sys.Stdio.eprintln("no account has the email `$email`")
+                    fail BadArgument {}
                 }
             } else if command == "token:create" || command == "token:revoke" {
+                // Read first: a bad one must not turn into a token that never expires.
+                let .Some(days) = token_days(std.os.args().get_cloned(3)) else {
+                    std.sys.Stdio.eprintln("days must be a whole number from 0, for no end, to 3650\nusage: token:create <email> <name> [days] [scopes]")
+                    fail BadArgument {}
+                }
                 let _ = marrow.migrate(database.migrations())?
                 let email = std.os.args().get_cloned(1) ?? ""
                 match marrow.user_by_email(email)? {
-                    .None => std.sys.Stdio.eprintln("no account has the email `$email`")
+                    .None => {
+                        std.sys.Stdio.eprintln("no account has the email `$email`")
+                        fail BadArgument {}
+                    }
                     .Some(user) => {
                         if command == "token:revoke" {
                             marrow.revoke_tokens(user.id)?
                             std.sys.Stdio.eprintln("removed the API tokens of $email")
                         } else {
                             let label = std.os.args().get_cloned(2) ?? "token"
-                            let days = std.num.parse_i64(std.os.args().get_cloned(3) ?? "0") ?? 0
                             // Several scopes go in one argument: "posts.read posts.write".
                             let scopes = std.os.args().get_cloned(4) ?? "*"
                             std.sys.Stdio.eprintln("token, shown only now:")
@@ -165,14 +213,39 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
                 let flag = std.os.args().get_cloned(1) ?? ""
                 if flag.is_empty() {
                     std.sys.Stdio.eprintln(USAGE)
+                    fail BadArgument {}
                 } else {
                     marrow.set_feature(flag, command == "feature:on")?
                     std.sys.Stdio.eprintln("$command $flag")
                 }
             } else {
+                // Refused before migrating: a mistyped `migrate:status` changes nothing.
+                if !listed(command) { unknown(command)? }
                 let _ = marrow.migrate(database.migrations())?
-                if !commands.run(command)? { std.sys.Stdio.eprintln(USAGE) }
+                if !commands.run(command)? { unknown(command)? }
             }
         }
     }
+}
+
+/// Whether `commands.list()` names `command`.
+fn listed(command: str) -> bool {
+    for one in commands.list() {
+        if one == command { return true }
+    }
+    false
+}
+
+fn unknown(command: str) needs { std.sys.Stdio } fails { UnknownCommand } {
+    std.sys.Stdio.eprintln("unknown command `$command`\n$USAGE")
+    fail UnknownCommand {}
+}
+
+/// `--help` or `-h` before any `--`.
+fn asks_for_help(args: Vec<str>) -> bool {
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "--help" || arg == "-h" { return true }
+    }
+    false
 }
