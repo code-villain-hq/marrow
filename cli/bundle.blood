@@ -1878,8 +1878,13 @@ fn password_matches(user: i64, password: str) -> bool needs { sql.Db } fails { s
     verify_password(password, stored)?
 }
 
+/// Why the address of an account with two-factor sign-in on stays as it is.
+const EMAIL_LOCKED: str = "cannot be changed while two-factor sign-in is on: turn it off first"
+
 /// Saves a new name and email. A new email needs the password, has to be free
-/// and has to be verified again; the old address is told.
+/// and has to be verified again; the old address is told. With two-factor
+/// sign-in on it is refused: it would leave the second step in front of the
+/// new address's owner, whom a password reset does not get past it.
 fn update_profile(req: http.Request, mut session: Session, user: User, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.crypto.Argon2Error } {
     let form = params(req)
     let name = form.text("name")
@@ -1894,6 +1899,7 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
     errors.email("email", email)
     errors.max_length("email", email, 200)
     let moved = email != user.email
+    if moved && two_factor_enabled(id)? { errors.add("email", EMAIL_LOCKED) }
     if moved && errors.is_empty() {
         match guess_password(id, form.text("current_password"))? {
             .Some(right) => { if !right { errors.add("current_password", "is not right") } }
@@ -1902,7 +1908,7 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
     }
     if !errors.is_empty() { return account_page(user, session, "", errors) }
     if !change_profile(user, name, email, config, session.locale())? {
-        errors.add("email", "is already registered")
+        errors.add("email", if two_factor_enabled(id)? { EMAIL_LOCKED } else { "is already registered" })
         return account_page(user, session, "", errors)
     }
     session.flash("Saved.")
@@ -1910,8 +1916,9 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
 }
 
 /// Saves a new name and email in one transaction, with the queued mails.
-/// False, saving nothing, when another account has the address: it is looked up
-/// under the write lock, so no other request can take it before it is written.
+/// False, saving nothing, when another account has the address or two-factor
+/// sign-in is on. Both are checked under the write lock, so no other request can
+/// change either before the address is written.
 fn change_profile(user: User, name: str, email: str, config: SessionConfig, locale: str = "") -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     // PostgreSQL lets two transactions look at once; the unique index then
     // refuses the second, which saves nothing.
@@ -1935,10 +1942,10 @@ fn save_profile(user: User, name: str, email: str, config: SessionConfig, locale
     } else {
         if sql"SELECT COUNT(*) FROM users WHERE lower(email) = $email AND id != $id".scalar<i64>()? > 0 { return false }
         let old = sql"SELECT email FROM users WHERE id = $id".scalar<str>()?
-        let _ = sql"UPDATE users SET name = $name, email = $email WHERE id = $id".exec()?
+        // One statement, so two-factor sign-in cannot be turned on in between.
+        if sql"UPDATE users SET name = $name, email = $email, verified_at = 0, verify_sent = 0 WHERE id = $id AND totp_enabled = 0".exec()? == 0 { return false }
         // A reset link mailed to the old address must not outlive it.
         let _ = sql"DELETE FROM password_resets WHERE email = $old".exec()?
-        let _ = sql"UPDATE users SET verified_at = 0, verify_sent = 0 WHERE id = $id".exec()?
         send_account_mail(Mail { to: old.clone(), subject: config.languages.t(locale, "Your email address was changed"), body: config.languages.t(locale, "If this was not you, contact the site's owner.") }, config.queue_mail, config.key)?
         send_verification(User { id, name: name.clone(), email: email.clone(), role: user.role.clone() }, config, locale)?
     }
@@ -2764,7 +2771,7 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
             session.flash("That code is not right. Check your device's clock.")
             return redirect("/two-factor")
         }
-        let codes = enable_two_factor(id)?
+        let .Some(codes) = enable_while_verified(id)? else { return redirect("/two-factor") }
         session.events.push(AuthEvent.TwoFactorEnabled { user: id })
         session.events.push(AuthEvent.RecoveryCodesGenerated { user: id })
         return recovery_codes_page(session, "Two-factor sign-in is on", codes)
@@ -4484,6 +4491,18 @@ pub fn check_totp(user: i64, code: str, config: SessionConfig) -> bool needs { s
 pub fn enable_two_factor(user: i64) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     sql.tx_write(|mut tx: sql.Tx| -> Vec<str> {
         provide { sql.InTx(tx.id()) } { store_two_factor(user)? }
+    })?
+}
+
+/// `enable_two_factor`, but `.None`, changing nothing, when the address is not
+/// verified. One statement checks and writes, so an address changed at the same
+/// time cannot end up behind the second step.
+fn enable_while_verified(user: i64) -> Option<Vec<str>> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    sql.tx_write(|mut tx: sql.Tx| -> Option<Vec<str>> {
+        provide { sql.InTx(tx.id()) } {
+            lock_for_transaction("recovery:$user")?
+            if sql"UPDATE users SET totp_enabled = 1 WHERE id = $user AND verified_at > 0".exec()? == 0 { .None } else { .Some(replace_recovery_codes(user)?) }
+        }
     })?
 }
 
@@ -6386,12 +6405,19 @@ fn take_back(key: str) needs { sql.Db } fails { sql.Error } {
 
 /// The last address in `X-Forwarded-For`: the one the nearest proxy added.
 /// Anything before it came from the visitor and may be made up. Only meaningful
-/// behind a proxy that always sets the header. `.None` when there is none.
+/// behind a proxy that always sets the header. It comes without a port, brackets
+/// or zone, one way of writing each address; anything that is not an address is
+/// `"unknown"`, so such values share one limit. `.None` without the header.
 pub fn forwarded_for(req: http.Request) -> Option<str> {
     last_forwarded(req.rx.view_of(), req.head.target.off.to_u64())
 }
 
-/// `forwarded_for` over the received bytes, `start` being inside the request line.
+/// What stands for a forwarded value that is no address.
+const UNKNOWN_ADDRESS: str = "unknown"
+
+/// `forwarded_for` over the received bytes, `start` being inside the request
+/// line. Lines are read as bytes: ones a visitor sent that are not text must not
+/// hide the address the proxy added after them.
 fn last_forwarded(raw: [u8], start: u64) -> Option<str> {
     let total = raw.len()
     let at = start
@@ -6399,22 +6425,63 @@ fn last_forwarded(raw: [u8], start: u64) -> Option<str> {
     // first of several.
     while at < total && raw[at] != '\n' { at += 1 }
     at += 1
-    let found = ""
+    let found: Option<str> = .None
     while at < total {
         let end = at
         while end < total && raw[end] != '\n' { end += 1 }
-        let line = try { std.text.from_utf8_slice(raw[at..end])? } catch { std.Malformed { .. } => "-" }
+        let from = at
+        let to = end
         at = end + 1
-        let header = line.trim()
-        if header.is_empty() { break }
-        let lower = std.text.ascii_lower_str(header)
-        if !lower.starts_with("x-forwarded-for:") { continue }
-        let value: view str = lower[16..]
-        let parts = value.to_owned().split(",")
-        let last = parts.get_cloned(parts.len() - 1) ?? ""
-        found = last.trim()
+        while from < to && (raw[from] == ' ' || raw[from] == '\t' || raw[from] == '\r') { from += 1 }
+        while to > from && (raw[to - 1] == ' ' || raw[to - 1] == '\t' || raw[to - 1] == '\r') { to -= 1 }
+        if from == to { break }
+        if to - from < 16 { continue }
+        let name = try { std.text.from_utf8_slice(raw[from..from + 16])? } catch { std.Malformed { .. } => continue }
+        if std.text.ascii_lower_str(name) != "x-forwarded-for:" { continue }
+        let last = from + 16
+        for i in from + 16..to { if raw[i] == ',' { last = i + 1 } }
+        let value = try { std.text.from_utf8_slice(raw[last..to])? } catch { std.Malformed { .. } => UNKNOWN_ADDRESS }
+        found = .Some(client_address(value))
     }
-    if found.is_empty() || found.len() > MAX_ADDRESS_BYTES { .None } else { .Some(found) }
+    found
+}
+
+/// The address in what a proxy wrote: `1.2.3.4`, `1.2.3.4:80`, `::1`, `[::1]`
+/// or `[::1]:80`. An IPv4 address written as IPv6 is given as IPv4.
+fn client_address(value: str) -> str {
+    let text = value.trim()
+    if text.len() > MAX_ADDRESS_BYTES { return UNKNOWN_ADDRESS }
+    if text.starts_with("[") {
+        let parts = text.split("]")
+        if parts.len() != 2 { return UNKNOWN_ADDRESS }
+        let port = parts.get_cloned(1) ?? ""
+        if !port.is_empty() && !is_port_suffix(port) { return UNKNOWN_ADDRESS }
+        let inside = parts.get_cloned(0) ?? ""
+        return ipv6_address(inside.split("[").get_cloned(1) ?? "")
+    }
+    let parts = text.split(":")
+    if parts.len() > 2 { return ipv6_address(text) }
+    let host = parts.get_cloned(0) ?? ""
+    if parts.len() == 2 && !is_port_suffix(":${parts.get_cloned(1) ?? ""}") { return UNKNOWN_ADDRESS }
+    try { std.sys.Ipv4Addr.parse(host)?.text() } catch { std.Malformed { .. } => UNKNOWN_ADDRESS }
+}
+
+/// Whether `text` is `:` and a port number.
+fn is_port_suffix(text: str) -> bool {
+    let parts = text.split(":")
+    let digits = parts.get_cloned(1) ?? ""
+    let number = std.num.parse_i64(digits) ?? -1
+    parts.len() == 2 && (parts.get_cloned(0) ?? "x").is_empty() && number >= 0 && number <= 65535
+}
+
+/// An IPv6 address without its zone, which names one of the proxy's interfaces.
+fn ipv6_address(text: str) -> str {
+    let bare = text.split("%").get_cloned(0) ?? ""
+    let address = try { std.sys.Ipv6Addr.parse(bare)? } catch { std.Malformed { .. } => return UNKNOWN_ADDRESS }
+    let bytes = address.octets()
+    let mapped = bytes[10] == 0xff && bytes[11] == 0xff
+    for i in 0..10 { if bytes[i] != 0 { mapped = false } }
+    if mapped { std.sys.Ipv4Addr.from_octets([bytes[12], bytes[13], bytes[14], bytes[15]]).text() } else { address.text() }
 }
 
 /// The network a visitor asks from: an IPv4 address, or the /64 of an IPv6
@@ -8043,6 +8110,7 @@ fn published_texts() -> Vec<str> {
         "Back to the start",
         "is not right",
         "is already registered",
+        "cannot be changed while two-factor sign-in is on: turn it off first",
         "and password do not match",
         "include one that does not exist",
         "is needed: two-factor sign-in is on",
