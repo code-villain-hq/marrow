@@ -239,6 +239,8 @@ if req.route_id() == POSTS_ARCHIVE { return posts_archive.handle(built.integer(r
 ```
 
 - A type is `integer` (an `i64`), `uuid` (lowercase) or `text`, which is the default. A method other than `get` also gets the `auth` middleware. `integer` and `uuid` parts get `where_number` and `where_uuid`, so `route:urls` types them; `where_number` refuses negative numbers, so remove that line if the route takes them.
+- A path that is taken is refused before anything is written: the same method and path as any route of the app (the sign-in ones, resources and packages included), or the same path for another method with other parameter names. To see them it runs `blood run -- route:list --json`, so the app must build. A clash you write by hand stops the server at start-up, and `marrow.test_client` fails on it.
+- A parameter cannot be named `http`, `html`, `marrow`, `sql` or `std`, which would hide that namespace in the handler.
 - `routes.text`, `integer` and `uuid` work on any route you write yourself. A value that does not parse is a 404. A name the route does not have, or a `{name?}` part left out of the path, is a 500 that the report names. Read an optional part with `optional_text`, `optional_integer` or `optional_uuid`.
 - Text is percent-decoded once (`req.param` gives it as sent). Do not use it as a file name without checking it. The server itself refuses an encoded `/` (400).
 - The handler has no `needs`. Add to it, and to the dispatch line, what yours uses, such as `session` or a model's `viewable`.
@@ -1433,7 +1435,7 @@ let found = models.Note.find(note.id)?
 
 - `table()`, `query()`, `find(id)` (an `Option`), `all()` (by id), `create(record)` (returns the row made), `update(record)` and `delete(id)` (both return how many rows).
 - The table is the struct's name in snake case and plural (`Note` is `notes`); `@marrow.Model(table: "people")` on the struct names another.
-- It needs `id: i64`. Every other field is a column of the same name; a `bool` is an integer column, as Marrow's migrations make it.
+- It needs `id: i64`. Every other field is a column of the same name, or the one `@sql.Row(column: "..")` names (`id`, the timestamps and `deleted_at` too); a `bool` is an integer column, as Marrow's migrations make it. A `sql.Row` written by hand must list in `columns()` one column for each field, in order.
 - `id`, `created_at`, `updated_at` and `deleted_at` are never written from the record, so the last three need a database default or `null`. `update` sets `updated_at`.
 - A `deleted_at` field makes the model soft-deleting: `delete` marks the row, and `query`, `find`, `all` and `update` leave it out. `query().with_trashed()` reads it.
 - No hooks, policies, validation or `fillable` list run, and there are no relationships. A struct with its own function of one of these names cannot derive it.
