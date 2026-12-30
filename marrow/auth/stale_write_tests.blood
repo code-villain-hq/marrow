@@ -1,0 +1,151 @@
+namespace marrow
+
+// A change to the account that is already under way when a password reset
+// lands writes nothing.
+
+fn stale_setup() needs { sql.Db } fails { sql.Error, std.crypto.Argon2Error, std.os.Errno } {
+    confirm_setup()?
+    let more = verify_migrations(20)
+    more.append_move(two_factor_migrations(30))
+    let _ = sql.migrate(more)?
+    let _ = sql"UPDATE users SET verified_at = 1".exec()?
+}
+
+/// Commits a reset between the password check and the write after it: a right
+/// password's counted try is taken back exactly there.
+fn reset_lands_during_the_check() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"CREATE TRIGGER reset_meanwhile AFTER DELETE ON rate_hits WHEN OLD.key LIKE 'password:%' BEGIN UPDATE users SET password = 'reset', session_version = session_version + 1; END".exec()?
+}
+
+fn untouched_account() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM users WHERE id = 1 AND password = 'reset' AND session_version = 1 AND email = 'ada@example.com'".scalar<i64>()?
+}
+
+fn sent_to_login(answer: http.Response) -> bool {
+    answer.header("Location") is .Some(at) && at == "/login"
+}
+
+test "a password change in flight loses to a password reset" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, ConfirmPages } {
+        stale_setup()?
+        reset_lands_during_the_check()?
+        let answer = http.call(.Post, "/account/password", acting_as(1), "_token=t&current_password=correct+horse&password=attacker+pass+1&password_confirmation=attacker+pass+1")
+        assert sent_to_login(answer)
+        assert untouched_account()? == 1
+        assert sql"SELECT COUNT(*) FROM user_sessions".scalar<i64>()? == 0
+    }
+}
+
+test "an email change in flight loses to a password reset" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, ConfirmPages } {
+        stale_setup()?
+        reset_lands_during_the_check()?
+        let answer = http.call(.Post, "/account/profile", acting_as(1), "_token=t&name=Eve&email=eve%40example.com&current_password=correct+horse")
+        assert sent_to_login(answer)
+        assert untouched_account()? == 1
+        assert sql"SELECT COUNT(*) FROM users WHERE name = 'Ada'".scalar<i64>()? == 1
+    }
+}
+
+test "turning two-factor off in flight loses to a password reset" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, ConfirmPages } {
+        stale_setup()?
+        let _ = enable_two_factor(1)?
+        reset_lands_during_the_check()?
+        let answer = http.call(.Post, "/two-factor/disable", acting_as(1), "_token=t&password=correct+horse")
+        assert sent_to_login(answer)
+        assert untouched_account()? == 1 && two_factor_enabled(1)?
+        assert sql"SELECT COUNT(*) FROM user_sessions".scalar<i64>()? == 0
+    }
+}
+
+test "new recovery codes asked in flight lose to a password reset" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, ConfirmPages } {
+        stale_setup()?
+        let _ = enable_two_factor(1)?
+        let _ = sql"UPDATE recovery_codes SET hash = 'old'".exec()?
+        reset_lands_during_the_check()?
+        let shown = body_text(http.call(.Post, "/two-factor/recovery-codes", acting_as(1), "_token=t&password=correct+horse"))
+        assert !shown.contains("New recovery codes")
+        assert sql"SELECT COUNT(*) FROM recovery_codes WHERE hash = 'old'".scalar<i64>()? == 8
+    }
+}
+
+test "turning two-factor on in flight loses to a password reset" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, ConfirmPages } {
+        stale_setup()?
+        let key = std.enc.hex_decode_vec(totp_secret(1, testing_config())?)?
+        let code = totp_code(key.view_of(), std.sys.Clock.wall().ns / 1_000_000_000 / 30 + 1)
+        reset_lands_during_the_check()?
+        let shown = body_text(http.call(.Post, "/two-factor", acting_as(1), "_token=t&password=correct+horse&code=$code"))
+        assert !shown.contains("Two-factor sign-in is on")
+        assert !two_factor_enabled(1)?
+        assert sql"SELECT COUNT(*) FROM recovery_codes".scalar<i64>()? == 0
+    }
+}
+
+test "a stolen cookie cannot spend the owner's two-factor tries" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, ConfirmPages } {
+        stale_setup()?
+        let codes = enable_two_factor(1)?
+        let challenged = http.call(.Post, "/login", acting_as(0), "_token=t&email=ada%40example.com&password=correct+horse")
+        for _ in 0i64..6 {
+            let _ = http.call(.Post, "/two-factor/disable", acting_as(1), "_token=t&password=nope")
+            let _ = http.call(.Post, "/two-factor/recovery-codes", acting_as(1), "_token=t&password=nope")
+            let _ = http.call(.Post, "/two-factor", acting_as(1), "_token=t&password=nope&code=000000")
+        }
+        let code = codes[0].clone()
+        let answer = http.call(.Post, "/two-factor/challenge", headers_after(challenged), "_token=t&code=$code")
+        assert answer.status == 303
+        assert sql"SELECT COUNT(*) FROM user_sessions".scalar<i64>()? == 1
+    }
+}
+
+/// Every write made for a signed-in request, asked with the counter the
+/// request had before a reset raised it.
+fn check_stale_writes() needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.test.Asserts } fails { sql.Error, std.os.Errno } {
+    let _ = sql"UPDATE users SET verified_at = 1, password = 'reset', session_version = 1 WHERE id = 1".exec()?
+    let _ = sql"INSERT INTO user_sessions(sid, user_id, agent, created) VALUES('owner', 1, '', 0)".exec()?
+    let ada = User { id: 1, name: "Ada", email: "ada@example.com", role: "user" }
+    let saved = sql.tx_write(|mut tx: sql.Tx| -> Option<i64> {
+        provide { sql.InTx(tx.id()) } { save_password(1, 0, "ada@example.com", "theirs")? }
+    })?
+    assert saved is .None
+    assert !change_profile(ada, 0, "Eve", "ada@example.com", testing_config())?
+    assert !change_profile(ada, 0, "Eve", "eve@example.com", testing_config())?
+    assert enable_while_verified(1, 0)? is .None && !two_factor_enabled(1)?
+    let _ = enable_two_factor(1)?
+    assert regenerate_codes_while(1, 0)? is .None
+    assert !disable_two_factor_while(1, 0)? && two_factor_enabled(1)?
+    assert !end_every_sign_in(1, 0)?
+    assert sql"SELECT COUNT(*) FROM users WHERE id = 1 AND name = 'Ada' AND email = 'ada@example.com' AND password = 'reset' AND session_version = 1".scalar<i64>()? == 1
+    assert sql"SELECT COUNT(*) FROM user_sessions".scalar<i64>()? == 1
+    assert regenerate_codes_while(1, 1)? is .Some(codes) && codes.len() == 8
+    assert disable_two_factor_while(1, 1)? && !two_factor_enabled(1)?
+    assert sql"SELECT session_version FROM users WHERE id = 1".scalar<i64>()? == 2
+    assert sql"SELECT COUNT(*) FROM user_sessions".scalar<i64>()? == 0
+}
+
+test "writes made with an ended session's counter change nothing" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        stale_setup()?
+        check_stale_writes()?
+    }
+}
+
+test "PostgreSQL: writes made with an ended session's counter change nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_auth_race_stale")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let _ = migrate(stored_account_migrations())?
+            guard_accounts()?
+            check_stale_writes()?
+            drop_schema("marrow_t_auth_race_stale")?
+        }
+    } }
+}

@@ -109,7 +109,9 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
         }
     }
     if !errors.is_empty() { return account_page(user, session, "", errors) }
-    if !change_profile(user, name, email, config, session.locale())? {
+    let version = session.version()
+    if !change_profile(user, version, name, email, config, session.locale())? {
+        if !version_stands(id, version)? { return to_login(req, mut session) }
         errors.add("email", if two_factor_enabled(id)? { EMAIL_LOCKED } else { "is already registered" })
         return account_page(user, session, "", errors)
     }
@@ -118,15 +120,16 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
 }
 
 /// Saves a new name and email in one transaction, with the queued mails.
-/// False, saving nothing, when another account has the address or two-factor
-/// sign-in is on. Both are checked under the write lock, so no other request can
-/// change either before the address is written.
-fn change_profile(user: User, name: str, email: str, config: SessionConfig, locale: str = "") -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+/// False, saving nothing, when another account has the address, two-factor
+/// sign-in is on or the account's session counter is no longer `version`, the
+/// one the request was signed in with. All are checked under the write lock, so
+/// no other request can change them before the address is written.
+fn change_profile(user: User, version: i64, name: str, email: str, config: SessionConfig, locale: str = "") -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     // PostgreSQL lets two transactions look at once; the unique index then
     // refuses the second, which saves nothing.
     try {
         sql.tx_write(|mut tx: sql.Tx| -> bool {
-            provide { sql.InTx(tx.id()) } { save_profile(user, name, email, config, locale)? }
+            provide { sql.InTx(tx.id()) } { save_profile(user, version, name, email, config, locale)? }
         })?
     } catch {
         sql.Error.UniqueViolation => false
@@ -135,17 +138,17 @@ fn change_profile(user: User, name: str, email: str, config: SessionConfig, loca
 }
 
 /// The writes of a profile change.
-fn save_profile(user: User, name: str, email: str, config: SessionConfig, locale: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+fn save_profile(user: User, version: i64, name: str, email: str, config: SessionConfig, locale: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     let id = user.id
     // An unchanged address is not written: `user` was read earlier, and writing
     // it back could undo a later change and keep that one's verification.
     if email == user.email {
-        let _ = sql"UPDATE users SET name = $name WHERE id = $id".exec()?
+        if sql"UPDATE users SET name = $name WHERE id = $id AND session_version = $version".exec()? == 0 { return false }
     } else {
         if sql"SELECT COUNT(*) FROM users WHERE lower(email) = $email AND id != $id".scalar<i64>()? > 0 { return false }
         let old = sql"SELECT email FROM users WHERE id = $id".scalar<str>()?
         // One statement, so two-factor sign-in cannot be turned on in between.
-        if sql"UPDATE users SET name = $name, email = $email, verified_at = 0, verify_sent = 0 WHERE id = $id AND totp_enabled = 0".exec()? == 0 { return false }
+        if sql"UPDATE users SET name = $name, email = $email, verified_at = 0, verify_sent = 0 WHERE id = $id AND totp_enabled = 0 AND session_version = $version".exec()? == 0 { return false }
         // A reset link mailed to the old address must not outlive it.
         let _ = sql"DELETE FROM password_resets WHERE email = $old".exec()?
         send_account_mail(Mail { to: old.clone(), subject: config.languages.t(locale, "Your email address was changed"), body: config.languages.t(locale, "If this was not you, contact the site's owner.") }, config.queue_mail, config.key)?
@@ -171,9 +174,12 @@ fn update_password(req: http.Request, mut session: Session, user: User, config: 
     if !errors.is_empty() { return account_page(user, session, "", errors) }
     let hashed = hash_password(password, config.hashing)?
     let email = user.email
-    let version = sql.tx_write(|mut tx: sql.Tx| -> i64 {
-        provide { sql.InTx(tx.id()) } { save_password(id, email, hashed)? }
+    let held = session.version()
+    let saved = sql.tx_write(|mut tx: sql.Tx| -> Option<i64> {
+        provide { sql.InTx(tx.id()) } { save_password(id, held, email, hashed)? }
     })?
+    // Reset or changed elsewhere while this password was checked and hashed.
+    let .Some(version) = saved else { return to_login(req, mut session) }
     sign_in(req, mut session, id, version, session.remembered())?
     session.events.push(AuthEvent.PasswordUpdated { user: id })
     session.events.push(AuthEvent.OtherDevicesLoggedOut { user: id })
@@ -182,11 +188,17 @@ fn update_password(req: http.Request, mut session: Session, user: User, config: 
 }
 
 /// The writes of a password change, run in one transaction. Returns the new
-/// session version.
-fn save_password(id: i64, email: str, hashed: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE id = $id AND session_version >= 0".exec()?
+/// session version, or `.None`, writing nothing, when the account's is no longer
+/// `held`, the one the request was signed in with.
+fn save_password(id: i64, held: i64, email: str, hashed: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE id = $id AND session_version = $held".exec()? == 0 { return .None }
     let _ = sql"DELETE FROM user_sessions WHERE user_id = $id".exec()?
     let _ = sql"DELETE FROM api_tokens WHERE user_id = $id".exec()?
     let _ = sql"DELETE FROM password_resets WHERE email = $email".exec()?
-    sql"SELECT session_version FROM users WHERE id = $id".scalar<i64>()?
+    .Some(sql"SELECT session_version FROM users WHERE id = $id".scalar<i64>()?)
+}
+
+/// Whether the account's session counter is still `version`, read afresh.
+fn version_stands(id: i64, version: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM users WHERE id = $id AND session_version = $version".scalar<i64>()? > 0
 }

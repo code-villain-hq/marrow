@@ -1929,7 +1929,9 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
         }
     }
     if !errors.is_empty() { return account_page(user, session, "", errors) }
-    if !change_profile(user, name, email, config, session.locale())? {
+    let version = session.version()
+    if !change_profile(user, version, name, email, config, session.locale())? {
+        if !version_stands(id, version)? { return to_login(req, mut session) }
         errors.add("email", if two_factor_enabled(id)? { EMAIL_LOCKED } else { "is already registered" })
         return account_page(user, session, "", errors)
     }
@@ -1938,15 +1940,16 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
 }
 
 /// Saves a new name and email in one transaction, with the queued mails.
-/// False, saving nothing, when another account has the address or two-factor
-/// sign-in is on. Both are checked under the write lock, so no other request can
-/// change either before the address is written.
-fn change_profile(user: User, name: str, email: str, config: SessionConfig, locale: str = "") -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+/// False, saving nothing, when another account has the address, two-factor
+/// sign-in is on or the account's session counter is no longer `version`, the
+/// one the request was signed in with. All are checked under the write lock, so
+/// no other request can change them before the address is written.
+fn change_profile(user: User, version: i64, name: str, email: str, config: SessionConfig, locale: str = "") -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     // PostgreSQL lets two transactions look at once; the unique index then
     // refuses the second, which saves nothing.
     try {
         sql.tx_write(|mut tx: sql.Tx| -> bool {
-            provide { sql.InTx(tx.id()) } { save_profile(user, name, email, config, locale)? }
+            provide { sql.InTx(tx.id()) } { save_profile(user, version, name, email, config, locale)? }
         })?
     } catch {
         sql.Error.UniqueViolation => false
@@ -1955,17 +1958,17 @@ fn change_profile(user: User, name: str, email: str, config: SessionConfig, loca
 }
 
 /// The writes of a profile change.
-fn save_profile(user: User, name: str, email: str, config: SessionConfig, locale: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+fn save_profile(user: User, version: i64, name: str, email: str, config: SessionConfig, locale: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     let id = user.id
     // An unchanged address is not written: `user` was read earlier, and writing
     // it back could undo a later change and keep that one's verification.
     if email == user.email {
-        let _ = sql"UPDATE users SET name = $name WHERE id = $id".exec()?
+        if sql"UPDATE users SET name = $name WHERE id = $id AND session_version = $version".exec()? == 0 { return false }
     } else {
         if sql"SELECT COUNT(*) FROM users WHERE lower(email) = $email AND id != $id".scalar<i64>()? > 0 { return false }
         let old = sql"SELECT email FROM users WHERE id = $id".scalar<str>()?
         // One statement, so two-factor sign-in cannot be turned on in between.
-        if sql"UPDATE users SET name = $name, email = $email, verified_at = 0, verify_sent = 0 WHERE id = $id AND totp_enabled = 0".exec()? == 0 { return false }
+        if sql"UPDATE users SET name = $name, email = $email, verified_at = 0, verify_sent = 0 WHERE id = $id AND totp_enabled = 0 AND session_version = $version".exec()? == 0 { return false }
         // A reset link mailed to the old address must not outlive it.
         let _ = sql"DELETE FROM password_resets WHERE email = $old".exec()?
         send_account_mail(Mail { to: old.clone(), subject: config.languages.t(locale, "Your email address was changed"), body: config.languages.t(locale, "If this was not you, contact the site's owner.") }, config.queue_mail, config.key)?
@@ -1991,9 +1994,12 @@ fn update_password(req: http.Request, mut session: Session, user: User, config: 
     if !errors.is_empty() { return account_page(user, session, "", errors) }
     let hashed = hash_password(password, config.hashing)?
     let email = user.email
-    let version = sql.tx_write(|mut tx: sql.Tx| -> i64 {
-        provide { sql.InTx(tx.id()) } { save_password(id, email, hashed)? }
+    let held = session.version()
+    let saved = sql.tx_write(|mut tx: sql.Tx| -> Option<i64> {
+        provide { sql.InTx(tx.id()) } { save_password(id, held, email, hashed)? }
     })?
+    // Reset or changed elsewhere while this password was checked and hashed.
+    let .Some(version) = saved else { return to_login(req, mut session) }
     sign_in(req, mut session, id, version, session.remembered())?
     session.events.push(AuthEvent.PasswordUpdated { user: id })
     session.events.push(AuthEvent.OtherDevicesLoggedOut { user: id })
@@ -2002,13 +2008,19 @@ fn update_password(req: http.Request, mut session: Session, user: User, config: 
 }
 
 /// The writes of a password change, run in one transaction. Returns the new
-/// session version.
-fn save_password(id: i64, email: str, hashed: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE id = $id AND session_version >= 0".exec()?
+/// session version, or `.None`, writing nothing, when the account's is no longer
+/// `held`, the one the request was signed in with.
+fn save_password(id: i64, held: i64, email: str, hashed: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE id = $id AND session_version = $held".exec()? == 0 { return .None }
     let _ = sql"DELETE FROM user_sessions WHERE user_id = $id".exec()?
     let _ = sql"DELETE FROM api_tokens WHERE user_id = $id".exec()?
     let _ = sql"DELETE FROM password_resets WHERE email = $email".exec()?
-    sql"SELECT session_version FROM users WHERE id = $id".scalar<i64>()?
+    .Some(sql"SELECT session_version FROM users WHERE id = $id".scalar<i64>()?)
+}
+
+/// Whether the account's session counter is still `version`, read afresh.
+fn version_stands(id: i64, version: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM users WHERE id = $id AND session_version = $version".scalar<i64>()? > 0
 }
 "## },
         File { path: "vendor/marrow/auth/accounts.blood", text: r##"namespace marrow
@@ -2761,7 +2773,7 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
     let enabled = two_factor_enabled(user.id)?
     if route != AUTH + 13 {
         let id = user.id
-        if codes_limited(mut session.events, id)? { return too_many_attempts(session) }
+        let version = session.version()
         let form = params(req)
         let right = match guess_password(id, form.text("password"))? {
             .Some(answer) => answer
@@ -2772,15 +2784,15 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
             return redirect("/two-factor")
         }
         if route == AUTH + 15 {
-            disable_two_factor(id)?
-            sign_out_others(req, mut session, id)?
+            if !disable_two_factor_while(id, version)? { return to_login(req, mut session) }
+            sign_in(req, mut session, id, version + 1, session.remembered())?
             session.events.push(AuthEvent.TwoFactorDisabled { user: id })
             session.events.push(AuthEvent.OtherDevicesLoggedOut { user: id })
             session.flash("Two-factor sign-in is off. Other devices are signed out.")
             return redirect("/two-factor")
         }
         if route == AUTH + 31 {
-            return match regenerate_recovery_codes(id)? {
+            return match regenerate_codes_while(id, version)? {
                 .Some(codes) => {
                     session.events.push(AuthEvent.RecoveryCodesGenerated { user: id })
                     recovery_codes_page(session, "New recovery codes", codes)
@@ -2789,11 +2801,14 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
             }
         }
         if enabled || !verified(id)? { return redirect("/two-factor") }
+        // Only a try at a code counts against the sign-in step's limit: a
+        // cookie alone must not be able to use up the owner's tries.
+        if codes_limited(mut session.events, id)? { return too_many_attempts(session) }
         if !check_totp(id, form.text("code"), config)? {
             session.flash("That code is not right. Check your device's clock.")
             return redirect("/two-factor")
         }
-        let .Some(codes) = enable_while_verified(id)? else { return redirect("/two-factor") }
+        let .Some(codes) = enable_while_verified(id, version)? else { return redirect("/two-factor") }
         session.events.push(AuthEvent.TwoFactorEnabled { user: id })
         session.events.push(AuthEvent.RecoveryCodesGenerated { user: id })
         return recovery_codes_page(session, "Two-factor sign-in is on", codes)
@@ -4032,12 +4047,21 @@ pub fn end_other_sign_ins(session: Session) needs { sql.Db } fails { sql.Error }
 }
 
 /// Ends every other sign-in of `user`, unrecorded ones included, and signs
-/// this session in afresh.
+/// this session in afresh. Nothing happens when the account's session counter
+/// is no longer the session's: a password reset or change made meanwhile has
+/// ended this session, and it is not signed back in.
 pub fn sign_out_others(req: http.Request, mut session: Session, user: i64) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
-    let _ = sql"UPDATE users SET session_version = session_version + 1 WHERE id = $user AND session_version >= 0".exec()?
+    let held = session.version()
+    if !end_every_sign_in(user, held)? { return }
+    sign_in(req, mut session, user, held + 1, session.remembered())?
+}
+
+/// Raises the account's session counter from `held` and forgets its sign-ins.
+/// False, writing nothing, when the counter is no longer `held`.
+fn end_every_sign_in(user: i64, held: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if sql"UPDATE users SET session_version = session_version + 1 WHERE id = $user AND session_version = $held AND session_version >= 0".exec()? == 0 { return false }
     let _ = sql"DELETE FROM user_sessions WHERE user_id = $user".exec()?
-    let version = sql"SELECT session_version FROM users WHERE id = $user".scalar<i64>()?
-    sign_in(req, mut session, user, version, session.remembered())?
+    true
 }
 
 /// Whether the session's sign-in still stands: recorded, not ended and made no
@@ -4689,13 +4713,14 @@ pub fn enable_two_factor(user: i64) -> Vec<str> needs { sql.Db, std.sys.Random }
 }
 
 /// `enable_two_factor`, but `.None`, changing nothing, when the address is not
-/// verified. One statement checks and writes, so an address changed at the same
-/// time cannot end up behind the second step.
-fn enable_while_verified(user: i64) -> Option<Vec<str>> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+/// verified or the account's session counter is no longer `version`. One
+/// statement checks and writes, so neither an address changed nor a password
+/// reset made at the same time can end up behind the second step.
+fn enable_while_verified(user: i64, version: i64) -> Option<Vec<str>> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     sql.tx_write(|mut tx: sql.Tx| -> Option<Vec<str>> {
         provide { sql.InTx(tx.id()) } {
             lock_for_transaction("recovery:$user")?
-            if sql"UPDATE users SET totp_enabled = 1 WHERE id = $user AND verified_at > 0".exec()? == 0 { .None } else { .Some(replace_recovery_codes(user)?) }
+            if sql"UPDATE users SET totp_enabled = 1 WHERE id = $user AND verified_at > 0 AND session_version = $version".exec()? == 0 { .None } else { .Some(replace_recovery_codes(user)?) }
         }
     })?
 }
@@ -4719,6 +4744,18 @@ pub fn regenerate_recovery_codes(user: i64) -> Option<Vec<str>> needs { sql.Db, 
     })?
 }
 
+/// `regenerate_recovery_codes` for a signed-in request: also `.None` when the
+/// account's session counter is no longer `version`.
+fn regenerate_codes_while(user: i64, version: i64) -> Option<Vec<str>> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    sql.tx_write(|mut tx: sql.Tx| -> Option<Vec<str>> {
+        provide { sql.InTx(tx.id()) } {
+            lock_for_transaction("recovery:$user")?
+            // Written rather than read, so that on PostgreSQL a reset waits.
+            if sql"UPDATE users SET totp_enabled = 1 WHERE id = $user AND totp_enabled = 1 AND session_version = $version".exec()? == 0 { .None } else { .Some(replace_recovery_codes(user)?) }
+        }
+    })?
+}
+
 fn replace_recovery_codes(user: i64) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let _ = sql"DELETE FROM recovery_codes WHERE user_id = $user".exec()?
     let codes: Vec<str> = []
@@ -4734,6 +4771,20 @@ fn replace_recovery_codes(user: i64) -> Vec<str> needs { sql.Db, std.sys.Random 
 pub fn disable_two_factor(user: i64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         provide { sql.InTx(tx.id()) } { clear_two_factor(user)? }
+    })?
+}
+
+/// Turns two-factor sign-in off and ends every sign-in, for a signed-in request.
+/// False, changing nothing, when the account's session counter is no longer
+/// `version`.
+fn disable_two_factor_while(user: i64, version: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            if !end_every_sign_in(user, version)? { false } else {
+                clear_two_factor(user)?
+                true
+            }
+        }
     })?
 }
 
