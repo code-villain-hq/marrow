@@ -1110,7 +1110,7 @@ Unlike the other rules, the new text and date rules **pass a blank value**, as L
 
 In `exists` and `unique`, text that a number or UUID column cannot read, such as `seven`, matches no row, on PostgreSQL as on SQLite.
 
-`PasswordRule` asks for 8 to 200 characters unless told otherwise, and can ask for `letters`, `mixed_case`, `numbers` and `symbols`; there is no breached-password lookup. Set `SessionConfig { .., passwords: .. }` for what the register, reset and account pages ask. `current_password` shares the limit of five wrong tries a minute with the account pages. `unique` is for your own handlers: keep the unique index, and ask inside the transaction that writes.
+`PasswordRule` asks for 8 to 200 characters unless told otherwise, and can ask for `letters`, `mixed_case`, `numbers` and `symbols`; for breached passwords see [below](#breached-passwords). Set `SessionConfig { .., passwords: .. }` for what the register, reset and account pages ask. `current_password` shares the limit of five wrong tries a minute with the account pages. `unique` is for your own handlers: keep the unique index, and ask inside the transaction that writes.
 
 What one request can send is limited. A form or JSON body is read for at most 10,000 fields (a form request answers 413 for more; `params` drops the rest), a JSON field's full name may be 512 bytes (422) and all names together a megabyte (413), and a derived list with more than `max` items is refused without building them.
 
@@ -1137,6 +1137,51 @@ A custom message may use `*` for any index, as `items.*.name.presence`.
 Lengths count characters, not bytes, and letters may be of any language. Unless said otherwise above, rules reject an empty value, so wrap an optional field in `if !value.is_empty()`. Replace a message before the rules run: `errors.message("title.presence", "Give it a title")` for one field, or `errors.message("presence", ":field is needed")` for every field. A message that starts with a capital or the field's name is shown on its own, and any other follows the name.
 
 `regex` uses Blood's `regex` package, which never backtracks, so a submitted value cannot stall it. A match anywhere counts: anchor with `^` and `$`, and write the pattern as a raw string (`r"..."`). The syntax is close to Rust's `regex` crate, which Laravel Rust uses: classes, Unicode properties, groups, repeats, `\b` and the flags `(?i)`, `(?m)`, `(?s)`, `(?x)`. Backreferences, lookbehind, `(?=...)`, atomic groups and unknown escapes are refused; `(?!X)` over one character is accepted. A refused pattern rejects every value with "cannot be checked: unsupported pattern" and the reason, so try each pattern in a test.
+
+### Breached passwords
+
+As Laravel's `Password::uncompromised`: a password is looked up in Have I Been Pwned, which needs no account or key. The first five characters of its SHA-1 are sent, never the password. **A service that cannot be asked, or answers with an error, lets the password through**, as Laravel does, and a line says so. It is off until you call it:
+
+```blood
+// In your own forms, after the other rules.
+errors.password("password", password, rule)
+errors.uncompromised("password", password)          // or a threshold: times seen that are still allowed
+
+// For the built-in register, reset and account pages, in app.blood in place of `marrow.auth_reported`.
+let signed: Option<http.Response> = match marrow.refuse_breached(req, mut session, config) {
+    .Some(refused) => .Some(refused)
+    .None => marrow.auth_reported(req, mut session, config)
+}
+```
+
+Both need `http.Client`: add it to the `needs` of the app's layer and the functions between (as `examples/flight-search/app.blood` does) and provide `http.Client.Live` or `Reactor` to the server. A request may then wait up to 30 seconds on the service. Tests provide `http.Client.Stub`.
+
+### A second sign-in guard
+
+Accounts kept apart from users, admins for one, with a table, a cookie and a record of sign-ins of their own:
+
+```blood
+pub fn admins() -> marrow.Guard { marrow.Guard.new("admin", "admins", "/admin/login") }
+
+// database/migrations.blood: unused versions of your own.
+all.append_move(marrow.second_guard_migrations(40))
+all.push(admins().migration(42))
+
+// A seeder or console command.
+let _ = admins().create("Grace", "grace@example.com", password, config.hashing)?
+
+// Your sign-in route (a POST), and your middleware.
+match admins().attempt(req, mut session, email, password)? {
+    .Right { user, cookie } => marrow.redirect("/admin").with_added_header("Set-Cookie", cookie)
+    .Wrong => ..                          // say the email and password do not match
+    .Limited => ..                        // too many tries
+}
+if name == "auth:admin" { return admins().gate(req, session)? }
+let who = admins().user(req, session)?    // Option<marrow.GuardUser>
+let cleared = admins().sign_out(req, mut session)?   // send as Set-Cookie
+```
+
+A guard's sign-in is never a user's: `current_user`, "auth", "admin" and policies do not see it, and a user's session does not pass `gate`. It works on web routes only, not under `/api/` nor on routes exempt from CSRF checks. It ends after 2 hours unused or 90 days, and with `sign_out`, `set_password` or `disable`. Signing out of one leaves the other. The guard has no built-in pages, registration, password reset, "remember me" or two-factor step: an admin who needs a second factor should stay a user with a role.
 
 ### Debug page
 

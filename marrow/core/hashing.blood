@@ -74,9 +74,14 @@ struct StoredHash {
     rounds: u32
     salt: str
     tag: str
+    /// Above 1 only in an imported hash.
+    lanes: u32 = 1
+    /// An imported "$argon2id$.." hash, whose salt and tag are base64.
+    imported: bool = false
 }
 
 fn read_hash(stored: str) -> Option<StoredHash> {
+    if stored.starts_with("$$argon2id$$") { return read_imported(stored) }
     if stored.len() > 140 || !stored.starts_with("argon2id:") { return .None }
     let parts: Vec<str> = []
     for part in stored.split(":") { parts.push(part.clone()) }
@@ -91,10 +96,49 @@ fn read_hash(stored: str) -> Option<StoredHash> {
     .Some(StoredHash { mem: mem.to_u32(), rounds: rounds.to_u32(), salt, tag })
 }
 
+/// The most lanes an imported hash may ask for.
+const MAX_LANES: i64 = 16
+
+/// A "$argon2id$v=19$m=..,t=..,p=..$salt$tag" hash, as PHP's `password_hash`
+/// and so Laravel write it. It is only ever read: a right password then has it
+/// replaced, as `needs_rehash` says.
+fn read_imported(stored: str) -> Option<StoredHash> {
+    if stored.len() > 200 { return .None }
+    let parts = stored.split("$$")
+    if parts.len() != 6 || parts[2] != "v=19" { return .None }
+    let costs = parts[3].split(",")
+    if costs.len() != 3 || !costs[0].starts_with("m=") || !costs[1].starts_with("t=") || !costs[2].starts_with("p=") { return .None }
+    let mem = std.num.parse_i64(costs[0].split("=")[1]) ?? 0
+    let rounds = std.num.parse_i64(costs[1].split("=")[1]) ?? 0
+    let lanes = std.num.parse_i64(costs[2].split("=")[1]) ?? 0
+    if mem < 8 || mem > MAX_MEM_KIB || rounds < 1 || rounds > MAX_ROUNDS || lanes < 1 || lanes > MAX_LANES || mem < lanes * 8 { return .None }
+    let salt = parts[4].clone()
+    let tag = parts[5].clone()
+    let salt_bytes = unpadded(salt)
+    let tag_bytes = unpadded(tag)
+    if salt_bytes.len() < 8 || salt_bytes.len() > 64 || tag_bytes.len() < 16 || tag_bytes.len() > 64 { return .None }
+    .Some(StoredHash { mem: mem.to_u32(), rounds: rounds.to_u32(), salt, tag, lanes: lanes.to_u32(), imported: true })
+}
+
+/// The bytes of base64 without padding, or none when it is not that.
+fn unpadded(text: str) -> Vec<u8> {
+    let padded = text.clone()
+    while padded.len() % 4 != 0 { padded.push("=") }
+    try { std.enc.base64_decode_vec(padded, .Standard)? } catch { std.Malformed { .. } => Vec.new() }
+}
+
+fn imported_matches(password: str, found: StoredHash) -> bool fails { std.crypto.Argon2Error } {
+    let secret: [u8] = password
+    let salt = unpadded(found.salt)
+    let wanted = unpadded(found.tag)
+    let tag = std.crypto.argon2id(secret, salt.view_of(), found.mem, found.rounds, found.lanes, wanted.len())?
+    std.crypto.ct_eq(std.enc.hex_str(tag.view_of()), std.enc.hex_str(wanted.view_of()))
+}
+
 /// Whether `password` is the one `stored` was made from.
 pub fn verify_password(password: str, stored: str) -> bool fails { std.crypto.Argon2Error } {
     match read_hash(stored) {
-        .Some(found) => std.crypto.ct_eq(digest(password, found.salt, found.mem, found.rounds)?, found.tag)
+        .Some(found) => if found.imported { imported_matches(password, found)? } else { std.crypto.ct_eq(digest(password, found.salt, found.mem, found.rounds)?, found.tag) }
         .None => false
     }
 }
@@ -104,7 +148,7 @@ pub fn verify_password(password: str, stored: str) -> bool fails { std.crypto.Ar
 /// that can be read.
 pub fn needs_rehash(stored: str, cost: HashCost = HashCost {}) -> bool {
     match read_hash(stored) {
-        .Some(found) => found.mem != cost.memory() || found.rounds != cost.passes()
+        .Some(found) => found.imported || found.mem != cost.memory() || found.rounds != cost.passes()
         .None => true
     }
 }
@@ -182,4 +226,16 @@ test "a new hash costs 64 MiB and 4 passes, and an older one is replaced" {
         assert checkable(old, HashCost {}) == old && checkable("", HashCost {}) == absent_hash(HashCost {})
         assert needs_rehash("not a hash") && !verify_password("secret", "argon2id:9999999999:2:00:00")?
     }
+}
+
+@tag("slow")
+test "an argon2id hash from PHP or Laravel is checked, then replaced" {
+    // The reference implementation's own vector, for "password" and "somesalt".
+    let made = "$$argon2id$$v=19$$m=65536,t=2,p=1$$c29tZXNhbHQ$$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc"
+    assert verify_password("password", made)? && !verify_password("Password", made)?
+    assert needs_rehash(made) && needs_rehash(made, HashCost { mem_kib: 65536, rounds: 2 })
+    assert read_hash("$$argon2id$$v=19$$m=9999999999,t=2,p=1$$c29tZXNhbHQ$$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc") is .None
+    assert read_hash("$$argon2id$$v=19$$m=65536,t=2,p=99$$c29tZXNhbHQ$$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc") is .None
+    assert read_hash("$$argon2id$$v=19$$m=65536,t=2,p=1$$c29tZXNhbHQ$$") is .None
+    assert read_hash("$$2y$$12$$abcdefghijklmnopqrstuv") is .None
 }

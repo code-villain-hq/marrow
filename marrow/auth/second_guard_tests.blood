@@ -1,0 +1,184 @@
+namespace marrow
+
+// Admins kept apart from users: neither sign-in passes for the other.
+
+const GUARD_PASS: str = "long enough pass"
+
+fn admins() -> Guard { Guard.new("admin", "admins", "/admin/login") }
+fn staff() -> Guard { Guard.new("staff", "staff") }
+
+layer SecondPages: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth_routes(mut b)?
+        b.add(.Get, "/admin", 1)?
+        b.add(.Post, "/admin/login", 2)?
+        b.add(.Post, "/admin/logout", 3)?
+        b.add(.Get, "/staff", 4)?
+        b.add(.Get, "/private", 5)?
+        b.add(.Get, "/api/admin", 6)?
+        b.add(.Post, "/exempt", 7)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = testing_config()
+        let route = req.route_id()
+        let session = if route == 6 { api_session(config) } else if route == 7 { let guest = Session.guest()
+            guest.trust_links(config)
+            guest } else { try { Session.open(req, config)? } catch {
+            e => return server_error()
+        } }
+        if route != 7 && route != 6 && !session.allows(req) { return forbidden() }
+        if route >= 900000 {
+            return match auth(req, mut session, config) {
+                .Some(answer) => session.save(answer, config)
+                .None => not_found()
+            }
+        }
+        try {
+            if route == 1 || route == 6 || route == 7 {
+                if admins().gate(req, session)? is .Some(refused) { return session.save(refused, config) }
+                let name = match admins().user(req, session)? {
+                    .Some(found) => found.name
+                    .None => ""
+                }
+                let user = match current_user(session)? {
+                    .Some(found) => found.id
+                    .None => 0
+                }
+                return created(ApiError { message: "admin $name user $user" })
+            }
+            if route == 2 {
+                let form = params(req)
+                return match admins().attempt(req, mut session, form.text("email"), form.text("password"))? {
+                    .Limited => created(ApiError { message: "limited" })
+                    .Wrong => created(ApiError { message: "wrong" })
+                    .Right { user, cookie } => session.save(redirect("/admin").with_added_header("Set-Cookie", cookie), config)
+                }
+            }
+            if route == 3 {
+                let cleared = admins().sign_out(req, mut session)?
+                return session.save(redirect("/").with_added_header("Set-Cookie", cleared), config)
+            }
+            if route == 4 {
+                if staff().gate(req, session)? is .Some(refused) { return refused }
+                return created(ApiError { message: "staff" })
+            }
+            if route_middleware(req, "auth", mut session)? is .Some(refused) { return refused }
+            created(ApiError { message: "private" })
+        } catch {
+            e => server_error()
+        }
+    }
+}
+
+/// Ada is a user and Grace an admin, each number 1 in her own table.
+priv fn second_setup() needs { sql.Db, std.sys.Random, std.test.Asserts } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let all = token_setup_migrations()
+    all.append_move(second_guard_migrations(40))
+    all.push(admins().migration(42))
+    all.push(staff().migration(43))
+    let _ = sql.migrate(all)?
+    let hashed = hash_password(GUARD_PASS, testing_cost())?
+    let _ = sql"INSERT INTO users(name, email, password) VALUES('Ada', 'ada@example.com', $hashed)".exec()?
+    assert (admins().create("Grace", "Grace@Example.com", GUARD_PASS, testing_cost())? == .Some(1))
+    assert (admins().create("Other", "grace@example.com", GUARD_PASS, testing_cost())? == .None)
+    assert (staff().create("Sam", "sam@example.com", GUARD_PASS, testing_cost())? == .Some(1))
+}
+
+fn second_form(email: str, password: str = "long+enough+pass") -> str { "_token=t&email=$email%40example.com&password=$password" }
+
+fn visitor() -> str { headers_for(test_cookie(Session.new("t", TEST_EXPIRY))) }
+
+/// The `Set-Cookie` pair, `name=value`, of the cookie whose name starts so.
+fn guard_cookie_of(response: http.Response, name: str) -> str {
+    for line in response.headers.split("\n") {
+        let header = line.trim()
+        if header.len() < 12 || !std.text.ascii_lower_str(header).starts_with("set-cookie: ") { continue }
+        let rest: view str = header[12..]
+        let value = rest.to_owned()
+        if value.starts_with("$name=") { return value.split(";")[0].clone() }
+    }
+    ""
+}
+
+priv fn sign_in_admin() -> str needs { http.App } {
+    let answer = http.call(.Post, "/admin/login", visitor(), second_form("grace"))
+    guard_cookie_of(answer, "marrow_guard_admin")
+}
+
+fn session_value() -> str { http.Cookie.get(test_cookie(Session.new("t", TEST_EXPIRY)), "marrow_session") ?? "" }
+
+fn with_cookie(cookie: str) -> str { "cookie: $cookie\r\n" }
+
+fn answer_text(response: http.Response) -> str { std.text.from_utf8_slice(response.body.as_bytes()) ?? "" }
+
+test "a guard's sign-in and a user's never pass for each other" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, SecondPages } {
+        second_setup()?
+        let admin = sign_in_admin()
+        assert !admin.is_empty()
+        assert answer_text(http.call(.Get, "/admin", with_cookie(admin), "")).contains("admin Grace user 0")
+        // Not a user: "auth" refuses, and no other guard takes it.
+        assert http.call(.Get, "/private", with_cookie(admin), "").status == 303
+        assert http.call(.Get, "/staff", with_cookie(admin), "").status == 303
+
+        let web = http.call(.Post, "/login", visitor(), second_form("ada"))
+        let session = guard_cookie_of(web, "marrow_session")
+        assert http.call(.Get, "/private", with_cookie(session), "").status == 201
+        let refused = http.call(.Get, "/admin", with_cookie(session), "")
+        assert refused.status == 303 && refused.header("Location") == .Some("/admin/login")
+
+        // Renaming a cookie does not move it between sign-ins.
+        let admin_value = admin.split("=")[1].clone()
+        let session_value = session.split("=")[1].clone()
+        assert http.call(.Get, "/admin", with_cookie("marrow_guard_admin=$session_value"), "").status == 303
+        assert http.call(.Get, "/private", with_cookie("marrow_session=$admin_value"), "").status == 303
+        assert http.call(.Get, "/staff", with_cookie("marrow_guard_staff=$admin_value"), "").status == 303
+        // Both at once stay themselves.
+        assert answer_text(http.call(.Get, "/admin", with_cookie("$session; $admin"), "")).contains("admin Grace user 1")
+
+        // Neither an API route nor one exempt from CSRF checks takes the cookie.
+        assert http.call(.Get, "/api/admin", with_cookie(admin), "").status == 303
+        assert http.call(.Post, "/exempt", with_cookie(admin), "").status == 303
+    }
+}
+
+test "a guard's sign-in ends by signing out, a new password, disabling or idleness" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, SecondPages } {
+        second_setup()?
+        let first = sign_in_admin()
+        let out = http.call(.Post, "/admin/logout", "${with_cookie("marrow_session=${session_value()}; $first")}content-type: application/x-www-form-urlencoded\r\n", "_token=t")
+        assert out.status == 303 && guard_cookie_of(out, "marrow_guard_admin") == "marrow_guard_admin="
+        assert http.call(.Get, "/admin", with_cookie(first), "").status == 303
+
+        let second = sign_in_admin()
+        assert admins().set_password(1, "another long pass", testing_cost())?
+        assert http.call(.Get, "/admin", with_cookie(second), "").status == 303
+        assert admins().set_password(1, GUARD_PASS, testing_cost())?
+
+        let third = sign_in_admin()
+        assert http.call(.Get, "/admin", with_cookie(third), "").status == 201
+        let _ = sql"UPDATE guard_sessions SET seen = seen - 7201".exec()?
+        assert http.call(.Get, "/admin", with_cookie(third), "").status == 303
+
+        let fourth = sign_in_admin()
+        assert admins().disable(1)?
+        assert http.call(.Get, "/admin", with_cookie(fourth), "").status == 303
+        assert sign_in_admin().is_empty()
+    }
+}
+
+test "a guard's sign-in is limited apart from the users' and needs the CSRF token" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, SecondPages } {
+        second_setup()?
+        assert http.call(.Post, "/admin/login", "", second_form("grace")).status == 403
+        // A user's password and address do not open the guard.
+        assert answer_text(http.call(.Post, "/admin/login", visitor(), second_form("ada"))).contains("wrong")
+        for _ in 0..5 {
+            assert answer_text(http.call(.Post, "/admin/login", visitor(), second_form("grace", "no"))).contains("wrong")
+        }
+        assert answer_text(http.call(.Post, "/admin/login", visitor(), second_form("grace"))).contains("limited")
+        assert http.call(.Post, "/login", visitor(), second_form("ada")).status == 303
+        assert !Guard.new("admin", "users").usable() && !Guard.new("a b", "admins").usable()
+    }
+}

@@ -16,6 +16,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **An app made before Blood 0.0.28** also follows [Blood 0.0.28](#blood-0028) below, together with the steps here.
 
+**A second guard and breached passwords** are opt-in (see the README): nothing changes without them. Password hashes of the `$argon2id$` form, as PHP and Laravel write, can now be copied into `users.password`; each is replaced by Marrow's own at the next sign-in. bcrypt hashes cannot be read.
+
 **`model:prune`, `schedule:test`, `--connection`:** copy `console/pruning.blood` and, in `main.blood`, `on_queue_database`, `operate`, `test_schedule`, `prune_models`, their branches and `scheduled_failed` from a new app. A loop of your own around `ScheduleRun.finish` now also needs `std.sys.Env` and `std.sys.Fs`.
 
 **Sign-in for the whole app** (optional): in `through_global` of `app.blood`, replace `.None => answer(mut req, config, pages, table)` with the `match marrow.sign_in_wall(..)` of `starter/app.blood`, copy `starter/tests/access_tests.blood`, then call `r.require_sign_in()` in `routes/web.blood`. Without the `app.blood` lines the call does nothing, so run that test. Copy the tests of `starter/tests/` too where yours are still the ones the app came with: the older ones expect guests to get `/` and `/up`. See README, "Sign-in for the whole app".
