@@ -1077,6 +1077,7 @@ let _ = marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabl
 
 - Narrow: `where_eq`, `where_in`, and `filter` with any `sql` condition (`sql.gt`, `sql.like`, `sql.is_null`, `sql.or_all`, `sql"..."`). Typed column names work: `.filter(sql.eq(models.Post.c().title, "Hello"))`.
 - Group and combine: `or_where`, `or_where_eq`, `where_group` (below).
+- A value its column cannot hold, such as `seven` for a number, matches no row, on PostgreSQL as on SQLite, and writes nothing. That covers the values given to `where_eq`, `or_where_eq`, `where_in`, `where_key` and `where_pivot`, and to the `exists` and `unique` rules. What you write yourself (`sql"..."`, `sql.eq`, `sql.gt` and the like in `filter`, `having` or `where_pivot`'s `filter_pivot`) is sent as it is, and PostgreSQL fails the query, so check such a value first. On PostgreSQL, `marrow.Postgres` reads a table's column types once and keeps them until it runs a `CREATE`, `ALTER` or `DROP` itself: restart the app after another process changes a column's type.
 - Sort and cut: `order_by`, `order_by_desc`, `latest`, `take`, `skip`.
 - Run: `all`, `first`, `count`, `exists`, `sum`, `min`, `max`, `avg`. Aggregates ignore `take` and `skip`; all but `count` and `exists` are `.None` over no values.
 - `marrow.upsert` needs a unique index or primary key on the columns it matches, and every required column in the row.
