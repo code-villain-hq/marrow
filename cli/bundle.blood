@@ -2386,10 +2386,18 @@ pub fn normalize_email(email: str) -> str {
     std.text.ascii_lower_str(trimmed)
 }
 
+/// Longer than any address, and short enough for PostgreSQL to index.
+const MAX_STORED_EMAIL_BYTES: u64 = 1000
+
+/// Whether an account could have this address on either database: PostgreSQL
+/// takes no NUL.
+fn storable_email(email: str) -> bool { email.len() <= MAX_STORED_EMAIL_BYTES && !email.contains("\0") }
+
 /// The address, as stored, of the account that `email` names, ignoring case
 /// and surrounding space. Accounts saved with capitals keep them, so where two
 /// differ only by case the one typed exactly wins.
 pub fn stored_email(email: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if !storable_email(email) { return .None }
     let typed = email.trim()
     let plain = normalize_email(email)
     match sql"SELECT email FROM users WHERE lower(email) = $plain ORDER BY email = $typed DESC, id LIMIT 1".query_opt<EmailRow>()? {
@@ -3027,6 +3035,12 @@ fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut
 /// the password with every request, and must not clear the count of someone
 /// else's guesses each time.
 priv fn verify_credentials(typed: str, password: str, remember: bool, cost: HashCost, forget: bool, mut heard: Vec<AuthEvent>, column: str = "", from: str = "") -> Attempt needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    // No account can have such an address, and PostgreSQL would fail the
+    // request that looked for it or counted the try.
+    if !storable_email(typed) {
+        heard.push(AuthEvent.LoginFailed { user: .None, login: typed.clone() })
+        return .Wrong
+    }
     let plain = normalize_email(typed)
     // What the tries are counted under: the account's address, whatever names
     // it was asked by, so that no second name buys more guesses.
@@ -3087,12 +3101,17 @@ priv fn verify_credentials(typed: str, password: str, remember: bool, cost: Hash
 
 /// Removes one try made at `now`, and only one.
 fn take_back_attempt(email: str, now: i64) needs { sql.Db } fails { sql.Error } {
-    let delete = if on_postgres() {
-        sql"DELETE FROM login_attempts WHERE ctid = (SELECT ctid FROM login_attempts WHERE email = $email AND at = $now LIMIT 1)"
-    } else {
-        sql"DELETE FROM login_attempts WHERE rowid = (SELECT rowid FROM login_attempts WHERE email = $email AND at = $now LIMIT 1)"
+    if !on_postgres() {
+        let _ = sql"DELETE FROM login_attempts WHERE rowid = (SELECT rowid FROM login_attempts WHERE email = $email AND at = $now LIMIT 1)".exec()?
+        return
     }
-    let _ = delete.exec()?
+    // In turn, or two at once would both remove the same row.
+    sql.tx_write(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } {
+            lock_for_transaction("login:$email")?
+            let _ = sql"DELETE FROM login_attempts WHERE ctid = (SELECT ctid FROM login_attempts WHERE email = $email AND at = $now LIMIT 1)".exec()?
+        }
+    })?
 }
 
 /// Stores the password that was just checked at today's cost, unless it has
@@ -7192,12 +7211,17 @@ pub fn clear_limit(key: str) needs { sql.Db } fails { sql.Error } {
 
 /// Removes the newest use of `key`, and only that one: earlier ones stay.
 fn take_back(key: str) needs { sql.Db } fails { sql.Error } {
-    let delete = if on_postgres() {
-        sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE ctid = (SELECT ctid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)"
-    } else {
-        sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE key = $key AND rowid = (SELECT rowid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)"
+    if !on_postgres() {
+        let _ = sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE key = $key AND rowid = (SELECT rowid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)".exec()?
+        return
     }
-    let _ = delete.exec()?
+    // In turn, or two at once would both remove the same row.
+    sql.tx_write(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } {
+            lock_for_transaction("rate:$key")?
+            let _ = sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE ctid = (SELECT ctid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)".exec()?
+        }
+    })?
 }
 
 /// The last address in `X-Forwarded-For`: the one the nearest proxy added.
@@ -7360,18 +7384,7 @@ fn client_spent(req: http.Request, config: SessionConfig, action: str, max: i64)
 fn client_take_back(req: http.Request, config: SessionConfig, action: str) needs { sql.Db } fails { sql.Error } {
     if !config.trust_proxy { return }
     let .Some(address) = forwarded_for(req) else { return }
-    let key = "client:$action:$address"
-    if !on_postgres() {
-        take_back(key)?
-        return
-    }
-    // In turn, or two at once would both remove the same row.
-    sql.tx_write(|mut tx: sql.Tx| {
-        provide { sql.InTx(tx.id()) } {
-            lock_for_transaction("rate:$key")?
-            take_back(key)?
-        }
-    })?
+    take_back("client:$action:$address")?
 }
 "## },
         File { path: "vendor/marrow/cache/memo.blood", text: r##"namespace marrow
@@ -8169,29 +8182,47 @@ pub fn service_migrations(first: i64) -> Vec<sql.Migration> {
 
 fn now_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
+/// The longest key kept as it is.
+const LONGEST_CACHE_KEY: u64 = 255
+
+/// The key as the cache table holds it. As Laravel does, a long one is replaced
+/// by its SHA-256, because PostgreSQL cannot index it. Its start stays, for
+/// what goes by prefix.
+fn storage_key(key: str) -> str {
+    if key.len() <= LONGEST_CACHE_KEY { return key.clone() }
+    let kept: view str = key[0..key.floor_char_boundary(LONGEST_CACHE_KEY - 72)]
+    let digest = std.crypto.sha256(std.bytes.of_str(key).view_of())
+    "${kept.to_owned()}#sha256:${std.enc.hex_32(digest)}"
+}
+
 /// Keeps `value` under `key` for `seconds`.
 pub fn cache_put(key: str, value: str, seconds: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = storage_key(key)
     let expires = now_seconds() + seconds
     let _ = sql"INSERT INTO cache(key, value, expires) VALUES($key, $value, $expires) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires".exec()?
 }
 
 /// The value under `key`, unless it has expired or was never put.
 pub fn cache_get(key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = storage_key(key)
     let now = now_seconds()
     sql"SELECT value FROM cache WHERE key = $key AND expires > $now".query_opt<CachedValue>()?.map({ move row => row.value.clone() })
 }
 
 pub fn cache_forget(key: str) needs { sql.Db } fails { sql.Error } {
+    let key = storage_key(key)
     let _ = sql"DELETE FROM cache WHERE key = $key".exec()?
 }
 
 /// Adds `by` to the number under `key` and returns it. A missing or expired
 /// key starts from zero and lasts `seconds`. A value that is not a whole number
-/// is left as it is, and the call fails.
+/// is left as it is, and the call fails; so is one that would pass the ends of
+/// an `i64`.
 pub fn cache_increment(key: str, seconds: i64, by: i64 = 1) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = storage_key(key)
     let now = now_seconds()
     let expires = now + seconds
-    let added = sql"INSERT INTO cache(key, value, expires) VALUES($key, $by, $expires) ON CONFLICT(key) DO UPDATE SET value = CASE WHEN cache.expires > $now THEN CAST(cache.value AS INTEGER) + $by ELSE $by END, expires = CASE WHEN cache.expires > $now THEN cache.expires ELSE $expires END WHERE CASE WHEN cache.expires <= $now THEN 1 WHEN CAST(CAST(cache.value AS INTEGER) AS TEXT) = cache.value THEN 1 ELSE 0 END = 1 RETURNING CAST(value AS INTEGER) AS number".returning_opt<CachedNumber>()?
+    let added = sql"INSERT INTO cache(key, value, expires) VALUES($key, $by, $expires) ON CONFLICT(key) DO UPDATE SET value = CASE WHEN cache.expires > $now THEN CAST(cache.value AS INTEGER) + $by ELSE $by END, expires = CASE WHEN cache.expires > $now THEN cache.expires ELSE $expires END WHERE CASE WHEN cache.expires <= $now THEN 1 WHEN CAST(CAST(cache.value AS INTEGER) AS TEXT) <> cache.value THEN 0 WHEN $by > 0 THEN CASE WHEN CAST(cache.value AS INTEGER) <= 9223372036854775807 - $by THEN 1 ELSE 0 END WHEN $by < 0 THEN CASE WHEN CAST(cache.value AS INTEGER) >= -9223372036854775807 - 1 - $by THEN 1 ELSE 0 END ELSE 1 END = 1 RETURNING CAST(value AS INTEGER) AS number".returning_opt<CachedNumber>()?
     let .Some(row) = added else { fail sql.Error.Decode }
     row.number
 }
@@ -8215,7 +8246,7 @@ pub fn cache_many(keys: [str]) -> Vec<Option<str>> needs { sql.Db, std.sys.Clock
     while at < keys.len() {
         let batch: Vec<str> = []
         while at < keys.len() && batch.len() < CACHE_BATCH {
-            batch.push(keys[at].clone())
+            batch.push(storage_key(keys[at]))
             at += 1
         }
         let wanted = sql.in_list(sql.ident("key"), batch.view_of())
@@ -8223,7 +8254,7 @@ pub fn cache_many(keys: [str]) -> Vec<Option<str>> needs { sql.Db, std.sys.Clock
         for row in rows { found.insert(row.key.clone(), row.value.clone()) }
     }
     let values: Vec<Option<str>> = []
-    for i in 0..keys.len() { values.push(found.get_cloned(keys[i].clone())) }
+    for i in 0..keys.len() { values.push(found.get_cloned(storage_key(keys[i]))) }
     values
 }
 
@@ -8233,7 +8264,7 @@ pub fn cache_put_many(values: Vec<(str, str)>, seconds: i64) needs { sql.Db, std
     let expires = now_seconds() + seconds
     // One statement cannot change a row twice.
     let last = Map<str, str>.new()
-    for pair in values { last.insert(pair.0.clone(), pair.1.clone()) }
+    for pair in values { last.insert(storage_key(pair.0), pair.1.clone()) }
     let keys: Vec<str> = last.keys()
     keys.sort()
     let rows: Vec<sql.Query> = []
@@ -8295,8 +8326,11 @@ pub fn block_lock(name: str, seconds: i64, wait: i64) -> Option<str> needs { sql
     }
 }
 
+/// The row of the lock `name`.
+fn lock_key(name: str) -> str { storage_key("marrow_lock:$name") }
+
 fn take_lock(name: str, owner: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let key = "marrow_lock:$name"
+    let key = lock_key(name)
     let now = now_seconds()
     let expires = if seconds > 0 { now + seconds } else { 9_000_000_000_000 }
     sql"INSERT INTO cache(key, value, expires) VALUES($key, $owner, $expires) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires WHERE cache.expires <= $now".exec()? == 1
@@ -8304,7 +8338,7 @@ fn take_lock(name: str, owner: str, seconds: i64) -> bool needs { sql.Db, std.sy
 
 /// Releases the lock if `owner` still holds it, and says whether it did.
 pub fn release_lock(name: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let key = "marrow_lock:$name"
+    let key = lock_key(name)
     sql"DELETE FROM cache WHERE key = $key AND value = $owner".exec()? == 1
 }
 
@@ -8314,7 +8348,7 @@ pub fn release_lock(name: str, owner: str) -> bool needs { sql.Db } fails { sql.
 /// job's payload, to refresh or release the lock there.
 pub fn refresh_lock(name: str, owner: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if seconds < 0 { return false }
-    let key = "marrow_lock:$name"
+    let key = lock_key(name)
     let now = now_seconds()
     let expires = if seconds > 0 { now + seconds } else { 9_000_000_000_000 }
     sql"UPDATE cache SET expires = $expires WHERE key = $key AND value = $owner AND expires > $now".exec()? == 1
@@ -8322,12 +8356,12 @@ pub fn refresh_lock(name: str, owner: str, seconds: i64) -> bool needs { sql.Db,
 
 /// The owner token of whoever holds the lock, or `.None` when it is free.
 pub fn lock_owner(name: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    cache_get("marrow_lock:$name")?
+    cache_get(lock_key(name))?
 }
 
 /// Releases the lock whoever holds it.
 pub fn force_release_lock(name: str) needs { sql.Db } fails { sql.Error } {
-    let key = "marrow_lock:$name"
+    let key = lock_key(name)
     let _ = sql"DELETE FROM cache WHERE key = $key".exec()?
 }
 
@@ -8351,6 +8385,7 @@ pub struct CachedEntry {
 /// did. Zero seconds or less stores nothing.
 pub fn cache_add(key: str, value: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if seconds <= 0 { return false }
+    let key = storage_key(key)
     let now = now_seconds()
     let expires = now + seconds
     sql"INSERT INTO cache(key, value, expires) VALUES($key, $value, $expires) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires WHERE cache.expires <= $now".exec()? == 1
@@ -8362,12 +8397,14 @@ pub fn cache_has(key: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.E
 
 /// Takes the value out of the cache: of two callers, one gets it.
 pub fn cache_pull(key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = storage_key(key)
     let now = now_seconds()
     sql"DELETE FROM cache WHERE key = $key AND expires > $now RETURNING value".returning_opt<CachedValue>()?.map({ move row => row.value.clone() })
 }
 
 /// Gives an existing key `seconds` from now, and says whether there was one.
 pub fn cache_touch(key: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = storage_key(key)
     let now = now_seconds()
     let expires = now + seconds
     sql"UPDATE cache SET expires = $expires WHERE key = $key AND expires > $now".exec()? == 1
@@ -19103,6 +19140,16 @@ pub fn pg_sql(s: str) -> str {
     out.push(rest.to_owned())
     out
 }
+
+/// Moves the counter of `table`'s `id` past the highest id there. Call it
+/// after writing rows with ids of your own, as a seeder or an import does, or
+/// PostgreSQL gives one of them to a later insert. SQLite does that itself, so
+/// there it does nothing. Not while other requests insert into the table.
+pub fn sync_ids(table: str) needs { sql.Db } fails { sql.Error } {
+    if !on_postgres() { return }
+    let from = sql.ident(table)
+    let _ = sql"SELECT setval(pg_get_serial_sequence(quote_ident($table), 'id'), COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM $from".scalar<i64>()?
+}
 "## },
         File { path: "vendor/marrow/database/query.blood", text: r##"namespace marrow
 
@@ -19433,6 +19480,8 @@ pub fn Select.select_count(move q: Select, alias: str) -> Select {
 
 /// The total of a column. Read it into a `marrow.Decimal`: PostgreSQL adds
 /// whole numbers up into a decimal too. A group with no value gives null.
+/// SQLite adds a decimal column up in binary floating point, so 0.10 and 0.20
+/// give `0.30000000000000004` here; `sum` rounds that to the column's places.
 pub fn Select.select_sum(move q: Select, column: str, alias: str) -> Select {
     let name = column_ref(column)
     q.reading(sql"SUM($name)", alias)
@@ -19764,10 +19813,10 @@ pub fn Select.take(move q: Select, count: i64) -> Select {
     next
 }
 
-/// Leaves out the first `count` rows. Aggregates ignore it.
+/// Leaves out the first `count` rows; less than 0 is 0. Aggregates ignore it.
 pub fn Select.skip(move q: Select, count: i64) -> Select {
     let next = q
-    next.offset = count
+    next.offset = std.num.max(count, 0)
     next
 }
 
@@ -19827,7 +19876,9 @@ fn Select.rows(q: Select, limit: Option<i64>) -> sql.Query {
     let order = sql.order_by(q.orders)
     let offset = q.offset
     // Both databases want a limit before an offset.
-    let count = limit ?? (if offset > 0 { std.i64.MAX } else { -1 })
+    // A `take` below 0 limits nothing, and the offset still holds.
+    let asked = limit ?? -1
+    let count = if asked < 0 && offset > 0 { std.i64.MAX } else { asked }
     if count < 0 { return sql"$head $source $grouping $order" }
     sql"$head $source $grouping $order LIMIT $count OFFSET $offset"
 }
@@ -19879,8 +19930,33 @@ pub fn Select.sum<T: sql.FromVal>(move q: Select, column: str) -> Option<T> need
         let (summed, from) = q.totalled(column)
         let held = sql"SELECT CAST(pg_typeof(MIN($summed)) AS TEXT) $from".scalar<str>()?
         if kind == "numeric" && held != "numeric" { return sql"SELECT CAST(SUM($name) AS BIGINT) $source".scalar_opt<T>()? }
+    } else if q.decimal_places(column)? is .Some(places) {
+        // SQLite adds decimals up in binary floating point. A total of whole
+        // numbers stays one.
+        let (first, _) = q.totalled(column)
+        let (again, _) = q.totalled(column)
+        return sql"SELECT CASE WHEN typeof(SUM($first)) = 'real' THEN ROUND(SUM($again), $places) ELSE SUM($name) END $source".scalar_opt<T>()?
     }
     sql"SELECT SUM($name) $source".scalar_opt<T>()?
+}
+
+/// The places of a column that SQLite knows as `NUMERIC(total, places)` or, as
+/// generated resources declare it, `DECIMAL_TEXT(total, places)`.
+fn Select.decimal_places(q: Select, column: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let parts = column.split(".")
+    let table = if parts.len() == 2 { parts[0].clone() } else { q.table.clone() }
+    let name = parts[parts.len() - 1].clone()
+    let kind = ""
+    let wanted = std.text.ascii_lower_str(name)
+    for c in columns(table)? {
+        if std.text.ascii_lower_str(c.name) == wanted { kind = c.type_name.clone() }
+    }
+    let declared = std.text.ascii_upper_str(kind).replace(" ", "")
+    if !declared.starts_with("NUMERIC(") && !declared.starts_with("DECIMAL(") && !declared.starts_with("DECIMAL_TEXT(") { return .None }
+    let sizes = declared.replace(")", "").split(",")
+    if sizes.len() != 2 { return .None }
+    let places = sizes[1].clone()
+    try { .Some(std.num.parse_i64(places)?) } catch { _ => .None }
 }
 
 pub fn Select.min<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
@@ -35266,7 +35342,7 @@ pub fn dispatch_unique(name: str, payload: str, id: str, unique_for: i64 = 0, de
                 // The claim is this job's: only it gives it up.
                 let id = sql"SELECT id FROM jobs WHERE unique_key = $key ORDER BY id DESC LIMIT 1".scalar<i64>()?
                 let owner = "$id"
-                let lock_key = "marrow_lock:$key"
+                let lock_key = lock_key(key)
                 let _ = sql"UPDATE cache SET value = $owner WHERE key = $lock_key".exec()?
                 true
             }
@@ -35506,7 +35582,7 @@ fn release_claim(job: Job) needs { sql.Db } fails { sql.Error } {
 }
 
 fn release_claim_of(unique_key: str, id: i64) needs { sql.Db } fails { sql.Error } {
-    let key = "marrow_lock:$unique_key"
+    let key = lock_key(unique_key)
     let owner = "$id"
     let _ = sql"DELETE FROM cache WHERE key = $key AND (value = $owner OR value = '')".exec()?
 }

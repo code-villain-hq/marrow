@@ -1,0 +1,251 @@
+namespace marrow
+
+// Faults found by comparing PostgreSQL with SQLite.
+
+@derive(sql.Row, Model)
+pub struct HuntNote {
+    pub id: i64
+    pub title: str
+}
+
+@derive(sql.Row, Model)
+pub struct HuntPerson {
+    pub id: i64
+    pub firstName: str
+}
+
+@derive(sql.Row)
+struct HuntTotal {
+    total: Option<Decimal>
+}
+
+fn hunt_tables() -> Vec<sql.Migration> {
+    let all = every_table()
+    all.push(sql.Migration { version: 100, name: "hunt_notes", up: create_table("hunt_notes").id().string("title").build() })
+    all.push(sql.Migration { version: 101, name: "hunt_prices", up: create_table("hunt_prices").id().integer("shelf").decimal("price", 10, 2).integer("count").build() })
+    all.push(sql.Migration { version: 102, name: "hunt_people", up: create_table("hunt_people").id().string("\"firstName\"").build() })
+    all.push(sql.Migration { version: 103, name: "hunt_fees", up: "CREATE TABLE hunt_fees(id INTEGER PRIMARY KEY, price DECIMAL_TEXT(10, 2) NOT NULL)" })
+    all
+}
+
+/// Four requests that sign in with the right password at once, each taking its
+/// try back when done. Says how many were refused.
+fn sign_ins_at_once(address: str, now: i64) -> i64 needs { sql.Db, std.tasks.Tasks, std.sys.Clock } {
+    scope {
+        let a = fork { try one_sign_in(address, now) }
+        let b = fork { try one_sign_in(address, now) }
+        let c = fork { try one_sign_in(address, now) }
+        let d = fork { try one_sign_in(address, now) }
+        let refused: i64 = 0
+        for answer in [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move d)] {
+            assert answer.is_ok()
+            if !(answer.ok() ?? false) { refused += 1 }
+        }
+        refused
+    }
+}
+
+fn one_sign_in(address: str, now: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !take_login_attempt(address, now)? { return false }
+    // As long as checking a password, so that all four hold a try.
+    std.sys.Clock.sleep(std.time.millis(50))
+    take_back_attempt(address, now)?
+    true
+}
+
+fn uses_taken_back_at_once(key: str) needs { sql.Db, std.tasks.Tasks } {
+    scope {
+        let a = fork { try take_back(key) }
+        let b = fork { try take_back(key) }
+        let c = fork { try take_back(key) }
+        let d = fork { try take_back(key) }
+        for answer in [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move d)] {
+            assert answer.is_ok()
+        }
+    }
+}
+
+test "PostgreSQL: tries taken back at once are all taken back" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pgfix_takeback")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let _ = migrate(every_table())?
+            for _ in 0..10 {
+                assert sign_ins_at_once("ada@example.com", 1000) == 0
+                assert sql"SELECT COUNT(*) FROM login_attempts".scalar<i64>()? == 0
+                for _ in 0..4 { assert !too_many("password:1", 5, 60)? }
+                uses_taken_back_at_once("password:1")
+                assert limit_remaining("password:1", 5, 60)? == 5
+            }
+            drop_schema("marrow_t_pgfix_takeback")?
+        }
+    } }
+}
+
+fn check_odd_sign_in() needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.App } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    token_setup()?
+    let long = random_hex(4000)?
+    for email in ["a\\u0000@example.com", "$long@example.com"] {
+        let body = "{\"email\":\"$email\",\"password\":\"wrong\",\"device_name\":\"p\"}"
+        assert http.call(.Post, "/api/tokens", "", body).status == 422
+    }
+    assert sql"SELECT COUNT(*) FROM login_attempts".scalar<i64>()? == 0
+    assert stored_email("ada\0@example.com")? is .None
+}
+
+test "an email no account can have is no account" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, TokenPages, sql.sqlite.Memory } {
+        check_odd_sign_in()?
+    }
+}
+
+test "PostgreSQL: an email no account can have is no account" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pgfix_email")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } { provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, TokenPages } {
+            check_odd_sign_in()?
+            drop_schema("marrow_t_pgfix_email")?
+        } }
+    } }
+}
+
+/// The column sum, as text.
+fn price_sum(move q: Select) -> str needs { sql.Db } fails { sql.Error } {
+    let found = q.sum<Decimal>("price")?
+    (found ?? decimal("none")).text
+}
+
+fn check_builder() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let _ = migrate(hunt_tables())?
+
+    let _ = sql"INSERT INTO hunt_prices(shelf, price, count) VALUES(1, 0.10, 2), (1, 0.20, 3), (2, 100.10, 4), (2, -100.00, 5)".exec()?
+    let first = price_sum(query("hunt_prices").where_eq("shelf", 1i64))?
+    assert decimal_value(first, 2) == "0.30"
+    let second = price_sum(query("hunt_prices").where_eq("shelf", 2i64))?
+    assert decimal_value(second, 2) == "0.10"
+    assert decimal_value(price_sum(query("hunt_prices").distinct().select(["price"]))?, 2) == "0.40"
+    assert price_sum(query("hunt_prices").where_eq("shelf", 3i64))? == "none"
+    assert query("hunt_prices").sum<i64>("count")? is .Some(n) && n == 14
+    let qualified = query("hunt_prices").where_eq("shelf", 1i64).sum<Decimal>("hunt_prices.price")?
+    assert decimal_value((qualified ?? decimal("none")).text, 2) == "0.30"
+
+    let _ = sql"INSERT INTO hunt_fees(price) VALUES('0.10'), ('0.20')".exec()?
+    assert decimal_value(price_sum(query("hunt_fees"))?, 2) == "0.30"
+
+    // A row given its own id, then one that is not.
+    let _ = upsert("hunt_notes", ["id"], [("id", sql.int(7)), ("title", sql.text("seeded"))])?
+    sync_ids("hunt_notes")?
+    let next = HuntNote.create(HuntNote { id: 0, title: "next" })?
+    assert next.id == 8
+    let _ = sql"DELETE FROM hunt_notes".exec()?
+    sync_ids("hunt_notes")?
+    assert HuntNote.create(HuntNote { id: 0, title: "again" })?.id >= 1
+
+    // A mixed-case column, named in quotes by the migration.
+    let person = HuntPerson.create(HuntPerson { id: 0, firstName: "Ada" })?
+    assert person.firstName == "Ada"
+    assert HuntPerson.query().where_eq("firstName", "Ada").count()? == 1
+
+    for title in ["a", "b", "c"] { let _ = HuntNote.create(HuntNote { id: 0, title: title.clone() })? }
+    let total = HuntNote.query().count()?.to_u64()
+    assert HuntNote.query().order_by("id").take(2).skip(-1).all<HuntNote>()?.len() == 2
+    assert HuntNote.query().order_by("id").skip(-1).all<HuntNote>()?.len() == total
+    assert HuntNote.query().order_by("id").take(-1).skip(1).all<HuntNote>()?.len() == total - 1
+}
+
+/// Keys and values too long for an index, and counters at their ends.
+fn check_cache() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let _ = migrate(every_table())?
+    let long = random_hex(2000)?
+    let other = "${long}x"
+    cache_put(long, "v", 60)?
+    assert cache_get(long)? is .Some(v) && v == "v"
+    assert cache_get(other)? is .None
+    assert !cache_add(long, "w", 60)? && cache_add(other, "w", 60)?
+    assert cache_touch(long, 60)?
+    let many = cache_many([long.clone(), "none", other.clone()])?
+    assert many[0] is .Some(a) && a == "v"
+    assert many[1] is .None && many[2] is .Some(_)
+    assert cache_pull(other)? is .Some(w) && w == "w"
+    cache_put_many([(other.clone(), "1")], 60)?
+    assert cache_increment(other, 60)? == 2
+    cache_forget(other)?
+    assert cache_get(other)? is .None
+    let shop = prefixed_cache("shop:")
+    shop.put(long, "v", 60)?
+    assert shop.flush()? == 1
+    let owner = lock(long, 60)? ?? ""
+    assert !owner.is_empty() && lock(long, 60)? is .None
+    assert lock_owner(long)? is .Some(held) && held == owner
+    assert refresh_lock(long, owner, 60)? && release_lock(long, owner)?
+    assert lock(long, 60)? is .Some(_)
+    force_release_lock(long)?
+    assert lock_owner(long)? is .None
+    // A job's claim is under the same kind of key, and ends with the job.
+    assert dispatch_unique("report", "", long)?
+    assert !dispatch_unique("report", "", long)?
+    let .Some(job) = reserve_job()? else {
+        assert false
+        return
+    }
+    finish_job(job)?
+    assert dispatch_unique("report", "", long)?
+
+    for (at, by) in [("9223372036854775807", 1i64), ("-9223372036854775808", -1i64), ("9223372036854775000", 1000i64)] {
+        cache_put("edge", at, 60)?
+        let refused = try cache_increment("edge", 60, by)
+        assert refused.is_err()
+        assert cache_get("edge")? is .Some(kept) && kept == at
+    }
+    cache_put("edge", "9223372036854775806", 60)?
+    assert cache_increment("edge", 60)? == 9223372036854775807
+    assert cache_decrement("edge", 60)? == 9223372036854775806
+}
+
+test "sums, ids, mixed-case columns and negative pages" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } { check_builder()? }
+}
+
+test "long keys and counters at their ends" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } { check_cache()? }
+}
+
+test "PostgreSQL: sums, ids, mixed-case columns and negative pages" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pgfix_builder")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            check_builder()?
+            drop_schema("marrow_t_pgfix_builder")?
+        }
+    } }
+}
+
+test "PostgreSQL: long keys and counters at their ends" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pgfix_cache")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            check_cache()?
+            drop_schema("marrow_t_pgfix_cache")?
+        }
+    } }
+}
