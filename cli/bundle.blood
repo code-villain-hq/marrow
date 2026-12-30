@@ -376,6 +376,7 @@ pub fn migrations() -> Vec<sql.Migration> {
     all.append_move(marrow.job_context_migrations(32))
     all.append_move(marrow.locale_migrations(33))
     all.append_move(marrow.limit_index_migrations(35))
+    all.append_move(marrow.limit_cleanup_migrations(36))
     // marrow:migrations
     all
 }
@@ -6368,6 +6369,19 @@ pub fn limit_index_migrations(first: i64) -> Vec<sql.Migration> {
     }]
 }
 
+/// Indexes for the removal of old rows that a throttle or sign-in limit does on
+/// each request, for all addresses at once, so that PostgreSQL and, for the
+/// throttles, SQLite read the expired rows and not the whole table. The second
+/// holds only the rows of sign-in limits, which expire in a minute and not a
+/// day; PostgreSQL uses it, SQLite does not. Uses version `first`.
+pub fn limit_cleanup_migrations(first: i64) -> Vec<sql.Migration> {
+    [sql.Migration {
+        version: first,
+        name: "add_limit_cleanup_indexes",
+        up: "CREATE INDEX rate_hits_at ON rate_hits(at); CREATE INDEX rate_hits_client_at ON rate_hits(at) WHERE substr(key, 1, 7) = 'client:'",
+    }]
+}
+
 /// The most a client address can take of a rate key.
 const MAX_ADDRESS_BYTES: u64 = 64
 
@@ -6411,7 +6425,7 @@ fn take_back(key: str) needs { sql.Db } fails { sql.Error } {
     let delete = if on_postgres() {
         sql"DELETE FROM rate_hits WHERE ctid = (SELECT ctid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)"
     } else {
-        sql"DELETE FROM rate_hits WHERE rowid = (SELECT rowid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)"
+        sql"DELETE FROM rate_hits WHERE key = $key AND rowid = (SELECT rowid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)"
     }
     let _ = delete.exec()?
 }
@@ -6553,7 +6567,14 @@ fn client_limited(req: http.Request, config: SessionConfig, action: str, max: i6
     }
     // Addresses come and go, so their old rows are removed here for all of them.
     let since = std.sys.Clock.wall().ns / 1_000_000_000 - 60
-    let _ = sql"DELETE FROM rate_hits WHERE substr(key, 1, 7) = 'client:' AND at <= $since".exec()?
+    // Throttles keep rows for up to a day, so nearly all are older than a minute:
+    // `+at` keeps SQLite from reading them one by one through `rate_hits_at`.
+    let cleanup = if on_postgres() {
+        sql"DELETE FROM rate_hits WHERE substr(key, 1, 7) = 'client:' AND at <= $since"
+    } else {
+        sql"DELETE FROM rate_hits WHERE substr(key, 1, 7) = 'client:' AND +at <= $since"
+    }
+    let _ = cleanup.exec()?
     too_many("client:$action:$address", max, 60)?
 }
 
@@ -16228,6 +16249,8 @@ fn set_links(table: str, own: str, id: sql.Val, other: str, links: Vec<(sql.Val,
     sql.tx_write(|mut tx: sql.Tx| -> KeyChanges<sql.Val> {
         provide { sql.InTx(tx.id()) } {
             let changes = apply_keys(table, own, id.clone(), other, wanted, false)?
+            // Those attached or already listed as updated.
+            let noted = keys_of(changes.attached.view_of())
             for link in links {
                 let (key, values) = link
                 if values.is_empty() { continue }
@@ -16246,20 +16269,18 @@ fn set_links(table: str, own: str, id: sql.Val, other: str, links: Vec<(sql.Val,
                 let record = sql.bind(id.clone())
                 let linked = sql.bind(key.clone())
                 let _ = sql"UPDATE $from SET $assigned WHERE $mine = $record AND $theirs = $linked".exec()?
-                if !key_held(changes.attached, key) && !key_held(changes.updated, key) { changes.updated.push(key.clone()) }
+                if noted.insert(key_text(key)) { changes.updated.push(key.clone()) }
             }
             changes
         }
     })?
 }
 
-/// Whether the list has the key: a whole number or text.
-fn key_held(list: [sql.Val], key: sql.Val) -> bool {
-    let wanted = key_text(key)
-    for value in list {
-        if key_text(value) == wanted { return true }
-    }
-    false
+/// The keys of the list, each a whole number or text, to look up in.
+fn keys_of(list: [sql.Val]) -> Set<str> {
+    let keys: Set<str> = Set.new()
+    for value in list { let _ = keys.insert(key_text(value)) }
+    keys
 }
 
 fn key_text(value: sql.Val) -> str {
@@ -16283,11 +16304,13 @@ fn apply_keys(table: str, own: str, id: sql.Val, other: str, ids: Vec<sql.Val>, 
     }
     let attached: Vec<sql.Val> = []
     let detached: Vec<sql.Val> = []
-    let given: Vec<sql.Val> = []
+    let held = keys_of(linked.view_of())
+    let given: Set<str> = Set.new()
     for wanted in ids {
-        given.push(wanted.clone())
-        if key_held(attached, wanted) || key_held(detached, wanted) { continue }
-        if !key_held(linked, wanted) {
+        // A key given twice counts once.
+        let text = key_text(wanted)
+        if !given.insert(text.clone()) { continue }
+        if !held.contains(text) {
             attached.push(wanted.clone())
         } else if toggle {
             detached.push(wanted.clone())
@@ -16295,7 +16318,7 @@ fn apply_keys(table: str, own: str, id: sql.Val, other: str, ids: Vec<sql.Val>, 
     }
     if !toggle {
         for have in linked {
-            if !key_held(given, have) { detached.push(have.clone()) }
+            if !given.contains(key_text(have)) { detached.push(have.clone()) }
         }
     }
     for gone in detached {
@@ -19525,7 +19548,7 @@ fn is_marrows(name: str) -> bool {
         "create_cache", "create_jobs", "create_rate_hits", "add_token_expiry", "create_features", "create_feature_values",
         "create_notifications", "create_broadcasts", "create_workflow_steps", "create_workflow_runs", "create_workflow_signals",
         "add_job_options", "create_job_batches", "add_job_queue", "add_job_timeout", "add_job_context", "add_job_failed_at",
-        "add_job_limits", "add_batch_times", "add_limit_indexes",
+        "add_job_limits", "add_batch_times", "add_limit_indexes", "add_limit_cleanup_indexes",
     ]
     // `username_migrations` names its two after the app's column.
     names.contains(name) || name.starts_with("add_user_") || name.starts_with("unique_user_")
@@ -19562,6 +19585,7 @@ fn missing_migrations(migrations: Vec<sql.Migration>) -> Vec<str> {
         ("add_job_context", "job_context_migrations(32)"),
         ("add_user_locale", "locale_migrations(33)"),
         ("add_limit_indexes", "limit_index_migrations(35)"),
+        ("add_limit_cleanup_indexes", "limit_cleanup_migrations(36)"),
     ]
     for (name, call) in added {
         if !has_name(migrations, name) { lines.push("missing  add `all.append_move(marrow.$call)` to database/migrations.blood (see UPGRADE.md)") }
@@ -24352,14 +24376,40 @@ fn Routes.check_table(r: Routes) fails { http.RouteConflict } {
 
 /// `register` without its checks, for a table that has passed them.
 fn Routes.add_to(r: Routes, mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    for i in 0..r.list.len() {
-        let route = r.list.get_cloned(i) ?? continue
-        if route.fallback { continue }
-        // Room for one file of `store_upload`'s limit and the other fields.
-        let limit: Option<u64> = if route.max_body is .Some(bytes) { .Some(bytes) } else if route.uploads { .Some(6_000_000) } else { .None }
-        let policy = http.RoutePolicy { max_body: limit }
-        b.add(route.method, route.pattern, route.id, policy)?
+    for i in 0..r.list.len() { r.add_route(i, mut b)? }
+}
+
+fn Routes.add_route(r: Routes, i: u64, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let route = r.list.get_cloned(i) ?? return
+    if route.fallback { return }
+    // Room for one file of `store_upload`'s limit and the other fields.
+    let limit: Option<u64> = if route.max_body is .Some(bytes) { .Some(bytes) } else if route.uploads { .Some(6_000_000) } else { .None }
+    let policy = http.RoutePolicy { max_body: limit }
+    b.add(route.method, route.pattern, route.id, policy)?
+}
+
+/// Whether `pattern` could match `path`: the path starts with the text before
+/// its first parameter or `*`, less any `/` that ends it.
+fn could_match(pattern: str, path: [u8]) -> bool {
+    let fixed: u64 = 0
+    while fixed < pattern.len() && pattern.byte(fixed) != '{' && pattern.byte(fixed) != '*' { fixed += 1 }
+    while fixed > 0 && pattern.byte(fixed - 1) == '/' { fixed -= 1 }
+    if fixed > path.len() { return false }
+    for i in 0..fixed {
+        if path[i] != pattern.byte(i) { return false }
     }
+    true
+}
+
+/// A router of the routes that could match `path`, of any method: it answers
+/// for that path as the whole table's does, and takes a small part of the time
+/// to build.
+fn Routes.router_for(r: Routes, path: [u8]) -> http.Router fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    for i in 0..r.list.len() {
+        if could_match(r.list[i].pattern, path) { r.add_route(i, mut b)? }
+    }
+    b.compile()?
 }
 
 /// The middleware to run for a route id. Routes that share an id by mistake
@@ -24553,11 +24603,9 @@ pub fn spoof_method(mut req: http.Request, routes: Routes) {
     req.route_id = http.NO_ROUTE
     req.match_status = 404
     req.param_count = 0
-    let b = http.RouterBuilder.new()
     let router = try {
         // Checked when the app started.
-        routes.add_to(mut b)?
-        b.compile()?
+        routes.router_for(req.path())?
     } catch {
         // The same table builds the app's router, so none of these can happen;
         // were one to, the request stays unmatched.
@@ -27002,8 +27050,8 @@ pub struct Upload {
 /// The file sent in field `name`, or `.None` when none was chosen.
 pub fn upload(req: http.Request, name: str) -> Option<Upload> {
     let found = uploads(req, name)
-    if found.is_empty() { return .None }
-    .Some(Upload { filename: found[0].filename.clone(), bytes: found[0].bytes.clone() })
+    // Moved out: a copy would be as large as the file.
+    try { .Some(found.remove(0)?) } catch { std.NotFound => .None }
 }
 
 /// Every file sent in field `name`, as `<input type="file" multiple>` sends
@@ -27014,8 +27062,7 @@ pub fn uploads(req: http.Request, name: str) -> Vec<Upload> {
     let found: Vec<Upload> = []
     for part in parts(body, boundary) {
         if part.name != name || part.filename.is_empty() { continue }
-        let bytes: Vec<u8> = Vec.with_capacity(part.to - part.from)
-        for i in part.from..part.to { bytes.push(body[i]) }
+        let bytes = std.slice.to_vec(body[part.from..part.to])
         found.push(Upload { filename: part.filename.clone(), bytes })
     }
     found
