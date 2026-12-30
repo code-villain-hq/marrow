@@ -477,6 +477,12 @@ A SIGTERM sent after "warmed" but before the server listens ends the process wit
 
 On a new SQLite file, servers started at the same moment could all stop after five seconds with `Error.Busy`. In `main.blood`, in the `serve` branch, copy the two lines with `marrow.start_again` from `starter/main.blood` to just before the `provide` block that migrates.
 
+## Security fixes
+
+- **`session.login` is gone.** A sign-in it made was never recorded, so signing out and "Sign out everywhere else" left a copy of its cookie signed in. Call `marrow.sign_in(req, mut session, user, version, remember)` instead. Cookies `login` already made keep working until they expire; `marrow.sign_out_others` or a password change ends them.
+- **An `https://` `APP_URL` without `APP_HTTPS` sent the session cookie without `Secure`.** In `main.blood`, use `flag("APP_HTTPS", marrow.served_over_https())`, as `starter/main.blood` does. An `APP_HTTPS=false` you have set stays off.
+- An account can change its email address three times an hour. Nothing to change.
+
 ## Flags switched off
 
 `feature:off` now overrides stored per-scope values and resolvers. A flag that an app switched off earlier, and gave to some users with `activate_feature`, is off for them too: run `feature:on name` or `feature:purge name`.
