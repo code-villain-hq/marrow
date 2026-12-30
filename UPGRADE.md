@@ -14,6 +14,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **No "API tokens" link in an app without an API:** in `app.blood`, end `without_environment` with `bare.for_routes(routes.table())` in place of `bare`, as a new app does (or set `api_tokens: false` in the `SessionConfig` of `main.blood`). Without the edit the menu shows the link, as before. Tables and page links are now styled by the built-in layout, and the links are in `<nav class="pages">`; a test that looked for a bare `<nav>` around them needs the class.
 
+**Error messages read with labels:** a form's list of errors now says "Title can't be blank" and "Category can't be blank" where it said `title` and `category_id`, and a test that looks for the old text needs the new one. `FieldError.field` and `message`, and the JSON answers, are unchanged, except that text which is no number at all is now told "must be a whole number" without the range. Pages and handlers generated earlier are yours and keep their raw names.
+
 **An app made before Blood 0.0.28** also follows [Blood 0.0.28](#blood-0028) below, together with the steps here.
 
 **A second guard and breached passwords** are opt-in (see the README): nothing changes without them. Password hashes of the `$argon2id$` form, as PHP and Laravel write, can now be copied into `users.password`; each is replaced by Marrow's own at the next sign-in. bcrypt hashes cannot be read.
