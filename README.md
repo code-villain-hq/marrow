@@ -527,7 +527,7 @@ Apps made before this need `marrow.require_mail_settings()?` at the start of `se
 
 ## Mail extras
 
-`marrow.Mail` also takes `cc`, `bcc`, `reply_to` and `inline`: `inline: [marrow.attach("logo.png", bytes, "image/png")]` shows as `<img src="cid:logo.png">`. For display names write `Name <address>`, which `marrow.mail_to(name, address)` does, and `and_to: [..]` adds recipients to the `To` header. An address holding spaces, line breaks, commas or angle brackets, or a name holding line breaks or angle brackets, stops the message. So does a line break in the date, or a space, line break or angle bracket in the Message-ID, given to `smtp_message`.
+`marrow.Mail` also takes `cc`, `bcc`, `reply_to` and `inline`: `inline: [marrow.attach("logo.png", bytes, "image/png")]` shows as `<img src="cid:logo.png">`. For display names write `Name <address>`, which `marrow.mail_to(name, address)` does, and `and_to: [..]` adds recipients to the `To` header. An address holding spaces, line breaks, commas or angle brackets, or a name holding line breaks or angle brackets, stops the message. So does a line break in the date, or a space, line break or angle bracket in the Message-ID, given to `smtp_message`. A long subject is folded, and plain text with a line over 998 bytes is sent in base64. Connecting, signing in and the commands may take 30 seconds together; the message then gets a second more for each 100 KiB and the server's answer two minutes, within 270 seconds for the whole delivery, attachment downloads included.
 
 **Your own templates.** A template is a function in your app that returns `html.Html`, so every value in it is escaped. `marrow.mail_button(url, label)` (links only `http`, `https` and `mailto`), `marrow.mail_panel(content)` and `marrow.mail_table(headings, rows)` are ready-made pieces.
 
@@ -839,7 +839,7 @@ The field types are:
 | `str`, `i64` | `unique: "table.column"`, or `"table"` for the column of the field's name |
 | `str`, `i64`, `Vec<str>` | `exists: "table.column"`, or `"table"` by its `id`; on a list, of every item |
 
-`unique` and `exists` need the database, which `from_params` does not use: it notes what to look up, and `validated`, `validated_with` or `errors.check_database()?` does the looking. Until then `errors.is_empty()` is false, so after `from_params` of your own call `check_database` before any check that waits for `is_empty`. In a form request's `rules` and in the closure of `validated_with`, which run before the lookups, `is_empty` speaks of the other rules' errors only, and the input is still refused if a lookup then fails. A blank value, or one already wrong, is not looked up. To let an edited record keep its value, call `errors.ignore("email", user.id)` in the closure of `validated_with`, with the id of a record you loaded. A condition (`unique_where`) is written there as a call. As with the calls, two requests can both pass before either writes: keep the unique index. Each item of a list with `exists` is one query, so give the list a `max`.
+`unique` and `exists` need the database, which `from_params` does not use: it notes what to look up, and `validated`, `validated_with` or `errors.check_database()?` does the looking. Until then `errors.is_empty()` is false, so after `from_params` of your own call `check_database` before any check that waits for `is_empty`. In a form request's `rules` and in the closure of `validated_with`, which run before the lookups, `is_empty` speaks of the other rules' errors only, and the input is still refused if a lookup then fails. A blank value, or one already wrong, is not looked up. To let an edited record keep its value, call `errors.ignore("email", user.id)` in the closure of `validated_with`, with the id of a record you loaded (`errors.ignore_key(..)` for a text id such as a UUID, and `errors.unique_except(..)` where you call `unique` yourself). A condition (`unique_where`) is written there as a call. As with the calls, two requests can both pass before either writes: keep the unique index. Each item of a list with `exists` is one query, so give the list a `max`.
 
 Other rules are written as calls on `errors`: the `required_*`, `prohibited*`, `present` and `missing` families, the rules against today, `timezone`, `password`, `current_password`, `date_format`, `decimal` and rules of your own.
 
@@ -913,7 +913,7 @@ errors.starts_with("phone", phone, ["+47"])             // `ends_with`, `not_one
 errors.digits("pin", pin, 4)                            // `digits_between`
 errors.between("rating", rating, 0.0, 5.0)
 errors.gt("max", max, ("min", min))                     // `gte`, `lt`, `lte`
-errors.after("ends_on", ends_on, ("starts_on", starts)) // `before`, `after_or_equal`, `before_or_equal`
+errors.after("ends_on", ends_on, ("starts_on", starts)) // `before`, `after_or_equal`, `before_or_equal`; dates, or RFC 3339 on both sides
 errors.required_unless("reason", reason, approved)      // `required_without`
 errors.prohibited_if("coupon", coupon, trial)           // `prohibited`
 errors.ip("address", address)                           // `json`
