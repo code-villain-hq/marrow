@@ -22,6 +22,14 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **A long queue:** add `all.append_move(marrow.job_index_migrations(34))` to `database/migrations.blood` and run `migrate`, so that taking a job does not read the whole `jobs` table. It needs the queue and queue name migrations. Building the indexes holds up writes while it runs.
 
+**Outgoing requests from an app made earlier.** An app works as before without these edits, and new tests that the `marrow` command writes compile either way. To have what a new app has, copy from one:
+
+1. In `main.blood`: add `http.Client`, `http.HostLookup` to the `needs` of `serve_app` and `marrow.BadSetting` to its `fails`; read `let allowed = marrow.allowed_hosts()?` before `marrow.stop_signals()` and provide `marrow.AllowHosts(allowed)` with `App.Web(config)`; add `marrow.AllowHosts(marrow.allowed_hosts()?)` where `run_console` is provided.
+2. Add `http.Client` to the `needs`, and `http.ClientError` to the `fails`, of `dispatch` and `answer` in `routes/web.blood` and of `handle` (`needs` only), `dispatch` and `answer` in `routes/api.blood`; add `http.Client` to the `needs` of `App.Web`, `through_global` and `answer` in `app.blood`, and the `http.ClientError` arms to the `catch` in `app.blood` and `routes/api.blood`.
+3. In tests that provide `App.Web`, also provide `http.Client.Stub(http.ClientStubConfig.empty())`.
+
+If you gave the server `http.Client.Reactor` with `allow_private_ips: true` to reach a service of your own, provide `http.Client.Live` again and list that service in `HTTP_ALLOW`.
+
 ## 1. Back up and stop
 
 Stop the server, the `queue:work` workers and cron, then copy the database:
