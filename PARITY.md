@@ -15,7 +15,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 |---|---|---|
 | Installation | Done | `marrow new` |
 | Directory structure | Done | same folders |
-| Configuration | Partial | environment and `.env`; no config files |
+| Configuration | Partial | environment and `.env`, read into typed structs in `configuration/` with checked readers; no config files (TOML) |
 | Development | Partial | `blood run`, `blood test`; no watcher |
 | Request lifecycle | Partial | one application layer, `app.blood` |
 | Service container | Blood | `provide` and `needs` |
@@ -64,12 +64,12 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | HTTP client | Partial | `marrow.Http` on `pkg/http`: base URL, headers, tokens, query, JSON and form bodies, timeout, retries, redirects; fakes and assertions on `http.Client.Stub`; no multipart, pools, concurrent batches helper or middleware |
 | WebSockets | Blood | `pkg/http` |
 | Concurrency and tasks, Processes | Partial | `marrow.Process` runs a program with a list of arguments, a directory, environment and timeout, with fakes; no input pipe, pools or background processes. Requests are served on several threads with connection and time limits; `std.tasks` and `marrow.together` run work beside each other, only as far as threads are spare; no async, so hashing and queries hold their thread |
-| Feature flags | Partial | on or off for everyone (`feature:on`, `feature:off`), and text or on/off values per user or other scope, resolved once and kept (`feature_value`, `activate_feature`, `set_feature_everyone`, `feature:purge`); flags are names in calls, not declared, so there is no route middleware, eager loading or sharing with pages |
+| Feature flags | Partial | on or off for everyone (`feature:on`, `feature:off`), and text or on/off values per user or other scope, resolved once and kept (`feature_value`, `activate_feature`, `set_feature_everyone`, `feature:purge`); route middleware (all, any, or redirect) and test fakes; flags are names in calls, not declared, so there is no eager loading or sharing with pages |
 | Localization | Partial | `lang/<locale>.txt` or `.json` and `Accept-Language`; placeholders and plural forms; validation errors and flash messages of built-in and generated forms are translated once `SessionConfig.languages` is set, with a fallback language. Built-in auth, account, token, two-factor and notification pages and `abort_page` are translated; sign-in emails and `Languages.t` for the app's own; translated 403, 404 and 500 pages; `.txt` and flat or nested JSON files; `session.set_locale` kept in the session and on the account. No plural objects in JSON, public pages are not translated |
 | Events | Partial | variants of an app enum with listeners registered by name (`events/listeners.blood`), run in order or queued with their own delay, tries, backoff and queue; a failure stops the rest; fakes for all, some or all but some events. Listeners are named, as Blood cannot store a function with effects; no discovery, subscribers, `should_queue` hook (leave the listener out of the list instead), queued listener `failed` hook or middleware, and no holding of unqueued listeners until a transaction commits. Authentication events reach listeners in new apps (`events.heard`); apps made earlier add the call |
 | Workflows | Partial | runs with status, cancel, retry, sleep and signals on the queue; steps can be faked and runs asserted in tests; no child workflows or attributes |
 | Broadcasting | Partial | public and `private-` channels over server-sent events (`serve_broadcasting`, `broadcast`, `broadcast_private`), private ones refused unless the app's `marrow.Channels` allows them, checked again per message and ended by signing out; sent after commit, from web and queue workers. No presence channels, WebSockets, Pusher or Echo protocol, broadcastable event classes, `toOthers`, client events, API-token streams or replay of missed messages |
-| Package development | Blood | Blood packages |
+| Package development | Blood | Blood packages; `bootstrap/providers.blood` takes a package's routes and commands, and the app calls its handlers |
 
 ## Database and models
 
