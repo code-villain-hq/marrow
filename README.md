@@ -223,7 +223,7 @@ if req.route_id() == POSTS_ARCHIVE { return posts_archive.handle(built.integer(r
 ```
 
 - A type is `integer` (an `i64`), `uuid` (lowercase) or `text`, which is the default. A method other than `get` also gets the `auth` middleware. `integer` and `uuid` parts get `where_number` and `where_uuid`, so `route:urls` types them; `where_number` refuses negative numbers, so remove that line if the route takes them.
-- A path that is taken is refused before anything is written: the same method and path as any route of the app (the sign-in ones, resources and packages included), or the same path for another method with other parameter names. To see them it builds the app and asks its `route:list`, so the app must build. A clash you write by hand stops the server at start-up, and `marrow.test_client` fails on it.
+- A path that is taken is refused before anything is written: the same method and path as any route of the app (the sign-in ones, resources and packages included), or the same path for another method with other parameter names; so is `GET /_account`, which serves the account menu, and a name that a package of `package.lock` has (such as `schedule` or `regex`). To see them it builds the app and asks its `route:list`, so the app must build. A clash you write by hand stops the server at start-up, and `marrow.test_client` fails on it.
 - A parameter cannot be named `http`, `html`, `marrow`, `sql` or `std`, which would hide that namespace in the handler.
 - `routes.text`, `integer` and `uuid` work on any route you write yourself. A value that does not parse is a 404. A name the route does not have, or a `{name?}` part left out of the path, is a 500 that the report names. Read an optional part with `optional_text`, `optional_integer` or `optional_uuid`.
 - Text is percent-decoded once (`req.param` gives it as sent). Do not use it as a file name without checking it. The server itself refuses an encoded `/` (400).
@@ -775,7 +775,7 @@ marrow.island("counter", "5", html"<p>Count: 5</p>")   // name, props, server HT
 BLOOD_WASM_LD=/path/to/wasm-ld marrow build
 ```
 
-Only a page with an island loads `/islands.js`, preloads the module and allows `'wasm-unsafe-eval'`. The server HTML stays if JavaScript or the module fails. An app without `islands/` needs no `wasm-ld`. The island's `render` sets HTML: escape text of your own. `std.sys.Clock` and `std.sys.Random` do not link for wasm in Blood 0.0.26.
+Only a page with an island loads `/islands.js`, preloads the module and allows `'wasm-unsafe-eval'`. The server HTML stays if JavaScript or the module fails. An app without `islands/` needs no `wasm-ld`. A build that is refused says why on stderr, such as an island that did not compile. The island's `render` sets HTML: escape text of your own. `std.sys.Clock` and `std.sys.Random` do not link for wasm in Blood 0.0.26.
 
 ## Errors and validation
 
