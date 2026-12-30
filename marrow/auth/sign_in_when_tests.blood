@@ -1,0 +1,122 @@
+namespace marrow
+
+// The app's own condition on who may sign in, and guards for its own kinds of
+// caller.
+
+fn when_config() -> SessionConfig {
+    let config = testing_config()
+    config.sign_in_when = .Some(sql"active = 1")
+    config
+}
+
+/// The sign-in pages, "auth.basic", and two guards: a "client" of the app's
+/// own, numbered as account 1 is, and a user's key.
+layer WhenPages: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth_routes(mut b)?
+        b.add(.Get, "/api/basic", 1)?
+        b.add(.Get, "/api/client", 2)?
+        b.add(.Get, "/api/client-then-user", 3)?
+        b.add(.Get, "/client", 4)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = when_config()
+        if auth_api(req, config) is .Some(answer) { return answer }
+        let route = req.route_id()
+        if route >= 1 && route <= 4 {
+            let session = api_session(config)
+            return try {
+                if route == 1 {
+                    if route_middleware(req, "auth.basic", mut session)? is .Some(refused) { return refused }
+                    return created(ApiError { message: signed_in(session)?.name })
+                }
+                let found: Option<i64> = if req.header("x-client-key") == .Some("right") { .Some(1) } else { .None }
+                if request_guard_for(req, "auth:client", "client", found, mut session, "orders:read")? is .Some(refused) { return refused }
+                if route == 3 {
+                    if request_guard(req, "auth:key", user_by_id(1)?, mut session)? is .Some(refused) { return refused }
+                }
+                let client = session.guarded("client") ?? 0
+                let other = session.guarded("device") ?? 0
+                let user = match current_user(session)? {
+                    .Some(found) => found.id
+                    .None => 0
+                }
+                let may = session.has_scope("orders:read")
+                created(ApiError { message: "client $client device $other user $user may $may" })
+            } catch {
+                Abort { status, message, errors } => abort_response(req, status, message, errors)
+                e => server_error()
+            }
+        }
+        let session = try { Session.open(req, config)? } catch {
+            e => return server_error()
+        }
+        if !session.allows(req) { return forbidden() }
+        match auth(req, mut session, config) {
+            .Some(answer) => session.save(answer, config)
+            .None => not_found()
+        }
+    }
+}
+
+/// Ada is active and Bob is not; both have the password "long enough pass".
+priv fn when_setup() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let all = token_setup_migrations()
+    all.append_move(token_migrations(20))
+    // A new account is not active until the app says so.
+    all.push(sql.Migration { version: 30, name: "add_active", up: "ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 0" })
+    let _ = sql.migrate(all)?
+    let hashed = hash_password("long enough pass", testing_cost())?
+    let _ = sql"INSERT INTO users(name, email, password, active) VALUES('Ada', 'ada@example.com', $hashed, 1), ('Bob', 'bob@example.com', $hashed, 0)".exec()?
+}
+
+fn when_form(email: str) -> str { "_token=t&email=$email%40example.com&password=long+enough+pass" }
+
+test "an account that fails the app's condition is refused as a wrong password is" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, WhenPages } {
+        when_setup()?
+        let guest = headers_for(test_cookie(Session.new("t", TEST_EXPIRY)))
+        let refused = http.call(.Post, "/login", guest, when_form("bob"))
+        assert refused.status == 303
+        assert (refused.header("Location") ?? "") == "/login"
+        assert (http.call(.Post, "/login", guest, when_form("ada")).header("Location") ?? "") == "/"
+        let body = "{\"email\":\"bob@example.com\",\"password\":\"long enough pass\",\"device_name\":\"phone\"}"
+        let token = http.call(.Post, "/api/tokens", "content-type: application/json\r\n", body)
+        assert token.status == 422
+        assert body_text(token).contains("do not match")
+        assert http.call(.Get, "/api/basic", basic_header("bob@example.com:long enough pass")).status == 401
+        assert http.call(.Get, "/api/basic", basic_header("ada@example.com:long enough pass")).status == 201
+        assert once("bob@example.com", "long enough pass", testing_cost(), "", when_config().sign_in_when)? is .Refused
+        assert once("ada@example.com", "long enough pass", testing_cost(), "", when_config().sign_in_when)? is .Right(_)
+        // Only signing in asks: who is signed in already stays, until disabled.
+        assert user_by_email("bob@example.com")? is .Some(_)
+    }
+}
+
+test "registering does not sign in an account that fails the condition" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, WhenPages } {
+        when_setup()?
+        let guest = headers_for(test_cookie(Session.new("t", TEST_EXPIRY)))
+        let made = http.call(.Post, "/register", guest, "_token=t&name=Cy&email=cy%40example.com&password=long+enough+pass&password_confirmation=long+enough+pass")
+        assert made.status == 303
+        assert (made.header("Location") ?? "") == "/login"
+        assert user_by_email("cy@example.com")? is .Some(_)
+        assert sql"SELECT COUNT(*) FROM user_sessions".scalar<i64>()? == 0
+    }
+}
+
+test "a guard of the app's own kind signs in no user" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, WhenPages } {
+        when_setup()?
+        assert http.call(.Get, "/api/client").status == 401
+        assert http.call(.Get, "/api/client", "x-client-key: wrong\r\n").status == 401
+        let right = "x-client-key: right\r\n"
+        let answer = http.call(.Get, "/api/client", right)
+        assert body_text(answer).contains("client 1 device 0 user 0 may true")
+        // A later guard for a user replaces it: a request is one caller.
+        assert body_text(http.call(.Get, "/api/client-then-user", right)).contains("client 0 device 0 user 1 may false")
+        assert http.call(.Get, "/api/client", "${right}sec-fetch-site: cross-site\r\n").status == 403
+        assert http.call(.Get, "/client", right).status == 500
+    }
+}
