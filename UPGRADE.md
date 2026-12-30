@@ -335,6 +335,7 @@ Under `all.append_move(marrow.service_migrations(3))`, make the list of Marrow's
     all.append_move(marrow.job_index_migrations(34))
     all.append_move(marrow.limit_index_migrations(35))
     all.append_move(marrow.limit_cleanup_migrations(37))
+    all.append_move(marrow.owner_index_migrations(42))
 ```
 
 Some of these change tables that others make. With the earlier ones missing, `blood test` and `migrate` stop with only `sql.Error`. `marrow migrate:status` lists any that are still missing from the file. A line added later, even after the others have run, is run by the next `migrate`.
