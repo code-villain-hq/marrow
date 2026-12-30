@@ -525,7 +525,7 @@ Apps made before this need `marrow.require_mail_settings()?` at the start of `se
 
 ## Mail extras
 
-`marrow.Mail` also takes `cc`, `bcc`, `reply_to` and `inline`: `inline: [marrow.attach("logo.png", bytes, "image/png")]` shows as `<img src="cid:logo.png">`. For display names write `Name <address>`, which `marrow.mail_to(name, address)` does, and `and_to: [..]` adds recipients to the `To` header. An address holding spaces, line breaks, commas or angle brackets, or a name holding line breaks or angle brackets, stops the message.
+`marrow.Mail` also takes `cc`, `bcc`, `reply_to` and `inline`: `inline: [marrow.attach("logo.png", bytes, "image/png")]` shows as `<img src="cid:logo.png">`. For display names write `Name <address>`, which `marrow.mail_to(name, address)` does, and `and_to: [..]` adds recipients to the `To` header. An address holding spaces, line breaks, commas or angle brackets, or a name holding line breaks or angle brackets, stops the message. So does a line break in the date, or a space, line break or angle bracket in the Message-ID, given to `smtp_message`.
 
 **Your own templates.** A template is a function in your app that returns `html.Html`, so every value in it is escaped. `marrow.mail_button(url, label)` (links only `http`, `https` and `mailto`), `marrow.mail_panel(content)` and `marrow.mail_table(headings, rows)` are ready-made pieces.
 
@@ -573,7 +573,7 @@ Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `ca
 
 ## Notifications
 
-`marrow.notify(user_id, message, url)` stores one for the `/notifications` page; `unread_count`, `mark_read` and `mark_all_read` go with it. To queue it, with mail alongside (needs `queue:work`):
+`marrow.notify(user_id, message, url)` stores one for the `/notifications` page, which links `url` only when it is a path of this site (one leading `/`, no backslash or control character); `unread_count`, `mark_read` and `mark_all_read` go with it. To queue it, with mail alongside (needs `queue:work`):
 
 ```blood
 marrow.queue_notification(user.id, marrow.Notice {
