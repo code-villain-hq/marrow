@@ -16,6 +16,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **`model:prune`, `schedule:test`, `--connection`:** copy `console/pruning.blood` and, in `main.blood`, `on_queue_database`, `operate`, `test_schedule`, `prune_models`, their branches and `scheduled_failed` from a new app. A loop of your own around `ScheduleRun.finish` now also needs `std.sys.Env` and `std.sys.Fs`.
 
+**Route table mistakes** need no edit. A table the server would refuse now also fails `./app build` and `marrow dev`, and `protect_reads` of a resource that is not mounted is refused where it was ignored: remove the line, or fix the name. `marrow dev` needs the rebuilt `marrow` command and the `route:list` branch in `main.blood` for this; without them the server still says why when it starts.
+
 **Faster, smaller starts:** in `serve` of `main.blood`, pass `build: marrow.serving_identity()` in place of `marrow.build_identity()` (`build` keeps the latter), and put the `start_again` loop inside `if marrow.needs_wal_switch(path) { ... }`, as in a new app. Without these edits an app works as before.
 
 **A faster start on SQLite:** copy the `serve` lines of `main.blood` from `let path` through the opening of the pool with `readers` from a new app: a database that is already there is then migrated on the serving pool, not on one of its own that is closed again. Without the edit an app works as before.

@@ -156,7 +156,7 @@ r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 ```
 
 - `routes.url("posts.show", ["5"])` builds a path. A wrong name or argument count, or an empty argument for a required part, gives `/missing-route/<name>`; an empty one for a `{name?}` part at the end leaves it out. The path always starts with one `/`, so no argument can make it lead to another host. A request made with `marrow.client()` fails the test, naming the route, when the path, redirect or page holds such a link (`http.call` does not look), and the server logs a warning when one is followed. `url` itself cannot log: that would put `needs { std.Log }` on every function that builds a link. For a mistyped name that does not compile, use [typed URL functions](#typed-url-functions) or `route:urls`.
-- A refused route table (`protect` naming a missing route, two routes for one method and path or with one id) stops the app. The serving functions and a `marrow.client()` request say which name or option. `marrow.route_conflict_message(e)` gives the words.
+- A refused route table (`protect` naming a missing route, two routes for one method and path or with one id) stops the whole app, so a typo cannot leave a route open. It says which name was likely meant: `protect` found no route named searches: `searches` is a resource, so name its routes: `searches.index`, `searches.store`. The server does not start, `./app build` and `marrow build` fail, `marrow dev` keeps the last good build running, and `marrow.call` and `marrow.client()` requests fail the test with the same words. `protect_reads` of a resource that is not mounted is refused too. `marrow.route_problem(routes.table())` returns them, or "".
 - A last segment written `*name` takes the rest of the path: `r.get("docs.show", "/docs/*path", DOCS)` answers `/docs/a/b` with `req.param(0)` being `a/b`, and `/docs/` with an empty one, but not `/docs`. The value is as the visitor sent it, so do not use it as a file name without checking it. Parameters cannot be optional.
 - Middleware `auth` and `guest` are built in. Add your own in `http/middleware/app.blood`. A name nothing handles refuses the request.
 - A resource's writes get `auth` automatically.
@@ -340,7 +340,7 @@ r.without_middleware("admin.status", "auth")                         // after th
 
 ### Listing routes
 
-`marrow route:list` prints every route, the sign-in ones included. `-v` adds each route's middleware, `--json` prints JSON, and `--path=`, `--name=` and `--method=` filter. There are no handler names to show. The middleware listed is what the table declares; the sign-in routes check who is asking themselves.
+`marrow route:list` prints every route, the sign-in ones included. `-v` adds each route's middleware, `--json` prints JSON, and `--path=`, `--name=` and `--method=` filter. It ends by saying why a refused table is refused; `--check` prints only that. There are no handler names to show. The middleware listed is what the table declares; the sign-in routes check who is asking themselves.
 
 ### Absolute and signed URLs
 
