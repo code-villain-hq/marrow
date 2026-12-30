@@ -1,0 +1,129 @@
+namespace marrow
+
+const USED_TEXT: str = "0123456789abcdef0123456789abcdef.png"
+const USED_JSON: str = "1123456789abcdef0123456789abcdef.pdf"
+const USED_BYTES: str = "2123456789abcdef0123456789abcdef.txt"
+const ORPHAN: str = "3123456789abcdef0123456789abcdef.png"
+
+fn put_upload(name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("storage/uploads")?
+    std.sys.Fs.write_atomic("storage/uploads/$name", std.bytes.of_str("x"))?
+}
+
+fn has_upload(name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists("storage/uploads/$name")?
+}
+
+/// Four uploads, three of them named by rows: in text, inside JSON in a table
+/// that soft-deletes, and in a blob.
+fn upload_rows() needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    for name in [USED_TEXT, USED_JSON, USED_BYTES, ORPHAN] { put_upload(name)? }
+    let _ = sql"CREATE TABLE photos (id BIGINT PRIMARY KEY, image TEXT)".exec()?
+    let _ = sql"CREATE TABLE \"old notes\" (id BIGINT PRIMARY KEY, data TEXT, deleted_at TEXT)".exec()?
+    let binary = if on_postgres() { "BYTEA" } else { "BLOB" }
+    let _ = sql.frag("CREATE TABLE payloads (id BIGINT PRIMARY KEY, body $binary)").exec()?
+    let _ = sql"INSERT INTO photos VALUES (1, $USED_TEXT), (2, NULL)".exec()?
+    let json = "{\"files\":[\"$USED_JSON\"]}"
+    let _ = sql"INSERT INTO \"old notes\" VALUES (1, $json, CURRENT_TIMESTAMP)".exec()?
+    // Not UTF-8 around the name.
+    let _ = if on_postgres() {
+        sql.frag("INSERT INTO payloads VALUES (1, decode('ff', 'hex') || convert_to('$USED_BYTES', 'UTF8'))").exec()?
+    } else {
+        sql.frag("INSERT INTO payloads VALUES (1, CAST(x'ff' || '$USED_BYTES' AS BLOB))").exec()?
+    }
+}
+
+/// Why a forced or unforced sweep of everything deleted nothing.
+fn sweep_refusal(force: bool) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    try {
+        let _ = prune_uploads(0, false, force)?
+        "none"
+    } catch {
+        PruneRefused.InTransaction => "transaction"
+        PruneRefused.WrongDatabase => "database"
+        e => fail e
+    }
+}
+
+fn pruned_the_orphan_only() needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.test.Asserts } fails { sql.Error, std.sys.IoError, PruneRefused } {
+    // Just uploaded, so its record may not be saved yet: under the fixed
+    // clock every file is new.
+    assert prune_uploads(3600)?.is_empty()
+    assert prune_uploads(0, true)? == [ORPHAN]
+    assert has_upload(ORPHAN)?
+    assert prune_uploads(0)? == [ORPHAN]
+    assert !has_upload(ORPHAN)?
+    for name in [USED_TEXT, USED_JSON, USED_BYTES] { assert has_upload(name)? }
+    assert prune_uploads(0)?.is_empty()
+}
+
+test "a sweep deletes only the old uploads that no row holds" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        upload_rows()?
+        // Not names `store_upload` gives.
+        std.sys.Fs.write_atomic("storage/uploads/keep-me.png", std.bytes.of_str("x"))?
+        pruned_the_orphan_only()?
+        assert std.sys.Fs.exists("storage/uploads/keep-me.png")?
+    }
+}
+
+test "a sweep refuses an open transaction and a database that names no upload" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        put_upload(ORPHAN)?
+        // No tables at all, even when forced.
+        assert sweep_refusal(true)? == "database"
+        let _ = sql"CREATE TABLE photos (id BIGINT PRIMARY KEY, image TEXT)".exec()?
+        assert sweep_refusal(false)? == "database"
+        assert has_upload(ORPHAN)?
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } { assert sweep_refusal(true)? == "transaction" }
+        })?
+        assert has_upload(ORPHAN)?
+        assert prune_uploads(0, false, true)? == [ORPHAN]
+    }
+}
+
+test "the files of rows deleted in a transaction are kept until it is swept" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        put_upload(ORPHAN)?
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                remove_uploads([ORPHAN])
+                assert has_upload(ORPHAN)?
+            }
+        })?
+        // A rebuilt table's transaction has foreign keys off already.
+        let (id, _) = sql.Db.begin_with_foreign_keys(.Off)?
+        provide { sql.InTx(id) } {
+            remove_uploads([ORPHAN])
+            assert has_upload(ORPHAN)?
+        }
+        sql.Db.rollback(id)?
+        remove_uploads([ORPHAN])
+        assert !has_upload(ORPHAN)?
+    }
+}
+
+test "PostgreSQL: a sweep reads text, JSON and bytes, and a rolled back delete keeps its file" {
+    provide { std.sys.Host } {
+        let schema = "marrow_filedel_sweep"
+        let .Some(url) = scratch_schema(schema)? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+            upload_rows()?
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    remove_uploads([ORPHAN])
+                    assert has_upload(ORPHAN)?
+                    assert sweep_refusal(true)? == "transaction"
+                }
+            })?
+            pruned_the_orphan_only()?
+            drop_schema(schema)?
+        }
+    }
+}
