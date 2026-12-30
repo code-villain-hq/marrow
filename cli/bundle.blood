@@ -2379,6 +2379,10 @@ const EMAIL_LOCKED: str = "cannot be changed while two-factor sign-in is on: tur
 /// new address, either of which may be a stranger's.
 const EMAIL_CHANGES: i64 = 3
 
+/// Addresses that may be refused in an hour, as already registered: enough to
+/// put a typing mistake right, too few to look through a list of addresses.
+const EMAIL_REFUSALS: i64 = 10
+
 /// Saves a new name and email. A new email needs the password, has to be free
 /// and has to be verified again; the old address is told. With two-factor
 /// sign-in on it is refused: it would leave the second step in front of the
@@ -2404,17 +2408,26 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
             .None => return too_many_attempts(session)
         }
     }
-    // Counted last, so that a refused form does not use one up.
-    if moved && errors.is_empty() && too_many("email:$id", EMAIL_CHANGES, 3600)? {
+    // Counted last and given back below, so that a refused form does not use
+    // one up.
+    let refusals = "email-refused:$id"
+    let changes = "email:$id"
+    if moved && errors.is_empty() && too_many(refusals, EMAIL_REFUSALS, 3600)? {
+        errors.add("email", "was tried too often: try again in an hour")
+    }
+    if moved && errors.is_empty() && too_many(changes, EMAIL_CHANGES, 3600)? {
+        take_back(refusals)?
         errors.add("email", "was changed too often: try again in an hour")
     }
     if !errors.is_empty() { return account_page(user, session, "", errors) }
     let version = session.version()
     if !change_profile(user, version, name, email, config, session.locale())? {
+        if moved { take_back(changes)? }
         if !version_stands(id, version)? { return to_login(req, mut session) }
         errors.add("email", if two_factor_enabled(id)? { EMAIL_LOCKED } else { "is already registered" })
         return account_page(user, session, "", errors)
     }
+    if moved { take_back(refusals)? }
     session.flash("Saved.")
     redirect("/account")
 }
@@ -2938,7 +2951,9 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
     }
     if route == AUTH + 9 { return .Some(verify(req, mut session, config)?) }
     if route == AUTH + 10 {
-        if current_user(session)? is .Some(user) { send_verification(user, config, session.locale())? }
+        if current_user(session)? is .Some(user) {
+            if !resend_verification(user, config, session.locale())? { return .Some(too_many_attempts(session)) }
+        }
         session.flash("If your address is not verified yet, a link is on its way.")
         return .Some(redirect("/verify"))
     }
@@ -5449,24 +5464,54 @@ pub fn verified(user: i64) -> bool needs { sql.Db } fails { sql.Error } {
 /// Mails the signed-in user a verification link, at most once a minute, in
 /// `locale` when `config.languages` has its lines.
 pub fn send_verification(user: User, config: SessionConfig, locale: str = "") needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> () {
+    let _ = mail_verification(user, config, locale)?
+}
+
+/// `send_verification`, saying whether a mail went out.
+fn mail_verification(user: User, config: SessionConfig, locale: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } { store_verification(user, config, locale)? }
     })?
 }
 
+/// Links an account may ask for again in an hour: the address may be a
+/// stranger's, and the pause alone would still let 60 through.
+const RESENDS: i64 = 3
+
+/// `send_verification` for the "Send it again" button: false when the account
+/// has asked too often.
+fn resend_verification(user: User, config: SessionConfig, locale: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if verified(user.id)? { return true }
+    let key = "verify:${user.id}"
+    if too_many(key, RESENDS, 3600)? {
+        // Within the pause nothing would be sent anyway.
+        return sent_lately(user.id)?
+    }
+    // Only a mail that went out counts.
+    if !mail_verification(user, config, locale)? { take_back(key)? }
+    true
+}
+
+/// Whether a link was mailed within the pause.
+fn sent_lately(user: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let since = std.sys.Clock.wall().ns / 1_000_000_000 - RESEND_PAUSE_SECONDS
+    sql"SELECT COUNT(*) FROM users WHERE id = $user AND verify_sent > 0 AND verify_sent > $since".scalar<i64>()? > 0
+}
+
 /// The writes of a verification mail, run in one transaction, so a link that
 /// could not be queued can be asked for again at once.
-fn store_verification(user: User, config: SessionConfig, locale: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+fn store_verification(user: User, config: SessionConfig, locale: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let id = user.id
     let since = now - RESEND_PAUSE_SECONDS
     // Never 0, which means no mail was sent.
     let sent = std.num.max(now, 1)
-    if sql"UPDATE users SET verify_sent = $sent WHERE id = $id AND verified_at = 0 AND (verify_sent = 0 OR verify_sent <= $since)".exec()? == 0 { return }
+    if sql"UPDATE users SET verify_sent = $sent WHERE id = $id AND verified_at = 0 AND (verify_sent = 0 OR verify_sent <= $since)".exec()? == 0 { return false }
     let expires = now + VERIFY_SECONDS
     let signature = verify_signature(config.key, id, user.email, expires)
     let link = "${config.url}/verify?id=$id&expires=$expires&signature=$signature"
     send_account_mail(Mail { to: user.email.clone(), subject: config.languages.t(locale, "Verify your email address"), body: config.languages.t(locale, "Open this link within a day: :link", [("link", link)]) }, config.queue_mail, config.key, config.print_mail)?
+    true
 }
 
 /// Marks the account verified if the link is genuine and still in time.
@@ -9800,6 +9845,7 @@ fn published_texts() -> Vec<str> {
         "is already registered",
         "cannot be changed while two-factor sign-in is on: turn it off first",
         "was changed too often: try again in an hour",
+        "was tried too often: try again in an hour",
         "and password do not match",
         "include one that does not exist",
         "is needed: two-factor sign-in is on",
@@ -24693,6 +24739,81 @@ fn check_body_depth(body: [u8]) fails { Abort } {
     }
 }
 
+/// Whether the bytes hold a NUL, as it is or written `%00`.
+fn writes_nul(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 { return true }
+        if bytes[i] == '%' && i + 2 < bytes.len() && bytes[i + 1] == '0' && bytes[i + 2] == '0' { return true }
+    }
+    false
+}
+
+/// The 400 for a request with a NUL character in its path, query string, form
+/// or JSON body, which PostgreSQL would answer with a 500. As `params` does, a
+/// form field loses those at its ends first, and a password may hold one. An
+/// uploaded file's bytes may too, and so may a body of a route that takes no
+/// CSRF token: a webhook or an upload reads its bytes itself.
+fn input_refusal(req: http.Request, routes: Routes) -> Option<http.Response> {
+    let exempt = routes.csrf_exempt(req.route_id())
+    if !writes_nul(req.path()) && !writes_nul(req.query()) && (exempt || !body_holds_nul(req)) { return .None }
+    let message = "The request holds a NUL character."
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    .Some(if path.starts_with("/api/") { api_error(400, message) } else { http.Response.text(400, message) })
+}
+
+fn body_holds_nul(req: http.Request) -> bool {
+    let body = req.body_bytes()
+    if body.len() == 0 { return false }
+    let kind = req.header("content-type") ?? ""
+    let boundary = boundary_of(kind)
+    if !boundary.is_empty() {
+        for part in parts(body, boundary) {
+            if part.filename.contains("\0") || part.name.contains("\0") { return true }
+            if !part.filename.is_empty() { continue }
+            if holds_nul(part.name, tidy(part.name, std.text.from_utf8_slice(body[part.from..part.to]) ?? "")) { return true }
+        }
+        return false
+    }
+    let text = std.text.from_utf8_slice(body) ?? return false
+    // JSON can only write one as `\u0000`, whatever the request says it is.
+    // One nested too deeply is for its reader to refuse.
+    if text.contains("\\u0000") {
+        try {
+            check_body_depth(body)?
+            if json_holds_nul(std.json.Value.parse_bytes(body)?) { return true }
+        } catch {
+            std.json.Bad { .. } => {}
+            Abort { .. } => {}
+        }
+    }
+    let form = kind.is_empty() || std.text.ascii_lower_str(kind).starts_with("application/x-www-form-urlencoded")
+    if !form || !writes_nul(body) { return false }
+    for pair in http.Form.parse(text) {
+        if holds_nul(pair.0, tidy(pair.0, pair.1)) { return true }
+    }
+    false
+}
+
+fn json_holds_nul(value: std.json.Value) -> bool {
+    match value {
+        .Str { value: text } => text.contains("\0")
+        .List { items } => {
+            for i in 0..items.len() {
+                if json_holds_nul(items[i]) { return true }
+            }
+            false
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i].contains("\0") { return true }
+                if !keeps_spaces(keys[i]) && json_holds_nul(values[i]) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 /// The query string's values, trimmed as form fields are. It reads nothing from the body.
 pub fn query_params(req: http.Request) -> Params {
     let text = std.text.from_utf8_slice(req.query()) ?? ""
@@ -25833,7 +25954,7 @@ pub fn params(req: http.Request) -> Params {
             if !part.filename.is_empty() { continue }
             // One more than the limit, so that a form request can tell.
             if pairs.len() > MAX_PAIRS { break }
-            pairs.push((part.name.clone(), tidy(part.name, std.text.from_utf8_slice(raw[part.from..part.to]) ?? "")))
+            add_field(mut pairs, part.name, std.text.from_utf8_slice(raw[part.from..part.to]) ?? "")
         }
         return Params { pairs }
     }
@@ -25841,9 +25962,22 @@ pub fn params(req: http.Request) -> Params {
     let pairs: Vec<(str, str)> = []
     for pair in http.Form.parse(body) {
         if pairs.len() > MAX_PAIRS { break }
-        pairs.push((pair.0.clone(), tidy(pair.0, pair.1)))
+        add_field(mut pairs, pair.0, pair.1)
     }
     Params { pairs }
+}
+
+/// Adds a field as `params` reads it. One that `holds_nul` is left out, for a
+/// body whose type `input_refusal` did not take for a form.
+fn add_field(mut pairs: Vec<(str, str)>, name: str, value: str) {
+    let tidied = tidy(name, value)
+    if !holds_nul(name, tidied) { pairs.push((name.clone(), tidied)) }
+}
+
+/// Whether a field, once tidied, has a NUL character, which PostgreSQL text
+/// cannot hold. A password may: only its hash is stored.
+fn holds_nul(name: str, value: str) -> bool {
+    !keeps_spaces(name) && (name.contains("\0") || value.contains("\0"))
 }
 
 /// The value of `key`, or empty text when the field was not sent.
@@ -25974,9 +26108,12 @@ pub fn Routes.precognitive(mut r: Routes, name: str) {
 /// that should wait for the real submission.
 pub fn is_precognitive(req: http.Request) -> bool { (req.header("precognition") ?? "") == "true" }
 
-/// The 400 for a precognition request that no `precognitive` route takes, so
-/// that it cannot do what the real submission would. Call it before handling.
+/// The 400 for a request to refuse before anything handles it: one with a NUL
+/// character in its input (`input_refusal`), and a precognition request that no
+/// `precognitive` route takes, so that it cannot do what the real submission
+/// would. Call it before handling.
 pub fn precognition_refusal(req: http.Request, routes: Routes) -> Option<http.Response> {
+    if input_refusal(req, routes) is .Some(refused) { return .Some(refused) }
     if !is_precognitive(req) { return .None }
     let method = req.method()
     if method == .Post || method == .Put || method == .Patch {
@@ -28379,6 +28516,31 @@ fn Routes.named(mut r: Routes, name: str, option: str) -> Vec<u64> {
 /// `register` refuses a name that no route has yet.
 pub fn Routes.protect(mut r: Routes, name: str, middleware: str) {
     for i in r.named(name, "protect") { r.list[i].middleware.push(middleware.clone()) }
+}
+
+/// Whether a route has this name, for a setting on a route that `only`,
+/// `except` or a nested mount may have left out: `protect` and the others
+/// refuse a name no route has.
+pub fn Routes.routed(r: Routes, name: str) -> bool {
+    for route in r.list {
+        if route.name == name { return true }
+    }
+    false
+}
+
+/// Adds middleware to the list and record pages of the resource `resource`,
+/// however it is mounted: under a parent (`users.photos`), shallow or in a
+/// named group. Routes that take a token are left alone. Mount first. Finding
+/// no route is not an error, since either page may be left out.
+pub fn Routes.protect_reads(mut r: Routes, resource: str, middleware: str) {
+    let nested = ".$resource"
+    for i in 0..r.list.len() {
+        if r.list[i].resource != resource && !r.list[i].resource.ends_with(nested) { continue }
+        let action = last_part(r.list[i].name, '.')
+        if action != "index" && action != "show" { continue }
+        if r.list[i].middleware.contains("token") { continue }
+        r.list[i].middleware.push(middleware.clone())
+    }
 }
 
 /// Sets the largest request body, in bytes, of every route with this name,
