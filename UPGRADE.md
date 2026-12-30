@@ -136,6 +136,10 @@ The steps above keep the app behaving as before, with these differences: form fi
 
 The first Marrow had only SQLite. README.md, "PostgreSQL", says how to switch an app; Marrow has no tool that moves existing rows from SQLite.
 
+## Negative numbers in typed input
+
+An `i64` field of a `@derive(marrow.Input)` struct now takes negative numbers; before, it refused them unless the field said otherwise. Add `@marrow.Input(min: 0)` to a field that must not be negative, such as a quantity or an amount, and check command arguments read the same way. A field with a `min` of its own is unchanged, and one with only a `max` now needs `min: 0` as well.
+
 ## Password hashing cost
 
 New passwords are hashed with Argon2id at 64 MiB and 4 passes (before: 19 MiB and 2). This applies to any app once it has the new `vendor/marrow/`; nothing needs to change in your code, and there is no migration.
