@@ -1,0 +1,133 @@
+namespace marrow
+
+@derive(Input)
+struct Applicant {
+    @marrow.Input(email: true, unique: "people.email")
+    email: str
+    @marrow.Input(unique: "people")
+    handle: Option<str>
+    @marrow.Input(exists: "teams")
+    team_id: i64
+    @marrow.Input(exists: "teams.name")
+    team: Option<str>
+    @marrow.Input(exists: "teams.size")
+    size: Option<i64>
+    @marrow.Input(exists: "teams")
+    others: Vec<str>
+}
+
+@derive(Input)
+struct Invite {
+    member: Applicant
+}
+
+priv fn refused_fields(errors: Errors) -> str {
+    let fields: Vec<str> = []
+    for e in errors.list { fields.push(e.field.clone()) }
+    std.text.join(fields, " ")
+}
+
+priv fn seed_people() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE teams(id INTEGER PRIMARY KEY, name TEXT NOT NULL, size INTEGER NOT NULL); CREATE TABLE people(id INTEGER PRIMARY KEY, email TEXT NOT NULL, handle TEXT); INSERT INTO teams(id, name, size) VALUES(1, 'red', 5); INSERT INTO people(id, email, handle) VALUES(7, 'a@b.no', 'ada')")?
+}
+
+priv fn check_derived_lookups() needs { sql.Db } fails { sql.Error } {
+    seed_people()?
+    let good = Errors.new()
+    let _ = Applicant.from_params(Params { pairs: [("email", "new@b.no"), ("handle", "bo"), ("team_id", "1"), ("team", "red"), ("size", "5"), ("others[]", "1")] }, mut good)
+    // Nothing is looked up yet, so the input does not pass.
+    assert good.list.is_empty() && !good.is_empty()
+    good.check_database()?
+    assert good.is_empty()
+    let bad = Errors.new()
+    let _ = Applicant.from_params(Params { pairs: [("email", "a@b.no"), ("handle", "ada"), ("team_id", "2"), ("team", "blue"), ("size", "6"), ("others[]", "1"), ("others[]", "9")] }, mut bad)
+    bad.check_database()?
+    assert refused_fields(bad) == "email handle team_id team size others.1"
+    assert bad.list[0].message == "is already taken" && bad.list[2].message == "does not exist"
+    // A record keeps its own values.
+    let own = Errors.new()
+    let _ = Applicant.from_params(Params { pairs: [("email", "a@b.no"), ("handle", "ada"), ("team_id", "1")] }, mut own)
+    own.ignore("email", 7)
+    own.ignore("handle", 7)
+    own.check_database()?
+    assert own.is_empty()
+    // What is already wrong or left blank is not looked up.
+    let odd = Errors.new()
+    odd.message("member.team_id.exists", "Pick a team.")
+    let _ = Invite.from_params(Params { pairs: [("member[email]", "no"), ("member[team_id]", "3")] }, mut odd)
+    odd.check_database()?
+    assert refused_fields(odd) == "member.email member.team_id"
+    assert odd.list[1].message == "Pick a team."
+}
+
+test "unique and exists are declared on the field" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } { check_derived_lookups()? }
+}
+
+test "PostgreSQL: unique and exists are declared on the field" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_typedinput_lookups")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            check_derived_lookups()?
+            drop_schema("marrow_t_typedinput_lookups")?
+        }
+    } }
+}
+
+@derive(Input)
+struct NewPerson {
+    @marrow.Input(unique: "users.email")
+    email: str
+}
+
+impl FormRequest for NewPerson {
+    fn authorize(user: Option<User>) -> bool { true }
+}
+
+layer Joining: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/join", 1)?
+        b.add(.Post, "/rename", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        try {
+            let session = Session.open(req, testing_config())?
+            let result: Result<NewPerson, http.Response> = if req.route_id() == 1 {
+                validated(req, mut session, "/join/new")?
+            } else {
+                validated_with<NewPerson, sql.Error>(req, mut session, "/join/new") { _: NewPerson, mut errors: Errors => errors.ignore("email", 1) }?
+            }
+            match result {
+                .Ok(person) => http.Response.text(200, person.email)
+                .Err(response) => response
+            }
+        } catch {
+            Abort { status, .. } => http.Response.empty(status)
+            _ => server_error()
+        }
+    }
+}
+
+test "a form request looks its declared rules up" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Joining } {
+        let all = auth_migrations(1)
+        all.append_move(role_migrations(3))
+        all.append_move(account_migrations(4))
+        all.append_move(sign_in_migrations(10))
+        all.append_move(limit_migrations(11))
+        let _ = sql.migrate(all)?
+        let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', '')".exec()?
+        let form = "_token=t&email=ada%40example.com"
+        assert http.call(.Post, "/join", acting_as(0), form).status == 303
+        assert http.call(.Post, "/rename", acting_as(1), form).status == 200
+        assert http.call(.Post, "/join", acting_as(0), "_token=t&email=bo%40example.com").status == 200
+        let refused = http.call(.Post, "/join", "content-type: application/json\r\naccept: application/json\r\n${acting_as(0)}", "{\"_token\":\"t\",\"email\":\"ada@example.com\"}")
+        assert refused.status == 422
+        assert (std.text.from_utf8_slice(refused.body.as_bytes()) ?? "").contains("is already taken")
+    }
+}

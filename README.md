@@ -771,21 +771,50 @@ A struct can be read from the input in one step. `@derive(marrow.Input)` writes 
 ```blood
 @derive(marrow.Input)
 struct SignUp {
-    @marrow.Input(max: 100)
-    name: str              // required
-    @marrow.Input(email: true)
-    contact: Option<str>   // may be blank, and is then .None
+    @marrow.Input(max: 100, unique: "users.email", email: true)
+    email: str                  // required
+    nickname: Option<str>       // may be blank, and is then .None
     @marrow.Input(min: 18)
     age: Option<i64>
-    news: bool             // a checkbox
+    born: std.time.Date
+    plan: Plan                  // enum Plan { Free  Paid }
+    @marrow.Input(exists: "teams")
+    team_id: i64
+    news: bool                  // a checkbox
 }
 
 let errors = marrow.Errors.new()
 let form = SignUp.from_params(marrow.params(req), mut errors)
+errors.check_database()?        // only for `unique` and `exists`
 errors.check()?
 ```
 
-The field types are `str`, `i64`, `bool`, `Option<str>`, `Option<i64>`, another `Input` struct or an `Option` of one (read from `address[city]`, errors named `address.city`), `Vec<str>` (`tags[]`) and a `Vec` of an `Input` struct (`items[0][name]`); another type does not compile. `min` and `max` bound a text's length, a number's value or a list's items, and `email` and `url` check text. Other rules are written as calls on `errors`.
+The field types are:
+
+- `str`: required text.
+- `i64`: a whole number, negative ones too (`min: 0` refuses them). `f64`: a finite number.
+- `std.time.Date`: a real date as `YYYY-MM-DD`. For a column held as text, use `str` with `date: true`.
+- an enum whose variants hold nothing: the name of a variant, spelled as in the code. For values spelled otherwise, use `str` with `one_of: "draft,live"`.
+- `bool`: a checkbox.
+- `Option` of any of these but `bool`: may be left out or blank.
+- another `Input` struct or an `Option` of one (read from `address[city]`, errors named `address.city`), `Vec<str>` (`tags[]`) and a `Vec` of an `Input` struct (`items[0][name]`).
+
+`@marrow.Input(..)` declares rules. Each is the `errors` method of the same name, so a rule other than `accepted` passes a blank value, and one the field's type cannot take does not compile:
+
+| Fields | Rules |
+|---|---|
+| text, numbers, lists | `min`, `max`: a text's length, a number's value (signed; whole numbers for `f64` too) or a list's items |
+| `str` | `email`, `url`, `alpha`, `alpha_num`, `alpha_dash`, `ascii`, `lowercase`, `uppercase`, `uuid`, `ulid`, `ip`, `ipv4`, `ipv6`, `mac_address`, `hex_color`, `json`, `base64`, `date`, `timestamp`, `datetime`, `confirmed` (with `name_confirmation`), each `: true`; `one_of`, `not_one_of`, `starts_with`, `ends_with` (commas between choices); `regex`, `not_regex`; `digits: 4` |
+| `str`, numbers | `multiple_of: "0.5"` |
+| `str` | `same`, `different`, naming another field |
+| `str`, dates | `after`, `after_or_equal`, `before`, `before_or_equal`, naming another field |
+| `bool` | `accepted: true` |
+| `str`, `i64` | `unique: "table.column"`, or `"table"` for the column of the field's name |
+| `str`, `i64`, `Vec<str>` | `exists: "table.column"`, or `"table"` by its `id`; on a list, of every item |
+
+`unique` and `exists` need the database, which `from_params` does not use: it notes what to look up, and `validated`, `validated_with` or `errors.check_database()?` does the looking. Until then `errors.is_empty()` is false. A blank value, or one already wrong, is not looked up. To let an edited record keep its value, call `errors.ignore("email", user.id)` in the closure of `validated_with`, with the id of a record you loaded. A condition (`unique_where`) is written there as a call. As with the calls, two requests can both pass before either writes: keep the unique index. Each item of a list with `exists` is one query, so give the list a `max`.
+
+Other rules are written as calls on `errors`: the `required_*`, `prohibited*`, `present` and `missing` families, the rules against today, `timezone`, `password`, `current_password`, `date_format`, `decimal` and rules of your own.
 
 ### Form requests
 
@@ -809,7 +838,7 @@ let post = match checked {
 }
 ```
 
-It reads a form or a JSON body (nested objects and lists included). `.Err` sends a browser back to the form with the errors and what it typed, without passwords, and gives an API client a 422. `marrow.validated(req, mut session, form)` is the same without the closure. Trait methods cannot use the database, so rules that do go in the closure.
+It reads a form or a JSON body (nested objects and lists included). `.Err` sends a browser back to the form with the errors and what it typed, without passwords, and gives an API client a 422. `marrow.validated(req, mut session, form)` is the same without the closure. Trait methods cannot use the database, so rules that do, other than a declared `unique` or `exists`, go in the closure.
 
 A handler stops with a status by failing: give it `fails { sql.Error, marrow.Abort }` and write `marrow.abort(403)?`, `marrow.abort_if(condition, 409, "Already published")?` or `marrow.abort_unless(..)?`. The page shows the message. `http/errors.blood` replaces the 403, 404 and 500 pages with yours, except a page that carries its own message (`marrow.explained(response)`); apps made earlier add that line to show messages.
 
@@ -2208,7 +2237,7 @@ The framework in `marrow/` is grouped into `core`, `database`, `http`, `validati
 
 `marrow.signature(name, about, arguments, options)` describes a command: `help()` writes its usage, `wants_help(std.os.args())` spots `--help`, and `params(std.os.args(), mut errors)` reads the arguments and refuses unknown options. An option is `("days=", help)` when it takes a value, `("weekly", help)` when it is a flag. Plain `command_params` accepts any option.
 
-In `console/commands.blood`, read arguments by type with a `@derive(marrow.Input)` struct (`str`, `i64` and `bool` fields):
+In `console/commands.blood`, read arguments by type with a `@derive(marrow.Input)` struct (call `errors.check_database()?` if it declares `unique` or `exists`):
 
 ```
 // send:report <user> [--days=7] [--weekly]
