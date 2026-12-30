@@ -18,6 +18,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **Faster, smaller starts:** in `serve` of `main.blood`, pass `build: marrow.serving_identity()` in place of `marrow.build_identity()` (`build` keeps the latter), and put the `start_again` loop inside `if marrow.needs_wal_switch(path) { ... }`, as in a new app. Without these edits an app works as before.
 
+**A faster start on SQLite:** copy the `serve` lines of `main.blood` from `let path` through the opening of the pool with `readers` from a new app: a database that is already there is then migrated on the serving pool, not on one of its own that is closed again. Without the edit an app works as before.
+
 **A long queue:** add `all.append_move(marrow.job_index_migrations(34))` to `database/migrations.blood` and run `migrate`, so that taking a job does not read the whole `jobs` table. It needs the queue and queue name migrations. Building the indexes holds up writes while it runs.
 
 ## 1. Back up and stop
