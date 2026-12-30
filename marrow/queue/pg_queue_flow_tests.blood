@@ -1,0 +1,283 @@
+namespace marrow
+
+// The queue's bookkeeping, as `queue_tests.blood` checks it on SQLite, on
+// PostgreSQL.
+
+test "PostgreSQL: a job has its own tries and backoff, and then is listed as failed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_queue")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed } {
+        let _ = sql.migrate(queue_tables())?
+        dispatch_with("flaky", "", JobOptions { tries: 2, backoff: [0] })?
+        fail_job(next_job("flaky")?, "no")?
+        assert failed_jobs()?.is_empty()
+        fail_job(next_job("flaky")?, "still no")?
+        assert reserve_job()? is .None
+        assert failed_jobs()?.len() == 1
+        assert retry_failed()? == 1
+        finish_job(next_job("flaky")?)?
+        assert failed_jobs()?.is_empty()
+        drop_schema("marrow_t_pgflow_queue")?
+    } } } }
+}
+
+test "PostgreSQL: a job dispatched in a transaction that fails is never queued" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_queue")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed } {
+        let _ = sql.migrate(queue_tables())?
+        let failed = try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    dispatch("greet", "", 0)?
+                    let _ = sql"INSERT INTO missing(x) VALUES(1)".exec()?
+                }
+            })?
+            false
+        } catch { e => { assert !"$e".is_empty()
+            true } }
+        assert failed
+        assert reserve_job()? is .None
+        drop_schema("marrow_t_pgflow_queue")?
+    } } } }
+}
+
+test "PostgreSQL: a unique job is queued once until it ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_queue")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed } {
+        let _ = sql.migrate(queue_tables())?
+        assert dispatch_unique("report", "", "7")?
+        assert !dispatch_unique("report", "", "7")?
+        cache_flush()?
+        assert !dispatch_unique("report", "", "7")?
+        finish_job(next_job("report")?)?
+        assert dispatch_unique("report", "", "7")?
+        drop_schema("marrow_t_pgflow_queue")?
+    } } } }
+}
+
+test "PostgreSQL: a chain runs in order and stops at a job that fails for good" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_queue")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed } {
+        let _ = sql.migrate(queue_tables())?
+        dispatch_chain([QueuedJob { name: "one", payload: "" }, QueuedJob { name: "two", payload: "x" }, QueuedJob { name: "three", payload: "" }])?
+        let first = next_job("one")?
+        assert reserve_job()? is .None
+        finish_job(first)?
+        let second = next_job("two")?
+        assert second.payload == "x"
+        finish_job(second)?
+        finish_job(next_job("three")?)?
+        assert reserve_job()? is .None
+        drop_schema("marrow_t_pgflow_queue")?
+    } } } }
+}
+
+test "PostgreSQL: a batch counts its jobs and queues its callbacks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_queue")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed } {
+        let _ = sql.migrate(queue_tables())?
+        let id = dispatch_batch([QueuedJob { name: "a", payload: "" }, QueuedJob { name: "b", payload: "" }], BatchOptions { then_job: "done", finally_job: "ended" })?
+        finish_job(next_job("a")?)?
+        assert find_batch(id)? is .Some(half) && half.pending == 1 && half.total == 2
+        finish_job(next_job("b")?)?
+        finish_job(next_job("done")?)?
+        finish_job(next_job("ended")?)?
+        drop_schema("marrow_t_pgflow_queue")?
+    } } } }
+}
+
+test "PostgreSQL: a batch's first failure cancels it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_queue")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed } {
+        let _ = sql.migrate(queue_tables())?
+        let id = dispatch_batch([QueuedJob { name: "a", payload: "" }], BatchOptions { then_job: "done", catch_job: "caught" })?
+        let job = next_job("a")?
+        fail_job(job, "1")?
+        assert find_batch(id)? is .Some(early) && early.cancelled == 0
+        let _ = sql"UPDATE jobs SET attempts = max_tries - 1, available = 0".exec()?
+        fail_job(next_job("a")?, "2")?
+        assert find_batch(id)? is .Some(batch) && batch.failed == 1 && batch.cancelled == 1
+        finish_job(next_job("caught")?)?
+        assert reserve_job()? is .None
+        drop_schema("marrow_t_pgflow_queue")?
+    } } } }
+}
+
+test "PostgreSQL: a job lost with its worker is listed once its reservation ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_queue")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed } {
+        let _ = sql.migrate(queue_tables())?
+        let id = dispatch_batch([QueuedJob { name: "a", payload: "" }], BatchOptions {})?
+        let _ = sql"UPDATE jobs SET max_tries = 1".exec()?
+        let _ = next_job("a")?
+        // The worker died, and the reservation has run out.
+        // The fixed clock reads 0.
+        let _ = sql"UPDATE jobs SET available = -1".exec()?
+        assert failed_jobs()?.len() == 1
+        assert retry_failed()? == 1
+        // It was never counted as a failure, so there is none to take back.
+        assert find_batch(id)? is .Some(batch) && batch.failed == 0
+        drop_schema("marrow_t_pgflow_queue")?
+    } } } }
+}
+
+test "PostgreSQL: a worker that outlived its reservation cannot fail the job" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_queue")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed } {
+        let _ = sql.migrate(queue_tables())?
+        let id = dispatch_batch([QueuedJob { name: "a", payload: "" }], BatchOptions { catch_job: "caught" })?
+        let _ = sql"UPDATE jobs SET max_tries = 3, backoff = '0'".exec()?
+        let slow = next_job("a")?
+        // The reservation runs out and another worker takes the job.
+        let _ = sql"UPDATE jobs SET available = 0".exec()?
+        let second = next_job("a")?
+        fail_job(slow, "late")?
+        assert reserve_job()? is .None
+        finish_job(second)?
+        fail_job(slow, "later still")?
+        assert find_batch(id)? is .Some(batch) && batch.failed == 0 && batch.cancelled == 0 && batch.pending == 0
+        drop_schema("marrow_t_pgflow_queue")?
+    } } } }
+}
+
+test "PostgreSQL: named queues are worked in the order given" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_queue")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed } {
+        let _ = sql.migrate(queue_tables())?
+        dispatch("plain", "", 0)?
+        dispatch_with("urgent", "", JobOptions { queue: "high" })?
+        dispatch_with("report", "", JobOptions { queue: "low" })?
+        assert reserve_from(["none"])? is .None
+        assert reserve_from(["high", "default"])? is .Some(first) && first.name == "urgent" && first.queue == "high"
+        assert reserve_from(["high", "default"])? is .Some(second) && second.name == "plain" && second.queue == "default"
+        assert reserve_from(["high", "default"])? is .None
+        assert queued_jobs("report")?.len() == 1
+        // A worker that names no queue takes any.
+        assert reserve_job()? is .Some(third) && third.name == "report"
+        drop_schema("marrow_t_pgflow_queue")?
+    } } } }
+}
+
+test "PostgreSQL: failed jobs are retried, forgotten and flushed one at a time or by age" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_queue")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Env.Fixed(in_env("local")?), std.sys.MemFs } {
+        let all = queue_tables()
+        all.append_move(failed_time_migrations(7))
+        let _ = sql.migrate(all)?
+        for name in ["a", "b", "c", "d"] { dispatch_with(name, "", JobOptions { tries: 1 })? }
+        let a = next_job("a")?
+        let b = next_job("b")?
+        let c = next_job("c")?
+        fail_job(a, "no")?
+        fail_job(b, "no")?
+        fail_job(c, "no")?
+        let ids = queued_jobs()?
+        let running = next_job("d")?
+        // A running job is neither forgotten nor flushed.
+        assert !forget_failed(running.id)?
+        assert failed_command(["queue:retry", "${ids[0].id}"])?
+        assert !failed_command(["queue:retry", "${ids[0].id}"])?
+        assert failed_command(["queue:forget", "${ids[1].id}"])?
+        assert !forget_failed(ids[1].id)?
+        // `c` failed at 0 on the fixed clock: recent by no measure but its age.
+        let _ = sql"UPDATE jobs SET failed_at = 0 - 7200 WHERE name = 'c'".exec()?
+        assert flush_failed(3)? == 0
+        assert failed_command(["queue:flush", "--hours=2"])?
+        assert failed_jobs()?.is_empty()
+        fail_job(running, "no")?
+        assert flush_failed()? == 1
+        assert queued_jobs()?.len() == 1
+        assert refused_command(["queue:forget"])?
+        assert refused_command(["queue:retry", "x"])?
+        assert refused_command(["queue:flush", "--hours=-1"])?
+        drop_schema("marrow_t_pgflow_queue")?
+    } } } }
+}
+
+test "PostgreSQL: a job carries the context it was queued in, to its chain too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_pgflow_queue")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed, Context.Live("") } {
+        let _ = sql.migrate(context_tables())?
+        dispatch("plain", "", 0)?
+        let plain = next_job("plain")?
+        assert job_context(plain.id).is_empty()
+        finish_job(plain)?
+        Context.add("tenant", "acme")
+        let carried = Context.carried()
+        dispatch_in_context("greet", "Ada")?
+        let job = next_job("greet")?
+        assert job.payload == "Ada" && job_context(job.id) == carried
+        finish_job(job)?
+        dispatch_chain([QueuedJob { name: "first", payload: "" }, QueuedJob { name: "second", payload: "" }], "default", carried)?
+        finish_job(next_job("first")?)?
+        let second = next_job("second")?
+        assert job_context(second.id) == carried
+        finish_job(second)?
+        drop_schema("marrow_t_pgflow_queue")?
+    } } } }
+}

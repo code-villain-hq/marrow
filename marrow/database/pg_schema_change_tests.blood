@@ -1,0 +1,65 @@
+namespace marrow
+
+// A deploy may add a column while the old code is still serving. PostgreSQL
+// refuses a kept statement whose `*` now gives other columns, so this checks
+// what an open pool does with the fixed queries Marrow writes.
+
+@derive(sql.Row)
+struct Memo {
+    id: i64
+    title: str
+}
+
+/// Reads with fixed text, which the driver keeps prepared, and through the
+/// builder and `first_or_create`.
+fn read_memos() needs { sql.Db } fails { sql.Error } {
+    assert sql"SELECT * FROM memos".query_as<Memo>()?.len() == 1
+    assert sql"SELECT m.*, 1 AS extra FROM memos m".query_as<Memo>()?.len() == 1
+    assert sql"SELECT id, title FROM memos".query_as<Memo>()?.len() == 1
+    assert query("memos").where_eq("id", 1i64).all<Memo>()?.len() == 1
+    assert first_or_create<Memo>("memos", [("title", sql.text("a"))])?.record.id == 1
+    assert update_or_create<Memo>("memos", [("title", sql.text("a"))])?.record.id == 1
+}
+
+/// The reads in a transaction, where a failed one could not be tried again.
+fn read_memos_in_a_transaction() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { read_memos()? }
+    })?
+}
+
+/// Adds a column as another server's migration would, and reads again.
+fn after_a_new_column(column: str) needs { sql.Db } fails { sql.Error } {
+    sql.Db.exec_script("ALTER TABLE memos ADD COLUMN $column TEXT")?
+    read_memos()?
+}
+
+test "PostgreSQL: queries keep working after a column is added while serving" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_pgschema")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            sql.Db.exec_script("CREATE TABLE memos(id INTEGER PRIMARY KEY, title TEXT NOT NULL UNIQUE)")?
+            let _ = first_or_create<Memo>("memos", [("title", sql.text("a"))])?
+            read_memos()?
+            read_memos_in_a_transaction()?
+            after_a_new_column("one")?
+            read_memos_in_a_transaction()?
+            sql.Db.exec_script("ALTER TABLE memos ADD COLUMN two TEXT")?
+            read_memos_in_a_transaction()?
+            drop_schema("marrow_t_pgschema")?
+        }
+    } }
+}
+
+test "only statements that read `*` are not kept prepared" {
+    assert kept_as("SELECT * FROM a", 7) == 0
+    assert kept_as("SELECT DISTINCT a.* FROM a", 7) == 0
+    assert kept_as("SELECT x, * FROM a", 7) == 0
+    assert kept_as("INSERT INTO a(x) VALUES(1) RETURNING *", 7) == 0
+    assert kept_as("SELECT COUNT(*), x * 2, 'SELECT *' FROM a -- SELECT *", 7) == 7
+}
