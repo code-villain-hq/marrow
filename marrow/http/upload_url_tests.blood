@@ -1,0 +1,95 @@
+namespace marrow
+
+/// A route that takes uploads, as `temporary_upload_url` describes.
+layer Uploading: http.App needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Put, "/upload/*path", 1)?
+        b.add(.Post, "/upload/*path", 2)?
+        b.add(.Get, "/files/*path", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = testing_config()
+        let session = try { Session.open(req, config)? } catch { std.os.Errno { .. } => return http.Response.status(500) }
+        if req.route_id() == 3 {
+            session.trust_links(config)
+            return signed_middleware(req, "signed", session) ?? http.Response.text(200, "shown")
+        }
+        session.trust_links(config)
+        session.receive_upload(req, disk("storage/app"))
+    }
+}
+
+fn link(path: str, expires: i64, max_bytes: u64 = 10, content_type: str = "") -> str {
+    let url = try { temporary_upload_url(testing_config(), "/upload/", path, expires, max_bytes, content_type)? } catch { UnsignableUrl {} => "unsignable" }
+    let origin = "http://localhost:3000"
+    let rest: view str = url[origin.len()..]
+    rest.to_owned()
+}
+
+fn stored(path: str) -> str needs { std.sys.Fs } {
+    let found = try { disk("storage/app").get(path)? } catch {
+        BadPath {} => .None
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(bytes) = found else { return "" }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+    text.clone()
+}
+
+test "a signed upload URL writes its own path" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Stdio.Null } {
+        provide { Uploading } {
+            let url = link("in/a b.txt", 100)
+            client().body("text/plain", "hello").put(url).assert_status(204)
+            assert stored("in/a b.txt") == "hello"
+            client().body("text/plain", "again").put(url).assert_status(204)
+            assert stored("in/a b.txt") == "again"
+            client().body("text/plain", "0123456789x").put(url).assert_status(413)
+            client().body("text/plain", "x").post(url).assert_status(405)
+            assert stored("in/a b.txt") == "again"
+        }
+    }
+}
+
+test "a changed or expired upload URL is refused" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Stdio.Null } {
+        provide { Uploading } {
+            let url = link("a.txt", 100)
+            let changed = [url.replace("a.txt", "b.txt"), url.replace("a.txt", "x/a.txt"), url.replace("max=10", "max=99"), url.replace("expires=100", "expires=900"), "$url&max=99", "$url&upload-content-type=text%2Fplain", "$url&utm=1", "${url}0", "/upload/a.txt", "/upload/a.txt?max=10&expires=100"]
+            for other in changed {
+                client().body("text/plain", "x").put(other).assert_forbidden()
+            }
+            client().body("text/plain", "x").put(link("a.txt", -1)).assert_forbidden()
+            client().body("text/plain", "x").put(link(".a.txt.private", 100)).assert_status(404)
+            assert client().body("text/plain", "x").put(link("../out.txt", 100)).response.status >= 400
+            assert !std.sys.Fs.exists("storage/out.txt")?
+            assert stored("a.txt").is_empty() && stored("b.txt").is_empty()
+        }
+    }
+}
+
+test "upload and download links are not each other" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Stdio.Null } {
+        provide { Uploading } {
+            let config = testing_config()
+            let download = try { temporary_download_url(config, "/upload", "a.txt", 100)? } catch { UnsignableUrl {} => "" }
+            let target = download.replace("http://localhost:3000", "")
+            client().body("text/plain", "x").put(target).assert_forbidden()
+            client().body("text/plain", "x").put("$target&max=10").assert_forbidden()
+            let upload = try { temporary_upload_url(config, "/files", "a.txt", 100)? } catch { UnsignableUrl {} => "" }
+            client().get(upload.replace("http://localhost:3000", "")).assert_forbidden()
+            assert stored("a.txt").is_empty()
+        }
+    }
+}
+
+test "an upload URL can require a content type" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Stdio.Null } {
+        provide { Uploading } {
+            let url = link("a.pdf", 100, 10, "application/pdf")
+            client().body("text/html", "<p>").put(url).assert_status(415)
+            let _ = client().body("application/pdf", "%PDF").put(url).assert_status(204)
+        }
+    }
+}

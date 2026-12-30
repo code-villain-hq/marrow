@@ -409,7 +409,19 @@ A public disk has `disk.url(path)`, which percent-encodes the path; a private on
 return marrow.public_disk().response(req, req.param(0) ?? "")
 ```
 
-The handler and the functions above it need `std.sys.Fs`. `response`, `download` and `download_file` take the path as the route gives it and decode it once (a `%` in a file's own name is written `%25`). `response` shows images, PDF, plain text, audio and video; everything else, HTML and SVG among it, is downloaded. Each response has `nosniff` and a `sandbox` content policy, which `marrow.secure` keeps (some browsers will not show a sandboxed PDF inside the page). Visibility belongs to a disk, not to single files: move a file between disks to change it. Answer for a private disk only after checking the visitor.
+The handler and the functions above it need `std.sys.Fs`. `response`, `download` and `download_file` take the path as the route gives it and decode it once (a `%` in a file's own name is written `%25`). `response` shows images, PDF, plain text, audio and video; everything else, HTML and SVG among it, is downloaded. Each response has `nosniff` and a `sandbox` content policy, which `marrow.secure` keeps (some browsers will not show a sandboxed PDF inside the page). Answer for a private disk only after checking the visitor.
+
+One file of a public disk can be private: `disk.put_private(path, bytes)` or `disk.set_visibility(path, false)`; `disk.file_visibility(path)` says which. `url` then fails with `NoPublicUrl` and `response` answers 404, while `get`, `download` and attachments still read it. Writes, copies and moves keep it private. The mark is a hidden file beside it (`.<name>.private`), so a web server that reads the folder itself does not know of it.
+
+`disk.read_stream(path) { chunk => ..; true }?` gives a file in pieces of at most 64 KiB until you answer `false`; `disk.write_stream(path, max_bytes) { buffer => .. }?` writes the pieces you put in `buffer` until you leave it empty, replacing the old file only when the new one is whole and within `max_bytes`.
+
+`marrow.temporary_upload_url(config, "/upload", path, expires, max_bytes, content_type)?` lets a client `PUT` one file's bytes without a session. The link writes only that path, until `expires`, up to `max_bytes` (5 MB by default), and can be used again until then. A changed or expired link is a 403, and download links and upload links do not work as each other.
+
+```blood
+// r.put("upload", "/upload/*path", UPLOAD), r.without_csrf("upload"), r.max_body("upload", 10_000_000)
+// and in the handler, which with the functions above it needs `std.sys.Fs`:
+return session.receive_upload(req, marrow.public_disk())
+```
 
 `marrow.temporary_download_url(config, "/files", path, expires)` signs a link to a route such as `/files/*path` with the `signed` middleware, whose handler answers `disk.download(req, path)`.
 
@@ -455,7 +467,7 @@ pub fn show(number: str, url: str) -> html.Html {
 
 **Headers and tags.** `headers: [marrow.mail_header("List-Unsubscribe", "<https://..>")]` and `tags: [marrow.mail_tag("kind", "invoice")]`. A header the message's own fields set (`To`, `Subject`, `Content-Type`, ..) or one with a line break is refused. Tags are ASCII letters, digits, `_` and `-`, and travel as `X-Tag: kind=invoice`.
 
-**Files.** `marrow.attach_file(marrow.disk("storage/app"), path)?` reads a file of a disk, which refuses a path that leaves it. `marrow.attach_path("resources/terms.pdf")?` reads a file that ships with the app and refuses absolute paths, `..`, links and dot files; never give it a path a visitor chose. Both read at once, so a queued message carries the bytes.
+**Files.** `marrow.attach_file(marrow.disk("storage/app"), path)?` reads a file of a disk, which refuses a path that leaves it. `marrow.attach_path("resources/terms.pdf")?` reads a file that ships with the app and refuses absolute paths, `..`, links and dot files; never give it a path a visitor chose. Both read at once, so a queued message carries the bytes. `marrow.attach_url("https://cdn.example.com/brochure.pdf")` is instead downloaded when the mail is delivered (30 seconds, 5 redirects, within the same 25 MiB). The URL must be `https` with no user name or password, and it may come from a visitor: names resolving to local, private or other non-public addresses are refused, at each redirect too. A refused URL, a 4xx answer or too large a file fails the job at once; other failures are retried. Printed mail downloads nothing.
 
 **Preview.** Route a handler to `session.mail_preview(req, mail)` to see a message in the browser (`?part=text`, `?part=source`). It answers only with `APP_DEBUG=true` on a local address, like the debug page, and is a 404 anywhere else.
 

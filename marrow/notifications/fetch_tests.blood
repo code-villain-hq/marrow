@@ -1,0 +1,174 @@
+namespace marrow
+
+/// Plain HTTP on this machine, which only tests may ask for.
+fn local_client() -> http.ClientFetchConfig { http.ClientFetchConfig { allow_http: true, allow_private_ips: true } }
+
+/// Answers one request per entry of `answers`, in order, and returns what was
+/// asked for.
+fn fake_files(listener: std.os.Fd, answers: Vec<str>) -> str needs { std.sys.Net } {
+    let heard = ""
+    for answer in answers {
+        try {
+            let fd = std.sys.Net.accept(listener)?
+            let seen = std.bytes.Bytes.new()
+            loop {
+                if std.sys.Net.recv(fd, mut seen)? == 0 { break }
+                if (std.text.from_utf8_slice(seen.view_of()) ?? "").contains("\r\n\r\n") { break }
+            }
+            heard.push(std.text.from_utf8_slice(seen.view_of()) ?? "")
+            // The client may hang up on an answer that is too large.
+            try { std.sys.Net.send(fd, std.bytes.of_str(answer))? } catch { std.sys.IoError { .. } => {} }
+            std.sys.Net.close_quiet(move fd)
+        } catch {
+            std.sys.IoError { .. } => assert false
+        }
+    }
+    heard
+}
+
+fn answer(status: str, headers: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\n${headers}Connection: close\r\n\r\n$body"
+}
+
+/// Fetches `/file` from a fake that gives `answers`: the body, or why not and
+/// whether for good.
+fn fetched(answers: Vec<str>, limit: u64) -> (str, bool, str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let result: (str, bool, str) = scope {
+        let server = fork { fake_files(listener, answers) }
+        let got = try { fetch_url("http://127.0.0.1:$port/file?token=secret", limit, local_client())? }
+        let (text, forever) = match got {
+            .Ok(bytes) => {
+                let body = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+                (body.clone(), false)
+            }
+            .Err(failure) => (failure.why.clone(), failure.forever)
+        }
+        (text, forever, std.tasks.Task.join_ok(move server))
+    }
+    result
+}
+
+test "a URL is downloaded, following redirects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (body, _, heard) = fetched([answer("302 Found", "Location: /moved\r\n", ""), answer("200 OK", "", "the file")], 100)?
+        assert body == "the file"
+        assert heard.contains("GET /file?token=secret ") && heard.contains("GET /moved ")
+        assert std.text.lower(heard).contains("accept-encoding: identity")
+    }
+}
+
+test "a download is refused when too large, failed or compressed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (why, forever, _) = fetched([answer("200 OK", "", "0123456789")], 9)?
+        assert why.contains("25 MiB") && forever
+        let (exact, _, _) = fetched([answer("200 OK", "", "0123456789")], 10)?
+        assert exact == "0123456789"
+        // Without a declared length the bytes are counted as they come.
+        let (unsized, _, _) = fetched(["HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123456789"], 9)?
+        assert unsized.contains("25 MiB")
+        let (missing, for_good, _) = fetched([answer("404 Not Found", "", "no")], 100)?
+        assert missing == "its server answered 404" && for_good
+        let (down, again, _) = fetched([answer("503 Unavailable", "", "no")], 100)?
+        assert down == "its server answered 503" && !again
+        let (packed, _, _) = fetched([answer("200 OK", "Content-Encoding: gzip\r\n", "zz")], 100)?
+        assert packed == "the server compressed the file"
+    }
+}
+
+test "a redirect to another scheme is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (why, forever, _) = fetched([answer("302 Found", "Location: file:///etc/passwd\r\n", "")], 100)?
+        assert why == "its URL or redirect is not allowed" && forever
+    }
+}
+
+test "a file larger than the client's default is downloaded" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let big = "0123456789abcdef"
+        for _ in 0..20 { big = "$big$big" }
+        assert big.len() == 16 * 1024 * 1024
+        let (body, _, _) = fetched([answer("200 OK", "", big)], ATTACHMENT_LIMIT)?
+        assert body.len() == big.len()
+    }
+}
+
+test "a URL that leads to this machine or a private network is never asked for" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for url in ["https://127.0.0.1:$port/", "https://localhost:$port/", "https://[::1]:$port/", "https://[::ffff:127.0.0.1]:$port/", "https://0.0.0.0:$port/", "https://10.0.0.1/", "https://192.168.0.1/", "https://169.254.169.254/latest/meta-data/", "https://[fd00::1]/"] {
+            let got = try { fetch_url(url, 100, http.ClientFetchConfig {})? }
+            assert got is .Err(failure) && failure.why == "it leads to a local or private address" && failure.forever
+        }
+        let plain = try { fetch_url("http://example.invalid/", 100, http.ClientFetchConfig {})? }
+        assert plain is .Err(failure) && failure.why == "it must use HTTPS"
+    }
+}
+
+test "a URL attachment is named after its path and must be https" {
+    let file = attach_url("https://cdn.example.com/a/Price%20list.pdf?sig=1")
+    assert file.name == "Price list.pdf" && file.content_type == "application/pdf" && file.data.is_empty()
+    assert attach_url("https://example.com/").name == "attachment"
+    assert attach_url("https://example.com/%2e%2e%2fx").name == "attachment"
+    let named = attach_url("https://example.com/x", "y.csv", "text/plain")
+    assert named.name == "y.csv" && named.content_type == "text/plain"
+    assert mail_fault(Mail { to: "a@b.co", subject: "s", body: "b", attachments: [file] }) is .None
+    for url in ["http://example.com/a", "https://user:pw@example.com/a", "file:///etc/passwd", "/a", ""] {
+        let mail = Mail { to: "a@b.co", subject: "s", body: "b", attachments: [attach_url(url, "a.txt")] }
+        // An empty URL is an empty file, not a download.
+        if !url.is_empty() { assert mail_fault(mail) is .Some(_) }
+    }
+}
+
+test "a queued URL attachment keeps its URL, and older jobs still decode" {
+    let mail = Mail { to: "a@b.co", subject: "s", body: "b", attachments: [attach_url("https://example.com/a.pdf")] }
+    let back = try { std.json.decode<Mail>(std.json.encode(mail))? } catch { std.json.Bad { .. } => plain_mail("none") }
+    assert back.attachments[0].url == "https://example.com/a.pdf"
+    let old = try { std.json.decode<Attachment>("{\"name\":\"a\",\"content_type\":\"text/plain\",\"data\":\"eA==\"}")? } catch {
+        std.json.Bad { .. } => attach_url("bad")
+    }
+    assert old.data == "eA==" && old.url.is_empty()
+    // It is never sent without its file.
+    assert smtp_message(mail, "app@localhost") is .None
+}
+
+test "downloaded files join the message, within what the others leave" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "http://127.0.0.1:$port/a.txt"
+        let mail = Mail { to: "a@b.co", subject: "s", body: "b", attachments: [Attachment { name: "a.txt", content_type: "text/plain", data: "", url }] }
+        let heard: str = scope {
+            let server = fork { fake_files(listener, [answer("200 OK", "", "hello")]) }
+            let got = try { fetch_attachments(mut mail, local_client())? }
+            assert got is .Ok(_)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert heard.contains("GET /a.txt ")
+        assert mail.attachments[0].url.is_empty() && mail.attachments[0].data == "aGVsbG8="
+        assert (smtp_message(mail, "app@localhost") ?? "").contains("aGVsbG8=")
+    }
+}
+
+test "a queued URL that leads to a private address fails the job for good" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let all = service_migrations(1)
+        all.append_move(queue_migrations(3))
+        all.append_move(queue_name_migrations(5))
+        all.append_move(job_timeout_migrations(7))
+        let _ = sql.migrate(all)?
+        let mail = Mail { to: "a@b.co", subject: "s", body: "b", attachments: [attach_url("https://127.0.0.1:9/a.pdf")] }
+        dispatch(MAIL_JOB, std.json.encode(mail), 0)?
+        let job = take_job(MAIL_JOB)?
+        let config = MailConfig { host: "localhost", port: 9 }
+        let why = deliver_job(job, config) ?? ""
+        assert why == "an attachment was not downloaded: it leads to a local or private address"
+        assert smtp_send(mail, config) == .Some(why)
+        assert failed_jobs()?.len() == 1
+    }
+}
