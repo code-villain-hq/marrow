@@ -158,13 +158,13 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
             return
         }
         if marrow.postgres_url()? is .Some(url) {
-            let pool = sql.pg.Pool.open_url(url)?
+            let pool = open_pool(url, marrow.lanes_asked(std.os.args()))?
             defer sql.pg.Pool.close(move pool)
             provide { sql.pg.Pooled(pool), marrow.Postgres } { run_console(command)? }
             return
         }
         marrow.note_new_database(marrow.setting("DB_PATH", "app.db"))
-        provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } { run_console(command)? }
+        provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{ busy_ms: busy_wait(command) }) } { run_console(command)? }
     }
 }
 
@@ -580,6 +580,19 @@ fn scheduled_failed(mut run: marrow.ScheduleRun, task: marrow.Task) -> bool need
     }
 }
 
+/// A PostgreSQL pool with room for `lanes` jobs at once.
+fn open_pool(url: str, lanes: i64) -> sql.pg.Pool fails { sql.Error } {
+    let server = try { pg.Config.from_url(url)? } catch { _ => fail sql.Error.Usage }
+    let config = sql.pg.PoolConfig.from_pg(server)
+    config.max_size = marrow.lane_pool_size(lanes)
+    sql.pg.Pool.open(config)?
+}
+
+/// How long a command waits for another's write to SQLite, in milliseconds.
+fn busy_wait(command: str) -> u64 {
+    if command.starts_with("queue:") { marrow.WORKER_BUSY_MS } else { sql.sqlite.DEFAULT_BUSY_TIMEOUT_MS }
+}
+
 /// `queue:work`, or with `id` above 0 the one job of `queue:run`. The queue is
 /// that of the database in use, or of the connection named (see README, "More
 /// than one database"); jobs run on the database in use either way.
@@ -593,11 +606,11 @@ fn queue_process(connection: str, mut worker: marrow.Worker, id: i64) needs { sq
             }
             let other = marrow.named_connection(connection)?
             if other.postgres {
-                let pool = sql.pg.Pool.open_url(other.target)?
+                let pool = open_pool(other.target, worker.concurrency)?
                 defer sql.pg.Pool.close(move pool)
                 provide { sql.pg.Pooled(pool), marrow.Postgres } { beside(connection, mut worker, id)? }
             } else {
-                provide { sql.sqlite.Open(other.target, .{}) } { beside(connection, mut worker, id)? }
+                provide { sql.sqlite.Open(other.target, .{ busy_ms: marrow.WORKER_BUSY_MS }) } { beside(connection, mut worker, id)? }
             }
         }
     }
@@ -656,7 +669,11 @@ fn work_next(worker: marrow.Worker, log: marrow.LogOptions) -> bool needs { sql.
     let lost: Vec<marrow.JobEvent> = []
     provide { marrow.On(worker.connection) } {
         next = marrow.reserve_from(worker.queues.clone())?
-        lost = marrow.unrun_failures()?
+        // Not worth the job just reserved: what is not read now is read next time.
+        match try marrow.unrun_failures() {
+            .Ok(found) => lost = found
+            .Err(_) => {}
+        }
     }
     for event in lost {
         provide { marrow.Logger(log, marrow.LogContext { id: "job-${event.id}" }), errors.Reporter } {
@@ -721,15 +738,36 @@ fn lane_with(vars: Vec<(str, str)>, worker: marrow.Worker, lanes: marrow.Lanes, 
 }
 
 fn lane(worker: marrow.Worker, lanes: marrow.Lanes, restarts: str, log: marrow.LogOptions) needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+    // Said once, however long it lasts.
+    let said = false
     while !lanes.stopped() {
         marrow.export_telemetry(log)
         // `max_time`; `max_jobs` is counted by the lanes together.
-        if worker.is_spent() || marrow.restart_signal()? != restarts || !lanes.claim() { break }
-        if work_next(worker, log)? {
+        if worker.is_spent() || !lanes.claim() { break }
+        let restarted = false
+        let ran = false
+        // Another job's write, or a pool with no connection free, which pass.
+        let blocked = false
+        try {
+            restarted = marrow.restart_signal()? != restarts
+            if !restarted { ran = work_next(worker, log)? }
+        } catch {
+            sql.Error.Busy => blocked = true
+            sql.Error.Timeout => blocked = true
+            _ => ?
+        }
+        if ran {
             lanes.ran()
             continue()
         }
         lanes.put_back()
+        if restarted { break }
+        if blocked {
+            if !said { std.sys.Stdio.eprintln("the database is busy: a lane waits for it") }
+            said = true
+            lanes.wait(1_000_000_000)
+            continue()
+        }
         // A job another lane still runs may queue more.
         if worker.stop_when_empty && !lanes.busy() { break }
         lanes.wait(if worker.stop_when_empty { 100_000_000 } else { worker.idle_ns() })
