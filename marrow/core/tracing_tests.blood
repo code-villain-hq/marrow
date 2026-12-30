@@ -45,3 +45,66 @@ test "a traced request writes a server span and names the trace in its log line,
         assert lines.contains("GET /posts/7 500") && lines.contains("trace_id=4bf92f3577b34da6a3ce929d0e0e4736") && !lines.contains("swordfish")
     }
 }
+
+test "the collector's URL comes from the traces endpoint or the general one" {
+    assert traces_url("", "")? == "" && traces_url("", "http://127.0.0.1:4318/")? == "http://127.0.0.1:4318/v1/traces"
+    assert traces_url("https://c/x", "http://other")? == "https://c/x"
+    let refused = try { let _ = traces_url("collector:4318", "")?; false } catch {
+        std.Malformed { .. } => true
+    }
+    assert refused
+}
+
+test "a command that works the queue observes none of its own looks" {
+    let log = LogOptions { queries: true, slow_ms: 5, trace: "t" }
+    assert !log.for_command("queue:work").observes_queries() && log.for_command("db:seed").observes_queries()
+}
+
+/// Answers one request on `listener` with `status`, and gives back what it was
+/// sent.
+fn fake_collector(listener: std.os.Fd, status: str) -> str needs { std.sys.Net } {
+    try {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let heard = std.bytes.Bytes.new()
+        while std.sys.Net.recv(peer, mut heard)? > 0 {
+            let text = std.text.from_utf8_lossy(heard.view_of())
+            if text.contains("]}]}]}") { break }
+        }
+        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 $status\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").view_of())?
+        std.text.from_utf8_lossy(heard.view_of())
+    } catch {
+        std.sys.IoError { .. } => "nothing"
+    }
+}
+
+test "spans wait in the file until the collector takes them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("marrow-trace")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.test.TempDir.join(dir, "spans.jsonl")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let log = LogOptions { trace: file.clone(), trace_url: "http://127.0.0.1:$port/v1/traces", trace_headers: "x-key=abc=d" }
+        let run = begin_command("db:seed")
+        end_command(log, run, false)
+        write_span(file, span_line("s", "t", "i", "", "second", 1, 1, 2, [], false))
+
+        // A collector that is busy gets them again.
+        let first: str = scope {
+            let server = fork { fake_collector(listener, "503 Service Unavailable") }
+            export_telemetry(log)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert first.contains("command db:seed")
+        let second: str = scope {
+            let server = fork { fake_collector(listener, "200 OK") }
+            export_telemetry(log)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert second.starts_with("POST /v1/traces HTTP/1.1") && second.contains("application/json") && second.contains("x-key: abc=d")
+        assert second.contains("command db:seed") && second.contains("\"name\":\"second\"")
+        assert std.sys.Fs.list(std.test.TempDir.path(dir))?.len() == 0
+    }
+}

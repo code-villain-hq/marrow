@@ -1,9 +1,14 @@
 namespace marrow
 
-// Tracing, narrow: with `TRACE_FILE` set, each request and database statement
-// is written there as one line of OTLP JSON, which the OpenTelemetry Collector's
-// `otlpjsonfile` receiver reads. A request's W3C `traceparent` is continued.
-// Marrow sends nothing over the network.
+// Tracing, narrow: with `TRACE_FILE` set, each request, job, command and
+// database statement is written there as one line of OTLP JSON, which the
+// OpenTelemetry Collector's `otlpjsonfile` receiver reads. A request's W3C
+// `traceparent` is continued.
+//
+// With `OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._TRACES_ENDPOINT`) the same lines
+// are also posted there over OTLP/HTTP with JSON, never by the request itself:
+// the file holds them until `export_telemetry` sends them, so a collector that
+// is down slows nothing. Syslog lines wait and are sent the same way.
 
 /// Where a request is in a trace.
 pub struct TraceRef {
@@ -70,8 +75,10 @@ struct OtlpSpan {
 }
 
 /// OTLP's span kinds.
+const SPAN_INTERNAL: u64 = 1
 const SPAN_SERVER: u64 = 2
 const SPAN_CLIENT: u64 = 3
+const SPAN_CONSUMER: u64 = 5
 
 /// One finished span as a line of OTLP JSON.
 pub fn span_line(service: str, trace_id: str, span_id: str, parent_id: str, name: str, kind: u64, start: i64, end: i64, attributes: Vec<(str, str)>, failed: bool) -> str {
@@ -114,4 +121,236 @@ fn write_request_span(log: LogOptions, span: TraceRef, method: str, path: str, r
     let attributes: Vec<(str, str)> = [("http.request.method", method.clone()), ("url.path", path.clone()), ("http.response.status_code", "$status")]
     if !route.is_empty() { attributes.push(("http.route", route.clone())) }
     write_span(log.trace, span_line(log.service, span.trace_id, span.span_id, span.parent_id, name, SPAN_SERVER, began, std.sys.Clock.wall().ns, attributes, status >= 500))
+}
+
+/// A job's or command's run: the `context` its lines and statements name, and
+/// when it began.
+pub struct TracedRun {
+    pub context: LogContext
+    pub name: str
+    began: i64
+}
+
+/// A run with a trace of its own, so that a second try of a job is another trace.
+fn traced_run(id: str, name: str) -> TracedRun needs { std.sys.Clock } {
+    let began: i64 = std.sys.Clock.wall().ns
+    let seed = "$id:$began:${std.sys.Clock.now()}"
+    let traceparent = "00-${digest_hex("trace:$seed", 0, 16)}-${digest_hex("parent:$seed", 0, 8)}-01"
+    TracedRun { context: LogContext { id: id.clone(), traceparent }, name: name.clone(), began }
+}
+
+/// The run of a job. Provide `Logger` and `QueryLog` with its `context`.
+pub fn begin_job_run(job: Job) -> TracedRun needs { std.sys.Clock } {
+    traced_run("job-${job.id}", job.name)
+}
+
+/// The run of a console command, named without its arguments.
+pub fn begin_command(command: str) -> TracedRun needs { std.sys.Clock } {
+    traced_run("command-$command", command)
+}
+
+/// The run's own span, which has no parent.
+fn write_run_span(log: LogOptions, run: TracedRun, name: str, kind: u64, attributes: Vec<(str, str)>, failed: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if log.trace.is_empty() { return }
+    let span = trace_of(run.context.id, run.context.traceparent)
+    write_span(log.trace, span_line(log.service, span.trace_id, span.span_id, "", name, kind, run.began, std.sys.Clock.wall().ns, attributes, failed))
+}
+
+/// The span of a command that has ended.
+pub fn end_command(log: LogOptions, run: TracedRun, failed: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    write_run_span(log, run, "command ${run.name}", SPAN_INTERNAL, [("process.command", run.name.clone())], failed)
+}
+
+/// The commands whose jobs are traced and logged one by one, and which would
+/// otherwise log every look at an empty queue.
+pub fn LogOptions.for_command(o: LogOptions, command: str) -> LogOptions {
+    let own = o.clone()
+    if command == "queue:work" || command == "queue:drain" || command == "queue:run" || command == "schedule:work" {
+        own.queries = false
+        own.slow_ms = 0
+        own.trace = ""
+    }
+    own
+}
+
+/// The URL spans are posted to: the traces one as given, else the general one
+/// with `/v1/traces`. Anything but `http://` and `https://` is refused.
+pub fn traces_url(traces: str, general: str) -> str fails { std.Malformed } {
+    let url = traces.clone()
+    if url.is_empty() && !general.is_empty() {
+        let base = general.clone()
+        if base.ends_with("/") { base = Str.before_last(base, "/") }
+        url = "$base/v1/traces"
+    }
+    if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") { fail std.Malformed { at: 0 } }
+    url
+}
+
+const EXPORT_HEAD: str = "{\"resourceSpans\":["
+const EXPORT_TAIL: str = "]}"
+/// The most spans in one request.
+const EXPORT_BATCH: u64 = 100
+/// The most files of unsent spans kept; past it the oldest are dropped.
+const MAX_UNSENT_FILES: u64 = 20
+const EXPORT_SUFFIX: str = ".sending"
+
+/// Several span lines as one export request.
+fn export_body(lines: [str]) -> str {
+    let parts: Vec<str> = []
+    for line in lines {
+        if line.starts_with(EXPORT_HEAD) && line.ends_with(EXPORT_TAIL) {
+            let inner: view str = line[EXPORT_HEAD.len()..line.len() - EXPORT_TAIL.len()]
+            parts.push(inner.to_owned())
+        }
+    }
+    "$EXPORT_HEAD${std.text.join(parts, ",")}$EXPORT_TAIL"
+}
+
+/// What became of one request to the collector.
+enum Exported {
+    Sent
+    /// The collector will never take it.
+    Refused
+    /// Worth another try.
+    Unsent
+}
+
+fn post_spans(log: LogOptions, body: str) -> Exported needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    provide { http.DnsLookup } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            try {
+                let request = http.ClientRequest.new(.Post, log.trace_url)
+                for pair in log.trace_headers.split(",") {
+                    let parts = pair.split("=")
+                    if parts.len() < 2 { continue }
+                    let name = parts[0].trim()
+                    let value: view str = pair[parts[0].len() + 1..]
+                    let _ = try request.headers.append(name, value.to_owned().trim())
+                }
+                request = request.with_text_body(body)
+                let _ = request.headers.remove("content-type")
+                let _ = try request.headers.append("content-type", "application/json")
+                request = request.with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 2000, total_ms: 2000, idle_ms: 2000 })
+                let status = http.Client.execute(request)?.status
+                if status < 300 { Exported.Sent } else if status == 429 || status >= 500 { Exported.Unsent } else { Exported.Refused }
+            } catch {
+                _ => Exported.Unsent
+            }
+        }
+    }
+}
+
+/// Takes what is in `path` under a new name, so that what is written meanwhile
+/// waits its turn, and answers every file taken and not yet sent, oldest first.
+/// Only the newest `MAX_UNSENT_FILES` are kept.
+fn claim_files(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let parent = if std.path.parent_view(path) is .Some(found) { found.to_owned() } else { "" }
+    let dir = if parent.is_empty() { "." } else { parent }
+    if std.sys.Fs.exists(path)? {
+        std.sys.Fs.rename(path, "$path.${std.sys.Clock.wall().ns}$EXPORT_SUFFIX")?
+    }
+    if !std.sys.Fs.exists(dir)? { return [] }
+    let prefix = "${std.path.file_name(path) ?? ""}."
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        let name = entry.name.clone()
+        if name.starts_with(prefix) && name.ends_with(EXPORT_SUFFIX) { names.push(name) }
+    }
+    names.sort()
+    let files: Vec<str> = []
+    let dropped = if names.len() > MAX_UNSENT_FILES { names.len() - MAX_UNSENT_FILES } else { 0 }
+    for i in 0..names.len() {
+        let file = "$dir/${names[i]}"
+        if i < dropped { std.sys.Fs.remove(file)? } else { files.push(file) }
+    }
+    files
+}
+
+/// The lines of a file, the empty ones left out.
+fn file_lines(file: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lines: Vec<str> = []
+    for line in std.sys.Fs.read_text(file)?.split("\n") {
+        if !line.is_empty() { lines.push(line.clone()) }
+    }
+    lines
+}
+
+/// Posts the spans written so far to the collector. Does nothing without an
+/// endpoint. What cannot be sent stays on disk for the next call.
+fn export_spans(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
+    if log.trace_url.is_empty() || log.trace.is_empty() { return }
+    try {
+        for file in claim_files(log.trace)? {
+            let lines = file_lines(file)?
+            let at: u64 = 0
+            while at < lines.len() {
+                let batch: Vec<str> = []
+                while at < lines.len() && batch.len() < EXPORT_BATCH {
+                    batch.push(lines[at].clone())
+                    at += 1
+                }
+                match post_spans(log, export_body(batch.view_of())) {
+                    .Sent => {}
+                    .Refused => { std.sys.Stdio.eprintln("the trace collector refused ${batch.len()} span(s)") }
+                    .Unsent => {
+                        std.sys.Stdio.eprintln("cannot reach the trace collector")
+                        return
+                    }
+                }
+            }
+            std.sys.Fs.remove(file)?
+        }
+    } catch {
+        // Another process exporting the same file may have taken it first.
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot export the trace file ${log.trace}") }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("cannot export the trace file ${log.trace}") }
+    }
+}
+
+/// Sends the syslog lines kept so far, a datagram each. UDP says nothing of a
+/// server that is not there: those lines are lost, as with any syslog client.
+fn export_syslog(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if log.syslog_to.is_empty() { return }
+    try {
+        let server = std.sys.SocketAddr.parse(log.syslog_to)?
+        for file in claim_files(log.syslog_spool())? {
+            let fd = std.sys.Net.socket(server.family(), .Datagram)?
+            defer std.sys.Net.close_quiet(move fd)
+            for line in file_lines(file)? {
+                let _ = std.sys.Net.send_to(fd, server, std.bytes.of_str(line).view_of())?
+            }
+            std.sys.Fs.remove(file)?
+        }
+    } catch {
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("LOG_SYSLOG_ADDR is not ip:port") }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot send to the syslog server") }
+    }
+}
+
+/// Sends what is waiting for the network: syslog lines and spans. Does nothing
+/// without `LOG_SYSLOG_ADDR` or a collector.
+pub fn export_telemetry(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
+    export_syslog(log)
+    export_spans(log)
+}
+
+/// How long the exporting thread waits between looks, and how many looks pass
+/// between exports.
+const SHIP_STEP_NS: i64 = 200_000_000
+const SHIP_STEPS: u64 = 10
+
+/// Exports every two seconds until `stop` is set, then once more: the thread the
+/// server forks. It ends at once when nothing is to be sent anywhere.
+pub fn ship_telemetry(log: LogOptions, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
+    if log.trace_url.is_empty() && log.syslog_to.is_empty() { return }
+    let steps: u64 = 0
+    while !stop.load(std.sync.Ordering.SeqCst) {
+        std.sys.Clock.sleep(std.time.Duration { ns: SHIP_STEP_NS })
+        steps += 1
+        if steps == SHIP_STEPS {
+            export_telemetry(log)
+            steps = 0
+        }
+    }
+    export_telemetry(log)
 }
