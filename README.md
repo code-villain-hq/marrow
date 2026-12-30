@@ -786,6 +786,8 @@ The home page of a new app and the list and record pages of generated resources 
 
 **Asset host.** Set `ASSET_URL=https://cdn.example.com` (a path may follow) and pages' fingerprinted links point there; the content security policy then allows that host (only the path, when there is one) for styles, scripts, images, fonts, media and manifests. Framed documents stay on the app. The host must serve your `public/`, for example as a CDN that pulls from the app; it needs to send CORS headers for fonts and module scripts, which browsers otherwise refuse from another host. Pages with islands are left on the app's own host. `marrow.asset_url(base, "/logo.png")` builds one address, for example for mail. Apps made earlier add `marrow.AssetHost(marrow.setting("ASSET_URL", ""))` to the `provide` of `TrustHosts` in `main.blood`, and `asset_url: marrow.setting("ASSET_URL", "")` to their `SessionConfig`, so that public pages' `ETag`s change with it.
 
+A page with nothing to fill in is sent as it is, without copying. `marrow.public_response` returns a finished page, so apps made earlier can skip the second pass over it: copy the public branch of `starter/app.blood`.
+
 **Public pages** are opt-in, per route, in `routes/web.blood`:
 
 ```blood

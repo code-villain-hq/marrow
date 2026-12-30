@@ -209,7 +209,10 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
                 }
             }
         }
-        return marrow.secure(marrow.hinted(req, table, pages.stamped(errors.respond(req, config, answer))))
+        // `public_response` has finished its own page: only an error page is new.
+        let shown = errors.respond(req, config, answer)
+        let done = if shown.status >= 400 { pages.stamped(shown) } else { shown }
+        return marrow.secure(marrow.hinted(req, table, done))
     }
     // A route that opted out of CSRF has no session: its cookie is neither
     // read nor written, so a forged request cannot act for anyone.
@@ -22870,11 +22873,13 @@ fn asset_headers(assets: Assets, req: http.Request, move response: http.Response
 pub fn stamp_assets(text: str) -> str needs { std.sys.Fs } {
     let assets = Assets.new()
     defer { Assets.close(move assets) }
-    stamp_links(assets, text)
+    stamp_links(assets, text) ?? text.clone()
 }
 
-fn stamp_links(assets: Assets, text: str) -> str needs { std.sys.Fs } {
-    let out = std.bytes.Bytes.with_capacity(text.len() + 64)
+/// `text` with its links fingerprinted, or `.None` when none needs it.
+fn stamp_links(assets: Assets, text: str) -> Option<str> needs { std.sys.Fs } {
+    // Nothing is copied or set aside until a link needs its fingerprint.
+    let out = std.bytes.Bytes.new()
     let copied: u64 = 0
     let from: u64 = 0
     loop {
@@ -22885,26 +22890,31 @@ fn stamp_links(assets: Assets, text: str) -> str needs { std.sys.Fs } {
         from = start
         if end >= text.len() { break }
         let linked = named(text, at, "href") || named(text, at, "src")
-        let inner: view str = text[start..end]
-        let path = inner.to_owned()
-        // Vite's files are named after their content already, and a module
-        // loaded under two addresses would run twice.
-        if linked && !path.is_empty() && !path.contains("?") && !path.contains("#") && !path.starts_with(VITE_BUILT) {
-            let version = assets.version(path)
-            if !version.is_empty() {
-                let before: view str = text[copied..end]
-                out.push_str(before.to_owned())
-                out.push_str("?v=")
-                out.push_str(version)
-                copied = end
+        if linked {
+            let inner: view str = text[start..end]
+            let path = inner.to_owned()
+            // Vite's files are named after their content already, and a module
+            // loaded under two addresses would run twice.
+            if !path.is_empty() && !path.contains("?") && !path.contains("#") && !path.starts_with(VITE_BUILT) {
+                let version = assets.version(path)
+                if !version.is_empty() {
+                    if copied == 0 { out = std.bytes.Bytes.with_capacity(text.len() + 64) }
+                    let before: view str = text[copied..end]
+                    out.push_str(before.to_owned())
+                    out.push_str("?v=")
+                    out.push_str(version)
+                    copied = end
+                }
             }
         }
         continue()
     }
-    if copied == 0 { return text.clone() }
+    if copied == 0 { return .None }
     let rest: view str = text[copied..]
     out.push_str(rest.to_owned())
-    std.text.from_utf8_slice(out.view_of()) ?? text.clone()
+    try { .Some(std.text.from_utf8_slice(out.view_of())?) } catch {
+        std.Malformed { .. } => .None
+    }
 }
 
 /// Whether `name` is in `text` just before `at`. Byte by byte: what comes
@@ -22926,10 +22936,35 @@ pub fn stamped(move response: http.Response) -> http.Response needs { std.sys.Fs
 
 fn stamp_page(assets: Assets, move response: http.Response) -> http.Response needs { std.sys.Fs } {
     if !is_html(response) { return response }
-    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
-    if text.is_empty() { return response }
-    response.body = .Text(stamp_links(assets, load_vite(load_islands(text))))
+    // A page with nothing to change keeps its body: it is read where it is.
+    let changed = match response.body {
+        .Text(text) => finished(assets, text)
+        _ => finished(assets, std.text.from_utf8_slice(response.body.as_bytes()) ?? "")
+    }
+    match move changed {
+        .Some(page) => { response.body = .Text(page) }
+        .None => {}
+    }
     response
+}
+
+/// `text` as a finished page, or `.None` when it is one already.
+fn finished(assets: Assets, text: str) -> Option<str> needs { std.sys.Fs } {
+    if text.is_empty() { return .None }
+    let loaded: Option<str> = match move add_islands(text) {
+        .Some(with) => match move load_vite(with) {
+            .Some(moved) => .Some(moved)
+            .None => .Some(with)
+        }
+        .None => load_vite(text)
+    }
+    match move loaded {
+        .Some(page) => match move stamp_links(assets, page) {
+            .Some(linked) => .Some(linked)
+            .None => .Some(page)
+        }
+        .None => stamp_links(assets, text)
+    }
 }
 
 pub fn is_html(response: http.Response) -> bool {
@@ -24468,10 +24503,20 @@ fn linked(text: str, tag: str) -> Vec<str> {
 /// this one links to are public ones.
 pub fn hinted(req: http.Request, r: Routes, move response: http.Response) -> http.Response {
     if response.status != 200 || !is_html(response) { return response }
-    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
-    for sheet in linked(text, "<link rel=\"stylesheet\" href=\"") {
+    let (sheets, page) = match response.body {
+        .Text(text) => page_hints(req, r, text)
+        _ => page_hints(req, r, std.text.from_utf8_slice(response.body.as_bytes()) ?? "")
+    }
+    for sheet in sheets {
         response = response.with_added_header("Link", "<$sheet>; rel=preload; as=style")
     }
+    if page is .Some(text) { response.body = .Text(text.clone()) }
+    response
+}
+
+/// The stylesheets `text` uses, and `text` with its prefetch tags when it gets any.
+fn page_hints(req: http.Request, r: Routes, text: str) -> (Vec<str>, Option<str>) {
+    let sheets = linked(text, "<link rel=\"stylesheet\" href=\"")
     let here = std.text.from_utf8_slice(req.path()) ?? ""
     let ahead: Vec<str> = []
     for path in linked(text, "<a href=\"") {
@@ -24480,12 +24525,14 @@ pub fn hinted(req: http.Request, r: Routes, move response: http.Response) -> htt
         ahead.push(path.clone())
     }
     // These are route patterns, so they hold no quote or space.
-    if !ahead.is_empty() && text.contains("<script src=\"/marrow.js") {
+    let page: Option<str> = if !ahead.is_empty() && text.contains("<script src=\"/marrow.js") && text.contains("</head>") {
         let listed = ""
         for path in ahead { listed.push("$path ") }
-        response.body = .Text(text.replace("</head>", "<meta name=\"marrow-prefetch\" content=\"$listed\">\n</head>"))
+        .Some(text.replace("</head>", "<meta name=\"marrow-prefetch\" content=\"$listed\">\n</head>"))
+    } else {
+        .None
     }
-    response
+    (sheets, page)
 }
 "## },
         File { path: "vendor/marrow/http/hosts.blood", text: r##"namespace marrow
@@ -25065,16 +25112,16 @@ fn island_name(name: str) -> bool {
     true
 }
 
-pub fn has_islands(response: http.Response) -> bool {
-    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
-    text.contains(ISLAND)
-}
+pub fn has_islands(response: http.Response) -> bool { body_has(response, ISLAND) }
 
 /// Adds the loader, and a preload of each island's module, to a page that has
 /// islands. A page without any loads no script at all.
-pub fn load_islands(text: str) -> str {
+pub fn load_islands(text: str) -> str { add_islands(text) ?? text.clone() }
+
+/// `load_islands`, or `.None` when there is nothing to add.
+fn add_islands(text: str) -> Option<str> {
     // A page may pass here twice; its modules must be loaded once.
-    if !text.contains(ISLAND) || text.contains("data-island-module=\"") { return text.clone() }
+    if !text.contains(ISLAND) || text.contains("data-island-module=\"") { return .None }
     let seen: Vec<str> = []
     let tags = ""
     for name in linked(text, ISLAND) {
@@ -25082,9 +25129,9 @@ pub fn load_islands(text: str) -> str {
         tags.push("<link rel=\"preload\" href=\"/islands/$name.wasm\" as=\"fetch\" crossorigin data-island-module=\"$name\">\n")
         seen.push(name.clone())
     }
-    if seen.is_empty() { return text.clone() }
+    if seen.is_empty() || !text.contains("</head>") { return .None }
     tags.push("<script type=\"module\" src=\"/islands.js\"></script>\n")
-    text.replace("</head>", "$tags</head>")
+    .Some(text.replace("</head>", "$tags</head>"))
 }
 "## },
         File { path: "vendor/marrow/http/middleware.blood", text: r##"namespace marrow
@@ -27191,8 +27238,16 @@ pub fn cache_policy(move response: http.Response) -> http.Response {
 /// Whether a response holds something meant for one visitor.
 pub fn personal(response: http.Response) -> bool {
     if response.header("Set-Cookie") is .Some(_) { return true }
-    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
-    text.contains("name=\"_token\"")
+    body_has(response, "name=\"_token\"")
+}
+
+/// Whether the body holds `part`. A text body is searched where it is, without
+/// being copied first.
+fn body_has(response: http.Response, part: str) -> bool {
+    match response.body {
+        .Text(text) => text.contains(part)
+        _ => (std.text.from_utf8_slice(response.body.as_bytes()) ?? "").contains(part)
+    }
 }
 
 pub fn forbidden() -> http.Response {
@@ -32586,9 +32641,10 @@ fn entry_tags(entries: [str]) -> str needs { std.sys.Fs } {
     out
 }
 
-/// `text` with each `vite_tags` mark taken out and its tags put in the head.
-fn load_vite(text: str) -> str needs { std.sys.Fs } {
-    if !text.contains(VITE_MARK) { return text.clone() }
+/// `text` with each `vite_tags` mark taken out and its tags put in the head, or
+/// `.None` when it has no mark.
+fn load_vite(text: str) -> Option<str> needs { std.sys.Fs } {
+    if !text.contains(VITE_MARK) { return .None }
     let out = ""
     let entries: Vec<str> = []
     let first = true
@@ -32608,8 +32664,8 @@ fn load_vite(text: str) -> str needs { std.sys.Fs } {
         out.push(rest.to_owned())
     }
     let tags = entry_tags(entries.view_of())
-    if out.contains("</head>") { return out.replace("</head>", "$tags</head>") }
-    "$tags$out"
+    if out.contains("</head>") { return .Some(out.replace("</head>", "$tags</head>")) }
+    .Some("$tags$out")
 }
 
 /// Lets a page that loads from the running Vite dev server do so: its content
