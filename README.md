@@ -20,6 +20,8 @@ Then, anywhere:
 marrow new shop
 ```
 
+[UPGRADE.md](UPGRADE.md) takes an app made by an earlier Marrow to this one.
+
 It creates a standalone app with a home page, sign-in, a health check at `/up`, sessions, CSRF protection, tests, and its own copy of the framework in `vendor/marrow/`. Later framework changes do not reach existing apps.
 
 It also writes `.env` with the line `APP_ENV=local`. An unset `APP_ENV` counts as `production`, as in Laravel, and git ignores `.env`, so add that line again after cloning the app elsewhere.
@@ -111,13 +113,7 @@ Other differences:
 
 **Tests.** `blood test` uses SQLite in memory. The framework's PostgreSQL tests are skipped unless `MARROW_TEST_PG` holds the URL of a database for tests; each makes and drops its own schema there.
 
-**Apps made earlier.** Copying in the new `vendor/marrow/` needs one more line in the `grants` of `workspace.blood`, even on SQLite, because the framework's tests use `sql.pg`; then run `blood pkg lock`:
-
-```blood
-Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
-```
-
-To switch such an app to PostgreSQL, also add `Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }` to its `package.blood` and copy the `marrow.postgres_url()` branches from `starter/main.blood`. Handlers generated earlier lack the lock, so two identical requests can answer 500 to one of them on PostgreSQL: copy `lock_for_transaction` from a newly generated `insert_checked` and `change_checked`.
+**Apps made earlier** first follow [UPGRADE.md](UPGRADE.md). To switch one to PostgreSQL, also add `Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }` to its `package.blood` and copy the `marrow.postgres_url()` branches from `starter/main.blood`. Handlers generated earlier lack the lock, so two identical requests can answer 500 to one of them on PostgreSQL: copy `lock_for_transaction` from a newly generated `insert_checked` and `change_checked`.
 
 ## Routing
 
