@@ -125,3 +125,51 @@ test "the throttle keeps a bounded number of errors" {
     ReportThrottle.close(move throttle)
     assert held <= MAX_THROTTLED + 1
 }
+
+test "syslog lines wait, secrets blanked and no bound value, and are sent as datagrams" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.MemFs, sql.sqlite.Memory } {
+        let server = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.bind(server, std.sys.SocketAddr.localhost(0))?
+        let port = std.sys.Net.local_port(server)?
+        let key = "0123456789abcdef-the-app-key-value"
+        let log = LogOptions { stderr: false, syslog: true, path: "logs", syslog_to: "127.0.0.1:$port", trace: "spans.jsonl", secrets: [key.clone()], service: "my shop", queries: true }
+        provide { Logger(log, LogContext { path: "/p/0123456789abcdef0123456789abcdef" }) } {
+            std.Log.error("boom\nwith $key", [.Str("password", "swordfish"), .Str("note", "Bearer abc.def.ghi password=hunter2")])
+            provide { QueryLog(log, LogContext {}) } {
+                sql"CREATE TABLE t (name TEXT)".exec()?
+                let name = "bound-value"
+                sql"INSERT INTO t (name) VALUES ($name)".exec()?
+                let _ = sql"DELETE FROM t WHERE name =$name".exec()?
+            }
+        }
+        // Nothing is sent by logging itself.
+        assert std.sys.Fs.exists("logs/syslog.spool")?
+        export_telemetry(log)
+        assert std.sys.Fs.list("logs")?.len() == 0
+        let heard = ""
+        for _ in 0..4 {
+            let into = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_from(server, mut into, 9000)?
+            heard.push(std.text.from_utf8_lossy(into.view_of()))
+            heard.push("\n")
+        }
+        assert heard.starts_with("<11>1 ")
+        assert heard.contains(" - my_shop - - - ") && heard.contains("error boom with [redacted]")
+        assert heard.contains("<14>1 ") && heard.contains("INSERT INTO t (name) VALUES (")
+        assert !heard.contains(key) && !heard.contains("swordfish") && !heard.contains("hunter2") && !heard.contains("bound-value") && !heard.contains("0123456789abcdef0123456789abcdef")
+        assert heard.contains("DELETE FROM t WHERE name =?")
+        // The IDs that join a line to its trace are kept.
+        assert heard.contains("trace_id=${trace_of("", "").trace_id}")
+    }
+}
+
+test "a syslog server that is not an address is refused, and none sends nothing" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("LOG_SYSLOG_ADDR", "syslog.example:514")])?), std.sys.MemFs } {
+        let refused = try { let _ = log_options()?; false } catch {
+            std.Malformed { .. } => true
+            std.Overflow { .. } => false
+        }
+        assert refused
+    }
+}
