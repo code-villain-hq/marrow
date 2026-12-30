@@ -3,6 +3,8 @@ namespace marrow
 fn costly_config() -> SessionConfig {
     let config = testing_config()
     config.hashing = HashCost { rounds: 3 }
+    // A request without `X-Forwarded-For` is limited by address only.
+    config.trust_proxy = true
     config.register_fields = [RegisterField { name: "company", label: "Company", max: 20 }]
     config
 }
@@ -92,7 +94,7 @@ test "registration asks for the listed fields and writes no other column" {
         assert sql"SELECT company FROM users WHERE email = 'cy@example.com'".scalar<str>()? == "Acme"
         assert sql"SELECT role FROM users WHERE email = 'cy@example.com'".scalar<str>()? == "user"
         assert sql"SELECT password FROM users WHERE email = 'cy@example.com'".scalar<str>()?.starts_with("argon2id:19456:3:")
-        for name in ["role", "password", "session_version", "totp_enabled", "a b", "x\"", "_token", ""] { assert !register_column(name) }
+        for name in ["role", "password", "session_version", "totp_enabled", "rowid", "oid", "_rowid_", "a b", "x\"", "_token", ""] { assert !register_column(name) }
         assert register_column("company_2")
     }
 }
@@ -149,13 +151,40 @@ test "basic authentication signs nobody in and is limited like sign-in" {
         assert http.call(.Get, "/api/basic", wrong).status == 401
         assert http.call(.Get, "/api/basic", wrong).status == 429
         assert http.call(.Get, "/api/basic", ada).status == 429
-        assert once("ada@example.com", "long enough pass")? is .Limited
-        assert once("bob@example.com", "long enough pass")? is .Right(_)
-        assert once("bob@example.com", "guess")? is .Refused
-        assert once("eve@example.com", "guess")? is .Refused
+        assert once("ada@example.com", "long enough pass", costly_config().hashing)? is .Limited
+        assert once("bob@example.com", "long enough pass", costly_config().hashing)? is .Right(_)
+        assert once("bob@example.com", "guess", costly_config().hashing)? is .Refused
+        assert once("eve@example.com", "guess", costly_config().hashing)? is .Refused
         let _ = sql"UPDATE users SET totp_enabled = 1, totp_secret = 'x' WHERE id = 2".exec()?
-        assert once("bob@example.com", "long enough pass")? is .Refused
+        assert once("bob@example.com", "long enough pass", costly_config().hashing)? is .Refused
         assert http.call(.Get, "/api/basic", basic_header("bob@example.com:long enough pass")).status == 401
+    }
+}
+
+/// `headers` as sent through a trusted proxy by the client at `address`.
+fn from_client(address: str, headers: str) -> str { "${headers}x-forwarded-for: $address\r\n" }
+
+fn client_tries(address: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let key = "client:login:$address"
+    sql"SELECT COUNT(*) FROM rate_hits WHERE key = $key".scalar<i64>()?
+}
+
+test "only failed basic authentication uses up the client's sign-in tries" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, GuardPages } {
+        guard_setup()?
+        let ada = from_client("203.0.113.7", basic_header("ada@example.com:long enough pass"))
+        for _ in 0..25 { assert http.call(.Get, "/api/basic", ada).status == 201 }
+        assert client_tries("203.0.113.7")? == 0
+        // Each guess at a new address counts, and stays counted past a success.
+        for i in 0..19 {
+            let wrong = from_client("203.0.113.7", basic_header("u$i@example.com:guess"))
+            assert http.call(.Get, "/api/basic", wrong).status == 401
+        }
+        assert http.call(.Get, "/api/basic", ada).status == 201
+        assert client_tries("203.0.113.7")? == 19
+        assert http.call(.Get, "/api/basic", from_client("203.0.113.7", basic_header("last@example.com:guess"))).status == 401
+        assert http.call(.Get, "/api/basic", ada).status == 429
+        assert client_tries("203.0.113.7")? == 20
     }
 }
 
@@ -183,9 +212,13 @@ test "PostgreSQL: registration fields and basic authentication's own tries" {
             let guest = headers_for(test_cookie(Session.new("t", TEST_EXPIRY)))
             assert http.call(.Post, "/register", guest, register_body("&company=Acme")).status == 303
             assert sql"SELECT company FROM users WHERE email = 'cy@example.com'".scalar<str>()? == "Acme"
-            assert once("ada@example.com", "guess")? is .Refused
-            assert once("ada@example.com", "long enough pass")? is .Right(_)
+            assert once("ada@example.com", "guess", costly_config().hashing)? is .Refused
+            assert once("ada@example.com", "long enough pass", costly_config().hashing)? is .Right(_)
             assert sql"SELECT COUNT(*) FROM login_attempts WHERE email = 'ada@example.com'".scalar<i64>()? == 1
+            let ada = from_client("203.0.113.7", basic_header("ada@example.com:long enough pass"))
+            assert http.call(.Get, "/api/basic", from_client("203.0.113.7", basic_header("eve@example.com:guess"))).status == 401
+            assert http.call(.Get, "/api/basic", ada).status == 201
+            assert client_tries("203.0.113.7")? == 1
         }
     } }
 }

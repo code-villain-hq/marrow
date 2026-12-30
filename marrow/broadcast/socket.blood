@@ -1,0 +1,408 @@
+namespace marrow
+
+// The WebSocket side of `serve_broadcasting`: `GET /broadcasting/app/marrow`
+// and `POST /broadcasting/auth`.
+//
+// A serving thread answers the handshake and hands the connection to one socket
+// thread, which holds them all, so a process has one list of who is on each
+// presence channel. With several processes each has its own list: members on
+// another process are not shown, though broadcasts reach every one.
+
+/// Where clients connect: `wsPath` `/broadcasting` and the key `marrow`.
+const SOCKET_PATH: str = "/broadcasting/app/"
+/// Where pusher-js asks to join a private or presence channel.
+const SOCKET_AUTH_PATH: str = "/broadcasting/auth"
+/// How long the socket thread waits for something to read before looking at
+/// the time and for broadcasts.
+const SOCKET_WAIT_NS: u64 = 50_000_000
+/// Messages are framed for a connection only while fewer bytes than this are
+/// waiting to be written to it.
+const SOCKET_QUEUE_BYTES: u64 = 65_536
+/// A connection with bytes waiting is dropped unless, in this long, it takes
+/// them all or `SOCKET_QUEUE_BYTES` of them.
+const SOCKET_STALL_MS: u64 = 10_000
+/// Past this much waiting in all, the connections that are behind are dropped.
+const SOCKET_TOTAL_BYTES: u64 = 268_435_456
+/// Frames handled for one connection before the others get their turn.
+const TURN_FRAMES: u64 = 16
+/// How long the thread waits while something is still to be written or read.
+const SOCKET_BUSY_NS: u64 = 5_000_000
+/// Bytes read from one connection at a time.
+const SOCKET_READ_BYTES: u64 = 16_384
+
+/// A connection a serving thread has upgraded.
+struct Arrival {
+    fd: i32
+    /// What it sent right behind the handshake.
+    early: std.bytes.Bytes
+    who: Listening
+    /// The place reserved for it at the handshake.
+    token: u64
+}
+
+/// The handshake a request asks for, or the status that refuses it.
+enum Handshake {
+    Accepted { accept: str, who: Listening }
+    Declined(u16)
+}
+
+/// Unlike a stream, a socket must name its origin: every browser does, and a
+/// cookie would otherwise be usable from anywhere that leaves it out.
+fn socket_handshake(id: http.ConnId, req: http.Request, path: str, config: SessionConfig) -> Handshake needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if path != "$SOCKET_PATH$BROADCAST_KEY" { return .Declined(404) }
+    let upgrade = std.text.ascii_lower_str(req.header("upgrade") ?? "")
+    let connection = std.text.ascii_lower_str(req.header("connection") ?? "")
+    // What the server would not upgrade must not reserve a place.
+    if req.head().minor == 0 || connection.contains("close") { return .Declined(400) }
+    if upgrade != "websocket" || !connection.contains("upgrade") || (req.header("sec-websocket-version") ?? "") != "13" { return .Declined(400) }
+    let accept = http.websocket_accept_key(req.header("sec-websocket-key") ?? "")
+    if accept.is_empty() { return .Declined(400) }
+    if (req.header("origin") ?? "").is_empty() || other_origin(req, config) { return .Declined(403) }
+    .Accepted { accept, who: listener_of(id, req, config)? }
+}
+
+/// The answer to `POST /broadcasting/auth`: the signature that lets the
+/// connection `socket_id` join `channel_name`. The application's CSRF check has
+/// passed by now.
+fn socket_auth(req: http.Request, config: SessionConfig) -> http.Response needs { sql.Db, Channels, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if other_origin(req, config) { return refused_stream(403) }
+    let form = params(req)
+    let socket_id = form.text("socket_id").clone()
+    let channel = form.text("channel_name").clone()
+    if !socket_id_form(socket_id) || !guarded(channel) || !channel_name(bare_channel(channel)) { return refused_stream(400) }
+    let who = listener_of(http.ConnId { slot: 0, gen: 0 }, req, config)?
+    let .Some(info) = who.grant(channel) else { return refused_stream(403) }
+    let secret = socket_secret(config)
+    let body = if channel.starts_with(PRESENCE_PREFIX) {
+        let member = member_json(who.user, info)
+        "{\"auth\":${std.json.encode(socket_signature(secret, socket_id, channel, .Some(member.clone())))},\"channel_data\":${std.json.encode(member)}}"
+    } else {
+        "{\"auth\":${std.json.encode(socket_signature(secret, socket_id, channel, .None))}}"
+    }
+    secure(http.Response.text(200, body)).with_header("Content-Type", "application/json").with_header("Cache-Control", "no-store")
+}
+
+/// What a client's frames come to.
+enum SocketInput {
+    Text(str)
+    Ping(Vec<u8>)
+    Pong
+    /// The connection is to end with this close code.
+    Close(u16)
+}
+
+/// The message being put together from fragments.
+struct Fragments {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    open: bool = false
+    /// Frames are still waiting: the turn's share was reached.
+    more: bool = false
+}
+
+/// Takes the whole frames off the front of `rx`. A client's frames are masked,
+/// and a message is at most `MAX_CLIENT_MESSAGE`, fragments together. No more
+/// than `TURN_FRAMES` are taken at once.
+fn client_frames(mut rx: std.bytes.Bytes, mut part: Fragments) -> Vec<SocketInput> {
+    let inputs: Vec<SocketInput> = []
+    let at: u64 = 0
+    let taken: u64 = 0
+    part.more = false
+    loop {
+        if taken == TURN_FRAMES {
+            part.more = at < rx.len()
+            break
+        }
+        match http.ws_decode_frame(rx.view_range(at, rx.len()), MAX_CLIENT_MESSAGE) {
+            .Incomplete => break
+            .TooLarge { .. } => {
+                inputs.push(.Close(1009))
+                break
+            }
+            .Malformed => {
+                inputs.push(.Close(1002))
+                break
+            }
+            .Frame { frame, consumed } => {
+                taken += 1
+                at += consumed
+                let opcode = frame.opcode
+                if !frame.masked || (opcode == 0 && !part.open) || ((opcode == 1 || opcode == 2) && part.open) {
+                    inputs.push(.Close(1002))
+                    break
+                }
+                if opcode == 8 {
+                    inputs.push(.Close(1000))
+                    break
+                }
+                if opcode == 9 {
+                    inputs.push(.Ping(frame.payload.clone()))
+                    continue
+                }
+                if opcode == 10 {
+                    inputs.push(.Pong)
+                    continue
+                }
+                if part.bytes.len() + frame.payload.len() > MAX_CLIENT_MESSAGE {
+                    inputs.push(.Close(1009))
+                    break
+                }
+                part.bytes.push_bytes(frame.payload.view_of())
+                part.open = !frame.fin
+                if part.open { continue }
+                try {
+                    inputs.push(.Text(std.text.from_utf8_slice(part.bytes.view_range(0, part.bytes.len()))?.clone()))
+                } catch {
+                    std.Malformed { .. } => inputs.push(.Close(1007))
+                }
+                part.bytes = std.bytes.Bytes.new()
+            }
+        }
+    }
+    rx.consume(at)
+    inputs
+}
+
+/// The bytes of one open connection.
+linear struct Wire {
+    key: u64
+    user: i64
+    stream: http.Duplex
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    part: Fragments
+    /// When it last kept up, and the bytes it has taken since.
+    mark_ms: u64
+    moved: u64 = 0
+    /// Bytes waiting for it after its last turn.
+    behind: u64 = 0
+}
+
+fn close_frame(mut tx: std.bytes.Bytes, code: u16) {
+    let payload: Vec<u8> = [(code >> 8).to_u8(), (code & 0xff).to_u8()]
+    http.ws_encode_frame_into(mut tx, true, 8, payload.view_of(), .None)
+}
+
+/// Writes what the socket takes of `tx` without waiting, and answers how many
+/// bytes that was and whether the connection is lost.
+fn write_waiting(move stream: http.Duplex, mut tx: std.bytes.Bytes) -> (http.Duplex, u64, bool) needs { std.sys.Net } {
+    let socket = stream
+    let written: u64 = 0
+    let lost = false
+    while tx.len() > 0 {
+        let (next, flow) = http.Duplex.write(move socket, tx.view_range(0, tx.len()))
+        socket = next
+        match flow {
+            .Moved { n } => {
+                if n == 0 { break }
+                tx.consume(n)
+                written += n
+            }
+            .Blocked => break
+            .Ended | .Failed { .. } => {
+                lost = true
+                break
+            }
+        }
+    }
+    (move socket, written, lost)
+}
+
+/// Frames the peer's messages into `tx`, oldest first, until `limit` bytes
+/// wait there. One message may pass the limit, whatever its size.
+fn frame_waiting(mut p: Peer, mut tx: std.bytes.Bytes, limit: u64) {
+    if p.out.is_empty() { return }
+    let waiting = std.mem.replace(mut p.out, Vec.new<str>())
+    for message in move waiting {
+        if tx.len() < limit {
+            p.out_bytes -= std.num.min(message.len(), p.out_bytes)
+            http.ws_encode_frame_into(mut tx, true, 1, std.bytes.of_str(message), .None)
+        } else {
+            p.out.push(move message)
+        }
+    }
+}
+
+/// Reads and handles what `wire` has sent, writes what waits for it, and gives
+/// it back unless the connection is over.
+fn turn(move wire: Wire, mut hub: Hub, read: bool, now_ms: u64) -> Option<Wire> needs { sql.Db, Channels, std.sys.Net, std.sys.Stdio } {
+    let Wire { key, user, stream, rx, tx, part, mark_ms, moved, behind: _ } = move wire
+    let stream = stream
+    let lost = false
+    let code: Option<u16> = .None
+    // Nothing more is read while frames it sent are still to be handled.
+    if read && !part.more {
+        let (next, flow) = http.Duplex.read(move stream, mut rx, SOCKET_READ_BYTES)
+        stream = next
+        match flow {
+            .Moved { .. } | .Blocked => {}
+            .Ended | .Failed { .. } => lost = true
+        }
+    }
+    // What came with the handshake is here before anything is read.
+    for input in client_frames(mut rx, mut part) {
+        match input {
+            .Text(text) => {
+                try { hub.receive(key, text, now_ms)? } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("broadcasting: cannot handle a message: $e")
+                        code = .Some(1011)
+                    }
+                }
+            }
+            .Ping(payload) => {
+                hub.heard_from(key, now_ms)
+                http.ws_encode_frame_into(mut tx, true, 10, payload.view_of(), .None)
+            }
+            .Pong => hub.heard_from(key, now_ms)
+            .Close(why) => code = .Some(why)
+        }
+        if code is .Some(_) { break }
+    }
+    // What waited from before goes first; then as much again as there is room
+    // for, for as long as the reader keeps taking it.
+    let written: u64 = 0
+    let owed: u64 = 0
+    loop {
+        let (next, n, gone) = write_waiting(move stream, mut tx)
+        stream = next
+        written += n
+        if gone { lost = true }
+        let .Some(i) = hub.index(key) else { break }
+        if hub.peers[i].overflowed { lost = true }
+        if code is .None { code = hub.peers[i].ending }
+        owed = hub.peers[i].out_bytes
+        if lost || tx.len() > 0 || hub.peers[i].out.is_empty() { break }
+        frame_waiting(mut hub.peers[i], mut tx, SOCKET_QUEUE_BYTES)
+    }
+    if tx.len() == 0 || moved + written >= SOCKET_QUEUE_BYTES {
+        mark_ms = now_ms
+        moved = 0
+    } else {
+        moved += written
+        if now_ms >= mark_ms + SOCKET_STALL_MS { lost = true }
+    }
+    if code is .Some(why) {
+        // Its last words first, the reason it goes among them.
+        if hub.index(key) is .Some(i) { frame_waiting(mut hub.peers[i], mut tx, MAX_WAITING_BYTES * 2) }
+        close_frame(mut tx, why)
+        let (next, _, _) = write_waiting(move stream, mut tx)
+        stream = next
+    }
+    if lost || code is .Some(_) {
+        http.Duplex.close(move stream)
+        return .None
+    }
+    let behind = tx.len() + owed
+    .Some(Wire { key, user, stream, rx, tx, part, mark_ms, moved, behind })
+}
+
+/// Tells a connection to go, with `code`, and closes it.
+fn dismiss(move stream: http.Duplex, code: u16) needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.new()
+    close_frame(mut tx, code)
+    let (told, _) = http.Duplex.write(move stream, tx.view_range(0, tx.len()))
+    http.Duplex.close(move told)
+}
+
+/// Holds every WebSocket of the process until the server stops.
+fn socket_thread(arrivals: std.sync.Mutex<Vec<Arrival>>, places: std.sync.Mutex<StreamPlaces>, stop: std.sync.Atomic<bool>, secret: str) needs { sql.Db, Channels, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    try { run_sockets(arrivals, places, stop, secret)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("broadcasting: the socket thread failed: stopping")
+            stop.store(true, std.sync.Ordering.SeqCst)
+        }
+    }
+}
+
+fn run_sockets(arrivals: std.sync.Mutex<Vec<Arrival>>, places: std.sync.Mutex<StreamPlaces>, stop: std.sync.Atomic<bool>, secret: str) needs { sql.Db, Channels, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let wires = Vec.new_linear<Wire>()
+    let hub = Hub { secret: secret.clone() }
+    let events: Vec<std.sys.PollEvent> = []
+    let busy = false
+    while !stopping(stop) {
+        let new: Vec<Arrival> = arrivals.with { mut held => std.mem.replace(mut held, Vec.new<Arrival>()) }
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        for arrival in new {
+            // Reserved at the handshake, unless that was too long ago.
+            let admitted = claim_place(places, arrival.token)
+            let nonce = try { std.bytes.load_u64_be(std.sys.Random.bytes(8)?.view_of(), 0) } catch {
+                std.os.Errno { .. } => now_ms
+            }
+            let fd = std.os.from_raw(arrival.fd)
+            std.sys.Net.set_nonblocking(fd, true) ?? ()
+            let stream = http.Duplex.from_fd(arrival.who.id, move fd, arrival.early.clone())
+            if !admitted {
+                // 4100 to 4199: try again, after a pause.
+                dismiss(move stream, 4100)
+                continue
+            }
+            let key = hub.open(arrival.who, nonce, now_ms)
+            try {
+                std.sys.Poll.register(mut poller, http.Duplex.fd(stream), std.sys.Token { raw: key }, std.sys.Interest.of(.Readable))?
+                let rx = std.bytes.Bytes.new()
+                let tx = std.bytes.Bytes.new()
+                let early = http.Duplex.buffered_len(stream)
+                let (stream, _) = http.Duplex.read(move stream, mut rx, early)
+                wires.push_linear(Wire { key, user: arrival.who.user, stream, rx, tx, part: Fragments {}, mark_ms: now_ms })
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("broadcasting: cannot watch a connection: $e")
+                    hub.drop_peer(key)
+                    free_place(places, arrival.who.user)
+                    dismiss(move stream, 1011)
+                }
+            }
+        }
+        events.clear()
+        let waited = try {
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if busy { SOCKET_BUSY_NS } else { SOCKET_WAIT_NS }))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !waited {
+            std.sys.Stdio.eprintln("broadcasting: cannot wait on the sockets: stopping")
+            stop.store(true, std.sync.Ordering.SeqCst)
+        }
+        let ready: Map<u64, bool> = Map.new<u64, bool>()
+        for event in events { ready.insert(event.token.raw, true) }
+        let now = std.sys.Clock.now() / 1_000_000
+        hub.tick(now)
+        let kept = Vec.new_linear<Wire>()
+        let total: u64 = 0
+        busy = false
+        while !wires.is_empty() {
+            let wire = wires.pop_linear() ?? break
+            let key = wire.key
+            let user = wire.user
+            match turn(move wire, mut hub, ready.contains(key), now) {
+                .Some(open) => {
+                    total += open.behind
+                    if total > SOCKET_TOTAL_BYTES && open.behind > SOCKET_QUEUE_BYTES {
+                        let Wire { key: _, user: _, stream, rx: _, tx: _, part: _, mark_ms: _, moved: _, behind } = move open
+                        total -= behind
+                        http.Duplex.close(move stream)
+                        hub.drop_peer(key)
+                        free_place(places, user)
+                        continue
+                    }
+                    if open.behind > 0 || open.part.more { busy = true }
+                    kept.push_linear(move open)
+                }
+                // Closing the descriptor takes it off the poller.
+                .None => {
+                    hub.drop_peer(key)
+                    free_place(places, user)
+                }
+            }
+        }
+        for wire in move kept { wires.push_linear(move wire) }
+    }
+    for wire in move wires {
+        let Wire { key: _, user, stream, rx: _, tx: _, part: _, mark_ms: _, moved: _, behind: _ } = move wire
+        free_place(places, user)
+        dismiss(move stream, 1001)
+    }
+    std.sys.Poll.close(mut poller)?
+}

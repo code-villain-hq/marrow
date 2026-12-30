@@ -300,3 +300,83 @@ pub fn file_field(name: str, label: str) -> html.Html {
         <label>$label<input type="file" name="$name"></label>
         """
 }
+
+/// Keeps the key for upload URLs apart from the one the "signed" middleware
+/// checks with, so neither kind of link works as the other.
+const UPLOAD_KEY_PURPOSE: str = "marrow upload url v1"
+
+const UPLOAD_MAX: str = "max"
+const UPLOAD_TYPE: str = "upload-content-type"
+
+fn upload_key(key: str) -> str {
+    if key.is_empty() { return "" }
+    std.enc.hex_str(std.crypto.hmac_sha256(key, UPLOAD_KEY_PURPOSE))
+}
+
+/// A URL a client may `PUT` a file's bytes to until `expires`, in Unix seconds,
+/// after `temporaryUploadUrl`. It writes `path` and no other file, takes at most
+/// `max_bytes`, and requires the `Content-Type` `content_type` when one is
+/// given, which does not check the bytes. Until it expires it can be used again.
+/// Whoever holds it may write the file, so choose `path` yourself, extension
+/// included. `route` ends in `*path`, takes `PUT` without a CSRF token and
+/// answers with `receive_upload`:
+///
+///     r.put("upload", "/upload/*path", UPLOAD)
+///     r.without_csrf("upload")
+///     r.max_body("upload", 10_000_000)
+///     // UPLOAD => session.receive_upload(req, marrow.public_disk())
+pub fn temporary_upload_url(config: SessionConfig, route: str, path: str, expires: i64, max_bytes: u64 = 5_000_000, content_type: str = "") -> str fails { UnsignableUrl } {
+    let target = "${trim_slashes(route)}/${escape_rest(path)}"
+    let terms = with_query(target, [(UPLOAD_MAX, "$max_bytes")])
+    if !content_type.is_empty() { terms = with_query(terms, [(UPLOAD_TYPE, content_type.clone())]) }
+    temporary_signed_url(SessionConfig { key: upload_key(config.key), url: config.url.clone() }, terms, expires)?
+}
+
+/// Writes the body of a request for a `temporary_upload_url` to the path on
+/// `disk` that was signed, the route's `*path`: 204 when stored. 403 for a link
+/// that was changed, has expired or was not made for uploading, 405 for a method
+/// other than `PUT`, 413 for a body over the signed size, 415 for another
+/// content type, and 404 for a path the disk refuses. The route's own body limit
+/// (`Routes.max_body`) applies first.
+pub fn Session.receive_upload(s: Session, req: http.Request, disk: Disk) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if req.method() != .Put { return abort_response(req, 405, "Method not allowed.", []).with_header("Allow", "PUT") }
+    let refused = abort_response(req, 403, "Invalid signature.", [])
+    // As the "signed" middleware: a plain `Session.guest` has no key.
+    let .Some(links) = s.links else { return refused }
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    let previous: Vec<str> = []
+    for old in links.previous { previous.push(upload_key(old)) }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if keys_refusal(upload_key(links.key), previous, links.url, path, query, "", now) is .Some(why) {
+        return abort_response(req, 403, why, [])
+    }
+    // Every term below is covered by the signature.
+    let max = ""
+    let kind = ""
+    let expiring = false
+    for part in query.split("&") {
+        let name = query_name(part)
+        if name == UPLOAD_MAX { max = part_value(part) }
+        if name == UPLOAD_TYPE { kind = part_value(part) }
+        if name == EXPIRES { expiring = true }
+    }
+    let limit = std.num.parse_i64(max) ?? -1
+    if !expiring || limit < 0 || req.param_count == 0 { return refused }
+    if !kind.is_empty() && (req.header("content-type") ?? "") != kind {
+        return abort_response(req, 415, "The content type is not the one the link was made for.", [])
+    }
+    let body = req.body_bytes()
+    if body.len() > limit.to_u64() { return abort_response(req, 413, "The file is too large.", []) }
+    let .Some(found) = decode_path(req.param(req.param_count.to_u64() - 1) ?? "") else { return not_found() }
+    try {
+        disk.put(found, body)?
+        http.Response.empty(204)
+    } catch {
+        BadPath {} => not_found()
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("could not store an upload: $kind at $path")
+            abort_response(req, 500, "The file could not be stored.", [])
+        }
+    }
+}

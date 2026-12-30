@@ -28,13 +28,27 @@ fn app_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Std
     marrow.random_hex(32)?
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BuildRefused, marrow.BadDatabase, marrow.BadMailSettings } {
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BuildRefused, marrow.BadSetting, marrow.BadDatabase, marrow.BadMailSettings } {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, marrow.Events.Live } {
         let command = std.os.args().get_cloned(0) ?? "serve"
         // `help <command>`, and `--help` after a built-in: nothing is run.
         if marrow.help_for(std.os.args(), commands.list()) is .Some(text) {
             std.sys.Stdio.write_out(std.bytes.of_str(text))?
             return
+        }
+        // `embed` compiles public/ and lang/ into the next build; a built
+        // program writes them out before doing anything else.
+        if command == "embed" {
+            let clear = (std.os.args().get_cloned(1) ?? "") == "--clear"
+            for file in marrow.embed_assets(clear)? { std.sys.Stdio.eprintln("embedded $file") }
+            return
+        }
+        let _ = marrow.unpack(embedded.files())?
+        try { bootstrap.register()? } catch {
+            marrow.BadSetting { name, reason } => {
+                std.sys.Stdio.eprintln("$name $reason")
+                fail marrow.BadSetting { name, reason }
+            }
         }
         let port_text = marrow.setting("APP_PORT", "3000")
         let port = std.num.parse_u64(port_text)?
@@ -118,7 +132,8 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
 }
 
 /// Serves the web application on the database already provided.
-fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs { sql.Db, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs { sql.Db, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    bootstrap.boot()?
     provide { App.Web(config) } {
         // Which other sites' scripts may call `/api/`: see README, "CORS".
         provide { marrow.CrossOrigin(marrow.Cors {}) } {
@@ -130,29 +145,40 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
             provide { marrow.AssetHost(marrow.setting("ASSET_URL", "")), marrow.TrustHosts(marrow.app_hosts()) } {
                 // Jobs of `marrow.BACKGROUND_QUEUE` run on a thread here.
                 let stop = std.sync.Atomic.new<bool>(false)
+                // A thread cannot share `std.sys.Env`, so it gets a copy.
+                let vars = std.sys.Env.vars()
                 scope {
-                    let worker = fork { work_background(stop) }
+                    let worker = fork { work_with(vars, stop) }
                     defer {
                         stop.store(true, std.sync.Ordering.SeqCst)
                         std.tasks.Task.join_ok(move worker)
                     }
-                    marrow.serve(options)?
+                    provide { bootstrap.Ticking } { marrow.serve_ticking(options, bootstrap.ticks())? }
                 }
             }
         }
     }
 }
 
-/// Blood cannot hand `std.sys.Env` to a thread, so a job run here cannot read
-/// settings, mail is not queued here and a job's `timeout` is not enforced.
-fn work_background(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Stdio, std.sys.Clock } {
+/// The background worker, reading a thread's own copy of the settings.
+fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    match try std.sys.EnvMap.from(vars) {
+        .Ok(settings) => provide { std.sys.Env.Fixed(settings) } { work_background(stop) }
+        .Err(_) => std.sys.Stdio.eprintln("the settings could not be copied: background jobs stay queued")
+    }
+}
+
+/// A job run here reads the settings as they were when the server started. Mail,
+/// notification and encrypted jobs are refused here, and a job's `timeout` is
+/// not enforced.
+fn work_background(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     while marrow.next_background_job(stop) is .Some(job) {
         let recorded: Option<()> = try record_background(job)
         if recorded is .None { std.sys.Stdio.eprintln("background job ${job.id} could not be recorded") }
     }
 }
 
-fn record_background(job: marrow.Job) needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+fn record_background(job: marrow.Job) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
     jobs.processing(job)
     let done = match marrow.refuse_background(job)? {
         .Some(failed) => {
@@ -317,6 +343,7 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
 /// Runs the tasks due this minute, and their repeats until it ends. One that
 /// fails does not stop the rest.
 fn run_schedule() needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll } fails { sql.Error, std.os.Errno, TaskFailed } {
+    bootstrap.boot()?
     let failed = false
     let run = marrow.schedule_run(scheduled.tasks())
     while run.next_due() is .Some(task) {
@@ -339,6 +366,7 @@ fn run_schedule() needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sy
 /// Works the queue until it is told to stop. SIGINT (Ctrl+C) and SIGTERM let
 /// the job in hand finish first.
 fn work(mut worker: marrow.Worker) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+    bootstrap.boot()?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer marrow.close_signals(move signals)
     let restarts = marrow.restart_signal()?

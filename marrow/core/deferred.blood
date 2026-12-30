@@ -1,0 +1,71 @@
+namespace marrow
+
+// Work the serving process does every so often, after Laravel Rust's ticks, on
+// a thread of its own beside those that answer requests: flushing counters,
+// refreshing something kept in the database. It is not `defer()`: Blood cannot
+// run code after a response is sent, so queue a job for that (`dispatch`).
+
+/// One repeated piece of work. The interval counts from when the last run
+/// ended, so runs never overlap, and the ticks of one process run in turn.
+pub struct Tick {
+    pub name: str
+    pub every_ms: u64
+    /// Run when the server starts, rather than one interval later.
+    pub immediately: bool = false
+    /// Run once more when the server stops.
+    pub at_shutdown: bool = false
+}
+
+/// What a tick does, given by the app as a layer: see
+/// `bootstrap/providers.blood`. `.Some(reason)` says why a run failed.
+pub service Ticks {
+    fn run(name: str) -> Option<str>
+}
+
+/// The longest the ticking thread sleeps before it looks whether to stop.
+const TICK_LOOK_MS: i64 = 100
+const NS_PER_MS: u64 = 1_000_000
+
+/// Runs each tick when it is due until `stop` is set, then those asked for at
+/// shutdown. A failed run is logged and the next one runs as usual.
+pub fn run_ticks(ticks: Vec<Tick>, stop: std.sync.Atomic<bool>) needs { Ticks, std.sys.Clock, std.sys.Stdio } {
+    let due: Vec<u64> = []
+    let now = std.sys.Clock.now()
+    for tick in ticks {
+        due.push(if tick.immediately { now } else { now + std.num.max(tick.every_ms, 1) * NS_PER_MS })
+    }
+    while !stop.load(std.sync.Ordering.SeqCst) {
+        for i in 0..ticks.len() {
+            if std.sys.Clock.now() < due[i] { continue }
+            if Ticks.run(ticks[i].name) is .Some(reason) { std.sys.Stdio.eprintln("tick ${ticks[i].name} failed: $reason") }
+            due[i] = std.sys.Clock.now() + std.num.max(ticks[i].every_ms, 1) * NS_PER_MS
+        }
+        std.sys.Clock.sleep(std.time.millis(TICK_LOOK_MS))
+    }
+    for tick in ticks {
+        if !tick.at_shutdown { continue }
+        if Ticks.run(tick.name) is .Some(reason) { std.sys.Stdio.eprintln("tick ${tick.name} failed: $reason") }
+    }
+}
+
+/// `serve`, with `ticks` run beside it until it stops.
+pub fn serve_ticking(options: ServerOptions, ticks: Vec<Tick>) needs { Ticks, http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    if ticks.is_empty() {
+        serve(options)?
+        return
+    }
+    let stop = std.sync.Atomic.new<bool>(false)
+    scope {
+        let ticking = fork { run_ticks(ticks, stop) }
+        // The ticking thread is told to stop however serving ends.
+        try { serve(options)? } catch {
+            e => {
+                stop.store(true, std.sync.Ordering.SeqCst)
+                std.tasks.Task.join_ok(move ticking)
+                fail e
+            }
+        }
+        stop.store(true, std.sync.Ordering.SeqCst)
+        std.tasks.Task.join_ok(move ticking)
+    }
+}

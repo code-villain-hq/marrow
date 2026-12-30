@@ -156,7 +156,9 @@ fn serve_threads(listener: std.os.Fd, options: ServerOptions, started: u64, stop
 }
 
 /// `serve`, with `GET /broadcasting` streaming what `broadcast` and
-/// `broadcast_private` send, to the channels the `Channels` in scope allows.
+/// `broadcast_private` send, to the channels the `Channels` in scope allows,
+/// and WebSockets speaking the Pusher protocol at `/broadcasting/app/marrow`,
+/// with presence channels.
 /// `config` is the one the app's sessions use. Each thread holds its streams
 /// beside its other connections, so they keep no request waiting.
 pub fn serve_broadcasting(options: ServerOptions, config: SessionConfig) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
@@ -167,36 +169,46 @@ pub fn serve_broadcasting(options: ServerOptions, config: SessionConfig) needs {
     let stop = std.sync.Atomic.new<bool>(false)
     let places = std.sync.Mutex.new(StreamPlaces {})
     std.sys.Stdio.eprintln("serving on http://localhost:${options.port} with ${options.threads} thread(s), broadcasting")
-    provide { PasswordGate(options.password_hashes) } {
-        provide { RequestLog(options.log_requests, options.log, true) } {
-            broadcast_threads(listener, options, config, 0, stop, places, watcher)
+    // WebSockets are handed from the serving threads to one of their own.
+    let arrivals = std.sync.Mutex.new(Vec.new<Arrival>())
+    scope {
+        let sockets = fork { socket_thread(arrivals, places, stop, socket_secret(config)) }
+        provide { PasswordGate(options.password_hashes) } {
+            provide { RequestLog(options.log_requests, options.log, true) } {
+                broadcast_threads(listener, options, config, 0, stop, places, arrivals, watcher)
+            }
         }
+        std.tasks.Task.join_ok(move sockets)
     }
+    let _ = std.sync.Mutex.into_inner(move arrivals)
     let _ = std.sync.Mutex.into_inner(move places)
     std.sys.Signals.close(move watcher) ?? ()
     std.sys.Stdio.eprintln("stopped")
 }
 
-fn broadcast_threads(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, started: u64, stop: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, watcher: std.sys.SignalWatcher) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+/// The streams and WebSockets that may be open at once.
+fn most_listeners(options: ServerOptions) -> u64 { std.num.min(options.broadcast_connections, std.num.max(options.max_connections / 2, 1)) }
+
+fn broadcast_threads(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, started: u64, stop: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, arrivals: std.sync.Mutex<Vec<Arrival>>, watcher: std.sys.SignalWatcher) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
     if started >= options.threads {
         wait_for_stop(stop, watcher)
         return
     }
     scope {
-        let thread = fork { broadcast_thread(listener, options, config, stop, places) }
-        broadcast_threads(listener, options, config, started + 1, stop, places, watcher)
+        let thread = fork { broadcast_thread(listener, options, config, stop, places, arrivals) }
+        broadcast_threads(listener, options, config, started + 1, stop, places, arrivals, watcher)
         std.tasks.Task.join_ok(move thread)
     }
 }
 
-fn broadcast_thread(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, stop: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
-    let most = std.num.min(options.broadcast_connections, std.num.max(options.max_connections / 2, 1))
+fn broadcast_thread(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, stop: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, arrivals: std.sync.Mutex<Vec<Arrival>>) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+    let most = most_listeners(options)
     // Never all of a thread's connections: it would stop accepting requests.
     let here = std.num.min(most, std.num.max(options.per_thread() / 2, 1))
     try {
         provide {
             Streams.Here(places, here),
-            Broadcasting(config, places, most, options.broadcast_per_user, options),
+            Broadcasting(config, places, arrivals, most, options.broadcast_per_user, options),
             BroadcastTicks(stop),
             http.SseHub.Memory(http.SseHubConfig {}),
             http.WorkerLane.None,

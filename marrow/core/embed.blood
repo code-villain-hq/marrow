@@ -1,0 +1,149 @@
+namespace marrow
+
+// One binary to deploy. Views are Blood and compiled in already; `embed` writes
+// the files of `public/` and `lang/` into `embedded/files.blood` as text, so
+// the next build carries them, and `unpack` writes them out where the program
+// starts. Everything else then reads them from disk as usual.
+
+/// The folders that are embedded.
+const EMBEDDED_FOLDERS: [str; 2] = ["public", "lang"]
+const EMBEDDED_SOURCE: str = "embedded/files.blood"
+/// What `unpack` wrote last, so a newer binary replaces those files and leaves
+/// ones that were changed by hand.
+const UNPACKED: str = "storage/embedded.txt"
+
+/// Whether a file or folder may be embedded. Hidden names and anything that
+/// looks like an environment file, which holds secrets, never are.
+fn embeddable(name: str) -> bool {
+    !name.is_empty() && !name.starts_with(".") && !std.text.ascii_lower_str(name).contains(".env")
+}
+
+/// Whether the name can be written inside a Blood string as it is.
+fn plain_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 32 || c == '"' || c == '\\' || c == '$' || c == ' ' && i == 0 { return false }
+    }
+    true
+}
+
+/// A path `unpack` may write: inside an embedded folder, and nowhere else.
+fn unpackable(path: str) -> bool {
+    let parts = path.split("/")
+    if parts.len() < 2 { return false }
+    for part in parts {
+        if !embeddable(part) || part.contains("\\") { return false }
+    }
+    let root = parts[0].clone()
+    for folder in EMBEDDED_FOLDERS {
+        if folder == root { return true }
+    }
+    false
+}
+
+/// Every file under `folder` that may be embedded, in a stable order. Links
+/// are not followed, so nothing outside the folder is taken.
+fn embeddable_files(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    if !std.sys.Fs.exists(folder)? { return found }
+    let folders: Vec<str> = [folder.clone()]
+    loop (next: u64 = 0) {
+        if next >= folders.len() { break }
+        let at = folders[next].clone()
+        for entry in std.sys.Fs.list(at)? {
+            if !embeddable(entry.name) { continue }
+            if entry.kind is .Dir { folders.push("$at/${entry.name}") }
+            if entry.kind is .File { found.push("$at/${entry.name}") }
+        }
+        continue(next + 1)
+    }
+    found.sort()
+    found
+}
+
+/// Writes `embedded/files.blood` with every file of `public/` and `lang/`, and
+/// returns their paths. With `clear`, writes it empty. Hidden files, `.env`
+/// files and links are left out.
+pub fn embed_assets(clear: bool = false) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, BuildRefused } {
+    let written: Vec<str> = []
+    let out = "namespace embedded\n\n/// Written by `blood run -- embed`; do not edit. Each file of public/ and\n/// lang/ as a path and its bytes in base64.\npub fn files() -> Vec<(str, str)> {\n    ["
+    for folder in EMBEDDED_FOLDERS {
+        if clear { break }
+        for path in embeddable_files(folder)? {
+            if !plain_name(path) { fail BuildRefused { reason: "cannot embed `$path`: rename it" } }
+            let bytes = std.sys.Fs.read(path)?
+            out.push("\n        (\"$path\", \"")
+            out.push(std.enc.base64_str(bytes.view_of(), .Standard))
+            out.push("\"),")
+            written.push(path.clone())
+        }
+    }
+    if !written.is_empty() { out.push("\n    ") }
+    out.push("]\n}\n")
+    std.sys.Fs.make_dir_all("embedded")?
+    std.sys.Fs.write_atomic(EMBEDDED_SOURCE, out)?
+    written
+}
+
+/// The hash `unpack` recorded for `path`, or empty.
+fn unpacked_hash(manifest: str, path: str) -> str {
+    for line in manifest.lines() {
+        // A 16 character hash, a space, the path.
+        if line.len() > 17 && line.ends_with(" $path") && line.len() == path.len() + 17 {
+            let hash: view str = line[0..16]
+            return hash.to_owned()
+        }
+    }
+    ""
+}
+
+/// Writes the embedded files that are missing, and those it wrote before that a
+/// newer binary has changed; returns how many. A file changed since, or one it
+/// did not write, is left alone. Does nothing when nothing is embedded.
+pub fn unpack(files: Vec<(str, str)>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if files.is_empty() { return 0 }
+    let manifest = ""
+    if std.sys.Fs.exists(UNPACKED)? {
+        let text: Option<str> = try std.sys.Fs.read_text(UNPACKED)
+        manifest = text ?? ""
+    }
+    let kept = ""
+    let count: u64 = 0
+    for file in files {
+        let path = file.0.clone()
+        if !unpackable(path) { fail std.Malformed { at: 0 } }
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(file.1), .Standard)?
+        let wanted = fingerprint(bytes.view_of())
+        let before = unpacked_hash(manifest, path)
+        if std.sys.Fs.exists(path)? {
+            let current = fingerprint(std.sys.Fs.read(path)?.view_of())
+            if current != wanted && current != before {
+                // Someone else's: remembered as it was, so it stays theirs.
+                if !before.is_empty() { kept.push("$before $path\n") }
+                continue
+            }
+            if current == wanted {
+                kept.push("$wanted $path\n")
+                continue
+            }
+        }
+        std.sys.Fs.make_dir_all(folder_of(path))?
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        kept.push("$wanted $path\n")
+        count += 1
+    }
+    if kept != manifest {
+        std.sys.Fs.make_dir_all("storage")?
+        std.sys.Fs.write_atomic(UNPACKED, kept)?
+    }
+    count
+}
+
+fn folder_of(path: str) -> str {
+    let end: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { end = i }
+    }
+    let folder: view str = path[0..end]
+    folder.to_owned()
+}
