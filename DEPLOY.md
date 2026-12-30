@@ -53,22 +53,30 @@ The server listens on localhost only. Put a reverse proxy that terminates HTTPS 
 - With `APP_URL` set, a health check must send that host, or `/up` answers 400: `curl -fsS -H 'Host: example.com' http://127.0.0.1:3000/up`.
 - `./app user:admin you@example.com` makes the first administrator, after you register.
 
+### If it panics
+
+A panic in a request handler, or in a job the server's own worker runs, ends the server (exit status 101) and drops every open connection; Blood cannot catch it. Overflowing integer arithmetic, division by zero, an index out of bounds, a bad string slice and a false `assert` all panic (see [Logging](README.md#logging)). Use typed errors and checked access in handlers, and have a supervisor restart the server and the workers. Until it is back the proxy answers 502. `queue:work` ends the same way, and its jobs are taken again once their reservations lapse.
+
 ### systemd
 
 `/etc/systemd/system/app.service`, for a user `app` that owns `/srv/app` (not tried):
 
 ```ini
+[Unit]
+StartLimitIntervalSec=0
+
 [Service]
 User=app
 WorkingDirectory=/srv/app
 ExecStart=/srv/app/app
 Restart=always
+RestartSec=1
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-`app-worker.service` is the same with `ExecStart=/srv/app/app queue:work` and, under `[Service]`, `KillMode=mixed` (a stop then goes to the worker alone, which finishes its job, and not to the process of a job with a timeout) and a `TimeoutStopSec` longer than your longest job. Enable both with `systemctl enable --now app app-worker`.
+`app-worker.service` is the same with `ExecStart=/srv/app/app queue:work` and, under `[Service]`, `KillMode=mixed` (a stop then goes to the worker alone, which finishes its job, and not to the process of a job with a timeout) and a `TimeoutStopSec` longer than your longest job (keep the `[Unit]` section and `RestartSec=1`). `RestartSec=1` waits a second before each restart, and `StartLimitIntervalSec=0` keeps systemd from giving up on a unit that fails many times in a row, so one that cannot start is tried every second until you fix or stop it. Neither has been tried: restarts under systemd are untested. Enable both with `systemctl enable --now app app-worker`.
 
 ### nginx
 
