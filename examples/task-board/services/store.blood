@@ -1,0 +1,191 @@
+namespace services
+
+// Every read and write of boards. A board belongs to its owner and is seen
+// only by them and the accounts it is shared with; admins are not special.
+// What someone may not see is a 404, so that its existence is not told.
+
+@derive(sql.Row)
+pub struct Board {
+    pub id: i64
+    pub user_id: i64
+    pub name: str
+}
+
+@derive(sql.Row)
+pub struct Lane {
+    pub id: i64
+    pub board_id: i64
+    pub name: str
+    pub position: i64
+}
+
+@derive(sql.Row)
+pub struct Card {
+    pub id: i64
+    pub lane_id: i64
+    pub title: str
+    pub body: str
+    pub position: i64
+    pub files: i64
+}
+
+@derive(sql.Row)
+pub struct Attachment {
+    pub id: i64
+    pub card_id: i64
+    pub name: str
+    pub file: str
+}
+
+@derive(sql.Row)
+pub struct Person {
+    pub id: i64
+    pub name: str
+    pub email: str
+}
+
+pub fn board(id: i64, user: i64) -> Board needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    marrow.found(sql"SELECT id, user_id, name FROM boards WHERE id = $id AND (user_id = $user OR EXISTS (SELECT 1 FROM members WHERE members.board_id = boards.id AND members.user_id = $user))".query_opt<Board>()?)?
+}
+
+/// A board only its owner may rename, delete or share.
+pub fn owned(id: i64, user: i64) -> Board needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    let found = board(id, user)?
+    marrow.abort_if(found.user_id != user, 403, "Only the board's owner may do that.")?
+    found
+}
+
+pub fn boards(user: i64) -> Vec<Board> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, user_id, name FROM boards WHERE user_id = $user OR EXISTS (SELECT 1 FROM members WHERE members.board_id = boards.id AND members.user_id = $user) ORDER BY id DESC".query_as<Board>()?
+}
+
+/// Creates a board with the three usual lanes.
+pub fn create_board(user: i64, name: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql"INSERT INTO boards(user_id, name) VALUES($user, $name)".exec()?
+            let id = sql"SELECT max(id) FROM boards WHERE user_id = $user".scalar<i64>()?
+            let names: Vec<str> = ["To do", "Doing", "Done"]
+            let position: i64 = 0
+            for lane in names {
+                position += 1
+                let _ = sql"INSERT INTO lanes(board_id, name, position) VALUES($id, $lane, $position)".exec()?
+            }
+            id
+        }
+    })?
+}
+
+pub fn rename_board(id: i64, name: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE boards SET name = $name WHERE id = $id".exec()?
+}
+
+/// The stored names of the board's files, to remove once it is gone.
+pub fn delete_board(id: i64) -> Vec<Attachment> needs { sql.Db } fails { sql.Error } {
+    let files = sql"SELECT attachments.id, attachments.card_id, attachments.name, attachments.file FROM attachments JOIN cards ON cards.id = attachments.card_id JOIN lanes ON lanes.id = cards.lane_id WHERE lanes.board_id = $id".query_as<Attachment>()?
+    let _ = sql"DELETE FROM boards WHERE id = $id".exec()?
+    files
+}
+
+pub fn lanes(board_id: i64) -> Vec<Lane> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, board_id, name, position FROM lanes WHERE board_id = $board_id ORDER BY position, id".query_as<Lane>()?
+}
+
+pub fn lane(id: i64, user: i64) -> Lane needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    let found = marrow.found(sql"SELECT id, board_id, name, position FROM lanes WHERE id = $id".query_opt<Lane>()?)?
+    let _ = board(found.board_id, user)?
+    found
+}
+
+pub fn add_lane(board_id: i64, name: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO lanes(board_id, name, position) SELECT $board_id, $name, COALESCE(max(position), 0) + 1 FROM lanes WHERE board_id = $board_id".exec()?
+}
+
+pub fn delete_lane(id: i64) -> Vec<Attachment> needs { sql.Db } fails { sql.Error } {
+    let files = sql"SELECT attachments.id, attachments.card_id, attachments.name, attachments.file FROM attachments JOIN cards ON cards.id = attachments.card_id WHERE cards.lane_id = $id".query_as<Attachment>()?
+    let _ = sql"DELETE FROM lanes WHERE id = $id".exec()?
+    files
+}
+
+/// Every card of a board, in the order shown.
+pub fn cards(board_id: i64) -> Vec<Card> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT cards.id, cards.lane_id, cards.title, cards.body, cards.position, (SELECT count(*) FROM attachments WHERE attachments.card_id = cards.id) AS files FROM cards JOIN lanes ON lanes.id = cards.lane_id WHERE lanes.board_id = $board_id ORDER BY lanes.position, lanes.id, cards.position, cards.id".query_as<Card>()?
+}
+
+/// A card and the board it is on.
+pub fn card(id: i64, user: i64) -> (Card, Board) needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    let found = marrow.found(sql"SELECT id, lane_id, title, body, position, (SELECT count(*) FROM attachments WHERE attachments.card_id = cards.id) AS files FROM cards WHERE id = $id".query_opt<Card>()?)?
+    let on = lane(found.lane_id, user)?
+    (found, board(on.board_id, user)?)
+}
+
+pub fn add_card(lane_id: i64, title: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO cards(lane_id, title, body, position) SELECT $lane_id, $title, '', COALESCE(max(position), 0) + 1 FROM cards WHERE lane_id = $lane_id".exec()?
+}
+
+pub fn update_card(id: i64, title: str, body: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE cards SET title = $title, body = $body WHERE id = $id".exec()?
+}
+
+/// Puts a card at `index` (counted from 0) of a lane, or at its end, and
+/// numbers the lane again.
+pub fn move_card(id: i64, lane_id: i64, index: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            marrow.lock_for_transaction("cards")?
+            let others = sql"SELECT id FROM cards WHERE lane_id = $lane_id AND id != $id ORDER BY position, id".query_as<Id>()?
+            let at = if index < 0 || index > others.len().to_i64() { others.len().to_i64() } else { index }
+            let position: i64 = 0
+            for i in 0..others.len() {
+                if i.to_i64() == at { position += 1 }
+                position += 1
+                let other = others[i].id
+                let _ = sql"UPDATE cards SET position = $position WHERE id = $other".exec()?
+            }
+            let mine = at + 1
+            let _ = sql"UPDATE cards SET lane_id = $lane_id, position = $mine WHERE id = $id".exec()?
+            true
+        }
+    })?
+}
+
+@derive(sql.Row)
+struct Id {
+    id: i64
+}
+
+pub fn delete_card(id: i64) -> Vec<Attachment> needs { sql.Db } fails { sql.Error } {
+    let files = attachments(id)?
+    let _ = sql"DELETE FROM cards WHERE id = $id".exec()?
+    files
+}
+
+pub fn attachments(card_id: i64) -> Vec<Attachment> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, card_id, name, file FROM attachments WHERE card_id = $card_id ORDER BY id".query_as<Attachment>()?
+}
+
+pub fn attachment(id: i64, user: i64) -> (Attachment, Board) needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    let found = marrow.found(sql"SELECT id, card_id, name, file FROM attachments WHERE id = $id".query_opt<Attachment>()?)?
+    let (_, on) = card(found.card_id, user)?
+    (found, on)
+}
+
+pub fn attach(card_id: i64, name: str, file: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO attachments(card_id, name, file) VALUES($card_id, $name, $file)".exec()?
+}
+
+pub fn detach(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM attachments WHERE id = $id".exec()?
+}
+
+pub fn members(board_id: i64) -> Vec<Person> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT users.id, users.name, users.email FROM members JOIN users ON users.id = members.user_id WHERE members.board_id = $board_id ORDER BY users.name".query_as<Person>()?
+}
+
+pub fn share(board_id: i64, user: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO members(board_id, user_id) VALUES($board_id, $user) ON CONFLICT(board_id, user_id) DO NOTHING".exec()?
+}
+
+pub fn unshare(board_id: i64, user: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM members WHERE board_id = $board_id AND user_id = $user".exec()?
+}
