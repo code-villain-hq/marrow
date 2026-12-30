@@ -2,15 +2,17 @@
 
 An app keeps its own copy of the framework in `vendor/marrow/`, so nothing changes until you copy in a newer one. These steps take an app made by the first Marrow (resources on SQLite) to the current one. Accounts, records and signed-in sessions carry over, and so does whatever else a later app has stored: two-factor sign-in, recovery codes, API tokens, reset links and queued mail. **Keep the same `APP_KEY`.**
 
-**You need Blood 0.0.26**, for the app and for the `marrow` command:
+**You need Blood 0.0.28**, for the app and for the `marrow` command:
 
 ```bash
-blood toolchain install 0.0.26
-blood toolchain default 0.0.26
+blood toolchain install 0.0.28
+blood toolchain default 0.0.28
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
 On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
+
+**An app made before Blood 0.0.28** also follows [Blood 0.0.28](#blood-0028) below, together with the steps here.
 
 ## 1. Back up and stop
 
@@ -48,7 +50,7 @@ Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
 and **add** this one, which is needed on SQLite too:
 
 ```blood
-Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+Grant { source: .Blood, via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
 ```
 
 Then run `blood pkg lock`. Without these, `blood check` stops at "`tls` exceeds its package.blood edge".
@@ -401,6 +403,20 @@ A development machine is one with `APP_ENV` `local`, `development` or `testing`.
 - `.env` lines are now read as Laravel reads them: `export NAME=value`, spaces around `=`, single quotes and a byte order mark work, `\"`, `\\`, `\$` and `\n` are escapes inside double quotes, and ` #` starts a comment after a value without quotes (quote a value that holds one). A quoted value may not run over several lines, and `$OTHER` is not expanded.
 - **An `APP_KEY` in `.env` that this reads differently** (single quotes, ` #`, or an escape in double quotes) keeps working with nothing to change: `marrow.setting("APP_PREVIOUS_KEYS", ..)` also lists the old reading, so what it sealed (sessions, two-factor secrets, queued mail, encrypted columns) still opens, and new values use the key as read now. This needs `previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", ""))` in the `SessionConfig` in `main.blood`, as `starter/main.blood` has; add it if yours lacks it. Only the line the key is read from now is looked at. If an `export APP_KEY=..` or `APP_KEY = ..` line stands above an `APP_KEY=..` line, the first versions ran with the lower one, which is not listed for you: put that key in `APP_PREVIOUS_KEYS` yourself, unless it is a placeholder or has leaked. Keep the line in `.env` as it is. If you move the key to the environment or rewrite the line, first put the old text, everything after `APP_KEY=`, in double quotes in `APP_PREVIOUS_KEYS` (with a `\` before each `"` and `\` inside).
 - A single-quoted key that is under 32 bytes without its quotes is still used with them. A key made under 32 bytes by a ` #` comment stops a server, which says to put double quotes around everything after `APP_KEY=`.
+
+## Blood 0.0.28
+
+Install it (`blood toolchain install 0.0.28`), copy the new `vendor/marrow/` (step 2), then:
+
+1. In `workspace.blood`, add `toolchain: "0.0.28"` above `members`. `blood` and `marrow` then use that version by themselves, whatever the default is. Put `source: .Blood,` in every `Grant`, and add `.Random` to the caps of the `["sql.sqlite", "bsqlite"]` one.
+2. In `package.blood`, add `.Random` to the caps of `sql.sqlite`, and add `Dep { name: "tls", source: .Blood, caps: [.Fs] }`. With PostgreSQL also add `Dep { name: "crypto", source: .Blood }`.
+3. `blood pkg update`.
+4. In `main.blood`, provide `tls.Unaudited` before `http.Client.Live`, and with PostgreSQL `crypto.Unaudited` as well: `provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited, http.Client.Live, marrow.Events.Live } {`. These are the same pure-Blood implementations Blood used before without being asked; neither is audited. `tls.awslc` and `crypto.awslc` are the native alternatives.
+5. Add `tls.Tls` to every `needs` that names `std.sys.TlsRoots` (`serve_app`, `work` and the like in `main.blood`, and your own). `blood check` names any others.
+6. In tests, provide `std.sys.Random.Fixed` before `sql.sqlite.Memory` where nothing else provides randomness, and `tls.Unaudited` wherever mail, outgoing HTTP or PostgreSQL is used.
+7. `http.serve_file` now answers 404 for names that start with a dot. Marrow's own file helpers behave as before. Where your code calls `http.serve_file` itself, pass `http.FileOptions { dotfiles: .WellKnown }` to keep serving `.well-known`.
+
+Passwords, sessions and encrypted values need no change: Argon2id stays at 64 MiB and 4 passes.
 
 ## PostgreSQL
 

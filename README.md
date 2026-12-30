@@ -15,11 +15,11 @@ A small Rails/Laravel-style web framework written in Blood. It is not at parity 
 
 ## Install
 
-Marrow needs Blood 0.0.26:
+Marrow needs Blood 0.0.28:
 
 ```bash
-blood toolchain install 0.0.26
-blood toolchain default 0.0.26
+blood toolchain install 0.0.28
+blood toolchain default 0.0.28
 ```
 
 Then build the `marrow` command once, from this folder:
@@ -134,7 +134,7 @@ Other differences:
 
 **Tests.** `marrow test` uses SQLite in memory. The framework's PostgreSQL tests are skipped unless `MARROW_TEST_PG` holds the URL of a database for tests; each makes and drops its own schema there. They fail when the server it names does not answer.
 
-**Apps made earlier** first follow [UPGRADE.md](UPGRADE.md). To switch one to PostgreSQL, also add `Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }` to its `package.blood` and copy the `marrow.postgres_url()` branches from `starter/main.blood`. Handlers generated earlier lack the lock, so two identical requests can answer 500 to one of them on PostgreSQL: copy `lock_for_transaction` from a newly generated `insert_checked` and `change_checked`.
+**Apps made earlier** first follow [UPGRADE.md](UPGRADE.md). To switch one to PostgreSQL, also add `Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }` and `Dep { name: "crypto", source: .Blood }` to its `package.blood`, provide `crypto.Unaudited` beside `tls.Unaudited` in `main`, and copy the `marrow.postgres_url()` branches from `starter/main.blood`. Handlers generated earlier lack the lock, so two identical requests can answer 500 to one of them on PostgreSQL: copy `lock_for_transaction` from a newly generated `insert_checked` and `change_checked`.
 
 ## Routing
 
@@ -757,7 +757,7 @@ r.data_page("posts.show", .{ reads: ["posts", "comments"], max_age: 3600 })
 
 A write to a listed table, by any thread, server process, `queue:work`, `db:seed` or a database shell, makes the next request build the page again, and writes to other tables leave it. **List every table of every join and child list: a table left out leaves the page stale until a listed one changes.** Leave `reads` out and any write rebuilds it, which is slow but not wrong. `serve` refuses to start when a name is not a counted table. For data from elsewhere read `"tag:weather"` and call `marrow.purge("weather")` when it changes. A migration drops every stored page. `login_attempts`, `rate_hits`, `user_sessions`, `jobs`, `api_tokens`, `broadcasts` and the key-value `cache` table are never counted, so visitors and the scheduler cannot empty the cache: purge a tag for a page that shows a value from one. A page that depends on the time needs `max_age` (seconds); there is no time limit otherwise. Triggers do the counting (table `marrow_versions`), so on PostgreSQL the database user must own the tables. The cache is in memory, one for each server process: 200 pages, 200 KB a page, 8 MB in all, least recently used dropped first. A page that writes to the database is shown but not kept. An old page is never shown after a counted write: the next request builds the new one while it waits.
 
-Run migrations with `marrow.migrate`, not `sql.migrate`. Blood 0.0.26 refuses `ALTER TABLE ... RENAME` and `DROP COLUMN` while the database holds triggers; `marrow.migrate` and `migrate:rollback` remove them first (`marrow.unwatch`) and the next cached page puts them back.
+Run migrations with `marrow.migrate`, not `sql.migrate`. Blood refuses `ALTER TABLE ... RENAME` and `DROP COLUMN` while the database holds triggers; `marrow.migrate` and `migrate:rollback` remove them first (`marrow.unwatch`) and the next cached page puts them back.
 
 A guest gets no session cookie until there is something to keep: a form with a CSRF token, a message, or a sign-in.
 
@@ -1695,6 +1695,10 @@ Needs `marrow.queue_migrations(n)` (two versions); apps made earlier must add it
 - A worker has a job for 5 minutes, renewed every 15 seconds while it runs (`marrow.keep_reserved(job, { => .. })` in `run_job`), so a long job is not run a second time. Apps made earlier copy `run_job`, `record_background` and their `std.tasks.Tasks` needs from `starter/main.blood`; without it, and in `work_connection`, a job with no timeout that passes 5 minutes is run again. A job whose worker dies is taken again after 5 minutes; if that was its last try, the next worker to look fails it, which frees its unique claim and counts it against its batch.
 - `marrow.lock(name, seconds)` returns an owner token or `.None`; `release_lock(name, owner)`, `force_release_lock(name)`.
 
+Needs Blood 0.0.28 (`blood toolchain install 0.0.28`). Each app names it in `workspace.blood` (`toolchain: "0.0.28"`), and `blood` switches to it by itself, so the default toolchain and `BLOOD_TOOLCHAIN` need not be set.
+
+See [DEPLOY.md](DEPLOY.md) to put an app online.
+
 ### Typed, encrypted, debounced, immediate and background jobs
 
 - **Typed data.** `marrow.dispatch_data("report", Report { user: 7 })` queues a `@derive(std.Json)` value; in the handler, `marrow.with_data(job, { report: Report => build(report) })`. `marrow.queued_data` makes one for a chain or batch.
@@ -2164,7 +2168,7 @@ let result = marrow.Process.new("git", ["log", "-1"]).in_dir(repo).timeout(30).r
 `with_header`, `with_token`, `with_basic_auth` and `accept_json` set a header, replacing one of the same name.
 
 - `marrow.Http` returns Blood's `http.ClientResponse` (`is_ok`, `text`, `json<T>`, `header`, `filter_status_ok`). It times out after 30 seconds and retries only methods safe to repeat unless told otherwise. It follows redirects: to another scheme, host or port only a GET or HEAD goes on, without your headers or body, and another method gets the 3xx answer back. A full address ignores `base_url` but is still sent your token, so never pass one a visitor chose. No multipart, pools or response streaming; use `http.Client` itself for those.
-- Calls need `http.Client` and `std.sys.Clock`. New apps provide the client at their root (earlier ones add it): `provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live }`. `http.Client.Live` refuses `http://` and private addresses; for a service on your own network use `http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })`, and never for addresses users supply.
+- Calls need `http.Client` and `std.sys.Clock`. New apps provide the client at their root (earlier ones add it): `provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live }`. `http.Client.Live` refuses `http://` and private addresses; for a service on your own network use `http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })`, and never for addresses users supply.
 - `marrow.Process` passes each argument as it is, with no shell. It stops a program after 60 seconds. `environment(pairs)` replaces the whole environment; without it the program inherits yours, secrets included. No input pipe, pools or background processes.
 
 ## Testing requests, responses, jobs and mail
@@ -2244,7 +2248,7 @@ A job that needs more (`std.sys.Random`, an HTTP client) needs that provided too
 `marrow.run_job("report", { job => jobs.handle(job) })?` does all three. `take_job` counts a try and `record_job` finishes or fails the job as a worker does; then `assert_succeeded`, `assert_released` or `assert_failed("reason")`. `marrow.test_job(name, payload, attempt)` makes a job to hand straight to a handler.
 
 ```blood
-provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Fixed, sql.sqlite.Memory } {
     marrow.command_args(["users:greet", "Ada"])   // what std.os.args() answers
     marrow.answer_prompts(["yes"])
     assert commands.run("users:greet")?
