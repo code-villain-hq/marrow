@@ -1,0 +1,145 @@
+namespace flight_api
+
+priv const KEY_HEADER: str = "X-Api-Key: demo-flight-key\r\n"
+
+priv fn text_of(res: http.Response) -> str {
+    try { std.text.from_utf8_slice(res.body.as_bytes())? } catch { _ => "" }
+}
+
+priv fn get(target: str) -> (u16, str) needs { http.App } {
+    let res = http.call(.Get, target, KEY_HEADER)
+    (res.status, text_of(res))
+}
+
+test "airports match code, city or name in any case" {
+    provide { FlightApi(DEMO_KEY.clone()) } {
+        let (status, body) = get("/airports?q=ber")
+        assert status == 200
+        assert body == "{\"airports\":[{\"code\":\"BER\",\"name\":\"Berlin Lindenfeld\",\"city\":\"Berlin\",\"country\":\"DE\"}]}"
+        let (_, by_code) = get("/airports?q=lHr")
+        assert by_code.contains("\"code\":\"LHR\"")
+        let (_, by_city) = get("/airports?q=new+york")
+        assert by_city.contains("\"code\":\"JFK\"")
+        let (_, by_name) = get("/airports?q=meadow")
+        assert by_name.contains("\"code\":\"LHR\"") && by_name.contains("\"code\":\"WAW\"")
+        let (_, none) = get("/airports?q=nowhere")
+        assert none == "{\"airports\":[]}"
+    }
+}
+
+test "a search gives at most 10 airports, and an empty one gives all" {
+    assert places().len() == 22
+    assert search_airports("").len() == 22
+    assert search_airports("a").len() == 10
+    provide { FlightApi(DEMO_KEY.clone()) } {
+        let (status, all) = get("/airports")
+        assert status == 200 && all.contains("\"AMS\"") && all.contains("\"ZRH\"")
+    }
+}
+
+test "flights of a route are deterministic and cheapest first" {
+    provide { FlightApi(DEMO_KEY.clone()) } {
+        let (status, body) = get("/flights?from=BER&to=LHR&date=2027-01-15")
+        assert status == 200
+        assert body.starts_with("{\"flights\":[{\"id\":\"BER-LHR-2027-01-15-")
+        assert body.contains("\"from\":\"BER\",\"to\":\"LHR\",\"departs\":\"2027-01-15T")
+        assert body.contains("\"currency\":\"EUR\"")
+        let (_, again) = get("/flights?from=ber&to=lhr&date=2027-01-15")
+        assert again == body
+    }
+}
+
+test "every route has well formed flights, and some days have none" {
+    let .Some(date) = parse_date("2027-03-01") else { return assert false }
+    let all = places()
+    let empty: u64 = 0
+    for from in all {
+        for to in all {
+            if from.airport.code == to.airport.code { continue }
+            let flights = flights_on(from.clone(), to.clone(), Date { year: date.year, month: date.month, day: date.day })
+            if flights.is_empty() { empty += 1 }
+            let last: u64 = 0
+            for f in flights {
+                assert f.price_cents >= last && f.price_cents > 0
+                last = f.price_cents
+                assert f.departs.len() == 16 && f.arrives.len() == 16
+                assert f.duration_minutes > 0 && f.stops <= 1
+            }
+        }
+    }
+    assert empty > 0 && empty < 100
+}
+
+test "local times cross days, months and years" {
+    let new_year = Date { year: 2027, month: 1, day: 1 }
+    assert local_time(new_year, 490) == "2027-01-01T08:10"
+    assert local_time(new_year, -30) == "2026-12-31T23:30"
+    let leap = Date { year: 2028, month: 2, day: 28 }
+    assert local_time(leap, 1445) == "2028-02-29T00:05"
+    let end = Date { year: 2027, month: 12, day: 31 }
+    assert local_time(end, 1500) == "2028-01-01T01:00"
+}
+
+test "only real dates are dates" {
+    assert parse_date("2028-02-29").is_some()
+    for bad in ["2027-02-29", "2027-13-01", "2027-00-10", "2027-04-31", "2027-1-15", "15.01.2027", "2027-01-1x", "2027-01-é", "1999-01-01", ""] {
+        assert parse_date(bad).is_none()
+    }
+}
+
+test "bad or missing parameters answer 422 with the field" {
+    provide { FlightApi(DEMO_KEY.clone()) } {
+        for (query, field) in [
+            ("", "from"),
+            ("from=&to=LHR&date=2027-01-15", "from"),
+            ("from=XXX&to=LHR&date=2027-01-15", "from"),
+            ("from=%FF&to=LHR&date=2027-01-15", "from"),
+            ("from=BER&date=2027-01-15", "to"),
+            ("from=BER&to=QQQ&date=2027-01-15", "to"),
+            ("from=BER&to=ber&date=2027-01-15", "to"),
+            ("from=BER&to=LHR", "date"),
+            ("from=BER&to=LHR&date=tomorrow", "date"),
+            ("from=BER&to=LHR&date=2027-02-30", "date"),
+            ("from=BER&to=LHR&date=%FF", "date"),
+        ] {
+            let (status, body) = get("/flights?$query")
+            assert status == 422
+            assert body.starts_with("{\"error\":\"")
+            assert body.ends_with("\"field\":\"$field\"}")
+        }
+    }
+}
+
+test "odd queries are answered" {
+    provide { FlightApi(DEMO_KEY.clone()) } {
+        for query in ["q=%FF", "q=%C3%A9", "&&&=", "q==x", "%FF=1", "q"] {
+            let (status, _) = get("/airports?$query")
+            assert status == 200
+        }
+        // A broken escape never reaches the service: the server refuses it.
+        assert get("/airports?q=%").0 == 400
+        assert get("/flights?from=%ZZ").0 == 400
+        assert get("/nothing").0 == 404
+        assert http.call(.Post, "/flights", KEY_HEADER).status == 405
+    }
+}
+
+test "a missing or wrong key answers 401" {
+    provide { FlightApi(DEMO_KEY.clone()) } {
+        for headers in ["", "X-Api-Key: \r\n", "X-Api-Key: wrong\r\n", "Authorization: Bearer demo-flight-key\r\n"] {
+            for target in ["/airports?q=ber", "/flights?from=BER&to=LHR&date=2027-01-15", "/flights"] {
+                let res = http.call(.Get, target, headers)
+                assert res.status == 401
+                assert text_of(res) == "{\"error\":\"missing or invalid API key\"}"
+            }
+        }
+        assert http.call(.Get, "/airports", "x-api-key: demo-flight-key\r\n").status == 200
+    }
+}
+
+test "the key is a setting" {
+    provide { FlightApi("other-key".clone()) } {
+        assert get("/airports").0 == 401
+        assert http.call(.Get, "/airports", "X-Api-Key: other-key\r\n").status == 200
+    }
+}
