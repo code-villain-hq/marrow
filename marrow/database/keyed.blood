@@ -1,0 +1,537 @@
+namespace marrow
+
+// Loading, counting and linking by keys that are not `i64`: UUIDs, ULIDs and
+// text, or `i64` itself. The functions without `keys` in their name are these
+// for `i64`. Where `K` is given, say it: `load_keys<str, models.Comment>`.
+
+/// A key as the database gave it, turned into `K` afterwards: a derived row
+/// cannot have a field of a type parameter.
+pub struct KeyValue {
+    value: sql.Val
+}
+
+impl sql.FromVal for KeyValue {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } { KeyValue { value: v.clone() } }
+}
+
+fn KeyValue.read<K: sql.FromVal>(held: KeyValue) -> K fails { sql.Error } {
+    sql.FromVal.from_val(held.value.clone())?
+}
+
+@derive(sql.Row)
+struct KeyCounted {
+    parent: KeyValue
+    total: i64
+}
+
+@derive(sql.Row)
+struct KeyPair {
+    parent: KeyValue
+    total: KeyValue
+}
+
+/// `count_by` for any kind of key.
+pub fn Select.count_keys<K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone>(move q: Select, column: str, ids: [K]) -> Map<K, i64> needs { sql.Db } fails { sql.Error } {
+    let counts: Map<K, i64> = Map.new()
+    if ids.is_empty() { return counts }
+    let narrowed = q.where_in(column, ids)
+    let name = column_ref(column)
+    let source = narrowed.source()
+    let group = column_ref(column)
+    for row in sql"SELECT $name AS parent, COUNT(*) AS total $source GROUP BY $group".query_as<KeyCounted>()? {
+        counts.insert(row.parent.read<K>()?, row.total)
+    }
+    counts
+}
+
+/// The function `count_by` for any kind of key.
+pub fn count_keys<K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone>(table: str, column: str, ids: [K], live: bool = false) -> Map<K, i64> needs { sql.Db } fails { sql.Error } {
+    let counts: Map<K, i64> = Map.new()
+    if ids.is_empty() { return counts }
+    let from = sql.ident(table)
+    let name = sql.ident(column)
+    let listed = one_of(table, column, ids)
+    if live { listed = sql.and_all([listed, sql.frag("deleted_at IS NULL")]) }
+    for row in sql"SELECT $name AS parent, COUNT(*) AS total FROM $from WHERE $listed GROUP BY $name".query_as<KeyCounted>()? {
+        counts.insert(row.parent.read<K>()?, row.total)
+    }
+    counts
+}
+
+/// `load_by` for any kind of key:
+///
+///     marrow.query("comments").load_keys<str, models.Comment>("post_id", ids, { c => c.post_id })?
+pub fn Select.load_keys<K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone, T: sql.Row + Clone>(move q: Select, column: str, ids: [K], key: (T) -> K) -> Map<K, Vec<T>> from {} needs { sql.Db } fails { sql.Error } {
+    let found: Map<K, Vec<T>> = Map.new()
+    if ids.is_empty() { return found }
+    // As values of their own: what the query holds then borrows nothing of `ids`.
+    let values = values_of<K>(ids)?
+    let narrowed = q.where_in(column, values)
+    // Numbering the rows of each id would make every one distinct.
+    if narrowed.distinct && (narrowed.limit is .Some(_) || narrowed.offset != 0) { fail sql.Error.Usage }
+    let tiebreak = column_ref("${narrowed.table}.${narrowed.key}")
+    narrowed.orders.push(sql.asc(tiebreak))
+    // PostgreSQL cannot lock rows it has numbered.
+    if !(narrowed.lock is .Open) && (narrowed.limit is .Some(_) || narrowed.offset != 0) { fail sql.Error.Usage }
+    let columns = narrowed.selection()
+    let source = narrowed.source()
+    let parent = column_ref(column)
+    let order = sql.order_by(narrowed.orders)
+    let grouped: Vec<sql.Query> = [sql.asc(column_ref(column))]
+    for part in narrowed.orders { grouped.push(part.clone()) }
+    let rows = if narrowed.limit is .None && narrowed.offset == 0 {
+        let sorted = sql.order_by(grouped)
+        let head = narrowed.head()
+        narrowed.locked(sql"$head $source $sorted").query_as<T>()?
+    } else {
+        let past = narrowed.offset
+        let take = narrowed.limit ?? (std.i64.MAX - past)
+        let last = if take > std.i64.MAX - past { std.i64.MAX } else { past + take }
+        let partition = column_ref(column)
+        sql"SELECT * FROM (SELECT $columns, $parent AS marrow_parent, ROW_NUMBER() OVER (PARTITION BY $partition $order) AS marrow_row $source) AS ranked WHERE marrow_row > $past AND marrow_row <= $last ORDER BY marrow_parent, marrow_row".query_as<T>()?
+    }
+    filed<K, T>(rows, values, key)?
+}
+
+/// The rows, which come sorted by parent, under the id each is for. The map's
+/// keys are read back from `ids`, so that it borrows nothing.
+fn filed<K: sql.FromVal + std.Eq + std.Hash + std.Clone, T: Clone>(rows: Vec<T>, ids: Vec<sql.Val>, key: (T) -> K) -> Map<K, Vec<T>> fails { sql.Error } {
+    let places: Map<K, u64> = Map.new()
+    let at = 0u64
+    for id in ids {
+        let held: K = sql.FromVal.from_val(id.clone())?
+        places.insert(held, at)
+        at += 1
+    }
+    let found: Map<K, Vec<T>> = Map.new()
+    let run: Vec<T> = []
+    let held: Option<u64> = .None
+    for row in rows {
+        let place = places.lookup(key(row.clone()))
+        if held is .Some(before) && !run.is_empty() {
+            let same = if place is .Some(now) { now == before } else { false }
+            if !same {
+                let done: K = sql.FromVal.from_val(ids[before].clone())?
+                found.insert(done, run)
+                run = []
+            }
+        }
+        held = place
+        if place is .Some(_) { run.push(row.clone()) }
+    }
+    if !run.is_empty() && held is .Some(last) {
+        let done: K = sql.FromVal.from_val(ids[last].clone())?
+        found.insert(done, run)
+    }
+    found
+}
+
+/// `load_through` for any kinds of key: `O` of the parents, `M` of `middle`,
+/// whose column `id` `far_key` holds.
+pub fn Select.load_through_keys<O: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone, M: sql.FromVal + std.Eq + std.Hash + std.Clone, T: sql.Row + Clone>(move q: Select, middle: str, far_key: str, near_key: str, ids: [O], key: (T) -> M) -> Map<O, Vec<T>> from {} needs { sql.Db } fails { sql.Error } {
+    let found: Map<O, Vec<T>> = Map.new()
+    if ids.is_empty() { return found }
+    let parents: Map<M, O> = Map.new()
+    let from = sql.ident(middle)
+    let near = sql.ident(near_key)
+    let listed = one_of(middle, near_key, ids)
+    for row in sql"SELECT id AS parent, $near AS total FROM $from WHERE $listed".query_as<KeyPair>()? {
+        parents.insert(row.parent.read<M>()?, row.total.read<O>()?)
+    }
+    // A row whose middle one is missing is filed under no id asked for.
+    let none: O = sql.FromVal.from_val(sql.ToVal.to_val(ids[0].clone())?)?
+    q.through(middle, far_key).load_keys<O, T>("$middle.$near_key", ids, { row => parents.lookup(key(row)) ?? none.clone() })?
+}
+
+/// Every row of a `load_keys`, to load what belongs to them.
+pub fn loaded_keys<K: std.Eq + std.Hash + std.Clone, T: Clone>(found: Map<K, Vec<T>>) -> Vec<T> {
+    let every: Vec<T> = []
+    for id in found.keys_view() {
+        if found.lookup(id) is .Some(rows) {
+            for row in rows { every.push(row.clone()) }
+        }
+    }
+    every
+}
+
+/// `Tally` for records whose key is text.
+pub struct KeyTally {
+    pub name: str
+    pub by_id: Map<str, i64>
+}
+
+/// `tally_text` for a record whose key is text.
+pub fn key_tally_text(tallies: [KeyTally], id: str) -> str {
+    let out = ""
+    for tally in tallies {
+        let total = tally.by_id.lookup(id) ?? 0
+        out.push(" · ${tally.name}: $total")
+    }
+    out
+}
+
+/// `load` for any kind of key: that of the parents, which `key` gives for a
+/// row. For `belongs_to_many` and the through relationships whose two sides
+/// have keys of different kinds, use `load_linked` and `load_via`.
+///
+///     post.comments_relation().load_keys<str, models.Comment>(ids, { c => c.post_id })?
+pub fn Relation.load_keys<K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Ord + std.Clone, T: sql.Row + Clone>(r: Relation, ids: [K], key: (T) -> K) -> Map<K, Vec<T>> from {} needs { sql.Db } fails { sql.Error } {
+    let found: Map<K, Vec<T>> = Map.new()
+    if ids.is_empty() { return found }
+    match r.link {
+        .Has { foreign_key, .. } => {
+            let q = r.one_of_each()
+            let name = q.table.clone()
+            q.load_keys<K, T>("$name.$foreign_key", ids, key)?
+        }
+        .Owner { owner_key, .. } => {
+            let q = r.one_of_each()
+            let name = q.table.clone()
+            q.load_keys<K, T>("$name.$owner_key", ids, key)?
+        }
+        .Through { .. } => r.load_via<K, K, T>(ids, key)?
+        .Pivot { .. } => r.load_linked<K, K, T>(ids, key)?
+    }
+}
+
+/// The related query, narrowed to one row for each parent where the
+/// relationship takes one of many.
+fn Relation.one_of_each(r: Relation) -> Select {
+    let q = r.related.clone()
+    let name = q.table.clone()
+    if r.pick is .Some(pick) {
+        let by = column_ref("$name.${pick.column}")
+        let id = column_ref("$name.${q.key}")
+        q = q.filter(sql"$by IS NOT NULL")
+        q.orders = if pick.newest { [sql.desc(column_ref("$name.${pick.column}")), sql.desc(id)] } else { [sql.asc(column_ref("$name.${pick.column}")), sql.asc(id)] }
+        q.limit = .Some(1)
+        q.offset = 0
+    }
+    q
+}
+
+/// `load` of a through relationship: ids of kind `O`, the middle row's of kind
+/// `M`, which `key` gives for a related row.
+pub fn Relation.load_via<O: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone, M: sql.FromVal + std.Eq + std.Hash + std.Clone, T: sql.Row + Clone>(r: Relation, ids: [O], key: (T) -> M) -> Map<O, Vec<T>> from {} needs { sql.Db } fails { sql.Error } {
+    let .Through { middle, far_key, near_key } = r.link else { fail sql.Error.Usage }
+    let found: Map<O, Vec<T>> = Map.new()
+    if ids.is_empty() { return found }
+    let parents: Map<M, O> = Map.new()
+    let rows = middle.clone().where_in("${middle.table}.$near_key", values_of<O>(ids)?)
+    let id = column_ref("${middle.table}.${middle.key}")
+    let near = column_ref("${middle.table}.$near_key")
+    rows.selects = [sql"$id AS parent", sql"$near AS total"]
+    for row in rows.all<KeyPair>()? { parents.insert(row.parent.read<M>()?, row.total.read<O>()?) }
+    let none: O = sql.FromVal.from_val(sql.ToVal.to_val(ids[0].clone())?)?
+    r.one_of_each().joined_through(middle, far_key, near_key).load_keys<O, T>("marrow_through.marrow_near", ids, { row => parents.lookup(key(row)) ?? none.clone() })?
+}
+
+/// `load` of a `belongs_to_many` relationship: ids of kind `O`, related rows
+/// whose own key, which `key` gives, is of kind `R`.
+pub fn Relation.load_linked<O: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Ord + std.Clone, R: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone, T: sql.Row + Clone>(r: Relation, ids: [O], key: (T) -> R) -> Map<O, Vec<T>> from {} needs { sql.Db } fails { sql.Error } {
+    let .Pivot { table, own_key, related_key } = r.link else { fail sql.Error.Usage }
+    let found: Map<O, Vec<T>> = Map.new()
+    if ids.is_empty() { return found }
+    let q = r.one_of_each()
+    let name = q.table.clone()
+    let links = r.links(table).where_in("$table.$own_key", values_of<O>(ids)?)
+    let own = column_ref("$table.$own_key")
+    let other = column_ref("$table.$related_key")
+    let ordering: Vec<sql.Query> = []
+    for order in r.pivot_orders {
+        let by = column_ref("$table.${order.column}")
+        ordering.push(if order.descending { sql.desc(by) } else { sql.asc(by) })
+    }
+    let place = if ordering.is_empty() { sql.frag("0") } else {
+        let sorted = sql.order_by(ordering)
+        sql"DENSE_RANK() OVER ($sorted)"
+    }
+    links.selects = [sql"$own AS parent", sql"$other AS total", sql"$place AS place"]
+    let pairs = links.all<PivotLink>()?
+    if pairs.is_empty() { return found }
+    let wanted: Vec<R> = []
+    for pair in pairs { wanted.push(pair.total.read<R>()?) }
+    let skipped = q.offset
+    let most = q.limit ?? std.i64.MAX
+    q.limit = .None
+    q.offset = 0
+    let by = "$name.${q.key}"
+    q.orders.push(sql.asc(column_ref(by)))
+    let rows = q.where_in(by, wanted).all<T>()?
+    let positions: Map<R, i64> = Map.new()
+    let at: i64 = 0
+    for row in rows {
+        positions.insert(key(row.clone()), at)
+        at += 1
+    }
+    // By parent, then place in the join table, then the query's order.
+    let sorted: Vec<(O, i64, i64)> = []
+    for pair in pairs {
+        if positions.lookup(pair.total.read<R>()?) is .Some(position) { sorted.push((pair.parent.read<O>()?, pair.place, position)) }
+    }
+    sorted.sort_by { a, b =>
+        let (a_parent, a_place, a_position) = a
+        let (b_parent, b_place, b_position) = b
+        if a_parent != b_parent { a_parent.cmp(b_parent) } else if a_place != b_place { a_place.cmp(b_place) } else { a_position.cmp(b_position) }
+    }
+    let seen: Set<i64> = Set.new()
+    let held: Vec<T> = []
+    let parent: Option<O> = .None
+    let passed: i64 = 0
+    for entry in sorted {
+        let (next_parent, _, position) = entry
+        let same = if parent is .Some(before) { before == next_parent } else { false }
+        if !same {
+            if !held.is_empty() && parent is .Some(before) { found.insert(before.clone(), held) }
+            held = []
+            seen = Set.new()
+            passed = 0
+            parent = .Some(next_parent.clone())
+        }
+        // A row linked twice comes once.
+        if !seen.insert(position) { continue }
+        if passed < skipped {
+            passed += 1
+        } else if held.len().to_i64() < most {
+            if rows.get_cloned(position.to_u64()) is .Some(row) { held.push(row) }
+        }
+    }
+    if !held.is_empty() && parent is .Some(last) { found.insert(last.clone(), held) }
+    found
+}
+
+/// `load_with_pivot` for any kinds of key: `O` of the parents, `R` of the
+/// related rows.
+pub fn Relation.load_with_pivot_linked<O: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Ord + std.Clone, R: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone, T: sql.Row + Clone, P: sql.Row + Clone>(r: Relation, ids: [O], key: (T) -> R, link: (P) -> (O, R)) -> Map<O, Vec<Pivoted<T, P>>> from {} needs { sql.Db } fails { sql.Error } {
+    let .Pivot { table, own_key, .. } = r.link else { fail sql.Error.Usage }
+    let found: Map<O, Vec<Pivoted<T, P>>> = Map.new()
+    let rows = r.load_linked<O, R, T>(ids, key)?
+    if ids.is_empty() { return found }
+    let links = r.links(table).where_in("$table.$own_key", values_of<O>(ids)?)
+    for order in r.pivot_orders {
+        let by = column_ref("$table.${order.column}")
+        links.orders.push(if order.descending { sql.desc(by) } else { sql.asc(by) })
+    }
+    let held: Map<O, Map<R, P>> = Map.new()
+    for pivot in links.all<P>()? {
+        let (of_link, to_link) = link(pivot.clone())
+        let parent: O = sql.FromVal.from_val(sql.ToVal.to_val(of_link)?)?
+        let related: R = sql.FromVal.from_val(sql.ToVal.to_val(to_link)?)?
+        let of_parent: Map<R, P> = match held.lookup(parent) {
+            .Some(known) => known.clone()
+            .None => Map.new()
+        }
+        if of_parent.lookup(related).is_none() {
+            of_parent.insert(related, pivot.clone())
+            held.insert(parent, of_parent)
+        }
+    }
+    let done: Set<O> = Set.new()
+    for asked in ids {
+        // A copy of its own, so that the map borrows nothing of `ids`.
+        let parent: O = sql.FromVal.from_val(sql.ToVal.to_val(asked.clone())?)?
+        if !done.insert(parent.clone()) { continue }
+        let .Some(list) = rows.lookup(parent) else { continue }
+        let .Some(of_parent) = held.lookup(parent) else {
+            let empty: Vec<Pivoted<T, P>> = []
+            found.insert(parent.clone(), empty)
+            continue
+        }
+        let joined: Vec<Pivoted<T, P>> = []
+        for row in list {
+            if of_parent.lookup(key(row.clone())) is .Some(pivot) { joined.push(Pivoted { row: row.clone(), pivot: pivot.clone() }) }
+        }
+        found.insert(parent.clone(), joined)
+    }
+    found
+}
+
+/// `of_with_pivot` for any kinds of key.
+pub fn Relation.of_with_pivot_linked<O: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Ord + std.Clone, R: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone, T: sql.Row + Clone, P: sql.Row + Clone>(r: Relation, parent: O, key: (T) -> R, link: (P) -> (O, R)) -> Vec<Pivoted<T, P>> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<O> = [parent.clone()]
+    let found = r.load_with_pivot_linked<O, R, T, P>(ids, key, link)?
+    let out: Vec<Pivoted<T, P>> = []
+    if found.lookup(parent) is .Some(list) {
+        for entry in list { out.push(Pivoted { row: entry.row.clone(), pivot: entry.pivot.clone() }) }
+    }
+    out
+}
+
+/// `load_below` for any kinds of key: `above` is filed by keys of kind `G`, and
+/// `K` is what `load_keys` takes for its rows. Where there is none, give a key
+/// no row has, such as `""`.
+pub fn Relation.load_below_keys<G: std.Eq + std.Hash + std.Clone, K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Ord + std.Clone, P: Clone, T: sql.Row + Clone>(r: Relation, above: Map<G, Vec<P>>, id_of: (P) -> K, key: (T) -> K) -> Map<K, Vec<T>> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<K> = []
+    let seen: Set<K> = Set.new()
+    for row in loaded_keys<G, P>(above) {
+        let id = id_of(row.clone())
+        if seen.insert(id.clone()) { ids.push(id) }
+    }
+    r.load_keys<K, T>(ids, key)?
+}
+
+/// What `sync_keys` and `toggle_keys` linked and unlinked.
+pub struct KeyChanges<K> {
+    pub attached: Vec<K>
+    pub detached: Vec<K>
+    /// Links that were there already and were given values.
+    pub updated: Vec<K> = []
+}
+
+@derive(sql.Row)
+struct KeyLinked {
+    linked: KeyValue
+}
+
+/// `sync_links` for any kinds of key: `O` of the record, `K` of what it links to.
+pub fn sync_keys<O: sql.ToVal + std.Clone, K: sql.ToVal + sql.FromVal + std.Clone>(table: str, own: str, id: O, other: str, wanted: [K]) -> KeyChanges<K> needs { sql.Db } fails { sql.Error } {
+    let record: sql.Val = sql.ToVal.to_val(id.clone())?
+    typed<K>(change_links(table, own, record, other, values_of<K>(wanted)?, false)?)?
+}
+
+/// `sync_links_with` for any kinds of key.
+pub fn sync_keys_with<O: sql.ToVal + std.Clone, K: sql.ToVal + sql.FromVal + std.Clone>(table: str, own: str, id: O, other: str, links: [(K, [(str, sql.Val)])], stamped: bool = false) -> KeyChanges<K> needs { sql.Db } fails { sql.Error } {
+    let record: sql.Val = sql.ToVal.to_val(id.clone())?
+    let held: Vec<(sql.Val, Vec<(str, sql.Val)>)> = []
+    for link in links {
+        let (key, values) = link
+        let set: Vec<(str, sql.Val)> = []
+        for pair in values {
+            let (column, value) = pair
+            set.push((column.clone(), value.clone()))
+        }
+        held.push((sql.ToVal.to_val(key.clone())?, set))
+    }
+    typed<K>(set_links(table, own, record, other, held, stamped)?)?
+}
+
+/// `toggle_links` for any kinds of key.
+pub fn toggle_keys<O: sql.ToVal + std.Clone, K: sql.ToVal + sql.FromVal + std.Clone>(table: str, own: str, id: O, other: str, ids: [K]) -> KeyChanges<K> needs { sql.Db } fails { sql.Error } {
+    let record: sql.Val = sql.ToVal.to_val(id.clone())?
+    typed<K>(change_links(table, own, record, other, values_of<K>(ids)?, true)?)?
+}
+
+fn values_of<K: sql.ToVal + std.Clone>(keys: [K]) -> Vec<sql.Val> from {} fails { sql.Error } {
+    let out: Vec<sql.Val> = []
+    for key in keys { out.push(sql.ToVal.to_val(key.clone())?) }
+    out
+}
+
+fn typed<K: sql.FromVal>(changes: KeyChanges<sql.Val>) -> KeyChanges<K> fails { sql.Error } {
+    let attached: Vec<K> = []
+    let detached: Vec<K> = []
+    let updated: Vec<K> = []
+    for value in changes.attached { attached.push(sql.FromVal.from_val(value.clone())?) }
+    for value in changes.detached { detached.push(sql.FromVal.from_val(value.clone())?) }
+    for value in changes.updated { updated.push(sql.FromVal.from_val(value.clone())?) }
+    KeyChanges { attached, detached, updated }
+}
+
+fn change_links(table: str, own: str, id: sql.Val, other: str, ids: Vec<sql.Val>, toggle: bool) -> KeyChanges<sql.Val> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> KeyChanges<sql.Val> {
+        provide { sql.InTx(tx.id()) } { apply_keys(table, own, id.clone(), other, ids, toggle)? }
+    })?
+}
+
+fn set_links(table: str, own: str, id: sql.Val, other: str, links: Vec<(sql.Val, Vec<(str, sql.Val)>)>, stamped: bool) -> KeyChanges<sql.Val> needs { sql.Db } fails { sql.Error } {
+    let wanted: Vec<sql.Val> = []
+    for link in links {
+        let (key, values) = link
+        for pair in values {
+            let (column, _) = pair
+            let named = std.text.lower(column)
+            if named == std.text.lower(own) || named == std.text.lower(other) { fail sql.Error.Usage }
+        }
+        wanted.push(key.clone())
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> KeyChanges<sql.Val> {
+        provide { sql.InTx(tx.id()) } {
+            let changes = apply_keys(table, own, id.clone(), other, wanted, false)?
+            for link in links {
+                let (key, values) = link
+                if values.is_empty() { continue }
+                let sets: Vec<sql.Query> = []
+                for pair in values {
+                    let (column, value) = pair
+                    let name = sql.ident(column)
+                    let bound = sql.bind(value.clone())
+                    sets.push(sql"$name = $bound")
+                }
+                if stamped { sets.push(sql.frag("updated_at = CURRENT_TIMESTAMP")) }
+                let from = sql.ident(table)
+                let mine = sql.ident(own)
+                let theirs = sql.ident(other)
+                let assigned = sql.join_queries(sets, ", ")
+                let record = sql.bind(id.clone())
+                let linked = sql.bind(key.clone())
+                let _ = sql"UPDATE $from SET $assigned WHERE $mine = $record AND $theirs = $linked".exec()?
+                if !key_held(changes.attached, key) && !key_held(changes.updated, key) { changes.updated.push(key.clone()) }
+            }
+            changes
+        }
+    })?
+}
+
+/// Whether the list has the key: a whole number or text.
+fn key_held(list: [sql.Val], key: sql.Val) -> bool {
+    let wanted = key_text(key)
+    for value in list {
+        if key_text(value) == wanted { return true }
+    }
+    false
+}
+
+fn key_text(value: sql.Val) -> str {
+    match value {
+        .Int(n) => "$n"
+        .Text(s) => s.clone()
+        _ => ""
+    }
+}
+
+fn apply_keys(table: str, own: str, id: sql.Val, other: str, ids: Vec<sql.Val>, toggle: bool) -> KeyChanges<sql.Val> needs { sql.Db } fails { sql.Error } {
+    // Two changes at once would both read the same links.
+    lock_for_transaction("links:$table")?
+    let from = sql.ident(table)
+    let mine = sql.ident(own)
+    let theirs = sql.ident(other)
+    let record = sql.bind(id.clone())
+    let linked: Vec<sql.Val> = []
+    for row in sql"SELECT $theirs AS linked FROM $from WHERE $mine = $record ORDER BY $theirs".query_as<KeyLinked>()? {
+        linked.push(row.linked.value.clone())
+    }
+    let attached: Vec<sql.Val> = []
+    let detached: Vec<sql.Val> = []
+    let given: Vec<sql.Val> = []
+    for wanted in ids {
+        given.push(wanted.clone())
+        if key_held(attached, wanted) || key_held(detached, wanted) { continue }
+        if !key_held(linked, wanted) {
+            attached.push(wanted.clone())
+        } else if toggle {
+            detached.push(wanted.clone())
+        }
+    }
+    if !toggle {
+        for have in linked {
+            if !key_held(given, have) { detached.push(have.clone()) }
+        }
+    }
+    for gone in detached {
+        let from = sql.ident(table)
+        let mine = sql.ident(own)
+        let theirs = sql.ident(other)
+        let record = sql.bind(id.clone())
+        let unlinked = sql.bind(gone.clone())
+        let _ = sql"DELETE FROM $from WHERE $mine = $record AND $theirs = $unlinked".exec()?
+    }
+    for added in attached {
+        let into = sql.ident(table)
+        let mine = sql.ident(own)
+        let theirs = sql.ident(other)
+        let record = sql.bind(id.clone())
+        let linking = sql.bind(added.clone())
+        let _ = sql"INSERT INTO $into($mine, $theirs) VALUES($record, $linking)".exec()?
+    }
+    KeyChanges { attached, detached }
+}

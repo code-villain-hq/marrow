@@ -1638,6 +1638,19 @@ An empty key or a null in it fails with `sql.Error.Usage` rather than matching e
 
 To read something beside the columns, `select_raw(sql"..", "name")` takes an expression with bound values and `select_sub(query, "name")` a subquery; `select_as` renames a column.
 
+### Text, UUID and ULID keys
+
+The loads, counts, links and pages that take `i64` have forms for other keys, on SQLite and PostgreSQL. Say the type: `load_keys<str, models.Comment>`. A callback gives an owned key, so clone it.
+
+```
+let comments = marrow.has_many(models.Comment.query(), "post_id")
+comments.load_keys<str, models.Comment>(ids, { c => c.post_id.clone() })?
+comments.of_key<str>(post.id.clone())
+models.Post.query().cursor_page_text<models.Post>(asked, 20, { p => p.id.clone() })?
+```
+
+Also `load_below_keys`, `load_linked` and `load_via` (two kinds of key), `load_with_pivot_linked`, `of_with_pivot_linked`, `Select.load_keys`, `count_keys`, `load_through_keys`, `chunk_by_key`, `cursor_window_text`, `sync_keys`, `sync_keys_with`, `toggle_keys`, `KeyTally`, `TextChoice` with `select_field_text`, `within_keys` and `next_number`. `Select.keyed_by("code")` names a key column other than `id`; put it in the model's `query()`, and `latest`, cursors and relationships use it. `cursor_page_by`, `update_or_create` and `next_id` still need a numbered `id`.
+
 ### Relationships
 
 For a `reply` made with `post:references`:

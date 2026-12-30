@@ -42,6 +42,8 @@ pub struct Select {
     priv scoped: Vec<Scoped>
     /// Whether `delete` marks rows as deleted and keeps them.
     priv soft: bool
+    /// The column that names a row: `id`, or what `keyed_by` said.
+    priv key: str
 }
 
 struct Scoped {
@@ -56,7 +58,17 @@ const SOFT_DELETES: str = "soft_deletes"
 enum RowLock { Open, Update, Share }
 
 pub fn query(table: str) -> Select {
-    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], fixed: [], reach: 0, orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false, scoped: [], soft: false }
+    Select { table: table.clone(), joins: [], selects: [], groups: [], havings: [], filters: [], fixed: [], reach: 0, orders: [], limit: .None, offset: 0, distinct: false, from: .None, lock: .Open, skips_locked: false, scoped: [], soft: false, key: "id" }
+}
+
+/// Names rows by `column` instead of `id`: what `latest`, the pages by cursor,
+/// `load_by` and the relationships of this query take for the key.
+///
+///     pub fn Country.query() -> marrow.Select { marrow.query("countries").keyed_by("code") }
+pub fn Select.keyed_by(move q: Select, column: str) -> Select {
+    let next = q
+    next.key = column.clone()
+    next
 }
 
 /// The rows of any of these queries, without repeats. What follows applies to
@@ -86,6 +98,7 @@ fn combined(queries: [Select], how: str) -> Select {
     }
     let joined = sql.join_queries(members, " $how ")
     let whole = query(queries[0].table)
+    whole.key = queries[0].key.clone()
     let name = sql.ident(queries[0].table)
     whole.from = .Some(sql"($joined) AS $name")
     whole
@@ -509,16 +522,7 @@ fn Select.conditions(q: Select) -> Vec<sql.Query> {
 /// How many matching rows hold each of `ids` in `column`, in one query. Ids no
 /// row holds are left out, and no ids ask nothing. Group and limit are ignored.
 pub fn Select.count_by(move q: Select, column: str, ids: [i64]) -> Map<i64, i64> needs { sql.Db } fails { sql.Error } {
-    let counts: Map<i64, i64> = Map.new()
-    if ids.is_empty() { return counts }
-    let narrowed = q.where_in(column, ids)
-    let name = column_ref(column)
-    let source = narrowed.source()
-    let group = column_ref(column)
-    for row in sql"SELECT $name AS parent, COUNT(*) AS total $source GROUP BY $group".query_as<Counted>()? {
-        counts.insert(row.parent, row.total)
-    }
-    counts
+    q.count_keys<i64>(column, ids)?
 }
 
 /// Applies a scope, or any other change to the query. An `or_where` inside it
@@ -565,7 +569,7 @@ pub fn Select.order_by_desc(move q: Select, column: str) -> Select {
 
 /// Newest first, by `id`.
 pub fn Select.latest(move q: Select) -> Select {
-    let id = "${q.table}.id"
+    let id = "${q.table}.${q.key}"
     q.order_by_desc(id)
 }
 
@@ -854,16 +858,19 @@ pub fn Select.cursor_page<T: sql.Row + Clone>(move q: Select, asked: str, per_pa
         // Only a cursor naming a row of this list is worth keeping a page for.
         let filters: Vec<sql.Query> = []
         for part in narrowed.conditions() { filters.push(part.clone()) }
-        filters.push(sql"id = $id")
+        let key = column_ref(narrowed.key)
+        filters.push(sql"$key = $id")
         let filter = sql.where_all(filters)
         let from = narrowed.from_part()
         let found = sql"SELECT COUNT(*) FROM $from $filter".scalar<i64>()?
         exact = found > 0
         // Going back reads away from the cursor, then turns the rows round.
-        narrowed = narrowed.filter(if back == oldest_first { sql"id < $id" } else { sql"id > $id" })
+        let past = column_ref(narrowed.key)
+        narrowed = narrowed.filter(if back == oldest_first { sql"$past < $id" } else { sql"$past > $id" })
     }
     let ascending = back != oldest_first
-    narrowed = if ascending { narrowed.order_by("id") } else { narrowed.order_by_desc("id") }
+    let by = narrowed.key.clone()
+    narrowed = if ascending { narrowed.order_by(by) } else { narrowed.order_by_desc(by) }
     narrowed.offset = 0
     // One more than the page holds tells whether another page follows.
     let rows = narrowed.locked(narrowed.rows(.Some(size + 1))).query_as<T>()?
@@ -878,6 +885,56 @@ pub fn Select.cursor_page<T: sql.Row + Clone>(move q: Select, asked: str, per_pa
         if back || more { next = Cursor { id: id_of(shown[shown.len() - 1]) }.text() }
     }
     CursorPage { items: shown, previous, next, started: cursor is .Some(_), exact }
+}
+
+/// `cursor_page` for a table whose key is text, a UUID or a ULID say: by the
+/// key, downwards unless `oldest_first`. UUIDs of version 7 and ULIDs then
+/// come newest first.
+pub fn Select.cursor_page_text<T: sql.Row + Clone>(move q: Select, asked: str, per_page: i64, id_of: (T) -> str, oldest_first: bool = false) -> CursorPage<T> needs { sql.Db } fails { sql.Error } {
+    let size = if per_page < 1 { 1 } else if per_page > 1000 { 1000 } else { per_page }
+    let cursor = read_text_cursor(asked)
+    let back = false
+    let exact = asked.is_empty()
+    let narrowed = q
+    narrowed.orders = []
+    if cursor is .Some(c) {
+        let (id, backwards) = c
+        back = backwards
+        // Only a cursor naming a row of this list is worth keeping a page for.
+        let filters: Vec<sql.Query> = []
+        for part in narrowed.conditions() { filters.push(part.clone()) }
+        let key = column_ref(narrowed.key)
+        filters.push(sql"$key = $id")
+        let filter = sql.where_all(filters)
+        let from = narrowed.from_part()
+        exact = sql"SELECT COUNT(*) FROM $from $filter".scalar<i64>()? > 0
+        // Going back reads away from the cursor, then turns the rows round.
+        let past = column_ref(narrowed.key)
+        narrowed = narrowed.filter(if back == oldest_first { sql"$past < $id" } else { sql"$past > $id" })
+    }
+    let by = narrowed.key.clone()
+    narrowed = if back != oldest_first { narrowed.order_by(by) } else { narrowed.order_by_desc(by) }
+    narrowed.offset = 0
+    // One more than the page holds tells whether another page follows.
+    let rows = narrowed.locked(narrowed.rows(.Some(size + 1))).query_as<T>()?
+    let more = rows.len().to_i64() > size
+    let shown: Vec<T> = []
+    let count = if more { size.to_u64() } else { rows.len() }
+    for i in 0..count { shown.push(rows[if back { count - 1 - i } else { i }].clone()) }
+    let previous = ""
+    let next = ""
+    if !shown.is_empty() {
+        if (back && more) || (!back && cursor is .Some(_)) { previous = text_cursor(id_of(shown[0].clone()), true) }
+        if back || more { next = text_cursor(id_of(shown[shown.len() - 1].clone()), false) }
+    }
+    CursorPage { items: shown, previous, next, started: cursor is .Some(_), exact }
+}
+
+/// One more than the number of rows of `table`: what a factory numbers its
+/// records from when their key is text, and so has no highest number.
+pub fn next_number(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let from = sql.ident(table)
+    sql"SELECT COUNT(*) + 1 FROM $from".scalar<i64>()?
 }
 
 /// One more than the highest id in `table`: a number no record made by a
@@ -974,16 +1031,7 @@ pub struct Counted {
 /// no row holds are left out, and no ids ask nothing. `live` also leaves out
 /// soft-deleted rows.
 pub fn count_by(table: str, column: str, ids: [i64], live: bool = false) -> Map<i64, i64> needs { sql.Db } fails { sql.Error } {
-    let counts: Map<i64, i64> = Map.new()
-    if ids.is_empty() { return counts }
-    let from = sql.ident(table)
-    let name = sql.ident(column)
-    let listed = one_of(table, column, ids)
-    if live { listed = sql.and_all([listed, sql.frag("deleted_at IS NULL")]) }
-    for row in sql"SELECT $name AS parent, COUNT(*) AS total FROM $from WHERE $listed GROUP BY $name".query_as<Counted>()? {
-        counts.insert(row.parent, row.total)
-    }
-    counts
+    count_keys<i64>(table, column, ids, live)?
 }
 
 /// A number to show beside each record of a list: how many `name` it has.
@@ -1011,45 +1059,7 @@ pub fn tally_text(tallies: [Tally], id: i64) -> str {
 ///
 /// Nest with `marrow.loaded`, which gives the next load its records.
 pub fn Select.load_by<T: sql.Row + Clone>(move q: Select, column: str, ids: [i64], key: (T) -> i64) -> Map<i64, Vec<T>> needs { sql.Db } fails { sql.Error } {
-    let found: Map<i64, Vec<T>> = Map.new()
-    if ids.is_empty() { return found }
-    let narrowed = q.where_in(column, ids)
-    // Numbering the rows of each id would make every one distinct.
-    if narrowed.distinct && (narrowed.limit is .Some(_) || narrowed.offset != 0) { fail sql.Error.Usage }
-    let tiebreak = column_ref("${narrowed.table}.id")
-    narrowed.orders.push(sql.asc(tiebreak))
-    // PostgreSQL cannot lock rows it has numbered.
-    if !(narrowed.lock is .Open) && (narrowed.limit is .Some(_) || narrowed.offset != 0) { fail sql.Error.Usage }
-    let columns = narrowed.selection()
-    let source = narrowed.source()
-    let parent = column_ref(column)
-    let order = sql.order_by(narrowed.orders)
-    let grouped: Vec<sql.Query> = [sql.asc(column_ref(column))]
-    for part in narrowed.orders { grouped.push(part.clone()) }
-    let rows = if narrowed.limit is .None && narrowed.offset == 0 {
-        let sorted = sql.order_by(grouped)
-        let head = narrowed.head()
-        narrowed.locked(sql"$head $source $sorted").query_as<T>()?
-    } else {
-        let past = narrowed.offset
-        let take = narrowed.limit ?? (std.i64.MAX - past)
-        let last = if take > std.i64.MAX - past { std.i64.MAX } else { past + take }
-        let partition = column_ref(column)
-        sql"SELECT * FROM (SELECT $columns, $parent AS marrow_parent, ROW_NUMBER() OVER (PARTITION BY $partition $order) AS marrow_row $source) AS ranked WHERE marrow_row > $past AND marrow_row <= $last ORDER BY marrow_parent, marrow_row".query_as<T>()?
-    }
-    let run: Vec<T> = []
-    let held = 0
-    for row in rows {
-        let id = key(row.clone())
-        if !run.is_empty() && id != held {
-            found.insert(held, run)
-            run = []
-        }
-        held = id
-        run.push(row.clone())
-    }
-    if !run.is_empty() { found.insert(held, run) }
-    found
+    q.load_keys<i64, T>(column, ids, key)?
 }
 
 /// Narrows the query to rows reached through `middle`: has-many-through. Each
@@ -1070,25 +1080,10 @@ pub fn Select.through(move q: Select, middle: str, far_key: str) -> Select {
 ///
 ///     let replies = marrow.query("replies").load_through<models.Reply>("comments", "comment_id", "post_id", ids, { r => r.comment_id })?
 pub fn Select.load_through<T: sql.Row + Clone>(move q: Select, middle: str, far_key: str, near_key: str, ids: [i64], key: (T) -> i64) -> Map<i64, Vec<T>> needs { sql.Db } fails { sql.Error } {
-    let found: Map<i64, Vec<T>> = Map.new()
-    if ids.is_empty() { return found }
-    let parents: Map<i64, i64> = Map.new()
-    let from = sql.ident(middle)
-    let near = sql.ident(near_key)
-    let listed = one_of(middle, near_key, ids)
-    for row in sql"SELECT id AS parent, $near AS total FROM $from WHERE $listed".query_as<Counted>()? {
-        parents.insert(row.parent, row.total)
-    }
-    q.through(middle, far_key).load_by<T>("$middle.$near_key", ids, { row => parents.lookup(key(row)) ?? 0 })?
+    q.load_through_keys<i64, i64, T>(middle, far_key, near_key, ids, key)?
 }
 
 /// Every row of a `load_by` or `load_through`, to load what belongs to them.
 pub fn loaded<T: Clone>(found: Map<i64, Vec<T>>) -> Vec<T> {
-    let every: Vec<T> = []
-    for id in found.keys_view() {
-        if found.lookup(id) is .Some(rows) {
-            for row in rows { every.push(row.clone()) }
-        }
-    }
-    every
+    loaded_keys<i64, T>(found)
 }
