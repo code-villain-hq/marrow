@@ -9522,8 +9522,10 @@ pub fn run_ticks(ticks: Vec<Tick>, stop: std.sync.Atomic<bool>) needs { Ticks, s
     }
 }
 
-/// `serve`, with `ticks` run beside it until it stops.
+/// `serve`, with `ticks` run beside it until it stops. A refused route table is
+/// explained on stderr.
 pub fn serve_ticking(options: ServerOptions, ticks: Vec<Tick>) needs { Ticks, http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    check_app_routes()?
     if ticks.is_empty() {
         serve(options)?
         return
@@ -22948,6 +22950,30 @@ fn log_request(log: LogOptions, id: str, method: str, path: str, status: u16, st
     write_log(log, level, request_line(log.json, time, id, method, path, status, ms, trace_id), wire)
 }
 
+/// Warns that a link `Routes.url` could not build was followed.
+fn warn_missing_route(log: LogOptions, id: str, path: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    if !log.wants(.Warn) { return }
+    let bytes: [u8] = path
+    let name = missing_route(bytes) ?? return
+    let time = std.time.format_rfc3339(std.sys.Clock.wall())
+    let line = missing_route_line(log.json, time, id, name)
+    write_log(log, .Warn, line, if log.syslog_to.is_empty() { "" } else { line.clone() })
+}
+
+@derive(std.Json)
+struct WarningLine {
+    time: str
+    level: str
+    message: str
+    id: str
+}
+
+fn missing_route_line(json: bool, time: str, id: str, name: str) -> str {
+    let message = "a link to a missing route was followed: ${missing_route_message(name)}"
+    if !json { return "$time warn $message id=$id" }
+    std.json.encode(WarningLine { time: time.clone(), level: "warn", message, id: id.clone() })
+}
+
 /// The app in scope, giving each response its request's ID and, when `write`,
 /// logging a line for it to `log`'s channels. With `streams`, an answer marked
 /// for the broadcast layer is not logged here: that layer logs what it sends.
@@ -22977,6 +23003,8 @@ pub layer RequestLog(write: bool, log: LogOptions, streams: bool): http.App need
             write_request_span(log, span, context.method, context.path, route, answer.status, began)
         }
         if write && !marked { log_request(log, id, context.method, context.path, answer.status, started, trace_id) }
+        // Only a 404 is looked at, so links that work cost nothing.
+        if answer.status == 404 && context.path.starts_with(MISSING_ROUTE) { warn_missing_route(log, id, context.path) }
         if answer.header(REQUEST_ID) is .Some(_) { return answer }
         answer.with_header(REQUEST_ID, id)
     }
@@ -23465,6 +23493,112 @@ pub fn after_global(was_public: bool, move response: http.Response) -> http.Resp
     kept.with_header("Cache-Control", "private, no-store")
 }
 "## },
+        File { path: "vendor/marrow/http/route_problems.blood", text: r##"namespace marrow
+
+// Saying what is wrong with a route table, and noticing links to routes that do
+// not exist.
+
+/// Where `Routes.url` points when it cannot build a link.
+const MISSING_ROUTE: str = "/missing-route/"
+
+const TABLE_MISTAKE: str = "the route table has a mistake"
+
+/// What a `RouteConflict` is about, in words. An uncaught one prints only its
+/// type.
+pub fn route_conflict_message(conflict: http.RouteConflict) -> str {
+    match conflict {
+        .Duplicate { method, path, .. } => "${method.name()} $path is declared twice"
+        .AmbiguousParam { first_path, second_path, .. } => "$first_path and $second_path match the same requests"
+        .AmbiguousAffix { first_path, second_path, .. } => "$first_path and $second_path match the same requests"
+        .DuplicateRouteId { id } => "route id $id is used by two routes"
+        .InvalidPattern { path, reason, .. } => if reason == TABLE_MISTAKE { path.clone() } else { "$path: $reason" }
+        .BacktrackLimitExceeded { .. } => "the route table is too ambiguous to match quickly"
+    }
+}
+
+/// Compiles the routes of the `http.App` in scope, saying on stderr why when
+/// they are refused.
+pub fn check_app_routes() needs { http.App, std.sys.Stdio } fails { http.RouteConflict } {
+    try { let _ = http.compile_app()? } catch {
+        e => {
+            std.sys.Stdio.eprintln("the routes are refused: ${route_conflict_message(e)}")
+            fail e
+        }
+    }
+}
+
+/// The pattern with its parameters' names left out, as the router compares it.
+fn pattern_shape(pattern: str) -> str {
+    let out = ""
+    let inside = false
+    let from: u64 = 0
+    for i in 0..pattern.len() {
+        let c = pattern.byte(i)
+        if c == '{' {
+            let kept: view str = pattern[from..i + 1]
+            out.push(kept.to_owned())
+            inside = true
+        } else if c == '}' && inside {
+            inside = false
+            from = i
+        }
+    }
+    let rest: view str = pattern[from..]
+    out.push(rest.to_owned())
+    out
+}
+
+/// Refuses two routes of this table the router would not take, naming both: it
+/// knows only their paths and ids.
+fn Routes.check_clashes(r: Routes) fails { http.RouteConflict } {
+    let shapes: Vec<str> = []
+    for route in r.list { shapes.push(pattern_shape(route.pattern)) }
+    for i in 0..r.list.len() {
+        if r.list[i].fallback { continue }
+        for j in 0..i {
+            if r.list[j].fallback { continue }
+            if r.list[i].method == r.list[j].method && shapes[i] == shapes[j] {
+                let path = "${r.list[i].pattern} (routes `${r.list[j].name}` and `${r.list[i].name}`)"
+                fail http.RouteConflict.Duplicate { method: r.list[i].method, first: j, second: i, path }
+            }
+            if r.list[i].id == r.list[j].id {
+                let why = "routes `${r.list[j].name}` and `${r.list[i].name}` both use id ${r.list[i].id}"
+                fail http.RouteConflict.InvalidPattern { index: i, path: why, reason: TABLE_MISTAKE }
+            }
+        }
+    }
+}
+
+/// The name in the first `/missing-route/<name>` of `text`.
+fn missing_route(text: [u8]) -> Option<str> {
+    let marker: [u8] = MISSING_ROUTE
+    if text.len() < marker.len() { return .None }
+    for start in 0..text.len() - marker.len() + 1 {
+        if text[start] != '/' { continue }
+        let same = true
+        for i in 1..marker.len() {
+            if text[start + i] != marker[i] {
+                same = false
+                break
+            }
+        }
+        if !same { continue }
+        let name: Vec<u8> = []
+        for i in start + marker.len()..text.len() {
+            let c = text[i]
+            let part = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == ':'
+            if !part { break }
+            name.push(c)
+        }
+        return .Some(std.text.from_utf8_slice(name.view_of()) ?? "?")
+    }
+    .None
+}
+
+fn missing_route_message(name: str) -> str {
+    "no route is named `$name`, or it was given the wrong number of arguments (`route:list` lists the routes)"
+}
+"## },
         File { path: "vendor/marrow/http/routing.blood", text: r##"namespace marrow
 
 /// The seven conventional actions of a resource.
@@ -23865,14 +23999,20 @@ pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inne
     }
 }
 
-/// A redirect to a parameter its path does not have, or a fallback whose id
-/// another route uses, fails here, so the application does not start.
+/// A redirect to a parameter its path does not have, a fallback whose id another
+/// route uses, or two routes for one method and path fail here, so the
+/// application does not start. `route_conflict_message` says which.
 pub fn Routes.register(r: Routes, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    r.check_table()?
+    r.add_to(mut b)?
+}
+
+fn Routes.check_table(r: Routes) fails { http.RouteConflict } {
     if r.unknown.get_cloned(0) is .Some(name) {
         fail http.RouteConflict.InvalidPattern { index: 0, path: name, reason: "`only` or `except` names no resource" }
     }
     if r.refused.get_cloned(0) is .Some(why) {
-        fail http.RouteConflict.InvalidPattern { index: 0, path: why, reason: "the route table has a mistake" }
+        fail http.RouteConflict.InvalidPattern { index: 0, path: why, reason: TABLE_MISTAKE }
     }
     for i in 0..r.list.len() {
         for constraint in r.list[i].constraints {
@@ -23885,6 +24025,13 @@ pub fn Routes.register(r: Routes, mut b: http.RouterBuilder) fails { http.RouteC
         if r.list[i].pattern.contains("?}") {
             fail http.RouteConflict.InvalidPattern { index: i, path: r.list[i].pattern.clone(), reason: "optional parameters must end the path of a get, post, put, patch or delete route" }
         }
+    }
+    r.check_clashes()?
+}
+
+/// `register` without its checks, for a table that has passed them.
+fn Routes.add_to(r: Routes, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    for i in 0..r.list.len() {
         let route = r.list.get_cloned(i) ?? continue
         if route.fallback { continue }
         // Room for one file of `store_upload`'s limit and the other fields.
@@ -23988,7 +24135,9 @@ fn name_matches(pattern: str, name: str) -> bool {
 /// The path of the named route, its `{...}` segments filled from `args` in
 /// order. A last segment written `*name` takes the rest of the path, and its
 /// argument keeps its `/`. A wrong name or number of arguments gives `/missing-route/<name>`,
-/// which is not found when followed.
+/// which is not found when followed. A test client's request fails on a response
+/// holding one, and the server logs a warning when one is followed. `route:urls`
+/// makes a mistyped name fail to compile instead.
 pub fn Routes.url(r: Routes, name: str, args: [str]) -> str {
     for route in r.list {
         if route.name != name || route.fallback { continue }
@@ -24085,7 +24234,8 @@ pub fn spoof_method(mut req: http.Request, routes: Routes) {
     req.param_count = 0
     let b = http.RouterBuilder.new()
     let router = try {
-        routes.register(mut b)?
+        // Checked when the app started.
+        routes.add_to(mut b)?
         b.compile()?
     } catch {
         // The same table builds the app's router, so none of these can happen;
@@ -33060,7 +33210,9 @@ pub fn TestClient.put(c: TestClient, path: str) -> TestResponse needs { http.App
 pub fn TestClient.patch(c: TestClient, path: str) -> TestResponse needs { http.App, std.test.Asserts } { c.send(.Patch, path) }
 pub fn TestClient.delete(c: TestClient, path: str) -> TestResponse needs { http.App, std.test.Asserts } { c.send(.Delete, path) }
 
-/// Sends the request.
+/// Sends the request. The test fails when the path asked for, the redirect or
+/// the page holds a link `Routes.url` could not build, or when the app's routes
+/// are refused.
 pub fn TestClient.send(c: TestClient, method: http.Method, path: str) -> TestResponse needs { http.App, std.test.Asserts } {
     let jar: Vec<(str, str)> = []
     for pair in c.cookies { jar.push((pair.0.clone(), pair.1.clone())) }
@@ -33072,6 +33224,7 @@ pub fn TestClient.send(c: TestClient, method: http.Method, path: str) -> TestRes
     loop {
         let response = c.exchange(verb, at, jar, with_body)
         take_cookies(mut jar, response)
+        check_links(response, at)
         let next: Option<str> = if c.follow { redirect_target(response, c.config.url) } else { .None }
         let .Some(target) = next else { return tested(response, c.config_copy()) }
         hops += 1
@@ -33086,6 +33239,20 @@ pub fn TestClient.send(c: TestClient, method: http.Method, path: str) -> TestRes
         }
         at = target
     }
+}
+
+/// Fails the test on what would otherwise pass in silence or without a reason.
+fn check_links(response: http.Response, at: str) needs { http.App, std.test.Asserts } {
+    if response.status >= 500 {
+        try { let _ = http.compile_app()? } catch {
+            e => std.test.fail_msg("the routes are refused: ${route_conflict_message(e)}")
+        }
+    }
+    let asked: [u8] = at
+    let location = response.header("Location") ?? ""
+    let header: [u8] = location
+    let name = missing_route(asked) ?? missing_route(header) ?? missing_route(response.body.as_bytes()) ?? return
+    std.test.fail_msg(missing_route_message(name))
 }
 
 fn TestClient.config_copy(c: TestClient) -> SessionConfig {

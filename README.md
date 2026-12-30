@@ -146,7 +146,8 @@ r.protect("comments.store", "auth")         // middleware on one route
 r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 ```
 
-- `routes.url("posts.show", ["5"])` builds a path. A wrong name or argument count gives `/missing-route/<name>`.
+- `routes.url("posts.show", ["5"])` builds a path. A wrong name or argument count gives `/missing-route/<name>`. A request made with `marrow.client()` fails the test, naming the route, when the path, redirect or page holds such a link (`http.call` does not look), and the server logs a warning when one is followed. `url` itself cannot log: that would put `needs { std.Log }` on every function that builds a link. For a mistyped name that does not compile, use [typed URL functions](#typed-url-functions) or `route:urls`.
+- A refused route table (`protect` naming a missing route, two routes for one method and path or with one id) stops the app. `marrow.serve_ticking`, which new apps call, and a `marrow.client()` request say which name or option; with `marrow.serve`, call `marrow.check_app_routes()?` first. `marrow.route_conflict_message(e)` gives the words.
 - A last segment written `*name` takes the rest of the path: `r.get("docs.show", "/docs/*path", DOCS)` answers `/docs/a/b` with `req.param(0)` being `a/b`, and `/docs/` with an empty one, but not `/docs`. The value is as the visitor sent it, so do not use it as a file name without checking it. Parameters cannot be optional.
 - Middleware `auth` and `guest` are built in. Add your own in `http/middleware/app.blood`. A name nothing handles refuses the request.
 - A resource's writes get `auth` automatically.
