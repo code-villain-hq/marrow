@@ -33,7 +33,7 @@ blood build marrow_cli.main -o ~/.blood/bin/marrow
 Then take `vendor/marrow/` from a new project, which leaves the framework's own tests out. This replaces any change you made inside `vendor/marrow/`:
 
 ```bash
-new=$(mktemp -d) && (cd "$new" && marrow new fresh) && rm -rf vendor/marrow && cp -R "$new/fresh/vendor/marrow" vendor/marrow
+new=$(mktemp -d) && (cd "$new" && marrow new fresh --no-lock) && rm -rf vendor/marrow && cp -R "$new/fresh/vendor/marrow" vendor/marrow
 ```
 
 ## 3. `workspace.blood`
@@ -189,15 +189,15 @@ Under `all.append_move(marrow.service_migrations(3))`, make the list of Marrow's
     all.append_move(marrow.limit_cleanup_migrations(37))
 ```
 
-Some of these change tables that others make. With the earlier ones missing, `blood test` and `migrate` stop with only `sql.Error`. `blood run -- migrate:status` lists any that are still missing from the file. A line added later, even after the others have run, is run by the next `migrate`.
+Some of these change tables that others make. With the earlier ones missing, `blood test` and `migrate` stop with only `sql.Error`. `marrow migrate:status` lists any that are still missing from the file. A line added later, even after the others have run, is run by the next `migrate`.
 
 ## 6. Check, migrate, start
 
 ```bash
 blood check
-blood test
-blood run -- migrate
-blood run -- migrate:status
+marrow test
+marrow migrate
+marrow migrate:status
 ```
 
 `migrate` reports how many migrations were missing: 31 for an app made by the first Marrow. Then start the server and workers again.
