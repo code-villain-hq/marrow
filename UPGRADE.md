@@ -457,6 +457,10 @@ New passwords are hashed with Argon2id at 64 MiB and 4 passes (before: 19 MiB an
 
 A SIGTERM sent after "warmed" but before the server listens ends the process without a drain, and on Linux the background threads started in `serve_app` can take the signal that way at any time. In `main.blood`, in `serve_app`, add `let signals = marrow.stop_signals()?` just after `bootstrap.boot()?` and pass `.Some(signals)` as the last argument of `marrow.serve_ticking` (or of `marrow.serve` or `marrow.serve_broadcasting`).
 
+## Servers started together
+
+On a new SQLite file, servers started at the same moment could all stop after five seconds with `Error.Busy`. In `main.blood`, in the `serve` branch, copy the two lines with `marrow.start_again` from `starter/main.blood` to just before the `provide` block that migrates.
+
 ## Flags switched off
 
 `feature:off` now overrides stored per-scope values and resolvers. A flag that an app switched off earlier, and gave to some users with `activate_feature`, is off for them too: run `feature:on name` or `feature:purge name`.

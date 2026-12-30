@@ -1105,6 +1105,8 @@ Apps made earlier still build and get the request log's channels. For log calls 
 
 One process serves on several threads (on 12 CPUs, 60), so one slow request does not hold up the rest. The threads share one [page cache](#caching-and-public-pages); a write, by any of them or by another process, is seen by the next request.
 
+Servers started together on a new SQLite file can lock each other out while it is switched to WAL, so `main.blood` first opens it in a loop with `marrow.start_again`.
+
 | Setting | Default | |
 |---|---|---|
 | `WEB_THREADS` | 5 per CPU, from 16 to 64 | threads serving requests, up to 128 |
