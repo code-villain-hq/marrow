@@ -38,7 +38,7 @@ Then open http://localhost:3000. `marrow dev` runs the server and queue worker, 
 
 `marrow` is built once from the Marrow repository (see its `README.md`, which also documents the framework). The `blood` commands keep working too.
 
-To keep sessions across restarts, make a key with `marrow key:generate` and add it to `.env` as `APP_KEY=...`.
+To keep sessions across restarts, run `marrow key:generate` once: it writes `APP_KEY` to `.env`.
 
 Until `MAIL_PORT` is set, mail is not sent but printed in the terminal: look there for the link that verifies an address or resets a password. `marrow dev` does not run the scheduler: scheduled tasks (such as pruning API tokens) need `marrow schedule:work` beside it, or `schedule:run` from cron once a minute. To put the app online, see `DEPLOY.md` in the Marrow repository.
 
@@ -740,9 +740,9 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
             std.sys.Stdio.write_out(std.bytes.of_str(marrow.command_list(commands.list())))?
             return
         }
-        // Printed only: put it in `APP_KEY` yourself.
+        // Writes `APP_KEY` to `.env`; `--show` only prints one.
         if command == "key:generate" {
-            std.sys.Stdio.write_out(std.bytes.of_str("${marrow.generate_key()?}\n"))?
+            if !marrow.key_command(std.os.args())? { fail Unconfirmed {} }
             return
         }
         if command == "lang:publish" {
@@ -8572,6 +8572,143 @@ pub fn Isolation.release(i: Isolation) needs { sql.Db } fails { sql.Error } {
     let _ = release_lock(i.name, i.owner)?
 }
 "## },
+        File { path: "vendor/marrow/console/key.blood", text: r##"namespace marrow
+
+/// `key:generate`: writes a new `APP_KEY` into `.env` in the working directory.
+/// `--show` only prints one, and `--force` replaces the key `.env` has. False
+/// when it did nothing, having said why: end the command with an error then.
+/// It never prints a key it found.
+pub fn key_command(args: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    key_into(".env", args)?
+}
+
+/// `key_command` on the `.env` file at `path`.
+fn key_into(path: str, args: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let show = false
+    let force = false
+    for i in 1..args.len() {
+        if args[i] == "--show" {
+            show = true
+        } else if args[i] == "--force" {
+            force = true
+        } else {
+            std.sys.Stdio.eprintln("key:generate takes --show and --force, not `${args[i]}`. Nothing was written.")
+            return false
+        }
+    }
+    let key = generate_key()?
+    if show {
+        std.sys.Stdio.write_out(std.bytes.of_str("$key\n"))?
+        return true
+    }
+    let missing = false
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) {
+                std.sys.Stdio.eprintln("$path cannot be read: $kind. Nothing was written.")
+                return false
+            }
+            missing = true
+            ""
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("$path is not UTF-8 text. Nothing was written.")
+            return false
+        }
+    }
+    let number: u64 = 0
+    for line in env_lines(text) {
+        number += 1
+        if env_line(line) is .Broken {
+            std.sys.Stdio.eprintln("$path line $number is not NAME=value. Nothing was written.")
+            return false
+        }
+    }
+    let found = dotenv_value(text, "APP_KEY") ?? ""
+    let done = false
+    match with_app_key(text, key, force) {
+        .None => {
+            let short = if found.len() < 32 { " It is shorter than 32 bytes, so a server does not start with it." } else { "" }
+            std.sys.Stdio.eprintln("$path already has an APP_KEY, so nothing was written.$short")
+            std.sys.Stdio.eprintln("To replace it, first add it to APP_PREVIOUS_KEYS, or what it encrypted cannot be read again, then run `key:generate --force`.")
+        }
+        .Some(updated) => {
+            let saved: Option<()> = try save_private(path, updated)
+            if saved is .None {
+                std.sys.Stdio.eprintln("$path cannot be written. It is unchanged.")
+                return false
+            }
+            let what = if missing { "Created $path with a new APP_KEY." } else if found.is_empty() { "Wrote a new APP_KEY to $path." } else { "Replaced the APP_KEY in $path. What the old key encrypted can be read only if that key is in APP_PREVIOUS_KEYS." }
+            std.sys.Stdio.eprintln("$what Restart the app to use it.")
+            done = true
+        }
+    }
+    if std.sys.Env.var_non_empty("APP_KEY") is .Some(_) {
+        std.sys.Stdio.eprintln("APP_KEY is also set in the environment, and the environment wins over $path: the app uses that one, not the one in the file.")
+    }
+    done
+}
+
+/// Replaces `path`, or the file a link there names, in one step, keeping its
+/// permissions. A new file is for its owner alone.
+fn save_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = std.sys.Fs.resolve(path)?
+    let mode: u32 = if std.sys.Fs.exists(target)? { (std.sys.Fs.stat(target)?.mode & 0o777).to_u32() } else { 0o600 }
+    let file = std.sys.AtomicFile.create(target, mode)?
+    let written: std.Result<(), std.sys.IoError> = try std.sys.AtomicFile.write_all(file, std.bytes.of_str(text))
+    match written {
+        .Ok(_) => std.sys.AtomicFile.commit_durable(move file, .Stable)?
+        .Err(error) => {
+            std.sys.AtomicFile.abort(move file)
+            fail error
+        }
+    }
+}
+
+/// What `text`, a `.env`, becomes with `APP_KEY` set to `key`, or `.None` when
+/// it has one and `force` is false. The first `APP_KEY` line is the one read;
+/// every other line stays as it is.
+fn with_app_key(text: str, key: str, force: bool) -> Option<str> {
+    let lines = text.split("\n")
+    let read = env_lines(text)
+    for i in 0..read.len() {
+        if env_line(read[i].clone()) is .Assigns { name, value } && name == "APP_KEY" {
+            if !value.is_empty() && !force { return .None }
+            lines[i] = assigned(lines[i].clone(), key)
+            return .Some(std.text.join(lines, "\n"))
+        }
+    }
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let gap = if text.is_empty() || text.ends_with("\n") { "" } else { end }
+    .Some("$text${gap}APP_KEY=$key$end")
+}
+
+/// The assignment `line` with `key` as its value, keeping what is before the
+/// `=`, the comment after the old value and the line's ending.
+fn assigned(line: str, key: str) -> str {
+    let at: u64 = 0
+    while line.byte(at) != '=' { at += 1 }
+    let head: view str = line[..at + 1]
+    let after: view str = line[at + 1..]
+    let ending = if line.ends_with("\r") { "\r" } else { "" }
+    "${head.to_owned()}$key${comment_after(after.to_owned())}$ending"
+}
+
+/// The comment that ends what follows the `=`, with a space before it, or "".
+fn comment_after(after: str) -> str {
+    let value = env_value(after)
+    for at in 1..after.len() {
+        let before = after.byte(at - 1)
+        if after.byte(at) != '#' || (before != ' ' && before != '\t') { continue }
+        let kept: view str = after[..at]
+        if env_value(kept.to_owned()) == value {
+            let comment: view str = after[at..]
+            return " ${comment.to_owned().trim_view().to_owned()}"
+        }
+    }
+    ""
+}
+"## },
         File { path: "vendor/marrow/console/lang.blood", text: r##"namespace marrow
 
 // `lang:publish`: every text Marrow can show a visitor, to translate.
@@ -8884,7 +9021,7 @@ fn built_in() -> Vec<Signature> {
         signature("feature:off", "Turn a feature off for everyone", [("name", "The feature")]),
         signature("feature:on", "Turn a feature on", [("name", "The feature")]),
         signature("feature:purge", "Forget a feature's stored setting", [("name", "The feature")]),
-        signature("key:generate", "Print a new APP_KEY; no file is changed"),
+        signature("key:generate", "Write a new APP_KEY to .env", [], [("show", "Only print a key; write nothing"), ("force", "Replace the key .env has")]),
         signature("lang:publish", "Add the texts to translate to a language file", [("locale", "The language, as pl")]),
         signature("migrate", "Apply the pending migrations"),
         signature("migrate:fresh", "Delete everything and migrate again", [], [("force", "Required: every table and its data is lost")]),
@@ -9894,7 +10031,7 @@ pub fn serving_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std
     if key.len() >= 32 { return key }
     let reason = short_key()
     if !developing() {
-        std.sys.Stdio.eprintln("APP_KEY $reason. Set it (`key:generate` prints one), or APP_ENV=local on your own machine")
+        std.sys.Stdio.eprintln("APP_KEY $reason. Set it (`key:generate` writes one to .env), or APP_ENV=local on your own machine")
         fail BadSetting { name: "APP_KEY", reason }
     }
     std.sys.Stdio.eprintln("APP_KEY $reason. Using a temporary key, so sessions end and two-factor codes stop working on restart")

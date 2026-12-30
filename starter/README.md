@@ -22,7 +22,7 @@ Then open http://localhost:3000. `marrow dev` runs the server and queue worker, 
 
 `marrow` is built once from the Marrow repository (see its `README.md`, which also documents the framework). The `blood` commands keep working too.
 
-To keep sessions across restarts, make a key with `marrow key:generate` and add it to `.env` as `APP_KEY=...`.
+To keep sessions across restarts, run `marrow key:generate` once: it writes `APP_KEY` to `.env`.
 
 Until `MAIL_PORT` is set, mail is not sent but printed in the terminal: look there for the link that verifies an address or resets a password. `marrow dev` does not run the scheduler: scheduled tasks (such as pruning API tokens) need `marrow schedule:work` beside it, or `schedule:run` from cron once a minute. To put the app online, see `DEPLOY.md` in the Marrow repository.
 

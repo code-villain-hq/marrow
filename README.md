@@ -72,7 +72,7 @@ Some of the app's commands:
 | `marrow schedule:work` | run scheduled tasks as they fall due (`schedule:run` once, `schedule:list`) |
 | `marrow route:list` | list the routes |
 | `marrow user:admin <email>` | make a user an admin |
-| `marrow key:generate` | print a new `APP_KEY`; no file is changed |
+| `marrow key:generate` | write a new `APP_KEY` to `.env` (`--show` only prints one; see [Encryption and key rotation](#encryption-and-key-rotation)) |
 
 On a server there is no `marrow`: the binary takes the same names, as `./app migrate`. `marrow <name>` builds the app as `marrow dev` does and runs it, so it needs no step before it. The `blood` commands keep working (`blood test`, `blood run -- migrate`).
 
@@ -80,7 +80,7 @@ On a server there is no `marrow`: the binary takes the same names, as `./app mig
 
 `marrow dev` runs the server and `queue:work`, and watches the `.blood` files, `lang/*.json` and `package.lock` (not hidden folders, `public/`, `storage/`, `dist/` or `target/`). After a change it runs `blood check`, then `blood build --dev`, then `migrate` with the new build, and only then restarts both. If one of the three fails, its message is shown and the last good build keeps serving. An error in a test file fails the check too. Ctrl+C stops everything it started. A server or worker still running 10 seconds after being asked to stop is killed, with what it started, such as a job with its own timeout in its `queue:run` process.
 
-Set `APP_KEY` to stay signed in across restarts, and restart `marrow dev` after changing `.env`. Files in `public/` are read as they are. Islands still need `marrow build --assets`, the scheduler `marrow schedule:work`, and the browser a reload by hand.
+Run `marrow key:generate` once to stay signed in across restarts, and restart `marrow dev` after changing `.env`. Files in `public/` are read as they are. Islands still need `marrow build --assets`, the scheduler `marrow schedule:work`, and the browser a reload by hand.
 
 ## In an app
 
@@ -2206,6 +2206,8 @@ assert marrow.database_count("posts")? == 3
 - The blog sends the cookie over plain HTTP for localhost. A new app sends it over HTTPS only with `APP_HTTPS=true`; in the blog, set `secure: true` in `SessionConfig`.
 
 ## Encryption and key rotation
+
+`marrow key:generate` (on a server, `./app key:generate`) writes a new `APP_KEY` to `.env` in the folder it runs in, creating the file for its owner alone if there is none. Every other line stays, an empty `APP_KEY=` is filled, and a key that is there is replaced only with `--force`. `--show` prints a key and writes nothing, for a server that takes its settings from the environment. An `APP_KEY` in the environment wins over the one in `.env`, and the command says so.
 
 ```blood
 let secrets = session.encrypter()          // or config.encrypter()

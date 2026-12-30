@@ -257,6 +257,19 @@ For `uploads:prune`, which deletes uploaded files that no row names (README.md s
 
 The steps above keep the app behaving as before, with these differences: form fields other than passwords are trimmed, and queued mail is encrypted with `APP_KEY`. Newer features (CORS, trusted hosts, public pages, `_method`, the mail settings check, request logging and so on) need their wiring copied from `starter/`; [README.md](README.md) says what each needs under "Apps made earlier".
 
+## `key:generate` writes `.env`
+
+`key:generate` now writes `APP_KEY` to `.env` instead of printing it. It keeps a key that is there unless given `--force`. A script that reads the key from its output must call `key:generate --show`. After copying `vendor/marrow/`, replace the `key:generate` branch in your `main.blood`, which still only prints, with:
+
+```blood
+if command == "key:generate" {
+    if !marrow.key_command(std.os.args())? { fail Unconfirmed {} }
+    return
+}
+```
+
+`Unconfirmed` is in `starter/main.blood`; an app without it needs the struct, and its name in `main`'s `fails`.
+
 ## `.env`, `APP_KEY` and mail on a server
 
 A development machine is one with `APP_ENV` `local`, `development` or `testing`. Every other value, and none, is a server.
