@@ -430,7 +430,7 @@ marrow.download_file(req, "storage/reports", name, "Report.pdf")  // a file on d
 
 Check first that the visitor may have the file. `download_file`'s path may come from a visitor: `..`, a leading `/`, a backslash, control characters, names starting with a dot and symbolic links all answer 404. The download name is safe in the header whatever it holds. Downloads are `private, no-store`.
 
-A file, or a range of one, over 16 MiB is streamed 64 KiB at a time by `marrow.serve` and `marrow.serve_broadcasting`, without `Content-Length`; this also holds for `response` and `public/`. A file replaced or removed during its download ends the connection, so the browser sees it failed. Under any other server such a file is a 501 that says so.
+A file, or a range of one, over 16 MiB is streamed 64 KiB at a time by `marrow.serve` and `marrow.serve_broadcasting`, without `Content-Length`; this also holds for `response` and `public/`. A file replaced or removed during its download ends the connection, so the browser sees it failed. HTTP/1.0 has no way to show that, so there such a file is a 505 (behind nginx set `proxy_http_version 1.1`, as DEPLOY.md does). The app's answer for such a file has its status (200 or 206) and headers but no body, and a signed `x-marrow-file` mark, so your error handling leaves it alone; under any other server it is an empty 500, and `http.call` in a test shows the unsent answer.
 
 ## File storage
 
