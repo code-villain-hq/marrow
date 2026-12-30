@@ -379,6 +379,8 @@ For syslog sending (`LOG_SYSLOG_ADDR`), trace export (`OTEL_EXPORTER_OTLP_ENDPOI
 
 For `uploads:prune`, which deletes uploaded files that no row names (README.md says when not to use it), add the `uploads:prune` branch of `console` in `starter/main.blood` to your `main.blood`.
 
+To read `.env` once at start rather than at every lookup, add `marrow.DotEnv` to the `provide` at the top of `main` in `main.blood`, and around the loop in `work_background`, as `starter/main.blood` does. The running program then reads an edit to `.env` when it is restarted (a `queue:work` worker too). Without this, the log, server and mail settings are still read in one go each, and every other lookup reads the file again.
+
 The steps above keep the app behaving as before, with these differences: form fields other than passwords are trimmed, and queued mail is encrypted with `APP_KEY`. Newer features (CORS, trusted hosts, public pages, `_method`, the mail settings check, request logging and so on) need their wiring copied from `starter/`; [README.md](README.md) says what each needs under "Apps made earlier".
 
 ## `key:generate` writes `.env`
@@ -508,6 +510,10 @@ Both are opt-in: an app keeps working as it is, and its `main.blood` goes on ref
 ## A group's `/` route
 
 It answers both `/prefix` and `/prefix/`. An app that also declares `/prefix/` itself, beside such a group, now has two routes for one path and does not start: remove one.
+
+## Links without the route table
+
+`routes.url(..)` builds the route table on every call. Apps made now have `make:resource` and `route:urls` write typed URL functions that hold the path itself, and their views call them. An app made earlier gains nothing by copying a newer `vendor/marrow/`: its views and handlers still call `routes.url`, as hand-written ones may. To speed up a list, call `routes.posts_show_url(id)` there and write that function with the path, or delete `routes/urls.blood` and run `marrow route:urls` again, with no hand-written function of the same name. Change the written paths when you move a route; the tests beside them say which.
 
 ## Listeners inside a transaction
 

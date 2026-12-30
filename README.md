@@ -94,7 +94,7 @@ Run `marrow key:generate` once to stay signed in across restarts, and restart `m
 
 Every command is in [Commands](#commands) and in `marrow help`.
 
-Settings come from the environment or `.env`: `APP_ENV` (unset is `production`; `local` on your machine), `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH` (or [PostgreSQL](#postgresql)'s `DB_CONNECTION` and `DB_URL`), `LOG_REQUESTS`, and the [server settings](#serving). `APP_HTTPS`, `APP_TRUST_PROXY`, `LOG_REQUESTS` and `LOG_QUERIES` take `true`/`false`, `1`/`0`, `yes`/`no` or `on`/`off`, and anything else stops the app. Unset, `APP_HTTPS` is on when `APP_URL` starts with `https://`, as Laravel decides for its session cookie.
+Settings come from the environment or `.env`: `APP_ENV` (unset is `production`; `local` on your machine), `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH` (or [PostgreSQL](#postgresql)'s `DB_CONNECTION` and `DB_URL`), `LOG_REQUESTS`, and the [server settings](#serving). `APP_HTTPS`, `APP_TRUST_PROXY`, `LOG_REQUESTS` and `LOG_QUERIES` take `true`/`false`, `1`/`0`, `yes`/`no` or `on`/`off`, and anything else stops the app. Unset, `APP_HTTPS` is on when `APP_URL` starts with `https://`, as Laravel decides for its session cookie. A process variable that is not empty wins over `.env`. A new app reads `.env` once at start (`provide { marrow.DotEnv }` in `main.blood`), so restart it, and its `queue:work` workers, after an edit (`marrow dev` does so itself).
 
 Form fields are trimmed of leading and trailing whitespace (Unicode spaces too) and NUL bytes, as Laravel's `TrimStrings` does, except `password`, `password_confirmation` and `current_password`, also in a group such as `user[password]`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
 
@@ -288,9 +288,9 @@ Apps made earlier keep their handlers as they are. `make:resource` needs the cur
 
 ### Typed URL functions
 
-`marrow make:resource comment ..` adds `comments_index_url()`, `comments_show_url(id)`, and the same for `create`, `store`, `edit`, `update` and `destroy` to `routes/web.blood`. Call them as `routes.comments_show_url(comment.id)`: a misspelt name or a missing id does not compile. An action dropped with `only` or `except` still has its function, which then gives `/missing-route/..`. With `api` it also adds `comments_api_show_url(id)` and the other four. The generator does this only for resources it makes from now on.
+`marrow make:resource comment ..` adds `comments_index_url()`, `comments_show_url(id)`, and the same for `create`, `store`, `edit`, `update` and `destroy` to `routes/web.blood`. Call them as `routes.comments_show_url(comment.id)`: a misspelt name or a missing id does not compile. The functions write the path out, so that a link does not build the route table: if you move a resource's path or put it in a group, change them too. A generated test fails when they stop agreeing. An action dropped with `only` or `except` still has its function, for a path nothing answers. With `api` it also adds `comments_api_show_url(id)` and the other four. The generator does this only for resources it makes from now on.
 
-`marrow route:urls` writes `routes/urls.blood`, with a function for every other named route: `post.publish` with `{id}` becomes `post_publish_url(id)`, an `i64` when the part has `where_number` and a `str` otherwise. Run it again after changing the routes, and delete the file first if the app no longer compiles. An app made earlier needs the `route:urls` branch of `starter/main.blood`.
+`marrow route:urls` writes `routes/urls.blood`, with a function for every other named route: `post.publish` with `{id}` becomes `post_publish_url(id)`, an `i64` when the part has `where_number` and a `str` otherwise. Its functions also write the path out (those for a `*rest` route still ask the table), and the file has a test that says when one is out of date. Run it again after changing the routes, and delete the file first if the app no longer compiles. An app made earlier needs the `route:urls` branch of `starter/main.blood`.
 
 ### Partial and nested resources
 
@@ -795,7 +795,11 @@ The home page of a new app and the list and record pages of generated resources 
 
 **Vite.** `marrow.vite_tags(["resources/js/app.js"])` anywhere in a page, public ones too, puts the entry's tags in the head: from `public/build/manifest.json` (its stylesheets, module script and preloads of its imports), or, while `public/hot` names a dev server on this machine, from that server, with hot reload. Configure Vite with `build: { outDir: "public/build", manifest: "manifest.json" }` and have the dev server write its address to `public/hot`, as `laravel-vite-plugin` does. The content security policy allows the dev server only when `APP_DEBUG` is on and `APP_HTTPS` is off (the `marrow.allow_vite` line in `app.blood`; apps made earlier copy it). Inline scripts, such as React's refresh preamble, stay blocked. Files under `public/build/assets/` are named after their content, so they get no `?v=`; they are revalidated, and `ASSET_URL` moves them too. Marrow does not install Node or Vite.
 
+**File hashes in production.** Given `production` (`marrow.in_production()`), `pages.stamped` asks the file system about a linked file at most once a second, so a replaced file in `public/` gets its new address within a second. Elsewhere it asks on every page. Requests for the files themselves are always checked. Apps made earlier add `production: marrow.in_production()` to their `SessionConfig` in `main.blood` and make their cache with `marrow.PageCache.for_server(config)` in `app.blood`.
+
 **Asset host.** Set `ASSET_URL=https://cdn.example.com` (a path may follow) and pages' fingerprinted links point there; the content security policy then allows that host (only the path, when there is one) for styles, scripts, images, fonts, media and manifests. Framed documents stay on the app. The host must serve your `public/`, for example as a CDN that pulls from the app; it needs to send CORS headers for fonts and module scripts, which browsers otherwise refuse from another host. Pages with islands are left on the app's own host. `marrow.asset_url(base, "/logo.png")` builds one address, for example for mail. Apps made earlier add `marrow.AssetHost(marrow.setting("ASSET_URL", ""))` to the `provide` of `TrustHosts` in `main.blood`, and `asset_url: marrow.setting("ASSET_URL", "")` to their `SessionConfig`, so that public pages' `ETag`s change with it.
+
+A page with nothing to fill in is sent as it is, without copying. `marrow.public_response` returns a finished page, so apps made earlier can skip the second pass over it: copy the public branch of `starter/app.blood`.
 
 **Public pages** are opt-in, per route, in `routes/web.blood`:
 
@@ -1681,6 +1685,8 @@ let seat = marrow.update_or_create<models.Seat>("seats", [("user_id", sql.int(id
 Calls that arrive at once make one row: the search and insert share a write transaction, with a lock on the table's name on PostgreSQL. Add a unique index on the columns you search too, which also holds against inserts made any other way. They run no model hooks (a generated model's `Tag.first_or_create([("name", sql.text("blood"))], record)` and `Tag.update_or_create(.., record, edit)` do); `update_or_create` sets `updated_at` on a row it writes.
 
 **Distinct.** `marrow.query("posts").select(["user_id"]).distinct()` leaves out repeated rows. `count`, `sum`, `min`, `max` and `avg` are then over the rows that remain. `load_by` refuses `distinct` with `take` or `skip`.
+
+**Prepared statements.** On SQLite each connection keeps the builder's reads prepared, so they are not parsed again on every request; a schema change, from `migrate` in another process too, is picked up by itself. A statement with more than 8 bound values, such as a long `where_in`, is prepared each time, so that lists of many lengths do not push the others out of the cache of 64. On PostgreSQL the builder's reads are not kept: there a kept statement fails once when its table's columns have changed.
 
 **Unions.** `marrow.union([first, second])` gives the rows of any of the queries, without repeats; `union_all` keeps them. Each query keeps its own conditions, order and `take`. What you add afterwards applies to the combined rows, which go by the first query's table name. All must give the same columns in the same order.
 
