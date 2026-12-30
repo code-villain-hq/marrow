@@ -1,0 +1,109 @@
+namespace marrow
+
+// Sign-in for a whole app: deny by default.
+
+/// The pages of signing up, signing in, a forgotten password and the second
+/// factor.
+/// Where Vite puts what `vite_tags` links to.
+const GUEST_BUILT: str = "/build/assets/"
+
+/// Requires sign-in for the whole app. Open to a guest are only signing up,
+/// signing in, password reset, the second factor, the files of those pages,
+/// `POST /api/tokens` and the paths in `open`: each an exact path, or a prefix
+/// ending in `*`, as "/docs/*". Call it on the table app.blood uses, which
+/// asks `sign_in_wall` before anything answers.
+pub fn Routes.require_sign_in(mut r: Routes, open: [str] = []) {
+    let kept: Vec<str> = []
+    for path in open { kept.push(path.clone()) }
+    r.wall = .Some(kept)
+}
+
+/// The refusal of a guest, when the table has `require_sign_in` and the request
+/// is for something not open: a redirect to `/login`, or a 401 as JSON for a
+/// client that asked for it and under `/api/`. `.None` lets the request on.
+/// app.blood calls it before anything answers, the 404 page and files too.
+///
+/// Under `/api/` a route with "token", "stateful", "auth.basic", "auth" or
+/// "scope:" judges for itself. Anything else there needs a bearer token.
+pub fn sign_in_wall(req: http.Request, config: SessionConfig, table: Routes) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, ErrorReporter } {
+    let .Some(open) = table.wall else { return .None }
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    if open_to_guests(req, path, open) { return .None }
+    // What cannot be decided is refused.
+    try { refuse_guest(req, path, config, table)? } catch {
+        std.os.Errno { code } => {
+            report_error(config, "no random bytes for a session: system error $code")
+            .Some(server_error())
+        }
+        e => {
+            report_error(config, "$e")
+            .Some(if path.starts_with("/api/") { api_error(500, "Server Error") } else { server_error() })
+        }
+    }
+}
+
+/// `response` as it may leave an app that requires sign-in: no cache that
+/// others share may keep it, or it would answer guests with it.
+pub fn behind_wall(table: Routes, move response: http.Response) -> http.Response {
+    if table.wall is .None { return response }
+    let held = response.header("Cache-Control") ?? ""
+    if !held.contains("public") && !held.contains("s-maxage") { return response }
+    let kept: Vec<str> = []
+    kept.push("private")
+    for part in held.split(",") {
+        let one = part.trim_view().to_owned()
+        if one != "public" && one != "private" && !one.starts_with("s-maxage") { kept.push(one) }
+    }
+    response.with_header("Cache-Control", std.text.join(kept, ", "))
+}
+
+fn open_to_guests(req: http.Request, path: str, open: Vec<str>) -> bool needs { std.sys.Fs } {
+    let pages: Vec<str> = ["/login", "/register", "/forgot", "/reset", "/two-factor/challenge"]
+    if pages.contains(path) { return true }
+    if path == "/api/tokens" && req.method() == .Post { return true }
+    // Only a file that is there: a missing one would reach a fallback route.
+    let files: Vec<str> = ["/app.css", "/marrow.js", "/robots.txt", "/favicon.ico"]
+    if (files.contains(path) || path.starts_with(GUEST_BUILT)) && (req.method() == .Get || req.method() == .Head) && public_file(req).status != 404 { return true }
+    for entry in open {
+        if entry.ends_with("*") {
+            let prefix: view str = entry[..entry.len() - 1]
+            // An encoded or plain `..` must not lead out of the prefix.
+            if path.starts_with(prefix.to_owned()) && !path.contains("..") && !path.contains("%2e") && !path.contains("%2E") { return true }
+        } else if path == entry {
+            return true
+        }
+    }
+    false
+}
+
+fn refuse_guest(req: http.Request, path: str, config: SessionConfig, table: Routes) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let routed = http.unmatched_response(req) is .None
+    if path.starts_with("/api/") {
+        if routed && judges_guests(table.middleware(req.route_id())) { return .None }
+        if bearer(req)? is .Some(_) { return .None }
+        return .Some(unauthenticated())
+    }
+    let session = Session.open(req, config)?
+    if current_user(session)? is .Some(_) { return .None }
+    if wants_json(req) { return .Some(api_error(401, "unauthenticated")) }
+    // Only a page that is there is worth returning to.
+    if routed || table.has_fallback(path) { session.remember_page(req) }
+    .Some(session.save(redirect("/login"), config))
+}
+
+/// Whether one of the route's middleware refuses a guest of the API itself.
+fn judges_guests(names: Vec<str>) -> bool {
+    for name in names {
+        if name == "token" || name == "stateful" || name == "auth.basic" || name == "auth" || name.starts_with("scope:") { return true }
+    }
+    false
+}
+
+fn Routes.has_fallback(r: Routes, path: str) -> bool {
+    for route in r.list {
+        if !route.fallback { continue }
+        let prefix = route.pattern.clone()
+        if prefix.is_empty() || path == prefix || path.starts_with("$prefix/") { return true }
+    }
+    false
+}

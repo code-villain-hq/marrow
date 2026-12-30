@@ -1,0 +1,122 @@
+namespace marrow
+
+priv fn walled_table() -> Routes {
+    let r = Routes.new()
+    r.get("home", "/", 1)
+    r.get("posts.show", "/posts/{id}", 2)
+    r.post("posts.store", "/posts", 3)
+    r.put("posts.update", "/posts/{id}", 4)
+    r.delete("posts.destroy", "/posts/{id}", 5)
+    r.get("hooks", "/hooks/stripe", 6)
+    r.get("docs", "/docs/{page}", 7)
+    let api = Routes.new()
+    api.get("me", "/me", 8)
+    api.post("open", "/open", 9)
+    r.group("/api", "api.", ["token"], api)
+    let bare = Routes.new()
+    bare.get("bare", "/bare", 10)
+    r.group("/api", "api.", [], bare)
+    r.require_sign_in(["/hooks/stripe", "/docs/*"])
+    r
+}
+
+/// Answers 200 to everything the wall lets by, apart from the sign-in pages.
+layer Walled: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, ErrorReporter } {
+    let table: Routes = walled_table()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth_routes(mut b)?
+        walled_table().register(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = testing_config()
+        if sign_in_wall(req, config, table) is .Some(refused) { return refused }
+        let session = try { Session.open(req, config)? } catch { std.os.Errno { .. } => return server_error() }
+        let answer = auth_reported(req, mut session, config) ?? http.Response.text(200, "through")
+        behind_wall(table, session.save(answer.with_header("Cache-Control", "public, max-age=60, s-maxage=600"), config))
+    }
+}
+
+test "a guest of a closed app gets sign-in and what was opened, nothing else" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, HeardReports, Walled } {
+        let all_tables = token_setup_migrations()
+        all_tables.append_move(token_migrations(20))
+        let _ = sql.migrate(all_tables)?
+        std.sys.Fs.make_dir_all("public/build/assets")?
+        std.sys.write_text("public/app.css", "body {}")?
+        std.sys.write_text("public/build/assets/app.js", "1")?
+        std.sys.write_text("public/secret.txt", "no")?
+        let listed = route_list(walled_table(), ["route:list", "--json"])
+        let all = std.json.decode<Vec<RouteInfo>>(listed.trim())?
+        assert listed.contains("\"/_token\"") && listed.contains("\"/_account\"")
+        let open: Vec<str> = ["/login", "/register", "/forgot", "/reset", "/two-factor/challenge", "/hooks/stripe", "/docs/1"]
+        let walked: u64 = 0
+        for route in all {
+            let path = route.uri.replace("{id}", "1").replace("{key}", "1").replace("{page}", "1")
+            assert !path.contains("{")
+            if open.contains(path) { continue }
+            for method in route.methods {
+                let verb = if method == "GET" { http.Method.Get }
+                    else if method == "HEAD" { http.Method.Head }
+                    else if method == "POST" { http.Method.Post }
+                    else if method == "PUT" { http.Method.Put }
+                    else if method == "PATCH" { http.Method.Patch }
+                    else { http.Method.Delete }
+                if path == "/api/tokens" && method == "POST" { continue }
+                // A route with "token" refuses for itself, further in.
+                if path == "/api/me" || path == "/api/open" { continue }
+                let response = call(verb, path, guest_headers(), "_token=t")
+                walked += 1
+                let refused = if path.starts_with("/api/") { response.status == 401 } else {
+                    response.header("Location") is .Some(at) && at == "/login"
+                }
+                if !refused { dbg("$method $path answered ${response.status} to a guest") }
+                assert refused
+            }
+        }
+        assert walked > 30
+        // What no route answers: files, unknown paths, ways out of a prefix.
+        for path in ["/nope", "/secret.txt", "/favicon.ico", "/build/assets/missing.js", "/build/assets/../../secret.txt", "/docs/../posts/1", "/docs/%2e%2e/x", "/loginx", "/login/"] {
+            let response = call(.Get, path)
+            if !(response.header("Location") is .Some(at) && at == "/login") { dbg("GET $path answered ${response.status}") }
+            assert response.header("Location") is .Some(to) && to == "/login"
+        }
+        assert call(.Get, "/api/nope").status == 401
+        assert call(.Get, "/api/nope", "authorization: Bearer mt_wrong\r\n").status == 401
+        assert call(.Get, "/posts/1", "accept: application/json\r\n").status == 401
+        for path in ["/login", "/register", "/forgot", "/app.css", "/build/assets/app.js", "/hooks/stripe", "/docs/intro"] {
+            let status = call(.Get, path).status
+            if status == 302 || status == 303 || status == 401 { dbg("GET $path answered $status") }
+            assert status != 302 && status != 303 && status != 401
+        }
+    }
+}
+
+test "behind the wall, signed-in visitors and tokens get through and nothing is shared" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, HeardReports, Walled } {
+        let all = token_setup_migrations()
+        all.append_move(token_migrations(20))
+        let _ = sql.migrate(all)?
+        let ada = "_token=t&name=Ada&email=ada%40example.com&password=correct+horse&password_confirmation=correct+horse"
+        // The pages a browser loads on the way do not replace the one asked for.
+        let first = call(.Get, "/posts/7?tab=2", "sec-fetch-dest: document\r\n")
+        let cookie = headers_after(first)
+        let _ = call(.Get, "/favicon.ico", cookie)
+        let _ = call(.Get, "/posts/1", "${cookie}sec-fetch-dest: image\r\n")
+        let _ = call(.Get, "/posts/2", "${cookie}accept: image/avif,*/*;q=0.8\r\n")
+        let _ = call(.Get, "/posts/3", "${cookie}sec-purpose: prefetch\r\n")
+        let _ = call(.Get, "/posts/4", "${cookie}x-requested-with: XMLHttpRequest\r\n")
+        let _ = call(.Get, "/nope", cookie)
+        let signed = call(.Post, "/register", cookie, ada)
+        assert signed.header("Location") is .Some(at) && at == "/posts/7?tab=2"
+        let inside = call(.Get, "/posts/1", headers_after(signed))
+        assert inside.status == 200
+        assert inside.header("Cache-Control") is .Some(kept) && kept == "private, max-age=60"
+        assert call(.Get, "/nope", headers_after(signed)).status == 200
+        let id = sql"SELECT id FROM users".scalar<i64>()?
+        let token = create_token(id, "phone")?
+        assert call(.Get, "/api/bare", "authorization: Bearer $token\r\n").status == 200
+        assert call(.Get, "/api/bare", headers_after(signed)).status == 401
+    }
+}

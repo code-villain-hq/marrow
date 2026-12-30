@@ -16,6 +16,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **`model:prune`, `schedule:test`, `--connection`:** copy `console/pruning.blood` and, in `main.blood`, `on_queue_database`, `operate`, `test_schedule`, `prune_models`, their branches and `scheduled_failed` from a new app. A loop of your own around `ScheduleRun.finish` now also needs `std.sys.Env` and `std.sys.Fs`.
 
+**Sign-in for the whole app** (optional): in `through_global` of `app.blood`, replace `.None => answer(mut req, config, pages, table)` with the `match marrow.sign_in_wall(..)` of `starter/app.blood`, copy `starter/tests/access_tests.blood`, then call `r.require_sign_in()` in `routes/web.blood`. Without the `app.blood` lines the call does nothing, so run that test. See README, "Sign-in for the whole app".
+
 **Faster, smaller starts:** in `serve` of `main.blood`, pass `build: marrow.serving_identity()` in place of `marrow.build_identity()` (`build` keeps the latter), and put the `start_again` loop inside `if marrow.needs_wal_switch(path) { ... }`, as in a new app. Without these edits an app works as before.
 
 **A faster start on SQLite:** copy the `serve` lines of `main.blood` from `let path` through the opening of the pool with `readers` from a new app: a database that is already there is then migrated on the serving pool, not on one of its own that is closed again. Without the edit an app works as before.
