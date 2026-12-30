@@ -105,6 +105,20 @@ blood run -- migrate:status
 
 ## Optional
 
+### Build the route table once
+
+An app made earlier builds and behaves as before with a newer `vendor/marrow/`. It calls `table()` several times in each request; a new app builds it once, when `App.Web` is provided, which saves some CPU. To do the same, make these edits together, as `starter/` has them:
+
+| File | Change |
+| --- | --- |
+| `app.blood` | in `App.Web` add `let table: marrow.Routes = routes.table()`; pass `table` through `through_global` to `answer`, use it there in place of every `routes.table()`, and pass it to `api.handle` and `routes.dispatch` |
+| `routes/web.blood` | `dispatch` and `answer` take a last argument, `built: marrow.Routes`; use `built` in place of `table()` in both, including `table().parents(..)` in the blocks `make:resource` added |
+| `routes/api.blood` | `handle`, `dispatch` and `answer` take `built: marrow.Routes`; use it in place of `routes.table()` |
+
+Keep that name: `make:resource` looks for `built: marrow.Routes` on the line of `fn answer` to write `built.parents(..)`, and writes `table().parents(..)` otherwise. `url` still calls `table()`.
+
+Copying `dispatch` or `handle` from `starter/` for another reason brings the new argument, so make the `app.blood` edit with it.
+
 To let handlers and jobs do what a new app's can, copy the `needs` and `fails` of `dispatch` and `answer` from `starter/routes/web.blood`, the `IoError` and `Errno` arms from `starter/app.blood`, and the signature of `handle` from `starter/jobs/handle.blood`. An app with a background worker also needs `work_with`, `work_background` and `record_background` from `starter/main.blood`.
 
 For syslog sending (`LOG_SYSLOG_ADDR`), trace export (`OTEL_EXPORTER_OTLP_ENDPOINT`) and spans for jobs and commands, copy from `starter/main.blood`: `observed_console` and the two calls to it in `main`; the `shipper` thread, `std.sys.Dns` and `std.sys.TlsRoots` in `serve_app`; `work_with`, `work_background`, `record_background` and `report_keys`; and `work` and `run_job`. Without them nothing is sent and jobs and commands get no span.

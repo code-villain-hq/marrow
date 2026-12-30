@@ -117,7 +117,7 @@ Other differences:
 
 ## Routing
 
-`routes.table()` names every URL:
+`routes.table()` names every URL. `App.Web` builds it once and passes it to `dispatch` and `api.handle`, so it must list the same routes every time (apps made earlier: see UPGRADE.md, "Build the route table once"):
 
 ```blood
 r.get("home", "/", HOME)
