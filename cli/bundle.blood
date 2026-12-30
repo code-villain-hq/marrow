@@ -1475,6 +1475,7 @@ test "the home page is served from memory, with each visitor's own menu and mess
 ///         let gate = marrow.Gate.new()
 ///         gate.define("reports.view", reports_view)
 ///         gate.before(super_admin)
+///         gate.after(support_may_look)
 ///         gate
 ///     }
 ///
@@ -1483,6 +1484,7 @@ test "the home page is served from memory, with each visitor's own menu and mess
 pub struct Gate {
     priv abilities: Vec<Ability>
     priv hooks: Vec<fn(User, str) -> Option<bool>>
+    priv later: Vec<fn(User, str, Access) -> Option<bool>>
 }
 
 struct Ability {
@@ -1490,7 +1492,7 @@ struct Ability {
     decide: fn(User) -> Access
 }
 
-pub fn Gate.new() -> Gate { Gate { abilities: [], hooks: [] } }
+pub fn Gate.new() -> Gate { Gate { abilities: [], hooks: [], later: [] } }
 
 /// Names an ability and says who has it. Guests have none. Defining a name
 /// again replaces it.
@@ -1509,6 +1511,28 @@ pub fn Gate.define(mut g: Gate, name: str, decide: fn(User) -> Access) {
 /// to decide. Hooks run in the order added, and the first to answer wins.
 pub fn Gate.before(mut g: Gate, hook: fn(User, str) -> Option<bool>) {
     g.hooks.push(hook)
+}
+
+/// Runs after an ability or a policy has decided for a signed-in user, with
+/// what it decided: `.Some(true)` allows what was refused with a 403,
+/// `.Some(false)` refuses what was allowed and `.None` keeps the decision. A
+/// `.NotFound` stays one, and an answer of `before` is final. Hooks run in the
+/// order added, and the first to answer wins. Laravel cannot change what an
+/// ability answered; here every ability answers, so an `after` hook may.
+pub fn Gate.after(mut g: Gate, hook: fn(User, str, Access) -> Option<bool>) {
+    g.later.push(hook)
+}
+
+fn Gate.afterwards(g: Gate, user: User, name: str, decided: Access) -> Access {
+    if decided != .NotFound {
+        for hook in g.later {
+            let run = hook
+            if run(user, name, decided) is .Some(allowed) {
+                return if allowed == decided.allowed() { decided.clone() } else { access_if(allowed) }
+            }
+        }
+    }
+    decided.clone()
 }
 
 fn Gate.hooked(g: Gate, user: User, name: str) -> Option<bool> {
@@ -1534,13 +1558,13 @@ pub fn Gate.check(g: Gate, user: Option<User>, name: str) -> Access {
         if ability.name != name { continue }
         if g.hooked(found, name) is .Some(allowed) { return access_if(allowed) }
         let decide = ability.decide
-        return decide(found).clone()
+        return g.afterwards(found, name, decide(found))
     }
     access_if(false)
 }
 
-/// `before`, then `otherwise`: for a policy of a model, or a decision that
-/// asked the database. A guest gets `otherwise`.
+/// `before`, then `otherwise`, then `after`: for a policy of a model, or a
+/// decision that asked the database. A guest gets `otherwise`.
 ///
 ///     pub fn Post.can_change(post: Post, user: Option<marrow.User>) -> marrow.Access {
 ///         abilities.gate().decide(user, "posts.change", marrow.owner_access(user, post.user_id))
@@ -1548,6 +1572,7 @@ pub fn Gate.check(g: Gate, user: Option<User>, name: str) -> Access {
 pub fn Gate.decide(g: Gate, user: Option<User>, name: str, otherwise: Access) -> Access {
     if user is .Some(found) {
         if g.hooked(found, name) is .Some(allowed) { return access_if(allowed) }
+        return g.afterwards(found, name, otherwise)
     }
     otherwise.clone()
 }
@@ -1577,6 +1602,38 @@ pub fn Gate.middleware(g: Gate, req: http.Request, names: [str], mut session: Se
         if access_middleware(req, g.check(user, name), mut session)? is .Some(refused) { return .Some(refused) }
     }
     .None
+}
+
+/// Laravel's `can:update,post`: the record that the path's `{..}` number `param`
+/// names (the first is 0, as for `req.param`) is looked up, and `policy`, after `before` and before `after`, decides about
+/// it under the name `ability`. A guest is refused as by "auth" before anything
+/// is looked up, and a record that is not there, or an id that is no number, is
+/// a 404. In the application's middleware, above its "can" branch:
+///
+///     if name == "can:update,post" {
+///         return abilities.gate().model_middleware<sql.Error>(req, "posts.update", 0, mut session, post_changes)?
+///     }
+///
+/// with
+///
+///     fn post_changes(id: i64, user: Option<marrow.User>) -> Option<marrow.Access> needs { sql.Db } fails { sql.Error } {
+///         match models.Post.find(id)? {
+///             .Some(post) => .Some(post.can_change(user))
+///             .None => .None
+///         }
+///     }
+pub fn Gate.model_middleware<E>(g: Gate, req: http.Request, ability: str, param: u64, mut session: Session, policy: (i64, Option<User>) -> Option<Access> fails E) -> Option<http.Response> needs { sql.Db } fails { sql.Error, E } {
+    let user = current_user(session)?
+    if user is .None { return access_middleware(req, .Allow, mut session)? }
+    let decided: Option<Access> = match route_number(req, param) {
+        .Some(id) => policy(id, user)?
+        .None => .None
+    }
+    let access = match decided {
+        .Some(found) => g.decide(user, ability, found)
+        .None => Access.NotFound
+    }
+    access_middleware(req, access, mut session)?
 }
 
 /// Turns a decision made in the application's middleware into its answer, which
@@ -1944,6 +2001,23 @@ pub fn user_by_email(email: str) -> Option<User> needs { sql.Db } fails { sql.Er
         .Some(a) => .Some(a.user())
         .None => .None
     }
+}
+
+/// The account of `user` as a type of your own: the columns of `users` you
+/// name, among them any your migrations added. `.None` when the account is gone.
+///
+///     @derive(sql.Row)
+///     pub struct Member { pub id: i64, pub company: str }
+///
+///     let member = marrow.user_record<Member>(user, ["id", "company"])?
+///
+/// Take `user` from `current_user` or `signed_in`, which check the sign-in.
+pub fn user_record<T: sql.Row>(user: User, columns: [str]) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    let named: Vec<sql.Query> = []
+    for column in columns { named.push(sql.ident(column)) }
+    let wanted = sql.join_queries(named, ", ")
+    let id = user.id
+    sql"SELECT $wanted FROM users WHERE id = $id".query_opt<T>()?
 }
 
 @derive(std.Json)
@@ -2836,7 +2910,7 @@ pub fn deliver_event<T: std.Json>(event: T, listeners: Vec<Listener>, run: (str,
         File { path: "vendor/marrow/auth/guards.blood", text: r##"namespace marrow
 
 // Ways for a route under `/api/` to know who is asking besides "token":
-// "stateful", for your own pages' scripts, and "auth.basic".
+// "stateful", for your own pages' scripts, "auth.basic", and guards of your own.
 
 /// Lets in a bearer token, as "token", or the session cookie of a signed-in
 /// visitor, whose writes need the CSRF token.
@@ -2973,6 +3047,36 @@ fn basic_middleware(req: http.Request, mut session: Session) -> Option<http.Resp
 
 fn too_many_basic() -> http.Response {
     api_error(429, "too many attempts").with_header("Retry-After", "60")
+}
+
+/// A guard of your own, as Laravel Rust's `RequestGuard`: your code finds who a
+/// request is from, by an API key, a signature or a proxy's header, and this
+/// signs the request in as that account. `.None` is a 401. In the application's
+/// middleware, under a name of yours:
+///
+///     if name == "auth:key" {
+///         return marrow.request_guard(req, name, key_owner(req)?, mut session)?
+///     }
+///
+/// Only for routes under `/api/`, so nobody is left signed in, and refused to a
+/// page of another site. The request has the `scopes` given, separated by
+/// spaces, and none unless you give some. An account makes 60 requests a minute,
+/// counted with its token requests. Wrong credentials are not limited here:
+/// make keys long and random, and keep their SHA-256 digest, not the key.
+pub fn request_guard(req: http.Request, name: str, found: Option<User>, mut session: Session, scopes: str = "") -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if !api_path(req) {
+        std.sys.Stdio.eprintln("a request guard only works on routes under /api/")
+        return .Some(server_error())
+    }
+    if another_site(req) { return .Some(api_error(403, "Forbidden")) }
+    let .Some(user) = found else { return .Some(api_error(401, "unauthenticated")) }
+    // An account that has since been deleted signs nobody in.
+    let id = user.id
+    if sql"SELECT COUNT(*) FROM users WHERE id = $id".scalar<i64>()? == 0 { return .Some(api_error(401, "unauthenticated")) }
+    let key = "api:$id"
+    if limit_request(req, name, key, API_PER_MINUTE, 60, mut session)? is .Some(refused) { return .Some(refused) }
+    session.adopt(user, scopes)?
+    .None
 }
 "## },
         File { path: "vendor/marrow/auth/qr.blood", text: r##"namespace marrow
