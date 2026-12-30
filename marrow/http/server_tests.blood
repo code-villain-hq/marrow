@@ -69,8 +69,8 @@ test "LOG_REQUESTS takes the words other settings take" {
 }
 
 test "password requests beyond the places are refused at once, others are served" {
-    provide { Accepting } {
-        provide { PasswordGate(1, 0) } {
+    provide { std.sys.Clock.Fixed, Accepting } {
+        provide { PasswordGate(1, 0, Clients {}) } {
             let form = "content-type: application/x-www-form-urlencoded\r\n"
             let refused = http.call(.Post, "/in", form, "password=x")
             assert refused.status == 503
@@ -80,7 +80,7 @@ test "password requests beyond the places are refused at once, others are served
             assert (std.text.from_utf8_slice(api.body.as_bytes()) ?? "").starts_with("{")
             assert http.call(.Post, "/in", form, "title=x").status == 200
         }
-        provide { PasswordGate(1, 1) } {
+        provide { PasswordGate(1, 1, Clients {}) } {
             // A place is given back once the request is answered.
             for _ in 0..3 { assert http.call(.Post, "/in", "", "password=x").status == 200 }
         }
@@ -101,4 +101,124 @@ test "password requests that wait never take the last threads" {
     assert password_places(4, 4) == 3
     assert password_places(1, 1) == 1
     assert password_places(128, 60) == 59
+}
+
+/// Holds a request that sends `x-hold` until one sends `x-release`. `x-count`
+/// is answered 200 once that many are held. Neither brings a password, so the
+/// gate lets both by.
+layer Holding: http.App needs { std.sys.Clock } {
+    let inside: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let release: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/in", 1)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.header("x-hold") is .Some(_) {
+            let _ = inside.fetch_add(1, std.sync.Ordering.SeqCst)
+            while !release.load(std.sync.Ordering.SeqCst) { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+        if req.header("x-release") is .Some(_) { release.store(true, std.sync.Ordering.SeqCst) }
+        if req.header("x-count") is .Some(wanted) && "${inside.load(std.sync.Ordering.SeqCst)}" != wanted { return http.Response.text(202, "not yet") }
+        http.Response.text(200, "ok")
+    }
+}
+
+const DEVICE_KEY: str = "0123456789abcdef0123456789abcdef"
+
+fn known() -> Clients { Clients { trust_proxy: true, keys: [DEVICE_KEY.clone()] } }
+
+/// The headers of a password request from `address`, with a device cookie.
+fn from_headers(address: str, cookie: str = "") -> str {
+    let headers = ""
+    if !address.is_empty() { headers.push("x-forwarded-for: $address\r\n") }
+    if !cookie.is_empty() { headers.push("cookie: marrow_device=$cookie\r\n") }
+    headers
+}
+
+/// Holds a password request for each of `held`, then says what each of
+/// `probes` was answered. With 8 hashing places and 8 in all, 2 of them are
+/// kept for known devices.
+fn answers_while_held(held: Vec<str>, probes: Vec<str>) -> Vec<u16> needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let answers: Vec<u16> = []
+    provide { Holding } {
+        provide { PasswordGate(8, 8, known()) } {
+            hold_each(held, 0, probes, mut answers)
+        }
+    }
+    answers
+}
+
+fn hold_each(held: Vec<str>, started: u64, probes: Vec<str>, mut answers: Vec<u16>) needs { http.App, std.sys.Clock, std.tasks.Tasks } {
+    if started >= held.len() {
+        while http.call(.Post, "/in", "x-count: ${held.len()}\r\n").status != 200 { std.sys.Clock.sleep(std.time.millis(1)) }
+        for headers in probes { answers.push(http.call(.Post, "/in", headers, "password=x").status) }
+        let _ = http.call(.Post, "/in", "x-release: 1\r\n")
+        return
+    }
+    let headers = held.get_cloned(started) ?? ""
+    scope {
+        let one = fork { let _ = http.call(.Post, "/in", "${headers}x-hold: 1\r\n", "password=x") }
+        hold_each(held, started + 1, probes, mut answers)
+        std.tasks.Task.join_ok(move one)
+    }
+}
+
+fn device(user: i64) -> str needs { std.sys.Clock, std.sys.Random } {
+    device_value(DEVICE_KEY, user) ?? ""
+}
+
+test "behind a proxy one address holds only its share of the hashing places" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let one = from_headers("203.0.113.9")
+        // The last address is the proxy's own entry: the rest is made up.
+        let forged = from_headers("198.51.100.1, 203.0.113.9")
+        let answers = answers_while_held([one.clone(), one.clone()], [one.clone(), forged, from_headers("198.51.100.1")])
+        assert answers == [503, 503, 200]
+    }
+}
+
+test "requests nothing is known about never take the places kept for known devices" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let held: Vec<str> = ["", "", "", "", "", ""]
+        let answers = answers_while_held(held, ["", from_headers("198.51.100.1"), from_headers("", device(1))])
+        assert answers == [503, 503, 200]
+    }
+}
+
+test "a known device holds only its share too" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let mine = from_headers("", device(1))
+        let answers = answers_while_held([mine.clone(), mine.clone()], [mine.clone(), from_headers("", device(1)), from_headers("", device(2))])
+        assert answers == [503, 503, 200]
+    }
+}
+
+test "an altered, foreign or expired device cookie earns nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let good = device(1)
+        let foreign = device_value("ffffffffffffffffffffffffffffffff", 1) ?? ""
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        assert known_device(good, known().keys, now) is .Some(_)
+        assert known_device("${good}0", known().keys, now) is .None
+        assert known_device(foreign, known().keys, now) is .None
+        assert known_device(good, [], now) is .None
+        assert known_device(good, known().keys, now + DEVICE_SECONDS + 1) is .None
+        // A replaced key still opens what it sealed.
+        assert known_device(good, ["ffffffffffffffffffffffffffffffff", DEVICE_KEY.clone()], now) is .Some(_)
+        let held: Vec<str> = ["", "", "", "", "", ""]
+        assert answers_while_held(held, [from_headers("", foreign)]) == [503]
+    }
+}
+
+test "the settings tell the gate who it can tell apart" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        assert !server_options(3000)?.trust_proxy
+        assert server_options(3000)?.device_keys.is_empty()
+        std.sys.Env.Test.set("APP_TRUST_PROXY", "true")
+        std.sys.Env.Test.set("APP_KEY", DEVICE_KEY)
+        std.sys.Env.Test.set("APP_PREVIOUS_KEYS", "ffffffffffffffffffffffffffffffff")
+        let options = server_options(3000)?
+        assert options.trust_proxy
+        assert options.device_keys == [DEVICE_KEY.clone(), "ffffffffffffffffffffffffffffffff"]
+    }
 }
