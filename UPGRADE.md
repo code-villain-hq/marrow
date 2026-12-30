@@ -36,6 +36,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 If you gave the server `http.Client.Reactor` with `allow_private_ips: true` to reach a service of your own, provide `http.Client.Live` again and list that service in `HTTP_ALLOW`.
 
+**Own account fields:** nothing to do. To let users change a registration field on `/account`, add `profile: true` to its `marrow.RegisterField`. A registration field with a unique index of your own is now answered as already registered, not with a server error.
+
 ## 1. Back up and stop
 
 Stop the server, the `queue:work` workers and cron, then copy the database:
