@@ -9,6 +9,7 @@ namespace marrow
 ///         let gate = marrow.Gate.new()
 ///         gate.define("reports.view", reports_view)
 ///         gate.before(super_admin)
+///         gate.after(support_may_look)
 ///         gate
 ///     }
 ///
@@ -17,6 +18,7 @@ namespace marrow
 pub struct Gate {
     priv abilities: Vec<Ability>
     priv hooks: Vec<fn(User, str) -> Option<bool>>
+    priv later: Vec<fn(User, str, Access) -> Option<bool>>
 }
 
 struct Ability {
@@ -24,7 +26,7 @@ struct Ability {
     decide: fn(User) -> Access
 }
 
-pub fn Gate.new() -> Gate { Gate { abilities: [], hooks: [] } }
+pub fn Gate.new() -> Gate { Gate { abilities: [], hooks: [], later: [] } }
 
 /// Names an ability and says who has it. Guests have none. Defining a name
 /// again replaces it.
@@ -43,6 +45,28 @@ pub fn Gate.define(mut g: Gate, name: str, decide: fn(User) -> Access) {
 /// to decide. Hooks run in the order added, and the first to answer wins.
 pub fn Gate.before(mut g: Gate, hook: fn(User, str) -> Option<bool>) {
     g.hooks.push(hook)
+}
+
+/// Runs after an ability or a policy has decided for a signed-in user, with
+/// what it decided: `.Some(true)` allows what was refused with a 403,
+/// `.Some(false)` refuses what was allowed and `.None` keeps the decision. A
+/// `.NotFound` stays one, and an answer of `before` is final. Hooks run in the
+/// order added, and the first to answer wins. Laravel cannot change what an
+/// ability answered; here every ability answers, so an `after` hook may.
+pub fn Gate.after(mut g: Gate, hook: fn(User, str, Access) -> Option<bool>) {
+    g.later.push(hook)
+}
+
+fn Gate.afterwards(g: Gate, user: User, name: str, decided: Access) -> Access {
+    if decided != .NotFound {
+        for hook in g.later {
+            let run = hook
+            if run(user, name, decided) is .Some(allowed) {
+                return if allowed == decided.allowed() { decided.clone() } else { access_if(allowed) }
+            }
+        }
+    }
+    decided.clone()
 }
 
 fn Gate.hooked(g: Gate, user: User, name: str) -> Option<bool> {
@@ -68,13 +92,13 @@ pub fn Gate.check(g: Gate, user: Option<User>, name: str) -> Access {
         if ability.name != name { continue }
         if g.hooked(found, name) is .Some(allowed) { return access_if(allowed) }
         let decide = ability.decide
-        return decide(found).clone()
+        return g.afterwards(found, name, decide(found))
     }
     access_if(false)
 }
 
-/// `before`, then `otherwise`: for a policy of a model, or a decision that
-/// asked the database. A guest gets `otherwise`.
+/// `before`, then `otherwise`, then `after`: for a policy of a model, or a
+/// decision that asked the database. A guest gets `otherwise`.
 ///
 ///     pub fn Post.can_change(post: Post, user: Option<marrow.User>) -> marrow.Access {
 ///         abilities.gate().decide(user, "posts.change", marrow.owner_access(user, post.user_id))
@@ -82,6 +106,7 @@ pub fn Gate.check(g: Gate, user: Option<User>, name: str) -> Access {
 pub fn Gate.decide(g: Gate, user: Option<User>, name: str, otherwise: Access) -> Access {
     if user is .Some(found) {
         if g.hooked(found, name) is .Some(allowed) { return access_if(allowed) }
+        return g.afterwards(found, name, otherwise)
     }
     otherwise.clone()
 }
@@ -111,6 +136,38 @@ pub fn Gate.middleware(g: Gate, req: http.Request, names: [str], mut session: Se
         if access_middleware(req, g.check(user, name), mut session)? is .Some(refused) { return .Some(refused) }
     }
     .None
+}
+
+/// Laravel's `can:update,post`: the record that the path's `{..}` number `param`
+/// names (the first is 0, as for `req.param`) is looked up, and `policy`, after `before` and before `after`, decides about
+/// it under the name `ability`. A guest is refused as by "auth" before anything
+/// is looked up, and a record that is not there, or an id that is no number, is
+/// a 404. In the application's middleware, above its "can" branch:
+///
+///     if name == "can:update,post" {
+///         return abilities.gate().model_middleware<sql.Error>(req, "posts.update", 0, mut session, post_changes)?
+///     }
+///
+/// with
+///
+///     fn post_changes(id: i64, user: Option<marrow.User>) -> Option<marrow.Access> needs { sql.Db } fails { sql.Error } {
+///         match models.Post.find(id)? {
+///             .Some(post) => .Some(post.can_change(user))
+///             .None => .None
+///         }
+///     }
+pub fn Gate.model_middleware<E>(g: Gate, req: http.Request, ability: str, param: u64, mut session: Session, policy: (i64, Option<User>) -> Option<Access> fails E) -> Option<http.Response> needs { sql.Db } fails { sql.Error, E } {
+    let user = current_user(session)?
+    if user is .None { return access_middleware(req, .Allow, mut session)? }
+    let decided: Option<Access> = match route_number(req, param) {
+        .Some(id) => policy(id, user)?
+        .None => .None
+    }
+    let access = match decided {
+        .Some(found) => g.decide(user, ability, found)
+        .None => Access.NotFound
+    }
+    access_middleware(req, access, mut session)?
 }
 
 /// Turns a decision made in the application's middleware into its answer, which

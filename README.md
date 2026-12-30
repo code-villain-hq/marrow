@@ -967,6 +967,26 @@ pub fn gate() -> marrow.Gate {
 
 `r.protect("reports", "can:reports.view")` guards a route, and `abilities.gate().check(user, "reports.view").authorize()?` asks in a handler. Guests are refused, and so is everyone for a name that is not defined. `before` runs for named abilities, not for model policies by itself: to put one under it, write `abilities.gate().decide(user, "posts.change", marrow.owner_access(user, post.user_id))` in the policy. These functions capture nothing and use no database; a decision that needs one goes through `decide`. A route that asks about one record loads it in its middleware and returns `marrow.access_middleware(req, post.can_change(user), mut session)?`.
 
+`gate.after(hook)` runs after an ability or a policy has decided, with the decision: a `fn(marrow.User, str, marrow.Access) -> Option<bool>` whose `.Some(true)` allows what was refused with a 403, `.Some(false)` refuses what was allowed and `.None` keeps it. A `.NotFound` stays one and an answer of `before` is final. Laravel's `after` cannot change an answered ability; this one can, as every ability here answers.
+
+**`can:` with a model.** Laravel's `can:update,post` is a branch of your own in `http/middleware/app.blood`, above the `can` branch, with a function that finds the record and asks its policy:
+
+```blood
+fn post_changes(id: i64, user: Option<marrow.User>) -> Option<marrow.Access> needs { sql.Db } fails { sql.Error } {
+    match models.Post.find(id)? {
+        .Some(post) => .Some(post.can_change(user))
+        .None => .None
+    }
+}
+
+    // in `run`
+    if name == "can:update,post" {
+        return abilities.gate().model_middleware<sql.Error>(req, "posts.update", 0, mut session, post_changes)?
+    }
+```
+
+`0` says which `{..}` of the path holds the id, counting from 0. A guest is refused before anything is looked up, a missing record is a 404, and `before` and `after` see the ability name given. Under another record, `/posts/{post}/comments/{id}`, give `1` for the comment and keep the handler's check that it belongs to the post.
+
 Apps made earlier add `http/abilities.blood` as in `starter/`, and the `can:` branch in `http/middleware/app.blood`; `role:` needs neither, and a `role:` branch of your own still comes first.
 
 **Shared pages and policies.** A generated model also has `open()`, true at first: every guest may see every record, so its list and record pages are built once and shared. **When `can_view` refuses anyone, make `open()` return false.** The pages are then built for each visitor, sent `private, no-store`, and filtered by `can_view`; the list is filtered before it is split into pages, which reads every matching record, so for large tables put the rule into the model's `count` and `page` too. If you forget, nothing leaks into a shared page, because a shared page is built as a guest and leaves out what a guest may not see; but its owner cannot see it there either, and the page count still includes it.
@@ -997,7 +1017,15 @@ Two more route middleware say who is asking, both only under `/api/`:
 - `stateful` is for scripts on your own pages. It takes a bearer token as `token` does, or else the session cookie of a signed-in visitor. Writes with the cookie need the CSRF token in `X-CSRF-Token` (put `session.token()` in the page), and a request another site made is refused. A request with an `Authorization` header is judged by that alone.
 - `auth.basic` takes an email and password with each request and signs nobody in. It is limited as the sign-in page is (5 tries a minute for an address, and by client behind a trusted proxy), accounts with two-factor sign-in are refused, and so is a request from another site. Only failed requests stay counted against the client's limit, though one still being checked counts too. Use it over HTTPS only. `marrow.once(email, password, config.hashing)` is the same check for your own code. It and `marrow.reset_password` take the app's hash cost.
 
-A guard of your own (an API key header, say) is middleware that sets `session = marrow.token_session(user, "*")`. There is one `users` table.
+**A guard of your own** (an API key header, say) is Laravel Rust's `RequestGuard`: find who the request is from and hand that to `marrow.request_guard`, in a branch of `http/middleware/app.blood`:
+
+```blood
+if name == "auth:key" {
+    return marrow.request_guard(req, name, key_owner(req)?, mut session)?
+}
+```
+
+`key_owner` is yours and returns `Option<marrow.User>`; `.None` is a 401. It works only under `/api/`, refuses another site's requests, counts the account's 60 requests a minute, and gives no scopes unless you pass them (`mut session, "posts:write"`). It does not limit wrong keys, so make them long and random and store a digest. There is one `users` table and one session guard.
 
 ### API tokens
 
@@ -1039,6 +1067,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 ## Accounts and API
 
 - The register page can ask for more: list `marrow.RegisterField { name: "company", label: "Company" }` in `SessionConfig.register_fields` and add the column to `users` in a migration. Only listed fields are read, and never a column Marrow keeps (`role`, `id` and SQLite's `rowid` and `oid` among them). Pages of your own read them with `session.old("/register")`; editing them later is up to your app.
+- To read columns you added to `users` as a type of your own, `@derive(sql.Row)` a struct and call `marrow.user_record<Member>(user, ["id", "company"])?`; `marrow.User` itself stays `id`, `name`, `email` and `role`.
 - Passwords are Argon2id (19 MiB, 2 passes), the only algorithm. `SessionConfig { hashing: marrow.hash_cost(), .. }` reads `ARGON_MEMORY` (KiB) and `ARGON_TIME` (new apps have it; earlier ones add it to `main.blood`); less than the default is ignored. Raise a cost and keep it raised: a hash costlier than new ones are tells by its timing that the account exists.
 
 - "Remember me" keeps a visitor signed in for 30 days. Signing out ends that device's sign-in; `/sessions` lists them and signs out the others. A sign-in lasts at most 90 days. Apps made earlier need `marrow.sign_in_migrations(n)`.
