@@ -26,10 +26,17 @@ struct Asset {
     changed: i64
     inode: u64
     version: str
+    /// When the file was last asked about, by the monotonic clock.
+    checked: u64
 }
 
+/// How long a production server's pages go by a hash before asking the file
+/// system about its file again.
+const TRUSTED_NS: u64 = 1_000_000_000
+
 /// Hashes of the files in `public/`, so a page does not read them again until
-/// they change. Each lookup only asks the file system about the file.
+/// they change. A lookup asks the file system about the file, or, given the
+/// time, does so at most once a second.
 struct Assets {
     seen: std.sync.Mutex<Map<str, Asset>>
 }
@@ -41,9 +48,18 @@ fn Assets.close(move assets: Assets) {
     let _ = std.sync.Mutex.into_inner(move seen)
 }
 
-/// `asset_version`, remembered.
-fn Assets.version(assets: Assets, path: str) -> str needs { std.sys.Fs } {
+/// `asset_version`, remembered. `at` is the monotonic clock's reading, to go by
+/// a hash for `TRUSTED_NS` after the file was last asked about, or 0 to ask now.
+fn Assets.version(assets: Assets, path: str, at: u64 = 0) -> str needs { std.sys.Fs } {
     if path.contains("..") { return "" }
+    if at != 0 {
+        let trusted = std.sync.Mutex.with(assets.seen, |mut seen: Map<str, Asset>| -> Option<str> {
+            let .Some(asset) = seen.lookup(path.clone()) else { return .None }
+            if at >= asset.checked + TRUSTED_NS { return .None }
+            .Some(asset.version.clone())
+        })
+        if trusted is .Some(version) { return version }
+    }
     let now = try { std.sys.Fs.stat("public/$path")? } catch {
         std.sys.IoError { .. } => return ""
     }
@@ -52,14 +68,19 @@ fn Assets.version(assets: Assets, path: str) -> str needs { std.sys.Fs } {
         if asset.len != now.len || asset.modified != now.modified.ns || asset.changed != now.changed.ns || asset.inode != now.inode { return .None }
         .Some(asset.version.clone())
     })
-    if kept is .Some(version) { return version }
-    let version = asset_version(path)
-    if !version.is_empty() {
-        std.sync.Mutex.with(assets.seen, |mut seen: Map<str, Asset>| {
-            if seen.len() < MAX_ASSETS { seen.insert(path.clone(), Asset { len: now.len, modified: now.modified.ns, changed: now.changed.ns, inode: now.inode, version: version.clone() }) }
-        })
+    if kept is .Some(version) {
+        if at != 0 { assets.remember(path, now, version.clone(), at) }
+        return version
     }
+    let version = asset_version(path)
+    if !version.is_empty() { assets.remember(path, now, version.clone(), at) }
     version
+}
+
+fn Assets.remember(assets: Assets, path: str, now: std.sys.Stat, version: str, at: u64) {
+    std.sync.Mutex.with(assets.seen, |mut seen: Map<str, Asset>| {
+        if seen.len() < MAX_ASSETS || seen.lookup(path.clone()) is .Some(_) { seen.insert(path.clone(), Asset { len: now.len, modified: now.modified.ns, changed: now.changed.ns, inode: now.inode, version: version.clone(), checked: at }) }
+    })
 }
 
 /// The fingerprint of the file `public/<path>`, or empty when there is none.
@@ -116,7 +137,7 @@ pub fn stamp_assets(text: str) -> str needs { std.sys.Fs } {
     stamp_links(assets, text)
 }
 
-fn stamp_links(assets: Assets, text: str) -> str needs { std.sys.Fs } {
+fn stamp_links(assets: Assets, text: str, clock: u64 = 0) -> str needs { std.sys.Fs } {
     let out = std.bytes.Bytes.with_capacity(text.len() + 64)
     let copied: u64 = 0
     let from: u64 = 0
@@ -133,7 +154,7 @@ fn stamp_links(assets: Assets, text: str) -> str needs { std.sys.Fs } {
         // Vite's files are named after their content already, and a module
         // loaded under two addresses would run twice.
         if linked && !path.is_empty() && !path.contains("?") && !path.contains("#") && !path.starts_with(VITE_BUILT) {
-            let version = assets.version(path)
+            let version = assets.version(path, clock)
             if !version.is_empty() {
                 let before: view str = text[copied..end]
                 out.push_str(before.to_owned())
@@ -167,11 +188,11 @@ pub fn stamped(move response: http.Response) -> http.Response needs { std.sys.Fs
     stamp_page(assets, response)
 }
 
-fn stamp_page(assets: Assets, move response: http.Response) -> http.Response needs { std.sys.Fs } {
+fn stamp_page(assets: Assets, move response: http.Response, clock: u64 = 0) -> http.Response needs { std.sys.Fs } {
     if !is_html(response) { return response }
     let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
     if text.is_empty() { return response }
-    response.body = .Text(stamp_links(assets, load_vite(load_islands(text))))
+    response.body = .Text(stamp_links(assets, load_vite(load_islands(text)), clock))
     response
 }
 
