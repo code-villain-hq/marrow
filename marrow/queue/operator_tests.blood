@@ -1,0 +1,208 @@
+namespace marrow
+
+fn operator_tables() -> Vec<sql.Migration> {
+    let all = service_migrations(1)
+    all.append_move(queue_migrations(3))
+    all.append_move(queue_name_migrations(5))
+    all.append_move(job_timeout_migrations(6))
+    all
+}
+
+fn jobs_on(queue: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM jobs WHERE queue = $queue".scalar<i64>()?
+}
+
+fn taken_name(move job: Option<Job>) -> str { job.map({ move found => found.name.clone() }) ?? "" }
+
+fn check_pauses() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    dispatch_with("first", "", JobOptions { queue: "slow" })?
+    dispatch("second", "", 0)?
+    dispatch("third", "", 0)?
+
+    assert !continue_queue("slow")?
+    assert !pause_queue("")? && !pause_queue("a,b")?
+    assert pause_queue("slow")?
+    assert pause_queue("slow")?
+    assert pause_queue("mail")?
+    assert paused_queues()?.queues.len() == 2
+    // `cache:clear` leaves a queue paused.
+    cache_flush()?
+    assert taken_name(reserve_from(["slow"])?) == ""
+    // The oldest job is on the paused queue, so the next one is taken.
+    assert taken_name(reserve_job()?) == "second"
+    assert taken_name(reserve_from(["slow", "default"])?) == "third"
+
+    dispatch("fourth", "", 0)?
+    pause_all_queues()?
+    cache_flush()?
+    assert reserve_job()? is .None
+    assert reserve_from(["default"])? is .None
+    // A queue continued by name stays held while every queue is paused.
+    assert continue_queue("slow")?
+    assert reserve_from(["slow"])? is .None
+    continue_all_queues()?
+    assert taken_name(reserve_from(["slow"])?) == "first"
+    // One paused by name stays paused.
+    assert pause_queue("default")?
+    pause_all_queues()?
+    continue_all_queues()?
+    assert reserve_job()? is .None
+    assert continue_queue("default")? && continue_queue("mail")?
+    assert paused_queues()?.queues.is_empty()
+    assert taken_name(reserve_job()?) == "fourth"
+}
+
+test "a paused queue gives no job until it is continued" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(operator_tables())?
+        check_pauses()?
+    }
+}
+
+test "without the queue column, pausing default holds every job" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let all = service_migrations(1)
+        all.append_move(queue_migrations(3))
+        let _ = sql.migrate(all)?
+        dispatch("only", "", 0)?
+        assert pause_queue("default")?
+        assert reserve_job()? is .None
+        assert clear_queue("mail")?.deleted == 0
+        assert continue_queue("default")?
+        assert pause_queue("mail")?
+        assert taken_name(reserve_job()?) == "only"
+        dispatch("more", "", 0)?
+        assert clear_queue("default")?.deleted == 1
+    }
+}
+
+fn check_clear() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // One failed for good, one in a worker's hands, one to be tried again,
+    // then a delayed one, a unique one and one on another queue.
+    dispatch_with("broken", "", JobOptions { tries: 1 })?
+    fail_job(taken("broken")?, "no")?
+    dispatch_with("again", "", JobOptions { tries: 3, backoff: [600] })?
+    fail_job(taken("again")?, "not yet")?
+    dispatch_with("held", "", JobOptions { tries: 1 })?
+    let held = taken("held")?
+    dispatch("later", "", 600)?
+    assert dispatch_unique("report", "", "7")?
+    assert !dispatch_unique("report", "", "7")?
+    dispatch_with("other", "", JobOptions { queue: "mail" })?
+
+    let cleared = clear_queue("default")?
+    assert cleared.deleted == 3 && cleared.in_hand == 1
+    assert jobs_on("default")? == 2 && jobs_on("mail")? == 1
+    assert failed_jobs()?.len() == 1
+    // The unique job's claim went with it.
+    assert dispatch_unique("report", "", "7")?
+    finish_job(held)?
+    assert jobs_on("default")? == 2
+    assert clear_queue("mail")?.deleted == 1
+    assert clear_queue("nowhere")?.deleted == 0
+}
+
+test "clearing a queue deletes what waits, not failed jobs or jobs in hand" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(operator_tables())?
+        check_clear()?
+    }
+}
+
+fn failing_batch(allow_failures: bool) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let jobs: Vec<QueuedJob> = [QueuedJob { name: "a", payload: "" }, QueuedJob { name: "b", payload: "" }, QueuedJob { name: "c", payload: "" }]
+    let id = dispatch_batch(jobs, BatchOptions { allow_failures, queue: "batched" })?
+    let _ = sql"UPDATE jobs SET max_tries = 1 WHERE batch = $id".exec()?
+    for _ in 0..2 {
+        let .Some(job) = reserve_from(["batched"])? else { break }
+        fail_job(job, "no")?
+    }
+    id
+}
+
+fn check_retry_batch() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    assert retry_batch(99)? is .Unknown
+    let strict = failing_batch(false)?
+    assert retry_batch(strict)? is .Cancelled
+    let _ = sql"DELETE FROM jobs".exec()?
+
+    let id = failing_batch(true)?
+    assert find_batch(id)? is .Some(before) && before.failed == 2 && before.pending == 3
+    assert retry_batch(id)? is .Retried { retried: 2, .. }
+    assert find_batch(id)? is .Some(after) && after.failed == 0 && after.pending == 3
+    assert failed_jobs()?.is_empty()
+    assert retry_batch(id)? is .Retried { retried: 0, .. }
+    loop {
+        let .Some(job) = reserve_from(["batched"])? else { break }
+        finish_job(job)?
+    }
+    assert find_batch(id)? is .Some(done) && done.pending == 0 && done.failed == 0
+    cancel_batch(id)?
+    assert retry_batch(id)? is .Cancelled
+}
+
+test "a batch's failed jobs are retried, unless it was cancelled" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(operator_tables())?
+        check_retry_batch()?
+    }
+}
+
+fn misread(args: Vec<str>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+    try {
+        let _ = queue_command(args)?
+        false
+    } catch {
+        std.Malformed { .. } => true
+        _ => ?
+    }
+}
+
+test "the queue commands say what they did and refuse what they cannot read" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let _ = sql.migrate(operator_tables())?
+        dispatch_with("waiting", "", JobOptions { queue: "mail" })?
+        assert queue_command(["queue:pause", "mail"])?
+        assert queue_command(["queue:pause", "--all"])?
+        assert queue_command(["queue:continue", "mail"])?
+        assert queue_command(["queue:continue", "mail"])?
+        assert queue_command(["queue:continue", "--all"])?
+        assert paused_queues()?.queues.is_empty() && !paused_queues()?.all
+        // An unset `APP_ENV` is production.
+        assert !queue_command(["queue:clear", "--queue=mail"])?
+        assert jobs_on("mail")? == 1
+        assert queue_command(["queue:clear", "--queue=mail", "--force"])?
+        assert jobs_on("mail")? == 0
+        assert !queue_command(["queue:retry-batch", "99", "x"])?
+        assert misread(["queue:pause"])?
+        assert misread(["queue:pause", "a,b"])?
+        assert misread(["queue:pause", "--al"])?
+        assert misread(["queue:continue"])?
+        assert misread(["queue:clear", "mail"])?
+        assert misread(["queue:retry-batch"])?
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        for line in ["queue `mail` paused", "all queues paused", "queue `mail` resumed", "all queues are still paused", "queue `mail` is not paused", "all queues resumed", "1 job(s) cleared from queue `mail`", "no batch has the ID `99`", "no batch has the ID `x`"] {
+            assert said.contains(line)
+        }
+    }
+}
+
+test "PostgreSQL: pausing, clearing and retrying a batch" {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_queuecmd")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            let _ = migrate(operator_tables())?
+            check_pauses()?
+            let _ = sql"DELETE FROM jobs".exec()?
+            check_clear()?
+            let _ = sql"DELETE FROM jobs".exec()?
+            check_retry_batch()?
+            drop_schema("marrow_t_queuecmd")?
+        }
+    } }
+}

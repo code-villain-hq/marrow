@@ -648,7 +648,8 @@ pub struct UnknownRun {}
 @derive(Copy, Show)
 pub struct TaskFailed {}
 
-/// `queue:retry` or `queue:forget` was given an id no failed job has.
+/// `queue:retry` or `queue:forget` was given an id no failed job has, or
+/// `queue:retry-batch` a batch whose jobs it could not retry.
 @derive(Copy, Show)
 pub struct UnknownJob {}
 
@@ -954,6 +955,16 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         let _ = marrow.migrate_from_schema(database.migrations())?
         marrow.restart_workers()?
         std.sys.Stdio.eprintln("every worker will stop after the job it has in hand")
+    } else if command == "queue:pause" || command == "queue:continue" || command == "queue:clear" || command == "queue:retry-batch" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        if !marrow.queue_command(std.os.args())? {
+            if command == "queue:clear" { fail Unconfirmed {} }
+            fail UnknownJob {}
+        }
+    } else if command == "schedule:interrupt" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        marrow.interrupt_schedule()?
+        std.sys.Stdio.eprintln("interrupt signal sent")
     } else if command == "queue:run" {
         // Started by a worker, for one job it has reserved.
         let id = std.num.parse_i64(std.os.args().get_cloned(1) ?? "")?
@@ -8255,17 +8266,22 @@ fn built_in() -> Vec<Signature> {
         signature("migrate:status", "Say which migrations have run"),
         signature("schema:dump", "Write the schema, without rows, to database/schema/", [], [("path=", "Write this file instead")]),
         signature("schema:load", "Make a database no migration has run on from the dump", [], [("path=", "Read this file instead"), ("force", "Run in production without asking")]),
+        signature("queue:clear", "Delete the jobs waiting on a queue", [], [("queue=", "The queue (default)"), ("force", "Run in production without asking")]),
+        signature("queue:continue", "Continue a paused queue", [("queue", "The queue, or --all")], [("all", "End queue:pause --all")]),
         signature("queue:drain", "Work the queue until it is empty", [], [("queue=", "Queues to take from, first first, as high,default"), ("sleep=", "Seconds to wait when there is no job"), ("max-jobs=", "Stop after so many jobs"), ("max-time=", "Stop after so many seconds"), ("timeout=", "Seconds a job may run")]),
         signature("queue:failed", "List the failed jobs"),
         signature("queue:flush", "Delete the failed jobs", [], [("hours=", "Only those older than this"), ("force", "Run in production without asking")]),
         signature("queue:forget", "Delete a failed job", [("id", "The job")]),
+        signature("queue:pause", "Stop workers taking a queue's jobs", [("queue", "The queue, or --all")], [("all", "Every queue")]),
         signature("queue:prune-batches", "Delete old batches", [], [("hours=", "Finished ones older than this (24)"), ("unfinished=", "Also unfinished ones older than this"), ("cancelled=", "Also cancelled ones older than this")]),
         signature("queue:prune-failed", "Delete old failed jobs", [], [("hours=", "Those older than this (24)")]),
         signature("queue:restart", "Stop the workers after the job in hand"),
         signature("queue:retry", "Queue failed jobs again", [("ids", "The jobs, or all (the default)")]),
+        signature("queue:retry-batch", "Queue a batch's failed jobs again", [("ids", "The batches")]),
         signature("queue:work", "Work the queue", [], [("queue=", "Queues to take from, first first, as high,default"), ("sleep=", "Seconds to wait when there is no job"), ("max-jobs=", "Stop after so many jobs"), ("max-time=", "Stop after so many seconds"), ("timeout=", "Seconds a job may run"), ("stop-when-empty", "Stop when no job is waiting")]),
         signature("route:list", "List the routes", [], [("path=", "Only paths containing this"), ("name=", "Only names containing this"), ("method=", "Only this HTTP method"), ("middleware", "Show middleware, also -v"), ("json", "Print as JSON")]),
         signature("route:urls", "Write routes/urls.blood: a typed function for each named route"),
+        signature("schedule:interrupt", "End the sub-minute repeats of runs in progress"),
         signature("schedule:list", "List the scheduled tasks and their next runs"),
         signature("schedule:run", "Run the tasks that are due"),
         signature("schedule:work", "Run schedule:run every minute, without cron"),
@@ -29811,6 +29827,236 @@ pub fn through(job: Job, middleware: Vec<JobMiddleware>, run: () -> Option<str>)
     outcome
 }
 "## },
+        File { path: "vendor/marrow/queue/operator.blood", text: r##"namespace marrow
+
+// What an operator does to a running queue: pause and continue it, clear it,
+// and retry a batch's failed jobs.
+//
+// Pauses are kept in the `cache` table of the database in use, under keys
+// `cache_flush` keeps, so every worker on that database sees them.
+
+/// The paused queue names, separated by commas.
+const PAUSED_KEY: str = "marrow_job:paused"
+
+/// Set while every queue is paused, apart from the names.
+const ALL_PAUSED_KEY: str = "marrow_job:paused-all"
+
+/// Ten years, as for `restart_workers`.
+const PAUSE_SECONDS: i64 = 315_360_000
+
+/// Which queues are paused.
+pub struct Paused {
+    pub all: bool
+    pub queues: Vec<str>
+}
+
+pub fn paused_queues() -> Paused needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let found = cache_many([ALL_PAUSED_KEY, PAUSED_KEY])?
+    let all = found.get_cloned(0) ?? .None
+    let names = found.get_cloned(1) ?? .None
+    Paused { all: all.is_some(), queues: names_of(names) }
+}
+
+fn names_of(kept: Option<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    if kept is .Some(list) {
+        for name in list.split(",") {
+            if !name.is_empty() { names.push(name.clone()) }
+        }
+    }
+    names
+}
+
+/// Stops workers from taking jobs of `queue`, until `continue_queue`. A job a
+/// worker has in hand is finished, and jobs are still queued. A name is not
+/// empty and has no comma: `false` pauses nothing.
+pub fn pause_queue(queue: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if queue.is_empty() || queue.contains(",") { return false }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            // Or two pauses at once would each write a list without the other's.
+            lock_for_transaction(PAUSED_KEY)?
+            let names = names_of(cache_get(PAUSED_KEY)?)
+            if !names.contains(queue) {
+                names.push(queue.clone())
+                cache_put(PAUSED_KEY, std.text.join(names, ","), PAUSE_SECONDS)?
+            }
+        }
+    })?
+    true
+}
+
+/// Lets workers take the jobs of `queue` again, and says whether it was
+/// paused. It stays held while every queue is paused.
+pub fn continue_queue(queue: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            lock_for_transaction(PAUSED_KEY)?
+            let names = names_of(cache_get(PAUSED_KEY)?)
+            if !names.contains(queue) { false } else {
+                let left = names.filter { name => name != queue }
+                if left.is_empty() {
+                    cache_forget(PAUSED_KEY)?
+                } else {
+                    cache_put(PAUSED_KEY, std.text.join(left, ","), PAUSE_SECONDS)?
+                }
+                true
+            }
+        }
+    })?
+}
+
+/// Stops workers from taking any job, until `continue_all_queues`.
+pub fn pause_all_queues() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_put(ALL_PAUSED_KEY, "1", PAUSE_SECONDS)?
+}
+
+/// Ends `pause_all_queues`. A queue paused by name stays paused.
+pub fn continue_all_queues() needs { sql.Db } fails { sql.Error } {
+    cache_forget(ALL_PAUSED_KEY)?
+}
+
+/// What `clear_queue` did.
+@derive(Copy)
+pub struct Cleared {
+    pub deleted: i64
+    /// Jobs a worker has in hand, which stay.
+    pub in_hand: i64
+}
+
+/// Deletes the jobs waiting on `queue`: ready, delayed or to be tried again.
+/// Failed jobs stay (`flush_failed` deletes those). So does a job a worker has
+/// in hand, as its id would be free for a new job that the worker would then
+/// settle as its own. A deleted unique job's claim is given up; a deleted job's
+/// chain is dropped, and its batch is left unfinished.
+pub fn clear_queue(queue: str) -> Cleared needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // An app without the column has the one queue.
+    let named = has_column("jobs", "queue")?
+    if !named && queue != "default" { return Cleared { deleted: 0, in_hand: 0 } }
+    // A job whose worker died is a failure, not a waiting job.
+    fail_lost_jobs(false)?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    sql.tx_write(|mut tx: sql.Tx| -> Cleared {
+        provide { sql.InTx(tx.id()) } {
+            let on_queue = if named { sql"queue = $queue" } else { sql"1 = 1" }
+            let gone = sql"DELETE FROM jobs WHERE $on_queue AND NOT (attempts >= max_tries AND available <= $now) AND NOT (attempts > 0 AND error = '' AND available > $now) RETURNING id AS number, unique_key, available".returning_all<Claimant>()?
+            let deleted = gone.len().to_i64()
+            for job in gone {
+                if !job.unique_key.is_empty() { release_claim_of(job.unique_key, job.number)? }
+            }
+            let still = if named { sql"queue = $queue" } else { sql"1 = 1" }
+            let in_hand = sql"SELECT COUNT(*) FROM jobs WHERE $still AND attempts > 0 AND error = '' AND available > $now".scalar<i64>()?
+            Cleared { deleted, in_hand }
+        }
+    })?
+}
+
+/// What `retry_batch` did.
+pub enum BatchRetry {
+    /// No batch has the id.
+    Unknown
+    /// Cancelled, by `cancel_batch` or by a failure without `allow_failures`:
+    /// nothing was retried.
+    Cancelled
+    /// `retried` jobs were queued again; `stayed` could not be (see `retry_job`).
+    Retried { retried: i64, stayed: Vec<i64> }
+}
+
+/// Gives the failed jobs of batch `id` their tries again, as `retry_job` does.
+/// Needs `queue_migrations`.
+pub fn retry_batch(id: i64) -> BatchRetry needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // A job lost on its last try has failed, and may cancel the batch.
+    fail_lost_jobs(false)?
+    let .Some(batch) = find_batch(id)? else { return .Unknown }
+    if batch.is_cancelled() { return .Cancelled }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let failed = sql"SELECT id AS number FROM jobs WHERE batch = $id AND attempts >= max_tries AND available <= $now ORDER BY id".query_as<CachedNumber>()?
+    let retried: i64 = 0
+    let stayed: Vec<i64> = []
+    for job in failed {
+        if retry_job(job.number)? { retried += 1 } else { stayed.push(job.number) }
+    }
+    .Retried { retried, stayed }
+}
+
+/// The commands `queue:pause <queue>|--all`, `queue:continue <queue>|--all`,
+/// `queue:clear [--queue=name] [--force]` and `queue:retry-batch <id...>`.
+/// Prints what was done, and answers `false` when `queue:clear` was not
+/// confirmed (see `confirm_to_proceed`) or a batch's jobs could not be retried.
+pub fn queue_command(args: Vec<str>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.Malformed } {
+    let command = args.get_cloned(0) ?? ""
+    if command == "queue:pause" || command == "queue:continue" {
+        let target = args.get_cloned(1) ?? ""
+        if args.len() != 2 || target.is_empty() || (target.starts_with("-") && target != "--all") { fail std.Malformed { at: 1 } }
+        if command == "queue:pause" {
+            if target == "--all" {
+                pause_all_queues()?
+                std.sys.Stdio.eprintln("all queues paused")
+            } else {
+                if !pause_queue(target)? { fail std.Malformed { at: 1 } }
+                std.sys.Stdio.eprintln("queue `$target` paused")
+            }
+        } else if target == "--all" {
+            continue_all_queues()?
+            std.sys.Stdio.eprintln("all queues resumed")
+            let named = paused_queues()?.queues
+            if !named.is_empty() { std.sys.Stdio.eprintln("still paused by name: ${std.text.join(named, ", ")}") }
+        } else {
+            if continue_queue(target)? {
+                std.sys.Stdio.eprintln("queue `$target` resumed")
+            } else {
+                std.sys.Stdio.eprintln("queue `$target` is not paused")
+            }
+            if paused_queues()?.all { std.sys.Stdio.eprintln("all queues are still paused: continue them with `queue:continue --all`") }
+        }
+    } else if command == "queue:clear" {
+        let queue = "default"
+        for i in 1..args.len() {
+            let arg = args[i].clone()
+            if arg == "--force" { continue }
+            let parts = arg.split("=")
+            if parts.len() != 2 || parts[0].clone() != "--queue" || parts[1].clone().is_empty() { fail std.Malformed { at: i } }
+            queue = parts[1].clone()
+        }
+        if !confirm_to_proceed(args) { return false }
+        let cleared = clear_queue(queue)?
+        std.sys.Stdio.eprintln("${cleared.deleted} job(s) cleared from queue `$queue`")
+        if cleared.in_hand > 0 { std.sys.Stdio.eprintln("${cleared.in_hand} left: a worker has them in hand") }
+    } else if command == "queue:retry-batch" {
+        if args.len() < 2 { fail std.Malformed { at: 1 } }
+        let worked = true
+        for i in 1..args.len() {
+            let given = args[i].clone()
+            let id: i64 = try { std.num.parse_i64(given)? } catch {
+                std.Overflow { .. } => 0
+                std.Malformed { .. } => 0
+            }
+            match retry_batch(id)? {
+                .Unknown => {
+                    std.sys.Stdio.eprintln("no batch has the ID `$given`")
+                    worked = false
+                }
+                .Cancelled => {
+                    std.sys.Stdio.eprintln("batch $id was cancelled, so its failed jobs can't be retried")
+                    worked = false
+                }
+                .Retried { retried, stayed } => {
+                    if retried > 0 { std.sys.Stdio.eprintln("$retried failed job(s) of batch $id queued again") }
+                    if retried == 0 && stayed.is_empty() { std.sys.Stdio.eprintln("batch $id has no failed jobs") }
+                    for job in stayed {
+                        std.sys.Stdio.eprintln("job $job stays failed: another dispatch holds its unique claim, or it is still running")
+                        worked = false
+                    }
+                }
+            }
+        }
+        return worked
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+    true
+}
+"## },
         File { path: "vendor/marrow/queue/payloads.blood", text: r##"namespace marrow
 
 // Typed job data, encrypted job payloads and running a job at once.
@@ -30331,7 +30577,8 @@ fn kept_queue(id: i64) -> str needs { sql.Db } fails { sql.Error } {
     sql"SELECT queue FROM jobs WHERE id = $id".scalar_opt<str>()? ?? "default"
 }
 
-/// Takes the oldest job that is ready, hiding it from other workers.
+/// Takes the oldest job that is ready, hiding it from other workers. Like
+/// `reserve_from`, it passes over paused queues (`pause_queue`).
 pub fn reserve_job() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     loop {
         let .Some(job) = next_ready()? else { return .None }
@@ -30343,6 +30590,9 @@ pub fn reserve_job() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.
 
 fn next_ready() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     fail_lost_jobs(false)?
+    let paused = paused_queues()?
+    if paused.all { return .None }
+    if !paused.queues.is_empty() { return next_ready_outside(paused.queues)? }
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let until = now + RESERVE_SECONDS
     // PostgreSQL has to be told that workers skip each other's job, or two
@@ -30353,6 +30603,21 @@ fn next_ready() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error
         sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE available <= $now AND attempts < max_tries ORDER BY id LIMIT 1) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout"
     }
     take.returning_opt<Job>()?
+}
+
+/// `next_ready` while the queues of `held` are paused: the oldest ready job of
+/// the others.
+fn next_ready_outside(held: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // An app without the column has the one queue.
+    let named = has_column("jobs", "queue")?
+    if !named && held.contains("default") { return .None }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let until = now + RESERVE_SECONDS
+    loop {
+        let paused = if named { sql.in_list(sql.ident("queue"), held.view_of()) } else { sql"1 = 0" }
+        let .Some(id) = sql"SELECT id FROM jobs WHERE available <= $now AND attempts < max_tries AND NOT ($paused) ORDER BY id LIMIT 1".scalar_opt<i64>()? else { return .None }
+        if sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = $id AND available <= $now AND attempts < max_tries RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout".returning_opt<Job>()? is .Some(job) { return .Some(job) }
+    }
 }
 
 /// `reserve_job` for named queues, the first named first: a later queue is
@@ -30369,7 +30634,10 @@ fn next_ready_from(queues: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Cloc
     fail_lost_jobs(true)?
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let until = now + RESERVE_SECONDS
+    let paused = paused_queues()?
+    if paused.all { return .None }
     for queue in queues {
+        if paused.queues.contains(queue) { continue }
         let take = if on_postgres() {
             sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE queue = $queue AND available <= $now AND attempts < max_tries ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout"
         } else {
@@ -30384,8 +30652,12 @@ fn next_ready_from(queues: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Cloc
 /// may have been taken for a newer job since. A claim with no owner was made by
 /// an earlier Marrow.
 fn release_claim(job: Job) needs { sql.Db } fails { sql.Error } {
-    let key = "marrow_lock:${job.unique_key}"
-    let owner = "${job.id}"
+    release_claim_of(job.unique_key, job.id)?
+}
+
+fn release_claim_of(unique_key: str, id: i64) needs { sql.Db } fails { sql.Error } {
+    let key = "marrow_lock:$unique_key"
+    let owner = "$id"
     let _ = sql"DELETE FROM cache WHERE key = $key AND (value = $owner OR value = '')".exec()?
 }
 
@@ -30835,10 +31107,41 @@ pub struct ScheduleRun {
     position: u64
     /// The minute, counted from 1970, that the run is for.
     minute: i64
+    /// The `schedule:interrupt` signal as the run first read it.
+    signal: Option<str>
+    interrupted: bool
 }
 
 const NEVER: i64 = 9_000_000_000_000_000_000
 const SECOND: i64 = 1_000_000_000
+
+/// Kept by `cache_flush`, as every `marrow_job:` key is.
+const INTERRUPT_KEY: str = "marrow_job:schedule-interrupt"
+
+/// Tells every `schedule:run` in progress on this database to stop repeating
+/// its `every_seconds` tasks, so that a deploy need not wait out the minute.
+/// Tasks due this minute still run once, and the next run is not affected.
+pub fn interrupt_schedule() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // Kept well past the end of any run it interrupts.
+    cache_put(INTERRUPT_KEY, "${std.sys.Clock.wall().ns}", 3600)?
+}
+
+/// Whether `interrupt_schedule` was called since the run first looked. A look
+/// that fails is reported, and the run goes on.
+fn ScheduleRun.was_interrupted(mut run: ScheduleRun) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    if run.interrupted { return true }
+    try {
+        let found = cache_get(INTERRUPT_KEY)? ?? ""
+        if run.signal is .Some(first) {
+            run.interrupted = !found.is_empty() && found != first
+        } else {
+            run.signal = .Some(found)
+        }
+    } catch {
+        e => std.sys.Stdio.eprintln("could not look for schedule:interrupt: $e")
+    }
+    run.interrupted
+}
 
 /// Picks out what is due now: by expression and windows, on each task's own
 /// clock, in this environment. A task that can never be judged is named on
@@ -30846,7 +31149,7 @@ const SECOND: i64 = 1_000_000_000
 pub fn schedule_run(tasks: Vec<Task>) -> ScheduleRun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let now = std.sys.Clock.wall().ns / SECOND
     let env = app_environment()
-    let run = ScheduleRun { tasks: [], next_at: [], elected: [], position: 0, minute: now / 60 }
+    let run = ScheduleRun { tasks: [], next_at: [], elected: [], position: 0, minute: now / 60, signal: .None, interrupted: false }
     for task in tasks {
         if !task.environments.is_empty() && !task.environments.contains(env) { continue }
         if !valid_repeat(task.every_seconds) {
@@ -30871,8 +31174,15 @@ pub fn schedule_run(tasks: Vec<Task>) -> ScheduleRun needs { std.sys.Clock, std.
 }
 
 /// The next task to try: each due one in turn, then whichever repeats next,
-/// after waiting for its time. `.None` ends the run.
-pub fn ScheduleRun.next_due(mut run: ScheduleRun) -> Option<Task> needs { std.sys.Clock } {
+/// after waiting for its time. `.None` ends the run. After
+/// `interrupt_schedule` there are no more repeats.
+pub fn ScheduleRun.next_due(mut run: ScheduleRun) -> Option<Task> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    let repeats = false
+    for i in 0..run.tasks.len() {
+        if run.tasks[i].every_seconds != 0 { repeats = true }
+    }
+    // Looked for before the first task, so that one sent during it counts.
+    let stop = repeats && run.was_interrupted()
     let chosen = run.position
     if chosen < run.tasks.len() {
         run.position += 1
@@ -30884,13 +31194,20 @@ pub fn ScheduleRun.next_due(mut run: ScheduleRun) -> Option<Task> needs { std.sy
                 chosen = i
             }
         }
-        if soonest == NEVER { return .None }
+        if soonest == NEVER || stop { return .None }
         let now = std.sys.Clock.wall().ns
         let at = if soonest > now { soonest } else { now }
         // The next minute's run has the turns from there on.
         let end = (run.minute + 1) * 60 * SECOND
         if at >= end { return .None }
-        if at > now { std.sys.Clock.sleep(std.time.nanos((at - now).to_u64())) }
+        // A second at a time, so that an interrupt ends the wait.
+        let left = at - now
+        while left > 0 {
+            let step = if left > SECOND { SECOND } else { left }
+            std.sys.Clock.sleep(std.time.nanos(step.to_u64()))
+            left -= step
+            if run.was_interrupted() { return .None }
+        }
         if std.sys.Clock.wall().ns >= end { return .None }
     }
     let every = run.tasks[chosen].every_seconds

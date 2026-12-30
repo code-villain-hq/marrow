@@ -425,7 +425,8 @@ fn kept_queue(id: i64) -> str needs { sql.Db } fails { sql.Error } {
     sql"SELECT queue FROM jobs WHERE id = $id".scalar_opt<str>()? ?? "default"
 }
 
-/// Takes the oldest job that is ready, hiding it from other workers.
+/// Takes the oldest job that is ready, hiding it from other workers. Like
+/// `reserve_from`, it passes over paused queues (`pause_queue`).
 pub fn reserve_job() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     loop {
         let .Some(job) = next_ready()? else { return .None }
@@ -437,6 +438,9 @@ pub fn reserve_job() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.
 
 fn next_ready() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     fail_lost_jobs(false)?
+    let paused = paused_queues()?
+    if paused.all { return .None }
+    if !paused.queues.is_empty() { return next_ready_outside(paused.queues)? }
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let until = now + RESERVE_SECONDS
     // PostgreSQL has to be told that workers skip each other's job, or two
@@ -447,6 +451,21 @@ fn next_ready() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error
         sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE available <= $now AND attempts < max_tries ORDER BY id LIMIT 1) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout"
     }
     take.returning_opt<Job>()?
+}
+
+/// `next_ready` while the queues of `held` are paused: the oldest ready job of
+/// the others.
+fn next_ready_outside(held: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // An app without the column has the one queue.
+    let named = has_column("jobs", "queue")?
+    if !named && held.contains("default") { return .None }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let until = now + RESERVE_SECONDS
+    loop {
+        let paused = if named { sql.in_list(sql.ident("queue"), held.view_of()) } else { sql"1 = 0" }
+        let .Some(id) = sql"SELECT id FROM jobs WHERE available <= $now AND attempts < max_tries AND NOT ($paused) ORDER BY id LIMIT 1".scalar_opt<i64>()? else { return .None }
+        if sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = $id AND available <= $now AND attempts < max_tries RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout".returning_opt<Job>()? is .Some(job) { return .Some(job) }
+    }
 }
 
 /// `reserve_job` for named queues, the first named first: a later queue is
@@ -463,7 +482,10 @@ fn next_ready_from(queues: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Cloc
     fail_lost_jobs(true)?
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let until = now + RESERVE_SECONDS
+    let paused = paused_queues()?
+    if paused.all { return .None }
     for queue in queues {
+        if paused.queues.contains(queue) { continue }
         let take = if on_postgres() {
             sql"UPDATE jobs SET attempts = attempts + 1, available = $until, error = '' WHERE id = (SELECT id FROM jobs WHERE queue = $queue AND available <= $now AND attempts < max_tries ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout"
         } else {
@@ -478,8 +500,12 @@ fn next_ready_from(queues: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Cloc
 /// may have been taken for a newer job since. A claim with no owner was made by
 /// an earlier Marrow.
 fn release_claim(job: Job) needs { sql.Db } fails { sql.Error } {
-    let key = "marrow_lock:${job.unique_key}"
-    let owner = "${job.id}"
+    release_claim_of(job.unique_key, job.id)?
+}
+
+fn release_claim_of(unique_key: str, id: i64) needs { sql.Db } fails { sql.Error } {
+    let key = "marrow_lock:$unique_key"
+    let owner = "$id"
     let _ = sql"DELETE FROM cache WHERE key = $key AND (value = $owner OR value = '')".exec()?
 }
 

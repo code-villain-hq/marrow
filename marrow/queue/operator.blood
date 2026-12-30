@@ -1,0 +1,229 @@
+namespace marrow
+
+// What an operator does to a running queue: pause and continue it, clear it,
+// and retry a batch's failed jobs.
+//
+// Pauses are kept in the `cache` table of the database in use, under keys
+// `cache_flush` keeps, so every worker on that database sees them.
+
+/// The paused queue names, separated by commas.
+const PAUSED_KEY: str = "marrow_job:paused"
+
+/// Set while every queue is paused, apart from the names.
+const ALL_PAUSED_KEY: str = "marrow_job:paused-all"
+
+/// Ten years, as for `restart_workers`.
+const PAUSE_SECONDS: i64 = 315_360_000
+
+/// Which queues are paused.
+pub struct Paused {
+    pub all: bool
+    pub queues: Vec<str>
+}
+
+pub fn paused_queues() -> Paused needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let found = cache_many([ALL_PAUSED_KEY, PAUSED_KEY])?
+    let all = found.get_cloned(0) ?? .None
+    let names = found.get_cloned(1) ?? .None
+    Paused { all: all.is_some(), queues: names_of(names) }
+}
+
+fn names_of(kept: Option<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    if kept is .Some(list) {
+        for name in list.split(",") {
+            if !name.is_empty() { names.push(name.clone()) }
+        }
+    }
+    names
+}
+
+/// Stops workers from taking jobs of `queue`, until `continue_queue`. A job a
+/// worker has in hand is finished, and jobs are still queued. A name is not
+/// empty and has no comma: `false` pauses nothing.
+pub fn pause_queue(queue: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if queue.is_empty() || queue.contains(",") { return false }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            // Or two pauses at once would each write a list without the other's.
+            lock_for_transaction(PAUSED_KEY)?
+            let names = names_of(cache_get(PAUSED_KEY)?)
+            if !names.contains(queue) {
+                names.push(queue.clone())
+                cache_put(PAUSED_KEY, std.text.join(names, ","), PAUSE_SECONDS)?
+            }
+        }
+    })?
+    true
+}
+
+/// Lets workers take the jobs of `queue` again, and says whether it was
+/// paused. It stays held while every queue is paused.
+pub fn continue_queue(queue: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            lock_for_transaction(PAUSED_KEY)?
+            let names = names_of(cache_get(PAUSED_KEY)?)
+            if !names.contains(queue) { false } else {
+                let left = names.filter { name => name != queue }
+                if left.is_empty() {
+                    cache_forget(PAUSED_KEY)?
+                } else {
+                    cache_put(PAUSED_KEY, std.text.join(left, ","), PAUSE_SECONDS)?
+                }
+                true
+            }
+        }
+    })?
+}
+
+/// Stops workers from taking any job, until `continue_all_queues`.
+pub fn pause_all_queues() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    cache_put(ALL_PAUSED_KEY, "1", PAUSE_SECONDS)?
+}
+
+/// Ends `pause_all_queues`. A queue paused by name stays paused.
+pub fn continue_all_queues() needs { sql.Db } fails { sql.Error } {
+    cache_forget(ALL_PAUSED_KEY)?
+}
+
+/// What `clear_queue` did.
+@derive(Copy)
+pub struct Cleared {
+    pub deleted: i64
+    /// Jobs a worker has in hand, which stay.
+    pub in_hand: i64
+}
+
+/// Deletes the jobs waiting on `queue`: ready, delayed or to be tried again.
+/// Failed jobs stay (`flush_failed` deletes those). So does a job a worker has
+/// in hand, as its id would be free for a new job that the worker would then
+/// settle as its own. A deleted unique job's claim is given up; a deleted job's
+/// chain is dropped, and its batch is left unfinished.
+pub fn clear_queue(queue: str) -> Cleared needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // An app without the column has the one queue.
+    let named = has_column("jobs", "queue")?
+    if !named && queue != "default" { return Cleared { deleted: 0, in_hand: 0 } }
+    // A job whose worker died is a failure, not a waiting job.
+    fail_lost_jobs(false)?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    sql.tx_write(|mut tx: sql.Tx| -> Cleared {
+        provide { sql.InTx(tx.id()) } {
+            let on_queue = if named { sql"queue = $queue" } else { sql"1 = 1" }
+            let gone = sql"DELETE FROM jobs WHERE $on_queue AND NOT (attempts >= max_tries AND available <= $now) AND NOT (attempts > 0 AND error = '' AND available > $now) RETURNING id AS number, unique_key, available".returning_all<Claimant>()?
+            let deleted = gone.len().to_i64()
+            for job in gone {
+                if !job.unique_key.is_empty() { release_claim_of(job.unique_key, job.number)? }
+            }
+            let still = if named { sql"queue = $queue" } else { sql"1 = 1" }
+            let in_hand = sql"SELECT COUNT(*) FROM jobs WHERE $still AND attempts > 0 AND error = '' AND available > $now".scalar<i64>()?
+            Cleared { deleted, in_hand }
+        }
+    })?
+}
+
+/// What `retry_batch` did.
+pub enum BatchRetry {
+    /// No batch has the id.
+    Unknown
+    /// Cancelled, by `cancel_batch` or by a failure without `allow_failures`:
+    /// nothing was retried.
+    Cancelled
+    /// `retried` jobs were queued again; `stayed` could not be (see `retry_job`).
+    Retried { retried: i64, stayed: Vec<i64> }
+}
+
+/// Gives the failed jobs of batch `id` their tries again, as `retry_job` does.
+/// Needs `queue_migrations`.
+pub fn retry_batch(id: i64) -> BatchRetry needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // A job lost on its last try has failed, and may cancel the batch.
+    fail_lost_jobs(false)?
+    let .Some(batch) = find_batch(id)? else { return .Unknown }
+    if batch.is_cancelled() { return .Cancelled }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let failed = sql"SELECT id AS number FROM jobs WHERE batch = $id AND attempts >= max_tries AND available <= $now ORDER BY id".query_as<CachedNumber>()?
+    let retried: i64 = 0
+    let stayed: Vec<i64> = []
+    for job in failed {
+        if retry_job(job.number)? { retried += 1 } else { stayed.push(job.number) }
+    }
+    .Retried { retried, stayed }
+}
+
+/// The commands `queue:pause <queue>|--all`, `queue:continue <queue>|--all`,
+/// `queue:clear [--queue=name] [--force]` and `queue:retry-batch <id...>`.
+/// Prints what was done, and answers `false` when `queue:clear` was not
+/// confirmed (see `confirm_to_proceed`) or a batch's jobs could not be retried.
+pub fn queue_command(args: Vec<str>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.Malformed } {
+    let command = args.get_cloned(0) ?? ""
+    if command == "queue:pause" || command == "queue:continue" {
+        let target = args.get_cloned(1) ?? ""
+        if args.len() != 2 || target.is_empty() || (target.starts_with("-") && target != "--all") { fail std.Malformed { at: 1 } }
+        if command == "queue:pause" {
+            if target == "--all" {
+                pause_all_queues()?
+                std.sys.Stdio.eprintln("all queues paused")
+            } else {
+                if !pause_queue(target)? { fail std.Malformed { at: 1 } }
+                std.sys.Stdio.eprintln("queue `$target` paused")
+            }
+        } else if target == "--all" {
+            continue_all_queues()?
+            std.sys.Stdio.eprintln("all queues resumed")
+            let named = paused_queues()?.queues
+            if !named.is_empty() { std.sys.Stdio.eprintln("still paused by name: ${std.text.join(named, ", ")}") }
+        } else {
+            if continue_queue(target)? {
+                std.sys.Stdio.eprintln("queue `$target` resumed")
+            } else {
+                std.sys.Stdio.eprintln("queue `$target` is not paused")
+            }
+            if paused_queues()?.all { std.sys.Stdio.eprintln("all queues are still paused: continue them with `queue:continue --all`") }
+        }
+    } else if command == "queue:clear" {
+        let queue = "default"
+        for i in 1..args.len() {
+            let arg = args[i].clone()
+            if arg == "--force" { continue }
+            let parts = arg.split("=")
+            if parts.len() != 2 || parts[0].clone() != "--queue" || parts[1].clone().is_empty() { fail std.Malformed { at: i } }
+            queue = parts[1].clone()
+        }
+        if !confirm_to_proceed(args) { return false }
+        let cleared = clear_queue(queue)?
+        std.sys.Stdio.eprintln("${cleared.deleted} job(s) cleared from queue `$queue`")
+        if cleared.in_hand > 0 { std.sys.Stdio.eprintln("${cleared.in_hand} left: a worker has them in hand") }
+    } else if command == "queue:retry-batch" {
+        if args.len() < 2 { fail std.Malformed { at: 1 } }
+        let worked = true
+        for i in 1..args.len() {
+            let given = args[i].clone()
+            let id: i64 = try { std.num.parse_i64(given)? } catch {
+                std.Overflow { .. } => 0
+                std.Malformed { .. } => 0
+            }
+            match retry_batch(id)? {
+                .Unknown => {
+                    std.sys.Stdio.eprintln("no batch has the ID `$given`")
+                    worked = false
+                }
+                .Cancelled => {
+                    std.sys.Stdio.eprintln("batch $id was cancelled, so its failed jobs can't be retried")
+                    worked = false
+                }
+                .Retried { retried, stayed } => {
+                    if retried > 0 { std.sys.Stdio.eprintln("$retried failed job(s) of batch $id queued again") }
+                    if retried == 0 && stayed.is_empty() { std.sys.Stdio.eprintln("batch $id has no failed jobs") }
+                    for job in stayed {
+                        std.sys.Stdio.eprintln("job $job stays failed: another dispatch holds its unique claim, or it is still running")
+                        worked = false
+                    }
+                }
+            }
+        }
+        return worked
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+    true
+}

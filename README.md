@@ -80,6 +80,7 @@ blood run -- migrate:fresh --force   # delete every table and migrate again
 blood run -- migrate:refresh --force # undo every migration (or --step=N) and run them again
 blood run -- queue:work          # or queue:drain
 blood run -- queue:restart       # after a deploy: workers stop, to be started again
+blood run -- queue:pause mail    # or --all; queue:continue takes jobs again
 blood run -- schedule:run        # from cron, once a minute
 blood run -- schedule:work       # or this instead of cron
 blood run -- schedule:list       # the tasks and their next runs
@@ -526,7 +527,7 @@ Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `ca
 
 **Prefixes.** `marrow.prefixed_cache("shop:")` has `put`, `get`, `many`, `decrement`, `remember`, `flush` and the rest, under that prefix; its `flush` removes only its own entries. There is no app-wide prefix setting: each app keeps its cache in its own database.
 
-**Upkeep.** `blood run -- cache:clear [--prefix=P]` (or `cache_flush`) empties the cache. Held locks (`lock`, unique jobs, `without_overlapping`, scheduled tasks), what running jobs asked of the queue and a `queue:restart` stay; rate limits are in another table and are not touched. Expired entries are never read but stay in the table until `cache:prune` (or `cache_prune`) deletes them: run it from cron, or call `marrow.cache_prune` in a scheduled task. **Apps made earlier** add the two commands by copying the `cache:clear` branch from `starter/main.blood`.
+**Upkeep.** `blood run -- cache:clear [--prefix=P]` (or `cache_flush`) empties the cache. Held locks (`lock`, unique jobs, `without_overlapping`, scheduled tasks), what running jobs asked of the queue, a `queue:restart`, paused queues and a `schedule:interrupt` stay; rate limits are in another table and are not touched. Expired entries are never read but stay in the table until `cache:prune` (or `cache_prune`) deletes them: run it from cron, or call `marrow.cache_prune` in a scheduled task. **Apps made earlier** add the two commands by copying the `cache:clear` branch from `starter/main.blood`.
 
 **Stale-while-revalidate.** `marrow.cache_flexible("stats", 60, 600, || -> i64 { count() })` keeps a value for ten minutes and calls it fresh for one. After that, one caller makes it again while the others still get the old one. Unlike Laravel, that caller waits for it: Blood cannot run work after a response.
 
@@ -1178,7 +1179,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - `token:create <email> <name> <days>` makes a token that expires.
 - `console/schedule.blood` lists the tasks in `tasks()` and runs each by name in `run_task`, which answers `.None` when it worked and `.Some(reason)` when it did not. A task is `marrow.Task { name: "report", cron: "0 8 * * 1" }`. An expression that cannot be read is never due; `marrow.cron_valid` checks one in a test.
 - `zone: "Europe/Berlin"` reads the expression on that zone's clock, daylight saving included, from the server's `/usr/share/zoneinfo` (a server without it names the task on stderr and never runs it). A time the clock jumps over is not made up for. When the clock is put back, a task tied to some hours runs once, and one that runs every hour runs in both. `offset: 120` is a fixed two hours ahead of UTC, `-300` five behind.
-- `every_seconds: 10` (a divisor of 60) repeats the task in each minute `cron` names. `schedule:run` then stays until the minute ends, so `schedule:work` may wait up to a minute after Ctrl+C. Tasks run one after another: a slow one delays the rest, and a missed turn is not made up for. There is no `schedule:interrupt`.
+- `every_seconds: 10` (a divisor of 60) repeats the task in each minute `cron` names. `schedule:run` then stays until the minute ends, so `schedule:work` may wait up to a minute after Ctrl+C. Tasks run one after another: a slow one delays the rest, and a missed turn is not made up for. `schedule:interrupt` (after a deploy) makes every `schedule:run` in progress on the database stop repeating: tasks due that minute still run once, a task already running finishes, and later runs are not affected. In your own loop it needs nothing: `next_due` answers `.None`. Apps made earlier copy that command's branch from `starter/main.blood`.
 - `between: "08:00-17:00"` and `unless_between:` are read on the task's clock. For other conditions, `wanted(name)` in `console/schedule.blood` answers `false` to skip a run (`marrow.weekdays()` and the like are UTC).
 - `environments: ["production"]` runs the task only where `APP_ENV` is one of these. **Unset counts as `production`.**
 - `job: "log"` (with `payload`, `queue`) queues a job, `command: ["cache:prune"]` runs a command of the app, `exec: [program, args..]` a program, `shell: "..."` a `/bin/sh` line. Such a task needs no branch in `run_task`; `overlap` on a `job` covers the queueing only.
@@ -1493,6 +1494,13 @@ Call `marrow.dispatch("report", payload, delay)?` from a handler, after the writ
 `queue:work` runs jobs until it is told to stop; `queue:drain` stops once nothing is ready. SIGINT (Ctrl+C) and SIGTERM let the job in hand finish first; `kill -9` does not. Both take `--stop-when-empty`, `--sleep=3` (seconds between looks, 1 unless given), `--max-jobs=500` and `--max-time=3600`; a worker under a supervisor that restarts it can use the last two to start afresh now and then. Apps made earlier copy `work` and `run_job` from `starter/main.blood`.
 
 **After a deploy**, `queue:restart` tells every worker on the database to stop once its job is done, so that the supervisor starts it on the new code. It does not start anything itself. A worker started after the command is not affected.
+
+**Pause, clear, retry a batch.**
+
+- `queue:pause mail` stops every worker on the database from taking jobs of that queue, and `queue:pause --all` any job, the server's `background` queue included, until `queue:continue mail` or `queue:continue --all`. Jobs are still queued, and one in hand is finished. The two kinds are separate: `--all` leaves a queue paused by name paused. A `--stop-when-empty` worker whose queues are all paused stops. In code: `marrow.pause_queue`, `continue_queue`, `pause_all_queues`, `continue_all_queues`, `paused_queues`.
+- `queue:clear [--queue=mail]` (the `default` queue unless named; asks in production, `--force` skips) **deletes** the jobs waiting there: ready, delayed and to be tried again. Failed jobs stay, and so do jobs a worker has in hand (unlike Laravel), which may then be tried again. A deleted unique job gives up its claim; its chain is dropped, and its batch is left unfinished (`queue:prune-batches --unfinished=N`).
+- `queue:retry-batch 3 4` queues the failed jobs of those batches again. As in Laravel Rust, a cancelled batch is refused, and without `allow_failures` the first failure cancels one (`queue:retry <id>` still works on its jobs).
+- None takes a connection: they act on the database in use. For a held connection call the functions inside `provide { marrow.On("mail") } { .. }`. Apps made earlier copy these commands' branch from `starter/main.blood`.
 
 **Rate limits and sign-in under load.** `all.append_move(marrow.limit_index_migrations(35))`, after `limit_migrations`, adds indexes to `rate_hits` and `login_attempts`, so counting a use does not read the whole table. New apps have it; without it the limits are the same, only slower as the tables grow.
 

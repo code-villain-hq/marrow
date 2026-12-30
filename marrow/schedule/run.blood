@@ -22,10 +22,41 @@ pub struct ScheduleRun {
     position: u64
     /// The minute, counted from 1970, that the run is for.
     minute: i64
+    /// The `schedule:interrupt` signal as the run first read it.
+    signal: Option<str>
+    interrupted: bool
 }
 
 const NEVER: i64 = 9_000_000_000_000_000_000
 const SECOND: i64 = 1_000_000_000
+
+/// Kept by `cache_flush`, as every `marrow_job:` key is.
+const INTERRUPT_KEY: str = "marrow_job:schedule-interrupt"
+
+/// Tells every `schedule:run` in progress on this database to stop repeating
+/// its `every_seconds` tasks, so that a deploy need not wait out the minute.
+/// Tasks due this minute still run once, and the next run is not affected.
+pub fn interrupt_schedule() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // Kept well past the end of any run it interrupts.
+    cache_put(INTERRUPT_KEY, "${std.sys.Clock.wall().ns}", 3600)?
+}
+
+/// Whether `interrupt_schedule` was called since the run first looked. A look
+/// that fails is reported, and the run goes on.
+fn ScheduleRun.was_interrupted(mut run: ScheduleRun) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    if run.interrupted { return true }
+    try {
+        let found = cache_get(INTERRUPT_KEY)? ?? ""
+        if run.signal is .Some(first) {
+            run.interrupted = !found.is_empty() && found != first
+        } else {
+            run.signal = .Some(found)
+        }
+    } catch {
+        e => std.sys.Stdio.eprintln("could not look for schedule:interrupt: $e")
+    }
+    run.interrupted
+}
 
 /// Picks out what is due now: by expression and windows, on each task's own
 /// clock, in this environment. A task that can never be judged is named on
@@ -33,7 +64,7 @@ const SECOND: i64 = 1_000_000_000
 pub fn schedule_run(tasks: Vec<Task>) -> ScheduleRun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let now = std.sys.Clock.wall().ns / SECOND
     let env = app_environment()
-    let run = ScheduleRun { tasks: [], next_at: [], elected: [], position: 0, minute: now / 60 }
+    let run = ScheduleRun { tasks: [], next_at: [], elected: [], position: 0, minute: now / 60, signal: .None, interrupted: false }
     for task in tasks {
         if !task.environments.is_empty() && !task.environments.contains(env) { continue }
         if !valid_repeat(task.every_seconds) {
@@ -58,8 +89,15 @@ pub fn schedule_run(tasks: Vec<Task>) -> ScheduleRun needs { std.sys.Clock, std.
 }
 
 /// The next task to try: each due one in turn, then whichever repeats next,
-/// after waiting for its time. `.None` ends the run.
-pub fn ScheduleRun.next_due(mut run: ScheduleRun) -> Option<Task> needs { std.sys.Clock } {
+/// after waiting for its time. `.None` ends the run. After
+/// `interrupt_schedule` there are no more repeats.
+pub fn ScheduleRun.next_due(mut run: ScheduleRun) -> Option<Task> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    let repeats = false
+    for i in 0..run.tasks.len() {
+        if run.tasks[i].every_seconds != 0 { repeats = true }
+    }
+    // Looked for before the first task, so that one sent during it counts.
+    let stop = repeats && run.was_interrupted()
     let chosen = run.position
     if chosen < run.tasks.len() {
         run.position += 1
@@ -71,13 +109,20 @@ pub fn ScheduleRun.next_due(mut run: ScheduleRun) -> Option<Task> needs { std.sy
                 chosen = i
             }
         }
-        if soonest == NEVER { return .None }
+        if soonest == NEVER || stop { return .None }
         let now = std.sys.Clock.wall().ns
         let at = if soonest > now { soonest } else { now }
         // The next minute's run has the turns from there on.
         let end = (run.minute + 1) * 60 * SECOND
         if at >= end { return .None }
-        if at > now { std.sys.Clock.sleep(std.time.nanos((at - now).to_u64())) }
+        // A second at a time, so that an interrupt ends the wait.
+        let left = at - now
+        while left > 0 {
+            let step = if left > SECOND { SECOND } else { left }
+            std.sys.Clock.sleep(std.time.nanos(step.to_u64()))
+            left -= step
+            if run.was_interrupted() { return .None }
+        }
         if std.sys.Clock.wall().ns >= end { return .None }
     }
     let every = run.tasks[chosen].every_seconds
