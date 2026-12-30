@@ -880,7 +880,7 @@ errors.min_kilobytes("cv", file, 1)                     // `max_kilobytes`
 errors.uuid("key", key, 7)                               // version 7 only
 ```
 
-Unlike the other rules, the new text and date rules **pass a blank value**, as Laravel's do: add `presence` to require the field. Dates are `YYYY-MM-DD` or RFC 3339, and "today" is the day in UTC.
+Unlike the other rules, the new text and date rules **pass a blank value**, as Laravel's do: add `presence` to require the field. Blank means empty or only spaces, tabs, line breaks, NUL or vertical tab, as in Laravel (`marrow.is_blank`); `presence`, the `required_*`, `prohibited*` and `filled` rules, `Params.filled`, optional `Input` fields and `blank_to_none` all use it. A form feed or a Unicode space counts as a value where nothing trimmed it first. Dates are `YYYY-MM-DD` or RFC 3339, and "today" is the day in UTC.
 
 In `exists` and `unique`, text that a number or UUID column cannot read, such as `seven`, matches no row, on PostgreSQL as on SQLite.
 
