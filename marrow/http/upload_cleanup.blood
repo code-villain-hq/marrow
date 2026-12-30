@@ -21,6 +21,8 @@ pub enum PruneRefused {
     /// The database has no tables, or names none of the uploads: probably not
     /// the one the files belong to.
     WrongDatabase,
+    /// Row security would keep rows that name files out of sight.
+    HiddenRows,
 }
 
 @derive(sql.Row)
@@ -34,7 +36,8 @@ struct StoredText {
 /// their names. With `pretend`, nothing is deleted.
 ///
 /// A file is in use when its name is found anywhere in a row, soft-deleted ones
-/// and JSON and blobs included. It reads the tables of this connection only, on
+/// and JSON, blobs and byte arrays included. It refuses where row security
+/// hides rows. It reads the tables of this connection only, on
 /// PostgreSQL those of the current schema, and cannot see a name that is stored
 /// encrypted or packed, or one kept outside the database.
 ///
@@ -94,6 +97,9 @@ fn read_uses(names: Vec<str>) -> Set<str> needs { sql.Db } fails { sql.Error, Pr
     let seen: Set<str> = Set.new()
     for table in found {
         let from = quoted_id(table)
+        if postgres && sql"SELECT CASE WHEN row_security_active(to_regclass(CAST($from AS TEXT))) THEN 1 ELSE 0 END".scalar<i64>()? == 1 {
+            fail PruneRefused.HiddenRows
+        }
         // PostgreSQL reads the name as SQL does, so capitals and spaces need
         // the quotes.
         for column in columns(if postgres { from.clone() } else { table.clone() })? {
@@ -119,9 +125,17 @@ fn read_uses(names: Vec<str>) -> Set<str> needs { sql.Db } fails { sql.Error, Pr
                 }
                 if postgres { continue }
             }
-            let text = if postgres { "" } else { " AND typeof($c) != 'blob'" }
-            for row in sql.frag("SELECT CAST($c AS TEXT) AS value FROM $from WHERE CAST($c AS TEXT) LIKE '%.%'$text").query_as<StoredText>()? {
+            // Not `LIKE`, which in SQLite stops at a NUL. PostgreSQL writes
+            // bytes in a `bytea[]`, a domain or a composite as hex, where the
+            // dot is `2e`.
+            let named = if postgres {
+                "position('.' in CAST($c AS TEXT)) > 0 OR position('2e' in CAST($c AS TEXT)) > 0"
+            } else {
+                "instr(CAST($c AS TEXT), '.') > 0 AND typeof($c) != 'blob'"
+            }
+            for row in sql.frag("SELECT CAST($c AS TEXT) AS value FROM $from WHERE $named").query_as<StoredText>()? {
                 note_stems(row.value, stems, mut seen)
+                if postgres { note_hex_stems(row.value, stems, mut seen) }
             }
         }
     }
@@ -146,6 +160,30 @@ fn note_stems(text: str, stems: Set<str>, mut seen: Set<str>) {
             if stems.contains(stem) { let _ = seen.insert(stem) }
         }
         run = 0
+    }
+}
+
+/// `note_stems` for text that spells bytes in hex.
+fn note_hex_stems(text: str, stems: Set<str>, mut seen: Set<str>) {
+    let digits = "0123456789abcdef"
+    // A stem is 32 bytes, so 64 hex digits, before the dot.
+    for dot in 64u64..text.len() {
+        if text.byte(dot) != '2' || dot + 1 >= text.len() || text.byte(dot + 1) != 'e' { continue }
+        let stem = ""
+        for pair in 0u64..32u64 {
+            let high = text.byte(dot - 64 + pair * 2)
+            let low = text.byte(dot - 63 + pair * 2)
+            // `0` to `9` are bytes 30 to 39, `a` to `f` are 61 to 66.
+            let value: u64 = if high == '3' && low >= '0' && low <= '9' {
+                (low - '0').to_u64()
+            } else if high == '6' && low >= '1' && low <= '6' {
+                (low - '1').to_u64() + 10
+            } else {
+                break
+            }
+            stem.push(digits[value..value + 1])
+        }
+        if stem.len() == 32 && stems.contains(stem) { let _ = seen.insert(stem) }
     }
 }
 
@@ -180,6 +218,7 @@ pub fn uploads_command(args: Vec<str>) needs { sql.Db, std.sys.Clock, std.sys.Fs
     } catch {
         PruneRefused.InTransaction => std.sys.Stdio.eprintln("nothing deleted: a transaction is open")
         PruneRefused.WrongDatabase => std.sys.Stdio.eprintln("nothing deleted: no record in this database names any of the uploads. Check DATABASE_URL, or pass --force")
+        PruneRefused.HiddenRows => std.sys.Stdio.eprintln("nothing deleted: row security hides rows from this role. Run it as the tables' owner or a role with BYPASSRLS")
         e => fail e
     }
 }

@@ -2275,7 +2275,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
     if route == AUTH + 2 { return .Some(login_form(mut session, config)) }
     if route == AUTH + 3 {
         if client_limited(req, config, "login", CLIENT_LOGINS)? {
-            session.events.push(AuthEvent.LoginThrottled { login: params(req).text("email").clone() })
+            session.events.push(AuthEvent.LoginThrottled { login: params(req).text(sign_in_field(config)).clone() })
             return .Some(too_many_attempts(session))
         }
         return .Some(login(req, mut session, config)?)
@@ -13689,6 +13689,8 @@ fn changes_schema(s: str) -> bool {
 fn read_as(kind: str, value: sql.Val) -> Fit {
     // PostgreSQL holds no text with a NUL in it.
     if value is .Text(text) && text.contains("\0") { return .Nothing }
+    // An array is written in braces, which its element's type does not read.
+    if kind.ends_with("[]") { return .Keep(value.clone()) }
     if kind == "bigint" { return whole_number(value, std.i64.MIN, std.i64.MAX) }
     if kind == "integer" { return whole_number(value, -2147483648, 2147483647) }
     if kind == "smallint" { return whole_number(value, -32768, 32767) }
@@ -15403,6 +15405,11 @@ pub fn count_keys<K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone>(ta
 ///
 ///     marrow.query("comments").load_keys<str, models.Comment>("post_id", ids, { c => c.post_id })?
 pub fn Select.load_keys<K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone, T: sql.Row + Clone>(move q: Select, column: str, ids: [K], key: (T) -> K) -> Map<K, Vec<T>> from {} needs { sql.Db } fails { sql.Error } {
+    q.load_filed<K, T>(column, ids, { row => .Some(key(row)) })?
+}
+
+/// `load_keys`, leaving out the rows for which `key` gives no parent.
+fn Select.load_filed<K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone, T: sql.Row + Clone>(move q: Select, column: str, ids: [K], key: (T) -> Option<K>) -> Map<K, Vec<T>> from {} needs { sql.Db } fails { sql.Error } {
     let found: Map<K, Vec<T>> = Map.new()
     if ids.is_empty() { return found }
     // As values of their own: what the query holds then borrows nothing of `ids`.
@@ -15434,35 +15441,27 @@ pub fn Select.load_keys<K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clo
     filed<K, T>(rows, values, key)?
 }
 
-/// The rows, which come sorted by parent, under the id each is for. The map's
-/// keys are read back from `ids`, so that it borrows nothing.
-fn filed<K: sql.FromVal + std.Eq + std.Hash + std.Clone, T: Clone>(rows: Vec<T>, ids: Vec<sql.Val>, key: (T) -> K) -> Map<K, Vec<T>> fails { sql.Error } {
+/// The rows, in the order they come, under the id each is for. The map's keys
+/// are read back from `ids`, so that it borrows nothing.
+fn filed<K: sql.FromVal + std.Eq + std.Hash + std.Clone, T: Clone>(rows: Vec<T>, ids: Vec<sql.Val>, key: (T) -> Option<K>) -> Map<K, Vec<T>> fails { sql.Error } {
     let places: Map<K, u64> = Map.new()
-    let at = 0u64
+    let groups: Vec<Vec<T>> = []
     for id in ids {
         let held: K = sql.FromVal.from_val(id.clone())?
-        places.insert(held, at)
-        at += 1
+        places.insert(held, groups.len())
+        let empty: Vec<T> = []
+        groups.push(empty)
+    }
+    // Rows of one parent need not follow each other: keys the database holds
+    // equal, as under NOCASE, sort together.
+    for row in rows {
+        if key(row.clone()) is .Some(parent) && places.lookup(parent) is .Some(place) { groups[place].push(row.clone()) }
     }
     let found: Map<K, Vec<T>> = Map.new()
-    let run: Vec<T> = []
-    let held: Option<u64> = .None
-    for row in rows {
-        let place = places.lookup(key(row.clone()))
-        if held is .Some(before) && !run.is_empty() {
-            let same = if place is .Some(now) { now == before } else { false }
-            if !same {
-                let done: K = sql.FromVal.from_val(ids[before].clone())?
-                found.insert(done, run)
-                run = []
-            }
-        }
-        held = place
-        if place is .Some(_) { run.push(row.clone()) }
-    }
-    if !run.is_empty() && held is .Some(last) {
-        let done: K = sql.FromVal.from_val(ids[last].clone())?
-        found.insert(done, run)
+    for place in 0u64..groups.len() {
+        if groups[place].is_empty() { continue }
+        let done: K = sql.FromVal.from_val(ids[place].clone())?
+        found.insert(done, groups[place].clone())
     }
     found
 }
@@ -15479,9 +15478,15 @@ pub fn Select.load_through_keys<O: sql.ToVal + sql.FromVal + std.Eq + std.Hash +
     for row in sql"SELECT id AS parent, $near AS total FROM $from WHERE $listed".query_as<KeyPair>()? {
         parents.insert(row.parent.read<M>()?, row.total.read<O>()?)
     }
-    // A row whose middle one is missing is filed under no id asked for.
-    let none: O = sql.FromVal.from_val(sql.ToVal.to_val(ids[0].clone())?)?
-    q.through(middle, far_key).load_keys<O, T>("$middle.$near_key", ids, { row => parents.lookup(key(row)) ?? none.clone() })?
+    // A row whose middle one is not among these is filed under none.
+    q.through(middle, far_key).load_filed<O, T>("$middle.$near_key", ids, { row => parent_of<M, O>(parents, key(row)) })?
+}
+
+fn parent_of<M: std.Eq + std.Hash, O: std.Clone>(parents: Map<M, O>, middle: M) -> Option<O> {
+    match parents.lookup(middle) {
+        .Some(parent) => .Some(parent.clone())
+        .None => .None
+    }
 }
 
 /// Every row of a `load_keys`, to load what belongs to them.
@@ -15563,8 +15568,7 @@ pub fn Relation.load_via<O: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Cl
     let near = column_ref("${middle.table}.$near_key")
     rows.selects = [sql"$id AS parent", sql"$near AS total"]
     for row in rows.all<KeyPair>()? { parents.insert(row.parent.read<M>()?, row.total.read<O>()?) }
-    let none: O = sql.FromVal.from_val(sql.ToVal.to_val(ids[0].clone())?)?
-    r.one_of_each().joined_through(middle, far_key, near_key).load_keys<O, T>("marrow_through.marrow_near", ids, { row => parents.lookup(key(row)) ?? none.clone() })?
+    r.one_of_each().joined_through(middle, far_key, near_key).load_filed<O, T>("marrow_through.marrow_near", ids, { row => parent_of<M, O>(parents, key(row)) })?
 }
 
 /// `load` of a `belongs_to_many` relationship: ids of kind `O`, related rows
@@ -25599,6 +25603,8 @@ pub enum PruneRefused {
     /// The database has no tables, or names none of the uploads: probably not
     /// the one the files belong to.
     WrongDatabase,
+    /// Row security would keep rows that name files out of sight.
+    HiddenRows,
 }
 
 @derive(sql.Row)
@@ -25612,7 +25618,8 @@ struct StoredText {
 /// their names. With `pretend`, nothing is deleted.
 ///
 /// A file is in use when its name is found anywhere in a row, soft-deleted ones
-/// and JSON and blobs included. It reads the tables of this connection only, on
+/// and JSON, blobs and byte arrays included. It refuses where row security
+/// hides rows. It reads the tables of this connection only, on
 /// PostgreSQL those of the current schema, and cannot see a name that is stored
 /// encrypted or packed, or one kept outside the database.
 ///
@@ -25672,6 +25679,9 @@ fn read_uses(names: Vec<str>) -> Set<str> needs { sql.Db } fails { sql.Error, Pr
     let seen: Set<str> = Set.new()
     for table in found {
         let from = quoted_id(table)
+        if postgres && sql"SELECT CASE WHEN row_security_active(to_regclass(CAST($from AS TEXT))) THEN 1 ELSE 0 END".scalar<i64>()? == 1 {
+            fail PruneRefused.HiddenRows
+        }
         // PostgreSQL reads the name as SQL does, so capitals and spaces need
         // the quotes.
         for column in columns(if postgres { from.clone() } else { table.clone() })? {
@@ -25697,9 +25707,17 @@ fn read_uses(names: Vec<str>) -> Set<str> needs { sql.Db } fails { sql.Error, Pr
                 }
                 if postgres { continue }
             }
-            let text = if postgres { "" } else { " AND typeof($c) != 'blob'" }
-            for row in sql.frag("SELECT CAST($c AS TEXT) AS value FROM $from WHERE CAST($c AS TEXT) LIKE '%.%'$text").query_as<StoredText>()? {
+            // Not `LIKE`, which in SQLite stops at a NUL. PostgreSQL writes
+            // bytes in a `bytea[]`, a domain or a composite as hex, where the
+            // dot is `2e`.
+            let named = if postgres {
+                "position('.' in CAST($c AS TEXT)) > 0 OR position('2e' in CAST($c AS TEXT)) > 0"
+            } else {
+                "instr(CAST($c AS TEXT), '.') > 0 AND typeof($c) != 'blob'"
+            }
+            for row in sql.frag("SELECT CAST($c AS TEXT) AS value FROM $from WHERE $named").query_as<StoredText>()? {
                 note_stems(row.value, stems, mut seen)
+                if postgres { note_hex_stems(row.value, stems, mut seen) }
             }
         }
     }
@@ -25724,6 +25742,30 @@ fn note_stems(text: str, stems: Set<str>, mut seen: Set<str>) {
             if stems.contains(stem) { let _ = seen.insert(stem) }
         }
         run = 0
+    }
+}
+
+/// `note_stems` for text that spells bytes in hex.
+fn note_hex_stems(text: str, stems: Set<str>, mut seen: Set<str>) {
+    let digits = "0123456789abcdef"
+    // A stem is 32 bytes, so 64 hex digits, before the dot.
+    for dot in 64u64..text.len() {
+        if text.byte(dot) != '2' || dot + 1 >= text.len() || text.byte(dot + 1) != 'e' { continue }
+        let stem = ""
+        for pair in 0u64..32u64 {
+            let high = text.byte(dot - 64 + pair * 2)
+            let low = text.byte(dot - 63 + pair * 2)
+            // `0` to `9` are bytes 30 to 39, `a` to `f` are 61 to 66.
+            let value: u64 = if high == '3' && low >= '0' && low <= '9' {
+                (low - '0').to_u64()
+            } else if high == '6' && low >= '1' && low <= '6' {
+                (low - '1').to_u64() + 10
+            } else {
+                break
+            }
+            stem.push(digits[value..value + 1])
+        }
+        if stem.len() == 32 && stems.contains(stem) { let _ = seen.insert(stem) }
     }
 }
 
@@ -25758,6 +25800,7 @@ pub fn uploads_command(args: Vec<str>) needs { sql.Db, std.sys.Clock, std.sys.Fs
     } catch {
         PruneRefused.InTransaction => std.sys.Stdio.eprintln("nothing deleted: a transaction is open")
         PruneRefused.WrongDatabase => std.sys.Stdio.eprintln("nothing deleted: no record in this database names any of the uploads. Check DATABASE_URL, or pass --force")
+        PruneRefused.HiddenRows => std.sys.Stdio.eprintln("nothing deleted: row security hides rows from this role. Run it as the tables' owner or a role with BYPASSRLS")
         e => fail e
     }
 }
