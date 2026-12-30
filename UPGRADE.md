@@ -61,6 +61,7 @@ If your own code calls `marrow.send_mail`, `failed_jobs`, `retry_failed` or `fin
 These also apply to an app made by a later Marrow than the first.
 
 - **`APP_ENV` unset now means `production`.** On your own machine add `APP_ENV=local` to `.env`. Without it `migrate:rollback`, `db:seed` and `queue:flush` ask or need `--force`, `APP_DEBUG` shows nothing, and scheduled tasks limited to `local` do not run.
+- **Turning on two-factor sign-in needs a verified email address**, and a password reset no longer turns it off. An account that already has it keeps it; if its owner is locked out, call `marrow.disable_two_factor` for that account.
 - **`marrow.once` and `marrow.reset_password` take the app's hash cost** as their last argument, such as `config.hashing`.
 - **`marrow.nested`'s body returns a `Result`**, as `marrow.transaction`'s does; `.Err` rolls that part back.
 - **`marrow.cache_flexible` needs `std.sys.Random`** and fails with `std.os.Errno`: add both wherever it is called.

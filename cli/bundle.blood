@@ -1930,8 +1930,7 @@ fn save_profile(user: User, name: str, email: str, config: SessionConfig, locale
         let _ = sql"UPDATE users SET name = $name, email = $email WHERE id = $id".exec()?
         // A reset link mailed to the old address must not outlive it.
         let _ = sql"DELETE FROM password_resets WHERE email = $old".exec()?
-        // Unverified again, but negative: the account did prove an address once.
-        let _ = sql"UPDATE users SET verified_at = -abs(verified_at), verify_sent = 0 WHERE id = $id".exec()?
+        let _ = sql"UPDATE users SET verified_at = 0, verify_sent = 0 WHERE id = $id".exec()?
         send_account_mail(Mail { to: old.clone(), subject: config.languages.t(locale, "Your email address was changed"), body: config.languages.t(locale, "If this was not you, contact the site's owner.") }, config.queue_mail, config.key)?
         send_verification(User { id, name: name.clone(), email: email.clone(), role: user.role.clone() }, config, locale)?
     }
@@ -2050,10 +2049,8 @@ pub fn reset_link_stands(email: str, token: str) -> bool needs { sql.Db, std.sys
 
 /// Sets a new password if `token` is this account's live reset token. The token
 /// is used up, every session of the account ends and its API tokens are removed.
-/// An account that never verified any address also loses two-factor sign-in:
-/// whoever registered with someone else's address must not keep them out. One
-/// that did keeps it, also after an email change. `cost` is the app's
-/// `SessionConfig.hashing`.
+/// Two-factor sign-in stays on: it can only be turned on with a verified
+/// address. `cost` is the app's `SessionConfig.hashing`.
 pub fn reset_password(email: str, token: str, password: str, cost: HashCost) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let stored = match stored_email(email)? {
@@ -2075,8 +2072,6 @@ fn use_reset(email: str, hash: str, now: i64, hashed: str) -> bool needs { sql.D
     if sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE email = $email AND session_version >= 0".exec()? == 0 { return false }
     let _ = sql"DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM users WHERE email = $email)".exec()?
     let _ = sql"DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email = $email)".exec()?
-    let id = sql"SELECT id FROM users WHERE email = $email".scalar<i64>()?
-    if never_verified(id)? { disable_two_factor(id)? }
     let plain = normalize_email(email)
     let _ = sql"DELETE FROM login_attempts WHERE email = $plain".exec()?
     true
@@ -2732,7 +2727,7 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
                 .None => redirect("/two-factor")
             }
         }
-        if enabled { return redirect("/two-factor") }
+        if enabled || !verified(id)? { return redirect("/two-factor") }
         if !check_totp(id, form.text("code"), config)? {
             session.flash("That code is not right. Check your device's clock.")
             return redirect("/two-factor")
@@ -2759,6 +2754,15 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
             <h2>$off</h2><form method="post" action="/two-factor/disable">$csrf$password<button>$off</button></form>
             """
         return session.screen(200, "Two-factor sign-in", ScreenData.TwoFactorOn { codes_left: left }, body, Errors.new(), said)
+    }
+    // Turned on only with a proven address, so a password reset can leave it on.
+    if !verified(user.id)? {
+        let why = session.t("Verify your email address before turning on two-factor sign-in.")
+        let again = session.t("Send the verification link")
+        let body = html"""
+            $flash<p>$why</p><form method="post" action="/verify">$csrf<button>$again</button></form>
+            """
+        return session.screen(200, "Two-factor sign-in", ScreenData.VerifyEmail, body, Errors.new(), why)
     }
     let secret = base32(std.enc.hex_decode_vec(totp_secret(user.id, config)?)?.view_of())
     let uri = "otpauth://totp/Marrow:${escape_segment(user.email)}?secret=$secret&issuer=Marrow"
@@ -4554,12 +4558,6 @@ pub fn verified(user: i64) -> bool needs { sql.Db } fails { sql.Error } {
     sql"SELECT COUNT(*) FROM users WHERE id = $user AND verified_at > 0".scalar<i64>()? > 0
 }
 
-/// Whether the account has not verified any address, now or before an email
-/// change: `verified_at` is 0 until the first, and negative after a change.
-fn never_verified(user: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"SELECT COUNT(*) FROM users WHERE id = $user AND verified_at = 0".scalar<i64>()? > 0
-}
-
 /// Mails the signed-in user a verification link, at most once a minute, in
 /// `locale` when `config.languages` has its lines.
 pub fn send_verification(user: User, config: SessionConfig, locale: str = "") needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
@@ -4576,7 +4574,7 @@ fn store_verification(user: User, config: SessionConfig, locale: str) needs { sq
     let since = now - RESEND_PAUSE_SECONDS
     // Never 0, which means no mail was sent.
     let sent = std.num.max(now, 1)
-    if sql"UPDATE users SET verify_sent = $sent WHERE id = $id AND verified_at <= 0 AND (verify_sent = 0 OR verify_sent <= $since)".exec()? == 0 { return }
+    if sql"UPDATE users SET verify_sent = $sent WHERE id = $id AND verified_at = 0 AND (verify_sent = 0 OR verify_sent <= $since)".exec()? == 0 { return }
     let expires = now + VERIFY_SECONDS
     let signature = verify_signature(config.key, id, user.email, expires)
     let link = "${config.url}/verify?id=$id&expires=$expires&signature=$signature"
@@ -4598,7 +4596,7 @@ pub fn verify_email(key: str, id: i64, expires: i64, signature: str) -> bool nee
 /// Records that the address a link was checked against is verified. False when
 /// the account has another address by now.
 fn mark_verified(id: i64, email: str, at: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE users SET verified_at = $at WHERE id = $id AND email = $email AND verified_at <= 0".exec()?
+    let _ = sql"UPDATE users SET verified_at = $at WHERE id = $id AND email = $email AND verified_at = 0".exec()?
     sql"SELECT COUNT(*) FROM users WHERE id = $id AND email = $email AND verified_at > 0".scalar<i64>()? > 0
 }
 
