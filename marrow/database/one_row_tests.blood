@@ -1,0 +1,72 @@
+namespace marrow
+
+/// Some statements are meant to take one row, or one batch, through a subquery
+/// with a LIMIT. A store that ran the subquery again for each row would take
+/// more, and give a visitor back more tries than one.
+fn one_row_migrations() -> Vec<sql.Migration> {
+    let all = auth_migrations(1)
+    all.append_move(service_migrations(3))
+    all.append_move(account_migrations(6))
+    all.append_move(limit_migrations(11))
+    all.append_move(limit_index_migrations(35))
+    all
+}
+
+fn takes_one_row() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = migrate(one_row_migrations())?
+    for _ in 0..4 { let _ = sql"INSERT INTO login_attempts(email, at) VALUES ('a', 100)".exec()? }
+    take_back_attempt("a", 100)?
+    assert sql"SELECT COUNT(*) FROM login_attempts".scalar<i64>()? == 3
+
+    for at in [1i64, 2, 3, 4, 4, 4, 4] { let _ = sql"INSERT INTO rate_hits(key, at) VALUES ('k', $at)".exec()? }
+    take_back("k")?
+    assert sql"SELECT COUNT(*) FROM rate_hits".scalar<i64>()? == 6
+    assert sql"SELECT COUNT(*) FROM rate_hits WHERE at = 4".scalar<i64>()? == 3
+
+    for i in 1..6 {
+        let id: i64 = i.to_i64()
+        note_failure(JobEvent { id, name: "n", queue: "q", attempt: 1, outcome: .Failed, error: "e" })?
+    }
+    assert unrun_failures()?.len() == 5
+
+    for i in 0..5 { cache_put("old$i", "v", -10)? }
+    cache_put("new", "v", 60)?
+    // `cache_prune`'s statement, with a batch small enough to see its size.
+    let now = now_seconds()
+    let limit: i64 = 2
+    assert sql"DELETE FROM cache WHERE key IN (SELECT key FROM cache WHERE expires <= $now LIMIT $limit) AND expires <= $now".exec()? == 2
+    assert cache_prune()? == 3
+    assert sql"SELECT COUNT(*) FROM cache".scalar<i64>()? == 1
+}
+
+test "statements meant for one row or one batch take no more" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } { takes_one_row()? }
+}
+
+test "PostgreSQL: statements meant for one row or one batch take no more" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(url) = scratch_schema("marrow_limits_fix_one")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            takes_one_row()?
+            drop_schema("marrow_limits_fix_one")?
+        }
+    }
+}
+
+test "a limit can be asked inside a transaction" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate(one_row_migrations())?
+        sql.tx_write(|mut tx: sql.Tx| {
+            provide { sql.InTx(tx.id()) } {
+                assert !too_many("a", 1, 60)?
+                assert too_many("a", 1, 60)?
+            }
+        })?
+        assert limit_remaining("a", 1, 60)? == 0
+    }
+}
