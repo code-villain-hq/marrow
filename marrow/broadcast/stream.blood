@@ -1,6 +1,7 @@
 namespace marrow
 
-// The streams of `serve_broadcasting`: `GET /broadcasting?channel=a,private-b`.
+// The streams of `serve_broadcasting`: `GET /broadcasting?channel=a,private-b`,
+// and the layer that answers its WebSocket requests too (socket.blood).
 //
 // A serving thread is a reactor that holds many connections, so an open stream
 // takes a connection and no thread. Each thread reads new broadcasts from the
@@ -29,6 +30,19 @@ struct StreamPlaces {
     total: u64 = 0
     guests: u64 = 0
     users: Map<i64, u64> = Map.new<i64, u64>()
+    /// Places held for WebSockets between the handshake and the hand-over, by
+    /// token.
+    reserved: Map<u64, Reserved> = Map.new<u64, Reserved>()
+    issued: u64 = 0
+}
+
+/// How long a handshake may take to hand its connection over.
+const RESERVED_MS: u64 = 10_000
+
+@derive(Copy)
+struct Reserved {
+    user: i64
+    until_ms: u64
 }
 
 /// Takes a place for user `user` (0 for a guest). Guests may fill only half,
@@ -56,6 +70,42 @@ fn take_place(places: std.sync.Mutex<StreamPlaces>, user: i64, most: u64, per_us
             }
         }
     }
+}
+
+/// `take_place` for a handshake: answers the token to claim the place with.
+fn reserve_place(places: std.sync.Mutex<StreamPlaces>, user: i64, most: u64, per_user: u64, now_ms: u64) -> Option<u64> {
+    expire_places(places, now_ms)
+    if !take_place(places, user, most, per_user) { return .None }
+    let token = places.with { mut p =>
+        p.issued += 1
+        p.reserved.insert(p.issued, Reserved { user, until_ms: now_ms + RESERVED_MS })
+        p.issued
+    }
+    .Some(token)
+}
+
+/// Whether the reservation still stands. Its place is then held until
+/// `free_place`.
+fn claim_place(places: std.sync.Mutex<StreamPlaces>, token: u64) -> bool {
+    places.with { mut p => p.reserved.remove(token) is .Some(_) }
+}
+
+/// Gives up a reservation that will not be claimed.
+fn release_place(places: std.sync.Mutex<StreamPlaces>, token: u64) {
+    let held: Option<Reserved> = places.with { mut p => p.reserved.remove(token) }
+    if held is .Some(found) { free_place(places, found.user) }
+}
+
+/// Gives up the reservations of handshakes that never handed over.
+fn expire_places(places: std.sync.Mutex<StreamPlaces>, now_ms: u64) {
+    let old: Vec<u64> = places.with { mut p =>
+        let old: Vec<u64> = []
+        for token in p.reserved.keys() {
+            if p.reserved.lookup(token) is .Some(held) && now_ms >= held.until_ms { old.push(token) }
+        }
+        old
+    }
+    for token in old { release_place(places, token) }
 }
 
 fn free_place(places: std.sync.Mutex<StreamPlaces>, user: i64) {
@@ -94,30 +144,43 @@ struct Listening {
 
 fn Listening.private(l: Listening) -> bool {
     for channel in l.channels {
-        if channel.starts_with(PRIVATE_PREFIX) { return true }
+        if guarded(channel) { return true }
     }
     false
 }
 
-/// Whether the stream's user is still signed in and still allowed on each
-/// private channel it listens to. A failed check is a refusal.
-fn Listening.allowed(l: Listening) -> bool needs { sql.Db, Channels, std.sys.Stdio } {
+/// The stream's user, while the sign-in it was opened with stands. A sign-in
+/// with no record could not be ended by signing out, so it counts for nothing.
+fn Listening.signed_in(l: Listening) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    if l.user == 0 || l.sid.is_empty() { return .None }
+    let session = Session.guest()
+    session.data.user = l.user
+    session.data.version = l.version
+    session.record(l.sid)
+    current_user(session)?
+}
+
+/// `channel_grant` for the stream's user as they are now. A failed check is a
+/// refusal.
+fn Listening.grant(l: Listening, wire: str) -> Option<str> needs { sql.Db, Channels, std.sys.Stdio } {
     try {
-        let session = Session.guest()
-        session.data.user = l.user
-        session.data.version = l.version
-        session.record(l.sid)
-        let user = current_user(session)? ?? return false
-        for channel in l.channels {
-            if channel.starts_with(PRIVATE_PREFIX) && !Channels.allows(user, channel[PRIVATE_PREFIX.len()..channel.len()].clone())? { return false }
-        }
-        true
+        let .Some(user) = l.signed_in()? else { return .None }
+        channel_grant(user, wire)?
     } catch {
         e => {
             std.sys.Stdio.eprintln("broadcasting: cannot check a subscriber: $e")
-            false
+            .None
         }
     }
+}
+
+/// Whether the stream's user is still signed in and still allowed on each
+/// private channel it listens to.
+fn Listening.allowed(l: Listening) -> bool needs { sql.Db, Channels, std.sys.Stdio } {
+    for channel in l.channels {
+        if guarded(channel) && l.grant(channel) is .None { return false }
+    }
+    true
 }
 
 /// The stream a request asks for, or the status that refuses it.
@@ -128,17 +191,19 @@ enum StreamRequest {
 
 /// Whether a browser says another site's page is asking. A stream carries a
 /// user's messages, so unlike other reads it is checked.
-fn other_origin(req: http.Request) -> bool {
+fn other_origin(req: http.Request, config: SessionConfig) -> bool {
     let site = req.header("sec-fetch-site") ?? ""
     if !site.is_empty() && site != "same-origin" && site != "none" { return true }
     let origin = req.header("origin") ?? ""
     if origin.is_empty() { return false }
     let host = req.header("host") ?? ""
-    origin != "http://$host" && origin != "https://$host"
+    // The scheme is that of the address the app is configured to have.
+    let scheme = if std.text.ascii_lower_str(config.url).starts_with("https://") { "https" } else { "http" }
+    origin != "$scheme://$host"
 }
 
 fn stream_request(id: http.ConnId, req: http.Request, config: SessionConfig) -> StreamRequest needs { sql.Db, Channels, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
-    if other_origin(req) { return .Refused(403) }
+    if other_origin(req, config) { return .Refused(403) }
     let asked = query_value(req, "channel")
     let channels: Vec<str> = []
     for name in asked.split(",") {
@@ -146,18 +211,25 @@ fn stream_request(id: http.ConnId, req: http.Request, config: SessionConfig) -> 
         if !channel_name(bare) || channels.len() >= MAX_STREAM_CHANNELS { return .Refused(400) }
         if !channels.contains(name.clone()) { channels.push(name.clone()) }
     }
+    let stream = listener_of(id, req, config)?
+    stream.channels = channels
+    stream.after = last_broadcast()?
+    if stream.private() {
+        // A sign-in with no record could not be ended by signing out.
+        if stream.user == 0 || stream.sid.is_empty() || !stream.allowed() { return .Refused(403) }
+    }
+    .Opened(stream)
+}
+
+/// Who is asking, from the request's session cookie, on no channel yet.
+fn listener_of(id: http.ConnId, req: http.Request, config: SessionConfig) -> Listening needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let session = Session.load(req, config, now) ?? Session.guest()
     let user = match current_user(session)? {
         .Some(found) => found.id
         .None => 0
     }
-    let stream = Listening { id, channels, user, version: session.version(), sid: session.sid(), after: last_broadcast()?, until: now + STREAM_SECONDS }
-    if stream.private() {
-        // A sign-in with no record could not be ended by signing out.
-        if user == 0 || stream.sid.is_empty() || !stream.allowed() { return .Refused(403) }
-    }
-    .Opened(stream)
+    Listening { id, channels: [], user, version: session.version(), sid: session.sid(), after: 0, until: now + STREAM_SECONDS }
 }
 
 /// How far a thread has read the broadcasts.
@@ -303,24 +375,84 @@ layer Streams.Here(places: view std.sync.Mutex<StreamPlaces>, most: u64): Stream
     }
 }
 
-/// The app in scope, with `GET /broadcasting` answered by a stream. It logs the
+/// A handshake answered, and the place reserved for it.
+struct Shaken {
+    who: Listening
+    token: u64
+}
+
+/// The app in scope, with `GET /broadcasting` answered by a stream, and the
+/// WebSocket handshake and authorization answered for socket.blood. It logs the
 /// request when `options` says to, with the status sent: `RequestLog` below it
 /// saw only the mark.
-layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlaces>, most: u64, per_user: u64, options: ServerOptions): http.Exchange needs { http.App, Streams, Channels, sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlaces>, arrivals: view std.sync.Mutex<Vec<Arrival>>, most: u64, per_user: u64, options: ServerOptions): http.Exchange needs { http.App, Streams, Channels, sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    /// Handshakes answered but not yet handed over, by connection slot.
+    let pending: std.sync.Mutex<Map<u32, Shaken>> = std.sync.Mutex.new(Map.new<u32, Shaken>())
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let started = std.sys.Clock.now()
         let method = "${req.method().name()}"
         let path = std.text.from_utf8_slice(req.path()) ?? "?"
-        let wanted = req.method() == .Get && path == BROADCAST_PATH
+        let streamed = req.method() == .Get && path == BROADCAST_PATH
+        let socket = req.method() == .Get && path.starts_with(SOCKET_PATH)
+        let authorizes = req.method() == .Post && path == SOCKET_AUTH_PATH
         // The app answers first, so that its host check, logging and global
         // middleware apply. `auth_routes` says 501 to a stream they let by.
         let answer = http.App.handle(mut req)
         if answer.status != 501 || answer.header(BROADCAST_MARK) is .None { return http.Outcome.Reply(answer) }
         let id = answer.header(REQUEST_ID) ?? ""
+        if authorizes {
+            let signed = try { socket_auth(req, config)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("broadcasting: cannot authorize a channel: $e")
+                    refused_stream(500)
+                }
+            }
+            if options.log_requests { log_request(options.log, id, method, path, signed.status, started, "") }
+            return http.Outcome.Reply(signed.with_header(REQUEST_ID, id))
+        }
+        expire_places(places, std.sys.Clock.now() / 1_000_000)
+        if socket {
+            let shake = try { socket_handshake(meta.conn_id, req, path, config)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("broadcasting: cannot open a socket: $e")
+                    Handshake.Declined(500)
+                }
+            }
+            let (status, accept): (u16, str) = match shake {
+                .Declined(code) => (code, "")
+                .Accepted { accept, who } => {
+                    // The place is taken now, so that handshakes cannot
+                    // outrun the socket thread.
+                    match reserve_place(places, who.user, most, per_user, std.sys.Clock.now() / 1_000_000) {
+                        .None => (503, "")
+                        .Some(token) => {
+                            let kept = Shaken { who: who.clone(), token }
+                            let before: Option<Shaken> = pending.with { mut held =>
+                                let before = held.remove(meta.conn_id.slot)
+                                held.insert(meta.conn_id.slot, kept.clone())
+                                before
+                            }
+                            // An earlier handshake on this slot that never handed over.
+                            if before is .Some(stale) { release_place(places, stale.token) }
+                            (101, accept.clone())
+                        }
+                    }
+                }
+            }
+            if options.log_requests { log_request(options.log, id, method, path, status, started, "") }
+            if status != 101 { return http.Outcome.Reply(refused_stream(status).with_header(REQUEST_ID, id)) }
+            let head = try {
+                http.ResponseHead.new(101).with_header("Upgrade", "websocket")?.with_header("Connection", "Upgrade")?.with_header("Sec-WebSocket-Accept", accept)?
+            } catch {
+                http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return http.Outcome.Reply(refused_stream(500))
+            }
+            return http.Outcome.Upgrade { head }
+        }
         // The status that refuses the stream, or `.None` once it is added.
-        let refused: Option<u16> = if !wanted { .Some(501) } else {
+        let refused: Option<u16> = if !streamed { .Some(501) } else {
             match try { stream_request(meta.conn_id, req, config)? } catch {
                 e => {
                     std.sys.Stdio.eprintln("broadcasting: cannot open a stream: $e")
@@ -337,13 +469,23 @@ layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlac
             }
         }
         if options.log_requests { log_request(options.log, id, method, path, refused ?? 200, started, "") }
-        if !wanted { return http.Outcome.Reply(answer) }
+        if !streamed { return http.Outcome.Reply(answer) }
         if refused is .Some(status) { return http.Outcome.Reply(refused_stream(status).with_header(REQUEST_ID, id)) }
         let head = http.ResponseHead.sse()
         http.Outcome.Sse {
             head: try { head.with_header(REQUEST_ID, id)? } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ResponseHead.sse() },
             config: http.SseConfig { max_queue_bytes: STREAM_QUEUE_BYTES, heartbeat_ms: STREAM_HEARTBEAT_MS, write_timeout_ms: STREAM_WRITE_MS },
         }
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let found: Option<Shaken> = pending.with { mut held => held.remove(meta.conn_id.slot) }
+        let .Some(shaken) = found else { return .Some(move detached) }
+        if shaken.who.id != meta.conn_id { return .Some(move detached) }
+        let (_, fd, early) = http.DetachedConn.into_raw(move detached)
+        let arrival = Arrival { fd, early, who: shaken.who.clone(), token: shaken.token }
+        arrivals.with { mut held => held.push(arrival.clone()) }
+        .None
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {

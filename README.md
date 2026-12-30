@@ -544,10 +544,10 @@ Code that dispatches lists `marrow.Events` in its `needs`, and so does everythin
 
 ## Broadcasting
 
-The server can push events to open pages on public and private channels, over [server-sent events](https://developer.mozilla.org/docs/Web/API/EventSource). It is off until three things are done.
+The server can push events to open pages on public, private and presence channels, over [server-sent events](https://developer.mozilla.org/docs/Web/API/EventSource) or WebSockets (presence needs WebSockets). It is off until three things are done.
 
 1. Add the table to `database/migrations.blood`, at a version higher than every one in your list, as the last line: `all.append_move(marrow.broadcast_migrations(33))` in a new app, whose list ends at 32; one that has resources is past 100.
-2. Say who may listen to private channels. `channel` is the name without `private-`, and anything not allowed is refused:
+2. Say who may listen to private channels, and who may join presence channels. `channel` is the name without `private-` or `presence-`, and anything not allowed is refused:
 
 ```blood
 pub layer App.Channels: marrow.Channels needs { sql.Db } {
@@ -570,6 +570,36 @@ stream.addEventListener("shipped", (e) => { const { channel, data } = JSON.parse
 The request's log line shows what was sent: 200 for a stream that opened, or the refusal's status. Apps that only call `marrow.serve` answer 501.
 
 `data` is the text that was sent, so parse it again if it is JSON. If one channel of a stream is refused, the whole stream is (403), and the browser stops trying. Requests from another origin are refused. A private stream needs a signed-in browser session: it is checked before each message and every 5 seconds, and signing out, "sign out everywhere else" or a password change ends it. Every stream ends after an hour and the browser opens a new one. Messages sent while a page is not connected are not sent again. Channel and event names are 1 to 100 letters, digits, `_`, `-`, `.`, `:` or `|`; data is at most 16 KiB.
+
+### WebSockets and Laravel Echo
+
+`serve_broadcasting` also speaks the Pusher protocol, as Reverb does, so Laravel Echo and pusher-js work. There is no separate server, and the key is always `marrow`:
+
+```js
+new Echo({
+    broadcaster: "reverb", key: "marrow",
+    wsHost: location.hostname, wsPort: location.port || 80, wssPort: location.port || 443,
+    wsPath: "/broadcasting", forceTLS: location.protocol === "https:", enabledTransports: ["ws", "wss"],
+    auth: { headers: { "X-CSRF-Token": csrfToken } },
+});
+```
+
+Put the token in the page yourself (`session.token()`); `/broadcasting/auth` refuses a request without it. An event's name is given to Echo with a leading dot: `.listen(".shipped", ...)`.
+
+A presence channel is refused unless the same layer also defines `member`. It answers what the other members see about the user, as JSON:
+
+```blood
+    fn member(user: marrow.User, channel: str) -> Option<str> fails { sql.Error } {
+        if marrow.channel_params("room.{id}", channel) is .Some(_) { return .Some("{\"name\":${std.json.encode(user.name)}}") }
+        .None
+    }
+```
+
+Send with `marrow.broadcast_presence("room.1", "moved", json)?`. Joining takes the signature from `/broadcasting/auth`, and the connection's own sign-in and your rule are checked again when it joins, before each message and every 5 seconds; a connection that fails is closed. Client events and members coming and going trust a check up to 3 seconds old. Signed-in members of a private or presence channel may whisper (`client-` events) to each other; the server adds the sender's `user_id` on presence channels. The handshake needs this site's `Origin`, with the scheme of `APP_URL`: behind HTTPS, set `APP_URL` to the `https://` address, or browsers are refused (streams that send an `Origin` too).
+
+Limits: 32 channels and 100 messages in 10 seconds per connection, 10 client events a second per user, 10 KiB per message from a client, 100 members per presence channel. Connections count against the same two settings as streams. A connection that does not keep reading is dropped after 10 seconds, or sooner when more than 8 MiB wait for it. Presence is held in one process: behind several, each lists only its own members, though broadcasts reach all. There is no `toOthers`, cache channels, Pusher HTTP API or TLS of its own (put a proxy in front).
+
+### Limits and streams
 
 A stream holds a connection, not a thread, so other requests carry on. `BROADCAST_CONNECTIONS` (1000) bounds the streams in all, never more than half of `WEB_MAX_CONNECTIONS`; guests may fill half of them, and one user `BROADCAST_PER_USER` (10). Past a bound the answer is 503. Blood does not give the client's address, so one visitor can fill the guests' half. A reader more than 64 KiB behind is dropped.
 

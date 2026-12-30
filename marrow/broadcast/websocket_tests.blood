@@ -1,0 +1,472 @@
+namespace marrow
+
+/// Everyone signed in may see `team.*`, and user 1 their own `orders.1.*`,
+/// until the flag `closed` is on.
+layer Teams: Channels needs { sql.Db } {
+    fn allows(user: User, channel: str) -> bool fails { sql.Error } {
+        if channel_params("orders.{user}", channel) is .Some(found) {
+            return found[0] == "${user.id}" && !feature_enabled("closed")?
+        }
+        false
+    }
+
+    fn member(user: User, channel: str) -> Option<str> fails { sql.Error } {
+        if channel_params("team.{team}", channel) is .Some(_) && !feature_enabled("closed")? { return .Some("{\"name\":${std.json.encode(user.name)}}") }
+        if channel == "broken" { return .Some("not json") }
+        .None
+    }
+}
+
+priv fn hub_setup() needs { sql.Db } fails { sql.Error } {
+    broadcast_setup()?
+    let _ = sql"INSERT INTO users(id, name, email, password) VALUES(2, 'Bea', 'bea@example.com', '')".exec()?
+    let _ = sql"INSERT INTO user_sessions(sid, user_id, agent, created) VALUES('s2', 2, 'test', 0)".exec()?
+}
+
+/// A connection for user `user` (0 for a guest), its greeting taken.
+priv fn connect(mut hub: Hub, user: i64) -> u64 {
+    let sid = if user == 0 { "" } else { "s$user" }
+    let key = hub.open(Listening { id: http.ConnId { slot: 0, gen: 0 }, channels: [], user, version: 0, sid, after: 0, until: 4_000_000_000 }, 7, 0)
+    let _ = socket_out(mut hub, key)
+    key
+}
+
+/// What waits for connection `key`, which is then forgotten.
+priv fn socket_out(mut hub: Hub, key: u64) -> str {
+    let .Some(i) = hub.index(key) else { return "" }
+    let all = hub.peers[i].out.clone()
+    hub.peers[i].out = []
+    hub.peers[i].out_bytes = 0
+    let text = ""
+    for message in all { text.push("$message\n") }
+    text
+}
+
+priv fn subscribe(channel: str, auth: str, member: str) -> str {
+    let data = if member.is_empty() { "" } else { ",\"channel_data\":${std.json.encode(member)}" }
+    "{\"event\":\"pusher:subscribe\",\"data\":{\"channel\":\"$channel\",\"auth\":${std.json.encode(auth)}$data}}"
+}
+
+/// The message a client sends after `/broadcasting/auth` let it in.
+priv fn join_message(hub: Hub, key: u64, channel: str) -> str {
+    let i = hub.index(key) ?? 0
+    let id = hub.peers[i].socket_id.clone()
+    if !channel.starts_with("presence-") { return subscribe(channel, socket_signature(hub.secret, id, channel, .None), "") }
+    let member = member_json(hub.peers[i].who.user, "{}")
+    subscribe(channel, socket_signature(hub.secret, id, channel, .Some(member.clone())), member)
+}
+
+test "a public channel is open, a private one needs a signature, the sign-in and the rule" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, Teams } {
+        hub_setup()?
+        let hub = Hub { secret: "s" }
+        let guest = connect(mut hub, 0)
+        let ada = connect(mut hub, 1)
+        let bea = connect(mut hub, 2)
+        hub.receive(guest, subscribe("news", "", ""), 1)?
+        assert socket_out(mut hub, guest).contains("pusher_internal:subscription_succeeded")
+        // A good signature for a connection with no sign-in, or one the rule refuses.
+        hub.receive(guest, join_message(hub, guest, "private-orders.1"), 1)?
+        assert socket_out(mut hub, guest).contains("pusher:subscription_error")
+        hub.receive(bea, join_message(hub, bea, "private-orders.1"), 1)?
+        assert socket_out(mut hub, bea).contains("AuthError")
+        // No signature, and another connection's.
+        hub.receive(ada, subscribe("private-orders.1", "", ""), 1)?
+        assert socket_out(mut hub, ada).contains("AuthError")
+        hub.receive(ada, join_message(hub, bea, "private-orders.1"), 1)?
+        assert socket_out(mut hub, ada).contains("AuthError")
+        hub.receive(ada, join_message(hub, ada, "private-orders.1"), 1)?
+        assert socket_out(mut hub, ada).contains("subscription_succeeded")
+    }
+}
+
+test "presence: only members learn who is there, each user once" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, Teams } {
+        hub_setup()?
+        let hub = Hub { secret: "s" }
+        let guest = connect(mut hub, 0)
+        let ada = connect(mut hub, 1)
+        let bea = connect(mut hub, 2)
+        let tab = connect(mut hub, 2)
+        hub.receive(guest, join_message(hub, guest, "presence-team.1"), 1)?
+        let refused = socket_out(mut hub, guest)
+        assert refused.contains("subscription_error") && !refused.contains("name")
+        hub.receive(ada, join_message(hub, ada, "presence-team.1"), 1)?
+        assert socket_out(mut hub, ada).contains("\\\"count\\\":1")
+        // Another user's `channel_data`, though signed for this connection.
+        let id = hub.peers[hub.index(bea) ?? 0].socket_id.clone()
+        let other = member_json(1, "{}")
+        hub.receive(bea, subscribe("presence-team.1", socket_signature("s", id, "presence-team.1", .Some(other.clone())), other), 1)?
+        assert socket_out(mut hub, bea).contains("AuthError")
+        assert socket_out(mut hub, ada).is_empty()
+        hub.receive(bea, join_message(hub, bea, "presence-team.1"), 1)?
+        let roster = socket_out(mut hub, bea)
+        assert roster.contains("\\\"count\\\":2") && roster.contains("Ada") && roster.contains("Bea")
+        assert socket_out(mut hub, ada).contains("pusher_internal:member_added")
+        hub.receive(tab, join_message(hub, tab, "presence-team.1"), 1)?
+        assert socket_out(mut hub, ada).is_empty()
+        hub.drop_peer(bea)
+        assert socket_out(mut hub, ada).is_empty()
+        hub.receive(tab, "{\"event\":\"pusher:unsubscribe\",\"data\":{\"channel\":\"presence-team.1\"}}", 2)?
+        assert socket_out(mut hub, ada).contains("member_removed")
+        assert socket_out(mut hub, guest).is_empty()
+    }
+}
+
+test "a presence channel is refused without a `member` rule, or with one that answers no JSON" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, OwnOrders } {
+        hub_setup()?
+        let hub = Hub { secret: "s" }
+        let ada = connect(mut hub, 1)
+        hub.receive(ada, join_message(hub, ada, "presence-team.1"), 1)?
+        assert socket_out(mut hub, ada).contains("AuthError")
+    }
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, Teams } {
+        hub_setup()?
+        let hub = Hub { secret: "s" }
+        let ada = connect(mut hub, 1)
+        hub.receive(ada, join_message(hub, ada, "presence-broken"), 1)?
+        assert socket_out(mut hub, ada).contains("AuthError")
+    }
+}
+
+test "broadcasts reach those on the channel, and lost permission ends the connection first" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, Teams } {
+        hub_setup()?
+        let hub = Hub { secret: "s" }
+        let ada = connect(mut hub, 1)
+        let bea = connect(mut hub, 2)
+        let guest = connect(mut hub, 0)
+        broadcast_presence("team.1", "old", "0")?
+        hub.receive(ada, join_message(hub, ada, "presence-team.1"), 1)?
+        hub.receive(bea, join_message(hub, bea, "presence-team.1"), 1)?
+        hub.receive(guest, subscribe("news", "", ""), 1)?
+        let _ = socket_out(mut hub, ada)
+        let _ = socket_out(mut hub, bea)
+        let _ = socket_out(mut hub, guest)
+        broadcast_presence("team.1", "moved", "{\"n\":1}")?
+        hub.tick(1000)
+        assert socket_out(mut hub, ada) == "{\"event\":\"moved\",\"channel\":\"presence-team.1\",\"data\":\"{\\\"n\\\":1}\"}\n"
+        assert socket_out(mut hub, bea).contains("moved")
+        assert socket_out(mut hub, guest).is_empty()
+        // Signed out: the next message is not sent, and the others are told.
+        let _ = sql"DELETE FROM user_sessions WHERE sid = 's2'".exec()?
+        broadcast_presence("team.1", "secret", "2")?
+        hub.tick(2000)
+        let gone = socket_out(mut hub, bea)
+        assert gone.contains("4009") && !gone.contains("secret")
+        assert hub.peers[hub.index(bea) ?? 0].ending is .Some(_)
+        let seen = socket_out(mut hub, ada)
+        assert seen.contains("secret") && seen.contains("member_removed")
+        // A quiet connection is checked every few seconds.
+        set_feature("closed", true)?
+        hub.tick(2000 + BROADCAST_CHECK_MS)
+        assert socket_out(mut hub, ada).contains("4009")
+        assert socket_out(mut hub, guest).is_empty()
+    }
+}
+
+test "client events go to the other members, under the sender's own id" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, Teams } {
+        hub_setup()?
+        let hub = Hub { secret: "s" }
+        let ada = connect(mut hub, 1)
+        let bea = connect(mut hub, 2)
+        let guest = connect(mut hub, 0)
+        hub.receive(ada, join_message(hub, ada, "presence-team.1"), 1)?
+        hub.receive(bea, join_message(hub, bea, "presence-team.1"), 1)?
+        hub.receive(guest, subscribe("news", "", ""), 1)?
+        let _ = socket_out(mut hub, ada)
+        let _ = socket_out(mut hub, bea)
+        let _ = socket_out(mut hub, guest)
+        let typing = "{\"event\":\"client-typing\",\"channel\":\"presence-team.1\",\"data\":{\"on\":true},\"user_id\":\"1\"}"
+        hub.receive(bea, typing, 2)?
+        assert socket_out(mut hub, ada) == "{\"event\":\"client-typing\",\"channel\":\"presence-team.1\",\"data\":{\"on\":true},\"user_id\":\"2\"}\n"
+        assert socket_out(mut hub, bea).is_empty()
+        // Not a member, and never on a public channel.
+        hub.receive(guest, typing, 2)?
+        hub.receive(guest, "{\"event\":\"client-typing\",\"channel\":\"news\",\"data\":{}}", 2)?
+        assert socket_out(mut hub, guest).contains("4009")
+        assert socket_out(mut hub, ada).is_empty()
+    }
+}
+
+test "unfit messages are refused, floods and silence close the connection" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, Teams } {
+        hub_setup()?
+        let hub = Hub { secret: "s" }
+        let guest = connect(mut hub, 0)
+        for message in ["ping", "{}", "{\"event\":\"pusher:what\"}", "{\"event\":\"pusher:ping\"} x", "[".repeat(10_000)] {
+            hub.receive(guest, message, 1)?
+            assert socket_out(mut hub, guest).contains("4200")
+        }
+        hub.receive(guest, "{\"event\":\"pusher:ping\",\"data\":{}}", 1)?
+        assert socket_out(mut hub, guest).contains("pusher:pong")
+        for i in 0..RATE_MESSAGES * 3 { hub.receive(guest, "{\"event\":\"pusher:ping\"}", 2)? }
+        assert hub.peers[0].ending is .Some(_)
+        let quiet = connect(mut hub, 0)
+        hub.tick(PING_AFTER_MS)
+        assert socket_out(mut hub, quiet).contains("pusher:ping")
+        hub.tick(PING_AFTER_MS + PONG_WITHIN_MS)
+        assert socket_out(mut hub, quiet).contains("4201")
+    }
+}
+
+/// A frame as a client sends it, masked.
+priv fn client_frame(mut rx: std.bytes.Bytes, fin: bool, opcode: u8, text: str) {
+    http.ws_encode_frame_into(mut rx, fin, opcode, std.bytes.of_str(text), .Some([1, 2, 3, 4]))
+}
+
+priv fn inputs_of(mut rx: std.bytes.Bytes) -> str {
+    let part = Fragments {}
+    let seen = ""
+    for input in client_frames(mut rx, mut part) {
+        match input {
+            .Text(text) => seen.push("text:$text;")
+            .Ping(_) => seen.push("ping;")
+            .Pong => seen.push("pong;")
+            .Close(code) => seen.push("close:$code;")
+        }
+    }
+    seen
+}
+
+test "frames are read whole, masked and within the size limit" {
+    let rx = std.bytes.Bytes.new()
+    client_frame(mut rx, false, 1, "hel")
+    client_frame(mut rx, true, 9, "")
+    client_frame(mut rx, true, 0, "lo")
+    let whole = rx.len()
+    client_frame(mut rx, true, 1, "later")
+    rx.truncate(whole + 3)
+    assert inputs_of(mut rx) == "ping;text:hello;"
+    assert rx.len() == 3
+    let unmasked = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut unmasked, true, 1, std.bytes.of_str("x"), .None)
+    assert inputs_of(mut unmasked) == "close:1002;"
+    let long = std.bytes.Bytes.new()
+    client_frame(mut long, true, 1, "x".repeat(MAX_CLIENT_MESSAGE + 1))
+    assert inputs_of(mut long) == "close:1009;"
+    let split = std.bytes.Bytes.new()
+    client_frame(mut split, false, 1, "x".repeat(MAX_CLIENT_MESSAGE))
+    client_frame(mut split, true, 0, "x")
+    assert inputs_of(mut split) == "close:1009;"
+}
+
+priv fn shake(headers: str) -> u16 needs { http.App } {
+    http.call(.Get, "/broadcasting/app/marrow", headers, "").status
+}
+
+/// Answers what `socket_handshake` and `socket_auth` decide.
+layer Sockets: http.App needs { sql.Db, Channels, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/broadcasting/app/marrow", 1, http.RoutePolicy {})?
+        b.add(.Post, "/broadcasting/auth", 2, http.RoutePolicy {})?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        try {
+            if req.method() == .Post { return socket_auth(req, config())? }
+            match socket_handshake(http.ConnId { slot: 0, gen: 0 }, req, "/broadcasting/app/marrow", config())? {
+                .Accepted { who, .. } => http.Response.text(200, "${who.user}")
+                .Declined(status) => http.Response.empty(status)
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("$e")
+                server_error()
+            }
+        }
+    }
+}
+
+test "the handshake needs its headers and this site's origin" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, Teams, Sockets } {
+        hub_setup()?
+        let upgrade = "host: localhost\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        assert shake("${upgrade}origin: http://localhost\r\n") == 200
+        assert shake(upgrade) == 403
+        assert shake("${upgrade}origin: http://evil.example\r\n") == 403
+        assert shake("${upgrade}origin: null\r\n") == 403
+        assert shake("${upgrade}origin: http://localhost\r\nsec-fetch-site: cross-site\r\n") == 403
+        assert shake("host: localhost\r\norigin: http://localhost\r\n") == 400
+        // One the server would not upgrade must not reserve a place.
+        assert shake("${upgrade.replace("connection: Upgrade", "connection: Upgrade, close")}origin: http://localhost\r\n") == 400
+    }
+}
+
+priv fn authorize(channel: str, headers: str) -> http.Response needs { http.App } {
+    http.call(.Post, "/broadcasting/auth", "${headers}content-type: application/x-www-form-urlencoded\r\n", "socket_id=1.2&channel_name=$channel")
+}
+
+test "the authorization endpoint signs only what the rule allows" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, Teams, Sockets } {
+        hub_setup()?
+        let mine = listener_headers("s1")
+        let allowed = authorize("private-orders.1", mine)
+        assert allowed.status == 200
+        assert body_text(allowed).contains(socket_signature(socket_secret(config()), "1.2", "private-orders.1", .None))
+        let present = authorize("presence-team.1", mine)
+        assert present.status == 200 && body_text(present).contains("channel_data") && body_text(present).contains("Ada")
+        assert authorize("private-orders.2", mine).status == 403
+        assert authorize("presence-other", mine).status == 403
+        assert authorize("private-orders.1", "host: localhost\r\n").status == 403
+        assert authorize("presence-team.1", listener_headers("gone")).status == 403
+        assert authorize("news", mine).status == 400
+        assert authorize("private-orders.1", "${mine}origin: http://evil.example\r\n").status == 403
+    }
+}
+
+test "client events are rationed for each user, and a grant is trusted only briefly" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, Teams } {
+        hub_setup()?
+        let hub = Hub { secret: "s" }
+        let ada = connect(mut hub, 1)
+        let bea = connect(mut hub, 2)
+        let tab = connect(mut hub, 2)
+        for key in [ada, bea, tab] { hub.receive(key, join_message(hub, key, "presence-team.1"), 1)? }
+        let _ = socket_out(mut hub, ada)
+        let typing = "{\"event\":\"client-typing\",\"channel\":\"presence-team.1\",\"data\":1}"
+        // One user's allowance is shared by their connections.
+        for n in 0..8 {
+            hub.receive(bea, typing, 10)?
+            hub.receive(tab, typing, 10)?
+        }
+        assert socket_out(mut hub, ada).split("client-typing").len() == WHISPERS_PER_SECOND + 1
+        assert socket_out(mut hub, bea).contains("4301")
+        hub.receive(bea, typing, 1010)?
+        assert socket_out(mut hub, ada).contains("client-typing")
+        set_feature("closed", true)?
+        hub.receive(bea, typing, SOCKET_GRANT_MS)?
+        assert socket_out(mut hub, ada).contains("client-typing")
+        hub.receive(bea, typing, SOCKET_GRANT_MS + 1100)?
+        let after = socket_out(mut hub, bea)
+        assert after.contains("4009")
+        assert !socket_out(mut hub, ada).contains("client-typing")
+    }
+}
+
+test "a connection handles only its share of frames in one turn" {
+    let rx = std.bytes.Bytes.new()
+    for n in 0..TURN_FRAMES + 4 { client_frame(mut rx, true, 9, "") }
+    let part = Fragments {}
+    assert client_frames(mut rx, mut part).len() == TURN_FRAMES && part.more
+    assert client_frames(mut rx, mut part).len() == 4 && !part.more
+}
+
+/// A connected pair: the server's end as `turn` holds it, and the client's.
+priv fn socket_pair() -> (http.Duplex, http.Duplex) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close(move listener) ?? ()
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    let server = try { std.sys.Net.accept(listener)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move client)
+            fail std.sys.IoError { kind: .Invalid, path: "" }
+        }
+    }
+    std.sys.Net.set_nonblocking(server, true) ?? ()
+    std.sys.Net.set_nonblocking(client, true) ?? ()
+    let id = http.ConnId { slot: 0, gen: 0 }
+    (http.Duplex.from_fd(id, move server, std.bytes.Bytes.new()), http.Duplex.from_fd(id, move client, std.bytes.Bytes.new()))
+}
+
+priv fn wire_on(key: u64, move stream: http.Duplex) -> Wire {
+    Wire { key, user: 0, stream, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), part: Fragments {}, mark_ms: 0 }
+}
+
+/// Sends `count` messages of `size` bytes to a reader that keeps up, or does
+/// not read at all, and answers the bytes it got and whether it was kept.
+priv fn push_through(count: u64, size: u64, reads: bool) -> (u64, bool) needs { sql.Db, Channels, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let hub = Hub { secret: "s" }
+    let key = connect(mut hub, 0)
+    for n in 0..count { hub.peers[0].push("x".repeat(size)) }
+    let (server, client) = socket_pair()?
+    let client = client
+    let wires = Vec.new_linear<Wire>()
+    wires.push_linear(wire_on(key, move server))
+    let got: u64 = 0
+    // Each pass is a millisecond; a reader that keeps up needs few.
+    let now: u64 = 0
+    while !wires.is_empty() && now < 100_000 && got < count * size {
+        let wire = wires.pop_linear() ?? break
+        if turn(move wire, mut hub, false, now) is .Some(open) { wires.push_linear(move open) }
+        if reads {
+            loop {
+                let into = std.bytes.Bytes.new()
+                let (next, flow) = http.Duplex.read(move client, mut into, 65_536)
+                client = next
+                got += into.len()
+                if !(flow is .Moved { .. }) || into.len() == 0 { break }
+            }
+            now += 1
+        } else {
+            now += SOCKET_STALL_MS / 4
+        }
+    }
+    let kept = !wires.is_empty()
+    for wire in move wires {
+        let Wire { key: _, user: _, stream, rx: _, tx: _, part: _, mark_ms: _, moved: _, behind: _ } = move wire
+        http.Duplex.close(move stream)
+    }
+    http.Duplex.close(move client)
+    (got, kept)
+}
+
+test "a burst reaches a reader that keeps up, and one that does not read is dropped" {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, Teams } {
+        hub_setup()?
+        let (burst, kept) = push_through(20, 16_000, true)?
+        assert kept && burst >= 20 * 16_000
+        // As large as the list of a full presence channel can be.
+        let (roster, stayed) = push_through(1, 1_500_000, true)?
+        assert stayed && roster >= 1_500_000
+        // Far more than the system buffers hold, so it must be left waiting.
+        let (_, held) = push_through(500, 16_000, false)?
+        assert !held
+    } }
+}
+
+test "a connection with too much waiting is marked, not silently short of messages" {
+    let p = Peer { key: 1, who: Listening { id: http.ConnId { slot: 0, gen: 0 }, channels: [], user: 0, version: 0, sid: "", after: 0, until: 0 }, socket_id: "1.1", seen_ms: 0 }
+    for n in 0..MAX_WAITING { p.push("m") }
+    assert !p.overflowed
+    p.push("m")
+    assert p.overflowed
+}
+
+test "a handshake holds its place, until it is claimed or too old" {
+    let places = std.sync.Mutex.new(StreamPlaces {})
+    let first = reserve_place(places, 0, 4, 2, 0) ?? 0
+    let second = reserve_place(places, 0, 4, 2, 0) ?? 0
+    assert first != 0 && second != 0
+    // Guests keep to half, before any of them is handed over.
+    assert reserve_place(places, 0, 4, 2, 1) is .None
+    assert claim_place(places, first)
+    release_place(places, second)
+    assert reserve_place(places, 0, 4, 2, 1) is .Some(_)
+    // Never handed over: given up, and no longer to be claimed.
+    let late = reserve_place(places, 1, 4, 2, 1) ?? 0
+    expire_places(places, 1 + RESERVED_MS)
+    assert !claim_place(places, late)
+    assert places.with { p => p.total } == 1
+    free_place(places, 0)
+    let _ = std.sync.Mutex.into_inner(move places)
+}
+
+test "an origin must have the scheme of the configured address" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory, Teams, Https } {
+        hub_setup()?
+        assert http.call(.Get, "/origin", "host: localhost\r\norigin: https://localhost\r\n", "").status == 200
+        assert http.call(.Get, "/origin", "host: localhost\r\norigin: http://localhost\r\n", "").status == 403
+    }
+}
+
+layer Https: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/origin", 1, http.RoutePolicy {})? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let secured = SessionConfig { key: "0123456789abcdef0123456789abcdef", url: "https://localhost" }
+        http.Response.empty(if other_origin(req, secured) { 403 } else { 200 })
+    }
+}

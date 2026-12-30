@@ -1,9 +1,11 @@
 namespace marrow
 
 // Broadcasting: events the server pushes to open pages, on public and private
-// channels, over server-sent events (stream.blood). Ideas from
-// laravel/rust-framework: `private-` names, `{parameter}` patterns, and private
-// channels that only an application's own rule opens.
+// channels, over server-sent events (stream.blood) and WebSockets speaking the
+// Pusher protocol (protocol.blood, socket.blood), which also has presence
+// channels. Ideas from laravel/rust-framework: `private-` and `presence-`
+// names, `{parameter}` patterns, and channels that only an application's own
+// rule opens.
 //
 // A broadcast is a row in the `broadcasts` table, so it reaches the streams of
 // every serving thread and process, a queue worker's included, and one sent in
@@ -18,6 +20,9 @@ const MAX_CHANNEL_BYTES: u64 = 100
 const BROADCAST_KEEP_SECONDS: i64 = 60
 
 const PRIVATE_PREFIX: str = "private-"
+const PRESENCE_PREFIX: str = "presence-"
+/// The most bytes a presence member's `user_info` may be.
+const MAX_MEMBER_BYTES: u64 = 2048
 /// Marks the answer to a stream that the app's middleware let by.
 const BROADCAST_MARK: str = "x-marrow-broadcasting"
 
@@ -26,8 +31,9 @@ const BROADCAST_MARK: str = "x-marrow-broadcasting"
 @derive(Copy, Show)
 pub struct BroadcastRefused {}
 
-/// Who may listen to the private channels. `serve_broadcasting` asks it when a
-/// stream is opened, again before each message it sends, and every few seconds.
+/// Who may listen to the private and presence channels. `serve_broadcasting`
+/// asks it when a channel is joined, again before each message it sends on it,
+/// and every few seconds.
 ///
 ///     layer App.Channels: marrow.Channels needs { sql.Db } {
 ///         fn allows(user: marrow.User, channel: str) -> bool fails { sql.Error } {
@@ -37,11 +43,17 @@ pub struct BroadcastRefused {}
 ///     }
 ///
 /// `channel` is the name without `private-`. Anything not allowed is refused.
+///
+/// `member` opens a presence channel: `.Some` lets the user in, with the JSON
+/// its other members see about them (`{}` for nothing), and `.None` refuses.
+/// Unless a layer defines it, every presence channel is refused. It is given
+/// the name without `presence-`, and is apart from `allows`.
 pub service Channels {
     fn allows(user: User, channel: str) -> bool fails { sql.Error }
+    fn member(user: User, channel: str) -> Option<str> fails { sql.Error } { .None }
 }
 
-/// Refuses every private channel. For an app with public channels only.
+/// Refuses every private and presence channel. For an app with public channels only.
 pub layer Channels.Refuse: Channels {
     fn allows(user: User, channel: str) -> bool fails { sql.Error } { false }
 }
@@ -79,7 +91,42 @@ fn plain_channel(name: str) -> bool {
 /// A name an app may give a channel: the `private-` and `presence-` prefixes
 /// are the framework's.
 fn channel_name(name: str) -> bool {
-    plain_channel(name) && !name.starts_with(PRIVATE_PREFIX) && !name.starts_with("presence-")
+    plain_channel(name) && !name.starts_with(PRIVATE_PREFIX) && !name.starts_with(PRESENCE_PREFIX)
+}
+
+/// Whether listening to the channel `wire` needs permission.
+fn guarded(wire: str) -> bool { wire.starts_with(PRIVATE_PREFIX) || wire.starts_with(PRESENCE_PREFIX) }
+
+/// `wire` without its `private-` or `presence-`.
+fn bare_channel(wire: str) -> str {
+    let skip = if wire.starts_with(PRIVATE_PREFIX) { PRIVATE_PREFIX.len() } else if wire.starts_with(PRESENCE_PREFIX) { PRESENCE_PREFIX.len() } else { 0 }
+    wire[skip..wire.len()].clone()
+}
+
+/// Whether `text` is one JSON value and nothing else.
+fn whole_json(text: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        c.skip_value()?
+        c.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// What lets `user` onto the guarded channel `wire`: the member's `user_info`
+/// on a presence channel, nothing on a private one, `.None` when refused.
+fn channel_grant(user: User, wire: str) -> Option<str> needs { Channels, std.sys.Stdio } fails { sql.Error } {
+    if wire.starts_with(PRIVATE_PREFIX) {
+        return if Channels.allows(user, bare_channel(wire))? { .Some("") } else { .None }
+    }
+    if !wire.starts_with(PRESENCE_PREFIX) { return .None }
+    let .Some(info) = Channels.member(user, bare_channel(wire))? else { return .None }
+    if info.len() > MAX_MEMBER_BYTES || !whole_json(info) {
+        std.sys.Stdio.eprintln("broadcasting: `member` must answer JSON of at most $MAX_MEMBER_BYTES bytes")
+        return .None
+    }
+    .Some(info)
 }
 
 /// The migration for `broadcast` and `broadcast_private`. One version.
@@ -99,6 +146,13 @@ pub fn broadcast(channel: str, event: str, data: str) needs { sql.Db, std.sys.Cl
 pub fn broadcast_private(channel: str, event: str, data: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, BroadcastRefused } {
     if !channel_name(channel) { fail BroadcastRefused {} }
     record_broadcast("$PRIVATE_PREFIX$channel", event, data)?
+}
+
+/// `broadcast` for the presence channel `channel`, whose members are those
+/// `Channels.member` lets in. Only WebSocket clients can join one.
+pub fn broadcast_presence(channel: str, event: str, data: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, BroadcastRefused } {
+    if !channel_name(channel) { fail BroadcastRefused {} }
+    record_broadcast("$PRESENCE_PREFIX$channel", event, data)?
 }
 
 fn record_broadcast(wire: str, event: str, data: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, BroadcastRefused } {
