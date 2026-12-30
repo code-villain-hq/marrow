@@ -89,78 +89,94 @@ fn header_is(line: [u8], name: str) -> bool {
 /// Sets the input `field`, as `params`, `query_params`, `json_params` and form
 /// requests read it: in the form or JSON body and in the query where it was
 /// sent, and otherwise in the query of a GET or HEAD and the body of anything
-/// else. A list sent as `field[]` or `field[0]` becomes the one value.
+/// else. A list or group sent as `field[..]` becomes the one value.
+///
+/// A body that is changed is written anew from what was read of it,
+/// so nothing those readers did not see is left in it. A signature over the body
+/// no longer fits.
 pub fn set_input(mut req: http.Request, field: str, value: str) { write_input(mut req, field, .Some(value.clone())) }
 
-/// Removes the input `field` from the body and the query. An uploaded file of
-/// that name is left.
+/// Removes the input `field`, and every `field[..]`, from the body and the query.
+/// An uploaded file of that name is left. A JSON body that cannot be read is
+/// replaced by one that no reader accepts.
 pub fn remove_input(mut req: http.Request, field: str) { write_input(mut req, field, .None) }
 
 fn write_input(mut req: http.Request, field: str, value: Option<str>) {
     let query = std.text.from_utf8_slice(req.query()) ?? ""
-    let in_query = encoded_has(query, field)
+    let sent = http.Form.parse(query)
+    let in_query = names_field(sent, field)
     let kind = req.header("content-type") ?? ""
-    let boundary = boundary_of(kind)
     let reads = req.method() == .Get || req.method() == .Head
-    let body_taken = false
-    if !boundary.is_empty() {
-        body_taken = write_multipart(mut req, boundary, field, value, !reads && !in_query)
-    } else if kind.contains("json") && !req.body_bytes().is_empty() {
-        body_taken = write_json(mut req, field, value, !in_query)
-    } else {
-        let form = kind.starts_with("application/x-www-form-urlencoded")
-        let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
-        let add = !reads && !in_query && (form || body.is_empty())
-        if (form && encoded_has(body, field)) || add {
-            if value.is_some() && !form { set_header(mut req, "Content-Type", "application/x-www-form-urlencoded") }
-            write_body(mut req, encoded_with(body, field, value, add))
-            body_taken = true
+    let add = !reads && !in_query
+    let body_taken = match body_kind(kind, req.body_bytes()) {
+        .Multipart(boundary) => write_multipart(mut req, boundary, field, value, add)
+        .Json => if !req.body_bytes().is_empty() {
+            write_json(mut req, field, value, !in_query)
+        } else if add && value is .Some(text) {
+            write_body(mut req, "{${quoted_json(field)}:${quoted_json(text)}}")
+            true
+        } else {
+            false
         }
+        .Form => write_form(mut req, kind, field, value, add)
     }
     if in_query || (value.is_some() && !body_taken) {
-        write_query(mut req, encoded_with(query, field, value, !in_query))
+        write_query(mut req, encoded(replaced(sent, field, value, !in_query)))
     }
 }
 
-fn pair_name(pair: str) -> str {
-    let parsed = http.Form.parse(pair)
-    for found in parsed { return found.0.clone() }
-    ""
+/// Whether a reader of `field` may take the pair called `name`: `field` itself,
+/// a list `field[]` or `field[0]`, or a group `field[key]`.
+fn covers(name: str, field: str) -> bool {
+    name == field || (name.len() > field.len() && name.starts_with(field) && name.byte(field.len()) == '[')
 }
 
-fn encoded_has(encoded: str, field: str) -> bool {
-    for pair in encoded.split("&") {
-        if !pair.is_empty() && item_of(pair_name(pair), field) { return true }
+fn names_field(pairs: Vec<(str, str)>, field: str) -> bool {
+    for pair in pairs {
+        if covers(pair.0, field) { return true }
     }
     false
 }
 
-/// The query or form body with `field` replaced by the one value, where it
-/// first stood, or at the end with `add`; every other pair as it was sent.
-fn encoded_with(encoded: str, field: str, value: Option<str>, add: bool) -> str {
-    let out: Vec<str> = []
+/// The pairs with `field` replaced by the one value, where it first stood, or at
+/// the end with `add`.
+fn replaced(pairs: Vec<(str, str)>, field: str, value: Option<str>, add: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
     let placed = false
-    for pair in encoded.split("&") {
-        if pair.is_empty() { continue() }
-        if !item_of(pair_name(pair), field) {
-            out.push(pair.clone())
+    for pair in pairs {
+        if !covers(pair.0, field) {
+            out.push((pair.0.clone(), pair.1.clone()))
             continue()
         }
         if !placed && value is .Some(text) {
-            out.push(encoded_pair(field, text))
+            out.push((field.clone(), text.clone()))
             placed = true
         }
     }
-    if !placed && add && value is .Some(text) { out.push(encoded_pair(field, text)) }
-    std.text.join(out, "&")
+    if !placed && add && value is .Some(text) { out.push((field.clone(), text.clone())) }
+    out
 }
 
-fn encoded_pair(name: str, value: str) -> str {
+fn encoded(pairs: Vec<(str, str)>) -> str {
     let out = ""
-    std.url.encode_form(mut out, name)
-    out.push("=")
-    std.url.encode_form(mut out, value)
+    for i in 0..pairs.len() {
+        if i > 0 { out.push("&") }
+        std.url.encode_form(mut out, pairs[i].0)
+        out.push("=")
+        std.url.encode_form(mut out, pairs[i].1)
+    }
     out
+}
+
+fn write_form(mut req: http.Request, kind: str, field: str, value: Option<str>, add: bool) -> bool {
+    let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    let form = std.text.ascii_lower_str(kind).starts_with("application/x-www-form-urlencoded")
+    let pairs = http.Form.parse(body)
+    let adds = add && (form || body.is_empty())
+    if !names_field(pairs, field) && !(adds && value.is_some()) { return false }
+    if value.is_some() && !form { set_header(mut req, "Content-Type", "application/x-www-form-urlencoded") }
+    write_body(mut req, encoded(replaced(pairs, field, value, adds)))
+    true
 }
 
 fn write_query(mut req: http.Request, query: str) {
@@ -184,105 +200,166 @@ fn write_body_bytes(mut req: http.Request, body: [u8]) {
     req.head.content_length = body.len()
 }
 
-/// A JSON object with the field set or removed; numbers keep every digit.
-/// A body that is not an object is left for the handler to refuse.
-fn write_json(mut req: http.Request, field: str, value: Option<str>, add: bool) -> bool {
-    let parsed: Option<std.json.Value> = try std.json.Value.parse_bytes(req.body_bytes())
-    let .Some(object) = parsed else { return false }
-    let .Object { keys, values } = object else { return false }
-    let out = std.bytes.Bytes.new()
-    out.push_str("{")
-    let written: u64 = 0
-    let found = false
-    for i in 0..keys.len() {
-        let kept: Option<str> = if keys[i] != field {
-            .Some(std.json.Value.encode(values[i].clone()))
-        } else {
-            found = true
-            match value {
-                .Some(text) => .Some(quoted_json(text))
-                .None => .None
+/// What `edit_json` is doing to a document, and whether it met the field.
+struct InputEdit {
+    field: str
+    value: Option<str>
+    found: bool = false
+    placed: bool = false
+}
+
+/// The value to stand where the field stood, the first time only.
+fn InputEdit.take(mut e: InputEdit) -> Option<std.json.Value> {
+    e.found = true
+    if e.placed { return .None }
+    let .Some(text) = e.value else { return .None }
+    let made = text.clone()
+    e.placed = true
+    .Some(std.json.Value.Str { value: made })
+}
+
+/// The document without the field, at any depth, under the names
+/// `nested_json_params` gives: `user[role]`, `tags[0]`. An item taken from a
+/// list leaves `null`, so that the others keep their places.
+fn edit_json(move value: std.json.Value, prefix: Option<str>, mut edit: InputEdit) -> std.json.Value {
+    match move value {
+        .Object { keys, values } => {
+            let names = std.buf.new<str>()
+            let kept = std.buf.new<std.json.Value>()
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let name = match prefix {
+                    .Some(above) => "$above[$key]"
+                    .None => key.clone()
+                }
+                let child = std.mem.replace(mut values[i], .Null)
+                if !covers(name, edit.field) {
+                    names.push(key)
+                    kept.push(edit_json(move child, .Some(name), mut edit))
+                } else if edit.take() is .Some(made) {
+                    // A key such as `role[]` at the top becomes `role`.
+                    names.push(if prefix.is_none() { edit.field.clone() } else { key })
+                    kept.push(made)
+                }
             }
+            .Object { keys: names, values: kept }
         }
-        let .Some(encoded) = kept else { continue() }
-        if written > 0 { out.push_str(",") }
-        out.push_str(quoted_json(keys[i]))
-        out.push_str(":")
-        out.push_str(encoded)
-        written += 1
+        .List { items } => {
+            for i in 0..items.len() {
+                let name = match prefix {
+                    .Some(above) => "$above[$i]"
+                    .None => "[$i]"
+                }
+                let child = std.mem.replace(mut items[i], .Null)
+                items[i] = if !covers(name, edit.field) {
+                    edit_json(move child, .Some(name), mut edit)
+                } else {
+                    edit.take() ?? .Null
+                }
+            }
+            .List { items }
+        }
+        other => other
     }
-    let added = !found && add && value.is_some()
-    if added && value is .Some(text) {
-        if written > 0 { out.push_str(",") }
-        out.push_str(quoted_json(field))
-        out.push_str(":")
-        out.push_str(quoted_json(text))
+}
+
+/// A JSON body with the field set or removed, written anew; numbers keep every
+/// digit. One that cannot be read becomes one that no reader accepts, since some
+/// readers stop before its end.
+fn write_json(mut req: http.Request, field: str, value: Option<str>, add: bool) -> bool {
+    let deep = try {
+        check_body_depth(req.body_bytes())?
+        false
+    } catch { Abort {} => true }
+    if deep {
+        // Refused as the original was.
+        let open = ""
+        for _ in 0u64..=MAX_BODY_DEPTH { open.push("[") }
+        write_body(mut req, open)
+        return true
     }
-    out.push_str("}")
-    if found || added { write_body_bytes(mut req, out.view_of()) }
-    found || added
+    let parsed: Option<std.json.Value> = try std.json.Value.parse_bytes(req.body_bytes())
+    let .Some(document) = parsed else {
+        write_body(mut req, "{")
+        return true
+    }
+    let is_object = if document is .Object { .. } { true } else { false }
+    let edit = InputEdit { field: field.clone(), value: value.clone() }
+    let made = edit_json(move document, .None, mut edit)
+    let added = is_object && !edit.found && add && value.is_some()
+    let whole = match move made {
+        .Object { keys, values } => {
+            if added && value is .Some(text) {
+                keys.push(field.clone())
+                values.push(std.json.Value.Str { value: text.clone() })
+            }
+            std.json.Value.Object { keys, values }
+        }
+        other => other
+    }
+    write_body(mut req, std.json.Value.encode(whole))
+    edit.found || added
 }
 
 fn quoted_json(text: str) -> str { std.json.encode<str>(text.clone()) }
 
-/// A multipart body without the field's text parts, and with the new value
-/// where the first stood, or before the end with `add`.
+/// A multipart body written anew from its parts, without the field's text parts
+/// and with the new value where the first stood, or at the end with `add`. Its
+/// boundary is one that nothing in it holds, so a value cannot add a part.
 fn write_multipart(mut req: http.Request, boundary: str, field: str, value: Option<str>, add: bool) -> bool {
     let body: [u8] = req.body_bytes()
-    let mark: str = "--$boundary"
+    let used = Set.new<str>()
+    note_boundaries(body, mut used)
+    if value is .Some(text) { note_boundaries(std.bytes.of_str(text).view_of(), mut used) }
+    let n: u64 = 0
+    while used.contains("$n") { n += 1 }
+    let fresh = "marrow-$n-end"
     let out = std.bytes.Bytes.new()
-    let copied: u64 = 0
+    let name = field.replace("\"", "").replace("\r", "").replace("\n", "")
     let found = false
-    let end: u64 = 0
     for part in parts(body, boundary) {
-        end = part.to + 2
-        if !part.filename.is_empty() || !item_of(part.name, field) { continue() }
-        let start = last_delimiter(body, mark, part.from)
-        out.push_bytes(body[copied..start])
-        copied = part.to + 2
-        if !found && value is .Some(text) { push_part(mut out, mark, field, text) }
+        if !part.filename.is_empty() || !covers(part.name, field) {
+            push_part(mut out, fresh, part.name, part.filename, body[part.from..part.to])
+            continue()
+        }
+        if !found && value is .Some(text) { push_part(mut out, fresh, name, "", std.bytes.of_str(text).view_of()) }
         found = true
     }
     let added = !found && add && value.is_some()
-    if !found && !added { return false }
-    if added && value is .Some(text) {
-        out.push_bytes(body[copied..end])
-        copied = end
-        push_part(mut out, mark, field, text)
-    }
-    out.push_bytes(body[copied..body.len()])
-    if end == 0 {
-        // No part to stand before: the body is made anew.
-        out.clear()
-        if value is .Some(text) { push_part(mut out, mark, field, text) }
-        out.push_str(mark)
-        out.push_str("--\r\n")
-    }
+    if added && value is .Some(text) { push_part(mut out, fresh, name, "", std.bytes.of_str(text).view_of()) }
+    out.push_str("--$fresh--\r\n")
+    set_header(mut req, "Content-Type", "multipart/form-data; boundary=$fresh")
     write_body_bytes(mut req, out.view_of())
-    true
+    found || added
 }
 
-fn push_part(mut out: std.bytes.Bytes, mark: str, field: str, value: str) {
-    out.push_str(mark)
-    out.push_str("\r\nContent-Disposition: form-data; name=\"")
-    out.push_str(field.replace("\"", "").replace("\r", "").replace("\n", ""))
-    out.push_str("\"\r\n\r\n")
-    out.push_str(value)
-    out.push_str("\r\n")
-}
-
-/// Where `needle` last starts in `hay` before `before`, or 0.
-fn last_delimiter(hay: [u8], needle: str, before: u64) -> u64 {
-    let wanted: [u8] = needle
-    if wanted.len() > before { return 0 }
-    let at = before - wanted.len()
-    loop {
-        let same = for i in 0..wanted.len() {
-            if hay[at + i] != wanted[i] { break false }
+/// The digits that follow each `--marrow-`.
+fn note_boundaries(bytes: [u8], mut used: Set<str>) {
+    let mark: [u8] = "--marrow-"
+    if bytes.len() < mark.len() { return }
+    for at in 0..bytes.len() - mark.len() + 1 {
+        let same = for i in 0..mark.len() {
+            if bytes[at + i] != mark[i] { break false }
         } else {
             true
         }
-        if same || at == 0 { return at }
-        at -= 1
+        if !same { continue() }
+        let digits = ""
+        let from = at + mark.len()
+        while from < bytes.len() && digits.len() < 20 && bytes[from] >= '0' && bytes[from] <= '9' {
+            digits.push(DIGITS[(bytes[from] - '0').to_u64()])
+            from += 1
+        }
+        let _ = used.insert(digits)
     }
+}
+
+const DIGITS: [str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+fn push_part(mut out: std.bytes.Bytes, boundary: str, name: str, filename: str, content: [u8]) {
+    out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"")
+    if !filename.is_empty() { out.push_str("; filename=\"$filename\"") }
+    out.push_str("\r\n\r\n")
+    out.push_bytes(content)
+    out.push_str("\r\n")
 }
