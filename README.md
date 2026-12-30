@@ -147,7 +147,7 @@ r.protect("comments.store", "auth")         // middleware on one route
 r.group("/admin", "admin.", ["admin"], inner) // prefixes and shared middleware
 ```
 
-- `routes.url("posts.show", ["5"])` builds a path. A wrong name or argument count gives `/missing-route/<name>`. A request made with `marrow.client()` fails the test, naming the route, when the path, redirect or page holds such a link (`http.call` does not look), and the server logs a warning when one is followed. `url` itself cannot log: that would put `needs { std.Log }` on every function that builds a link. For a mistyped name that does not compile, use [typed URL functions](#typed-url-functions) or `route:urls`.
+- `routes.url("posts.show", ["5"])` builds a path. A wrong name or argument count, or an empty argument for a required part, gives `/missing-route/<name>`; an empty one for a `{name?}` part at the end leaves it out. The path always starts with one `/`, so no argument can make it lead to another host. A request made with `marrow.client()` fails the test, naming the route, when the path, redirect or page holds such a link (`http.call` does not look), and the server logs a warning when one is followed. `url` itself cannot log: that would put `needs { std.Log }` on every function that builds a link. For a mistyped name that does not compile, use [typed URL functions](#typed-url-functions) or `route:urls`.
 - A refused route table (`protect` naming a missing route, two routes for one method and path or with one id) stops the app. The serving functions and a `marrow.client()` request say which name or option. `marrow.route_conflict_message(e)` gives the words.
 - A last segment written `*name` takes the rest of the path: `r.get("docs.show", "/docs/*path", DOCS)` answers `/docs/a/b` with `req.param(0)` being `a/b`, and `/docs/` with an empty one, but not `/docs`. The value is as the visitor sent it, so do not use it as a file name without checking it. Parameters cannot be optional.
 - Middleware `auth` and `guest` are built in. Add your own in `http/middleware/app.blood`. A name nothing handles refuses the request.
@@ -229,6 +229,7 @@ if req.route_id() == POSTS_ARCHIVE { return posts_archive.handle(built.integer(r
 - A parameter cannot be named `http`, `html`, `marrow`, `sql` or `std`, which would hide that namespace in the handler.
 - `routes.text`, `integer` and `uuid` work on any route you write yourself. A value that does not parse is a 404. A name the route does not have, or a `{name?}` part left out of the path, is a 500 that the report names. Read an optional part with `optional_text`, `optional_integer` or `optional_uuid`.
 - Text is percent-decoded once (`req.param` gives it as sent). Do not use it as a file name without checking it. The server itself refuses an encoded `/` (400).
+- `Visit.param`, `marrow.last_param` (route keys), a parent's key, parameter constraints and `key_middleware` see the decoded text too, so a slug that is not ASCII is found. `req.param` alone does not: `marrow.path_text(req.param(0) ?? "")` decodes it.
 - The handler has no `needs`. Add to it, and to the dispatch line, what yours uses, such as `session` or a model's `viewable`.
 
 ### Route model binding
