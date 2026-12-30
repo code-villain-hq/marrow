@@ -65,9 +65,11 @@ pub layer Postgres: sql.Db needs { sql.Db } {
 
     fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
         let values = pg_values(params)
-        let text = pg_sql(s)
+        let text = placed_lists(pg_sql(s), mut values)?
+        // A list's length changes the text, which one kept name would not follow.
+        let kept = if s.contains(LIST_OPEN) { 0 } else { kept_as(s, stmt_id) }
         if text.contains(MARK) { fit_values(kinds, tx, text, mut values)? }
-        let out = sql.Db.run(tx, kind, text, values.view_of(), kept_as(s, stmt_id))?
+        let out = sql.Db.run(tx, kind, text, values.view_of(), kept)?
         if changes_schema(s) { forget_kinds(kinds) }
         out
     }
@@ -76,9 +78,10 @@ pub layer Postgres: sql.Db needs { sql.Db } {
         let changed: Vec<sql.BatchOp> = []
         for i in 0..ops.len() {
             let values = pg_values(ops[i].params.view_of())
-            let text = pg_sql(ops[i].sql)
+            let text = placed_lists(pg_sql(ops[i].sql), mut values)?
+            let kept = if ops[i].sql.contains(LIST_OPEN) { 0 } else { kept_as(ops[i].sql, ops[i].stmt_id) }
             if text.contains(MARK) { fit_values(kinds, tx, text, mut values)? }
-            changed.push(sql.BatchOp { kind: ops[i].kind, sql: text, params: values, stmt_id: kept_as(ops[i].sql, ops[i].stmt_id) })
+            changed.push(sql.BatchOp { kind: ops[i].kind, sql: text, params: values, stmt_id: kept })
         }
         let out = sql.Db.run_batch(tx, changed.view_of())?
         forget_kinds(kinds)
@@ -97,6 +100,54 @@ pub layer Postgres: sql.Db needs { sql.Db } {
     fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
 
     fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(tx_id, op, seq)? }
+}
+
+/// Writes a long list (see `one_of`) as a placeholder for each value again, so
+/// that each is read as its column's type and bound as in a short list.
+fn placed_lists(s: str, mut values: Vec<sql.Val>) -> str fails { sql.Error } {
+    if !s.contains(LIST_OPEN) { return s.clone() }
+    let pieces = s.split(LIST_OPEN)
+    let out = pieces[0].clone()
+    for i in 1..pieces.len() {
+        // `$n))` and what follows.
+        let rest = pieces[i].clone()
+        let n = rest.len()
+        let at: u64 = 1
+        let number: u64 = 0
+        while at < n && rest.byte(at) >= '0' && rest.byte(at) <= '9' {
+            number = number * 10 + (rest.byte(at) - '0').to_u64()
+            at += 1
+        }
+        if number == 0 || number > values.len() || at + 2 > n { fail sql.Error.Usage }
+        let .Text(json) = values[number - 1] else { fail sql.Error.Usage }
+        let parsed = try { std.json.Value.parse(json)? } catch { std.json.Bad { .. } => fail sql.Error.Usage }
+        let .List { items } = parsed else { fail sql.Error.Usage }
+        if items.len() == 0 { fail sql.Error.Usage }
+        out.push("(")
+        for k in 0..items.len() {
+            let value = match items[k] {
+                .Str { value } => sql.text(value)
+                .Null => sql.null()
+                other => match other.as_i64() {
+                    .Some(whole) => sql.int(whole)
+                    .None => fail sql.Error.Usage
+                }
+            }
+            if k == 0 {
+                values[number - 1] = value
+                out.push("$")
+                out.push("$number")
+            } else {
+                values.push(value)
+                out.push(", $")
+                out.push("${values.len()}")
+            }
+        }
+        // Past the first of the two brackets that closed the subquery.
+        let tail: view str = rest[at + 1..n]
+        out.push(tail.to_owned())
+    }
+    out
 }
 
 /// The columns that hold booleans are integers, as SQLite has them.
