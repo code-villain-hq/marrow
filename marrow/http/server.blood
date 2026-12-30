@@ -14,7 +14,8 @@ namespace marrow
 // nearly 4 GiB. A request that brings a password takes one of those places for
 // as long as it is handled. The gate is here, around the app, because Blood has
 // no global state: inside `verify_password` it would put a `needs` on every
-// caller.
+// caller. A request waiting for a place holds its thread, so only a few may
+// wait; the rest are refused, and threads stay free for everything else.
 
 /// The most serving threads, whatever `WEB_THREADS` says.
 const MAX_THREADS: u64 = 128
@@ -29,7 +30,8 @@ pub struct ServerOptions {
     /// Read-only database connections for the threads to share.
     pub readers: u64 = 1
     /// Requests carrying a password that are handled at once, and so the most
-    /// password hashes running; the rest wait their turn.
+    /// password hashes running; a few more wait their turn and the rest are
+    /// refused (`password_places`).
     pub password_hashes: u64 = 4
     /// Connections held open at once, shared between the threads; more wait in
     /// the system's accept queue.
@@ -98,14 +100,30 @@ pub fn brings_password(method: http.Method, kind: str, body: [u8]) -> bool {
     false
 }
 
-/// The app in scope, handling no more than `slots` password requests at once.
-layer PasswordGate(permits: u64): http.App needs { http.App } {
+/// The most password requests handled or waiting at once: the `permits` that
+/// are hashing and a quarter of the threads beyond them, but never every thread.
+fn password_places(permits: u64, threads: u64) -> u64 { std.num.clamp(permits + threads / 4, 1, std.num.max(threads, 2) - 1) }
+
+/// What a password request is answered when every place is taken.
+fn too_busy(path: str) -> http.Response {
+    let message = "Too many sign-ins at once. Try again in a moment."
+    let answer = if path.starts_with("/api/") { api_error(503, message) } else { http.Response.text(503, message) }
+    answer.with_header("Retry-After", "1")
+}
+
+/// The app in scope, handling no more than `permits` password requests at once,
+/// with `places` in all for those and the ones waiting.
+layer PasswordGate(permits: u64, places: u64): http.App needs { http.App } {
     let slots: std.sync.Semaphore = std.sync.Semaphore.new(permits)
+    let taken: std.sync.Semaphore = std.sync.Semaphore.new(places)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if !brings_password(req.method(), req.header("content-type") ?? "", req.body_bytes()) && !brings_basic(std.text.from_utf8_slice(req.path()) ?? "", req.header("authorization") ?? "") { return http.App.handle(mut req) }
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        if !brings_password(req.method(), req.header("content-type") ?? "", req.body_bytes()) && !brings_basic(path, req.header("authorization") ?? "") { return http.App.handle(mut req) }
+        if !taken.try_acquire(1) { return too_busy(path) }
+        defer taken.release(1)
         slots.acquire(1)
         defer slots.release(1)
         http.App.handle(mut req)
@@ -178,7 +196,7 @@ pub fn serve(options: ServerOptions, move signals: Option<std.sys.SignalWatcher>
     let stop = std.sync.Atomic.new<bool>(false)
     let failed = std.sync.Atomic.new<bool>(false)
     std.sys.Stdio.eprintln("serving on http://localhost:${options.port} with ${options.threads} thread(s)")
-    provide { PasswordGate(options.password_hashes) } {
+    provide { PasswordGate(options.password_hashes, password_places(options.password_hashes, options.threads)) } {
         provide { RequestLog(options.log_requests, options.log, true) } {
             serve_threads(listener, options, 0, stop, failed, watcher)
         }
@@ -231,7 +249,7 @@ pub fn serve_broadcasting(options: ServerOptions, config: SessionConfig, move si
     let arrivals = std.sync.Mutex.new(Vec.new<Arrival>())
     scope {
         let sockets = fork { socket_thread(arrivals, places, stop, failed, socket_secret(config)) }
-        provide { PasswordGate(options.password_hashes) } {
+        provide { PasswordGate(options.password_hashes, password_places(options.password_hashes, options.threads)) } {
             provide { RequestLog(options.log_requests, options.log, true) } {
                 broadcast_threads(listener, options, config, 0, stop, failed, places, arrivals, watcher)
             }

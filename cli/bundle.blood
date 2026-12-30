@@ -21113,7 +21113,7 @@ fn stamp_links(assets: Assets, text: str) -> str needs { std.sys.Fs } {
         while end < text.len() && text.byte(end) != '"' { end += 1 }
         from = start
         if end >= text.len() { break }
-        let linked = (at >= 4 && named(text, at - 4, at, "href")) || (at >= 3 && named(text, at - 3, at, "src"))
+        let linked = named(text, at, "href") || named(text, at, "src")
         let inner: view str = text[start..end]
         let path = inner.to_owned()
         // Vite's files are named after their content already, and a module
@@ -21136,9 +21136,14 @@ fn stamp_links(assets: Assets, text: str) -> str needs { std.sys.Fs } {
     std.text.from_utf8_slice(out.view_of()) ?? text.clone()
 }
 
-fn named(text: str, from: u64, to: u64, name: str) -> bool {
-    let part: view str = text[from..to]
-    part.to_owned() == name
+/// Whether `name` is in `text` just before `at`. Byte by byte: what comes
+/// before `at` may be in the middle of a character, where a slice traps.
+fn named(text: str, at: u64, name: str) -> bool {
+    if at < name.len() { return false }
+    for i in 0..name.len() {
+        if text.byte(at - name.len() + i) != name.byte(i) { return false }
+    }
+    true
 }
 
 /// Finishes an HTML page: loads its islands and fingerprints its asset links.
@@ -21224,7 +21229,7 @@ fn moved_links(base: str, text: str) -> str {
         while end < text.len() && text.byte(end) != '"' { end += 1 }
         from = start
         if end >= text.len() { break }
-        let linked = (at >= 4 && named(text, at - 4, at, "href")) || (at >= 3 && named(text, at - 3, at, "src"))
+        let linked = named(text, at, "href") || named(text, at, "src")
         let inner: view str = text[start..end]
         let value = inner.to_owned()
         let named_by_content = fingerprinted(value) || value.starts_with("/$VITE_BUILT")
@@ -22517,6 +22522,7 @@ fn kept_fields(p: Params, hidden: Vec<str>) -> Vec<str> {
 /// as in `json_params`. A key with `[` or `]`, a name over 512 bytes, or more than
 /// 16 levels, is a 422. More than 10,000 fields, or a megabyte of names, is a 413.
 pub fn nested_json_params(req: http.Request) -> Params fails { Abort } {
+    check_body_depth(req.body_bytes())?
     let value = try { std.json.Value.parse_bytes(req.body_bytes())? } catch {
         std.json.Bad { .. } => fail Abort { status: 400, message: "The body is not valid JSON." }
     }
@@ -22790,6 +22796,37 @@ fn forwarded_header(req: http.Request, name: str) -> Option<str> {
 
 // Reading what a request sent, besides the form fields of `params`.
 
+/// The most objects and lists inside one another that a request's JSON body may
+/// have. The parser allows 128; no request needs as many.
+const MAX_BODY_DEPTH: u64 = 64
+
+/// Refuses a JSON body nested past `MAX_BODY_DEPTH`, before anything is made of
+/// it.
+fn check_body_depth(body: [u8]) fails { Abort } {
+    let depth: u64 = 0
+    let text = false
+    let escaped = false
+    for i in 0..body.len() {
+        let c = body[i]
+        if text {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                text = false
+            }
+        } else if c == '"' {
+            text = true
+        } else if c == '{' || c == '[' {
+            depth += 1
+            if depth > MAX_BODY_DEPTH { fail Abort { status: 422, message: "The body is nested too deeply." } }
+        } else if (c == '}' || c == ']') && depth > 0 {
+            depth -= 1
+        }
+    }
+}
+
 /// The query string's values, trimmed as form fields are. It reads nothing from the body.
 pub fn query_params(req: http.Request) -> Params {
     let text = std.text.from_utf8_slice(req.query()) ?? ""
@@ -22846,8 +22883,10 @@ pub fn Params.all(p: Params, key: str) -> Vec<str> {
 /// The JSON body as a `T`. A body that is not JSON is a 400; JSON that does not
 /// fit `T` is a 422 naming the field. Nothing is trimmed. As Laravel does, an
 /// empty string is read as `null`, so an `Option` field is `.None`; a field that
-/// is not optional keeps the empty text.
+/// is not optional keeps the empty text. One nested more than 64 levels deep
+/// is a 422, as it is for `json_params` and a form request.
 pub fn json_body<T: std.Json>(req: http.Request) -> T fails { Abort } {
+    check_body_depth(req.body_bytes())?
     let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
     if nulled<T>(text) is .Some(found) { return found }
     try { std.json.decode<T>(text)? } catch {
@@ -22874,6 +22913,7 @@ pub fn json_params(req: http.Request) -> Params fails { Abort } { json_params_wi
 /// is given as its text, with every digit of its numbers. `null` and `""` still
 /// read as a field left empty.
 pub fn json_params_with(req: http.Request, documents: [str]) -> Params fails { Abort } {
+    check_body_depth(req.body_bytes())?
     let value = try { std.json.Value.parse_bytes(req.body_bytes())? } catch {
         std.json.Bad { .. } => fail Abort { status: 400, message: "The body is not valid JSON." }
     }
@@ -22927,7 +22967,7 @@ fn nulled<T: std.Json>(text: str) -> Option<T> {
         match changed {
             .Object { keys, values } => {
                 for i in 0..values.len() {
-                    if !kept.contains(keys[i]) { values[i] = without_empty(values[i], 0) }
+                    if !kept.contains(keys[i]) { values[i] = without_empty(std.mem.replace(mut values[i], .Null)) }
                 }
                 let sent = std.json.Value.encode(std.json.Value.Object { keys, values })
                 try { return .Some(std.json.decode<T>(sent)?) } catch {
@@ -22956,16 +22996,17 @@ fn holds_key(value: std.json.Value, name: str) -> bool {
     }
 }
 
-fn without_empty(value: std.json.Value, depth: u64) -> std.json.Value {
-    if depth > 64 { return value.clone() }
-    match value.clone() {
-        .Str { value: text } => if text.is_empty() { .Null } else { .Str { value: text.clone() } }
+// Each level is changed in place: a copy per level would hold the whole tree
+// once for every level it is nested.
+fn without_empty(move value: std.json.Value) -> std.json.Value {
+    match move value {
+        .Str { value: text } => if text.is_empty() { .Null } else { .Str { value: text } }
         .List { items } => {
-            for i in 0..items.len() { items[i] = without_empty(items[i], depth + 1) }
+            for i in 0..items.len() { items[i] = without_empty(std.mem.replace(mut items[i], .Null)) }
             .List { items }
         }
         .Object { keys, values } => {
-            for i in 0..values.len() { values[i] = without_empty(values[i], depth + 1) }
+            for i in 0..values.len() { values[i] = without_empty(std.mem.replace(mut values[i], .Null)) }
             .Object { keys, values }
         }
         other => other
@@ -26579,7 +26620,8 @@ fn this_site(action: str) -> bool {
 // nearly 4 GiB. A request that brings a password takes one of those places for
 // as long as it is handled. The gate is here, around the app, because Blood has
 // no global state: inside `verify_password` it would put a `needs` on every
-// caller.
+// caller. A request waiting for a place holds its thread, so only a few may
+// wait; the rest are refused, and threads stay free for everything else.
 
 /// The most serving threads, whatever `WEB_THREADS` says.
 const MAX_THREADS: u64 = 128
@@ -26594,7 +26636,8 @@ pub struct ServerOptions {
     /// Read-only database connections for the threads to share.
     pub readers: u64 = 1
     /// Requests carrying a password that are handled at once, and so the most
-    /// password hashes running; the rest wait their turn.
+    /// password hashes running; a few more wait their turn and the rest are
+    /// refused (`password_places`).
     pub password_hashes: u64 = 4
     /// Connections held open at once, shared between the threads; more wait in
     /// the system's accept queue.
@@ -26663,14 +26706,30 @@ pub fn brings_password(method: http.Method, kind: str, body: [u8]) -> bool {
     false
 }
 
-/// The app in scope, handling no more than `slots` password requests at once.
-layer PasswordGate(permits: u64): http.App needs { http.App } {
+/// The most password requests handled or waiting at once: the `permits` that
+/// are hashing and a quarter of the threads beyond them, but never every thread.
+fn password_places(permits: u64, threads: u64) -> u64 { std.num.clamp(permits + threads / 4, 1, std.num.max(threads, 2) - 1) }
+
+/// What a password request is answered when every place is taken.
+fn too_busy(path: str) -> http.Response {
+    let message = "Too many sign-ins at once. Try again in a moment."
+    let answer = if path.starts_with("/api/") { api_error(503, message) } else { http.Response.text(503, message) }
+    answer.with_header("Retry-After", "1")
+}
+
+/// The app in scope, handling no more than `permits` password requests at once,
+/// with `places` in all for those and the ones waiting.
+layer PasswordGate(permits: u64, places: u64): http.App needs { http.App } {
     let slots: std.sync.Semaphore = std.sync.Semaphore.new(permits)
+    let taken: std.sync.Semaphore = std.sync.Semaphore.new(places)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if !brings_password(req.method(), req.header("content-type") ?? "", req.body_bytes()) && !brings_basic(std.text.from_utf8_slice(req.path()) ?? "", req.header("authorization") ?? "") { return http.App.handle(mut req) }
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        if !brings_password(req.method(), req.header("content-type") ?? "", req.body_bytes()) && !brings_basic(path, req.header("authorization") ?? "") { return http.App.handle(mut req) }
+        if !taken.try_acquire(1) { return too_busy(path) }
+        defer taken.release(1)
         slots.acquire(1)
         defer slots.release(1)
         http.App.handle(mut req)
@@ -26743,7 +26802,7 @@ pub fn serve(options: ServerOptions, move signals: Option<std.sys.SignalWatcher>
     let stop = std.sync.Atomic.new<bool>(false)
     let failed = std.sync.Atomic.new<bool>(false)
     std.sys.Stdio.eprintln("serving on http://localhost:${options.port} with ${options.threads} thread(s)")
-    provide { PasswordGate(options.password_hashes) } {
+    provide { PasswordGate(options.password_hashes, password_places(options.password_hashes, options.threads)) } {
         provide { RequestLog(options.log_requests, options.log, true) } {
             serve_threads(listener, options, 0, stop, failed, watcher)
         }
@@ -26796,7 +26855,7 @@ pub fn serve_broadcasting(options: ServerOptions, config: SessionConfig, move si
     let arrivals = std.sync.Mutex.new(Vec.new<Arrival>())
     scope {
         let sockets = fork { socket_thread(arrivals, places, stop, failed, socket_secret(config)) }
-        provide { PasswordGate(options.password_hashes) } {
+        provide { PasswordGate(options.password_hashes, password_places(options.password_hashes, options.threads)) } {
             provide { RequestLog(options.log_requests, options.log, true) } {
                 broadcast_threads(listener, options, config, 0, stop, failed, places, arrivals, watcher)
             }
