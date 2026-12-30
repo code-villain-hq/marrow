@@ -748,6 +748,28 @@ body: [.Html(views.home.index()), .Inline(LATEST, [])]                       // 
 
 `shared_parts` in `routes/web.blood` makes its markup. Like `data_pages` it has the database and is not told who is asking, so it may show only what everyone may see. The server joins the parts into the page per request, so the page needs no JavaScript and a part is rebuilt when its own `reads` change. `args` are the values of the `{...}` in the part's path; a part cannot hold another part, a route with middleware shows parts with `marrow.page_for_parts` (its handler needs `marrow.Pages`), and a page with one gets no file in `dist/static/`. At its own address a part is a page; asked for with a `Marrow-Part` header it is the bare markup, never indexed.
 
+### Personal parts
+
+What depends on who is asking is a personal part:
+
+```blood
+r.personal_part("menu", "/_part/menu", MENU)                          // in routes/web.blood
+r.personal_part("compose", "/_part/compose", COMPOSE, .{ form: "/" })
+```
+
+`personal_parts(visit, viewer)` there makes its markup. `marrow.Viewer` holds `user` (`.None` for a guest), the CSRF `token` and `old`, and only Marrow can make one, so code that takes a `Viewer` cannot run while a shared page is built. A part's markup is never stored. Its route takes no middleware, so check `viewer.user` yourself. Put it into a page in one of two ways:
+
+| In the page | Without JavaScript | The page's response |
+|---|---|---|
+| `.Html(marrow.lazy(url("menu", []), fallback))` | your fallback stays | the shared copy, the same for everyone |
+| `.Inline(MENU, [])` | complete | `private, no-store`, `Vary: Cookie` |
+
+`lazy` fetches only for signed-in browsers (a readable `marrow_signed_in` cookie that nothing trusts), so a guest costs no extra request; pass `true` third to fetch for guests too. The fallback is empty unless you give one; a link to the part's address works without JavaScript, because opened directly a part is a whole page.
+
+A shared page never holds form errors or old input. A part that shows a form names the path it is remembered under (`form`, as given to `back_with_errors`) and gets it in `viewer.old`, once. So after a refused post the redirect returns to the shared page and the fetched part shows the errors. A guest's form needs `lazy`'s third argument.
+
+**Controls on the rows of a shared list.** Either put `.Inline(CONTROLS, ["$id"])` after each row, which works without JavaScript and makes the page private, or keep the page shared: write `marrow.slot("row-$id")` in each row and return `marrow.fill_slot("row-$id", buttons)` for the viewer's rows from one lazy part.
+
 ### Head metadata
 
 ```blood
