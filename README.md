@@ -1469,7 +1469,7 @@ marrow.query("posts").where_eq("id", id).increment("views")?
 marrow.query("products").where_eq("id", id).filter(sql.ge(sql.ident("stock"), 1i64)).decrement("stock")?
 ```
 
-They take conditions only: a query with a join, group, sort, `take` or `skip` fails. No hook runs, `updated_at` is left alone and a null stays null. The page cache sees them like any other write.
+They take conditions only: a query with a join, group, sort, `take` or `skip` fails. No hook runs and a null stays null. On a model's query (`models.Post.query()`) they set `updated_at`, as bulk `update` and a soft `delete` do; `marrow.query("posts")` writes only what it is told, unless you add `.stamped()`. The page cache sees them like any other write.
 
 **Bulk writes.** `update` sets columns in every matching row, `delete` removes the rows, and `insert_or_ignore` adds the rows that no unique index or primary key stands in the way of. Each is one statement and returns a count.
 
@@ -1482,7 +1482,7 @@ let _ = marrow.insert_or_ignore("tags", [[("name", sql.text("news"))], [("name",
 - `update` and `delete` keep to the query's conditions and global scopes, and refuse what `increment` refuses, as well as `select`, `distinct`, locks and unions: they never change more rows than the query reads. To narrow by another table, a sort or a limit, give `where_in_query` a second query. **A query with no conditions changes every row.**
 - `delete` sets `deleted_at` when the query knows the table is soft-deleting: it came from `soft_deleting` (a soft-deleting model's `query()`), or used `without_trashed`, `with_trashed` or `only_trashed`. A bare `marrow.query("posts")` removes the rows.
 - `force_delete` removes them either way. Unlike Laravel it keeps to every global scope, so trashed rows go only with `with_trashed()` or `only_trashed()`.
-- No hooks run and `updated_at` is left alone.
+- No hooks run. `updated_at` is set on a model's query, and by `marrow.upsert` on a row it changes, unless you give a value.
 
 **One value, one row.** `value<T>(column)` is the first row's value, `.None` without a row or for a null; `pluck<T>(column)` is that column of every row, read as `Option<T>` if it can be null. Both replace what the query selects. `sole<T>()` is the only matching row, and fails with `marrow.Abort`: 404 for none, 500 for more than one.
 
@@ -1493,14 +1493,14 @@ marrow.query("posts").when(mine, { move q => q.where_eq("user_id", id) })
     .when_some(search, { move q, term => q.filter(sql.like(sql.ident("title"), "%$term%")) })
 ```
 
-**Find or make.** `first_or_create` returns the row whose columns hold the first list, or inserts one with both lists. `update_or_create` also writes the second list to a row it finds (the lowest `id` of several). Both give `.record` and `.created`.
+**Find or make.** `first_or_create` returns the row whose columns hold the first list, or inserts one with both lists. `update_or_create` also writes the second list to a row it finds (the lowest `id` of several). Both give `.record` and `.created`. A soft-deleted row (`deleted_at`) is not found: a new one is made, or, where a unique index still holds the deleted one, the call fails with `sql.Error.UniqueViolation`.
 
 ```blood
 let tag = marrow.first_or_create<models.Tag>("tags", [("name", sql.text("blood"))])?
 let seat = marrow.update_or_create<models.Seat>("seats", [("user_id", sql.int(id))], [("row", sql.int(4))])?
 ```
 
-Calls that arrive at once make one row: the search and insert share a write transaction, with a lock on the table's name on PostgreSQL. Add a unique index on the columns you search too, which also holds against inserts made any other way. They run no model hooks and set no `updated_at`.
+Calls that arrive at once make one row: the search and insert share a write transaction, with a lock on the table's name on PostgreSQL. Add a unique index on the columns you search too, which also holds against inserts made any other way. They run no model hooks; `update_or_create` sets `updated_at` on a row it writes.
 
 **Distinct.** `marrow.query("posts").select(["user_id"]).distinct()` leaves out repeated rows. `count`, `sum`, `min`, `max` and `avg` are then over the rows that remain. `load_by` refuses `distinct` with `take` or `skip`.
 
@@ -1526,7 +1526,7 @@ let _ = marrow.query("posts").where_eq("draft", 1).chunk_by_id<models.Post>(100,
 
 Use `chunk_by_id` when the function changes or deletes what the query reads: `chunk` counts its way along the sort, so rows that leave make it skip others. `chunk` needs an `order_by`; `chunk_by_id` sorts by `id` (pass `true` last for newest first) and takes no joins or groups. The function's failures come out of the call.
 
-**Row locks.** `lock_for_update` and `shared_lock` hold the rows a query reads until the transaction ends, and `skip_locked` leaves out rows someone else holds. Use them inside `sql.tx_write` or `sql.tx`; outside a transaction they hold nothing. SQLite has no row locks and leaves them out, where `sql.tx_write` already runs one transaction at a time. A lock in a subquery or union fails rather than being dropped.
+**Row locks.** `lock_for_update` and `shared_lock` hold the rows a query reads until the transaction ends, and `skip_locked` leaves out rows someone else holds. Use them inside `sql.tx_write` or `sql.tx`; outside a transaction they hold nothing. SQLite has no row locks and leaves them out, where `sql.tx_write` already runs one transaction at a time. A lock in a subquery or union fails rather than being dropped. Generated `update`, `change`, `delete`, `restore` and `prune` lock their row first; in code of your own, `marrow.lock_row("posts", id)` does.
 
 A scope is a function that narrows a query:
 
@@ -1649,7 +1649,7 @@ marrow.alter_table("notes").string("state").default_text("open").rename_column("
 
 Besides `string`, `text`, `integer`, `boolean`, `date` and `timestamp` there are `decimal(name, total, places)`, `json`, `jsonb`, `uuid` and `enumeration(name, ["draft", "live"])`. Read a decimal into `marrow.Decimal` (its `text` holds the digits; Blood has no decimal number to compute with) and the others into `str`. In a schema-builder migration SQLite holds a decimal as a number that is exact to about 15 digits; `make:resource` columns are exact (see [Generated resources](#generated-resources)).
 
-`change()` replaces a column's definition: `marrow.alter_table("notes").integer("rank").nullable().change()`. It needs `nullable` or a default, and a check on the column goes unless given again. The column keeps its place, indexes, unique constraint and foreign key. SQLite keeps a value the new type cannot hold, PostgreSQL refuses. It cannot be rolled back.
+`change()` replaces a column's definition: `marrow.alter_table("notes").integer("rank").nullable().change()`. It needs `nullable` or a default, and a check on the column goes unless given again. The column keeps its place, indexes, unique constraint and foreign key. SQLite keeps a value the new type cannot hold, PostgreSQL refuses, but rounds a number to the new type's decimal places. It cannot be rolled back.
 
 ### Constraints and inspection
 
@@ -1852,7 +1852,7 @@ For a `reply` made with `post:references`:
 - With `post:references:unique` it is one to one: `post.reply()` returns an `Option`, and the post's page shows that one or a link to make it.
 - `Reply.find_or_fail(id)` ends the request with 404 when there is no record. It needs `marrow.Abort` in the `fails` row of each function on the way to `routes.dispatch`, which a new app already has.
 
-**Eager loading** is one query per relationship, however many records there are. `load_by` reads a has-many of a whole list, and the query before it constrains and sorts; `take` applies to each parent on its own. To nest, give `marrow.loaded` of one load to the next:
+**Eager loading** is one query per relationship, however many records there are. `load_by` reads a has-many of a whole list, and the query before it constrains and sorts; `take` applies to each parent on its own. A `group_by` is grouped within each parent (select the parent's column); a `having` without one is refused. To nest, give `marrow.loaded` of one load to the next:
 
 ```
 let comments = marrow.query("comments").where_eq("rating", 5).order_by_desc("id").take(3).load_by<models.Comment>("story_id", ids, { c => c.story_id })?
