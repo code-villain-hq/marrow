@@ -98,6 +98,8 @@ Apps made before roles existed need `marrow.role_migrations(n)` in their migrati
 
 `make:resource` and `make:pivot` write over nothing: they stop before writing anything when a model, view, handler or migration of that name is there. A test file that is there is kept, and the resource's tests go in `tests/<names>_resource_tests.blood`. A resource may not take the name of one of Marrow's own routes or tables, such as `notification`, `session` or `api_token`.
 
+Resource names are singular, and their plurals are English ones (`person` has the table `people`), the same as a derived `Model`'s, except for words English does not count: `make:resource equipment` still makes `equipments`, since the generated code names one and many apart (a hand-written `Model` named `Equipment` reads `equipment`). A resource made before this (`persons`) keeps its table and files: nothing is renamed, and a later `references` or `make:pivot` finds it by its pages or migration.
+
 `marrow make:resource reply comment:references body:text` adds a `comment_id` column that must point at an existing comment, and is deleted with it. Its forms offer a drop-down of comments, named by their first column that is not a reference; `?comment_id=3` on the create page selects one.
 
 For a generated upload, use a [`file` or `image` column](#file-and-image-columns). By hand, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. A route that takes files says so to accept larger requests: `r.resource("posts", "/posts", POSTS, true)`.
@@ -223,7 +225,7 @@ if req.route_id() == POSTS_ARCHIVE { return posts_archive.handle(built.integer(r
 ```
 
 - A type is `integer` (an `i64`), `uuid` (lowercase) or `text`, which is the default. A method other than `get` also gets the `auth` middleware. `integer` and `uuid` parts get `where_number` and `where_uuid`, so `route:urls` types them; `where_number` refuses negative numbers, so remove that line if the route takes them.
-- A path that is taken is refused before anything is written: the same method and path as any route of the app (the sign-in ones, resources and packages included), or the same path for another method with other parameter names. To see them it builds the app and asks its `route:list`, so the app must build. A clash you write by hand stops the server at start-up, and `marrow.test_client` fails on it.
+- A path that is taken is refused before anything is written: the same method and path as any route of the app (the sign-in ones, resources and packages included), or the same path for another method with other parameter names; so is `GET /_account`, which serves the account menu, and a name that a package of `package.lock` has (such as `schedule` or `regex`). To see them it builds the app and asks its `route:list`, so the app must build. A clash you write by hand stops the server at start-up, and `marrow.test_client` fails on it.
 - A parameter cannot be named `http`, `html`, `marrow`, `sql` or `std`, which would hide that namespace in the handler.
 - `routes.text`, `integer` and `uuid` work on any route you write yourself. A value that does not parse is a 404. A name the route does not have, or a `{name?}` part left out of the path, is a 500 that the report names. Read an optional part with `optional_text`, `optional_integer` or `optional_uuid`.
 - Text is percent-decoded once (`req.param` gives it as sent). Do not use it as a file name without checking it. The server itself refuses an encoded `/` (400).
@@ -503,6 +505,8 @@ Certificates are always checked. `starttls` fails when the server does not offer
 
 With a mail server set, `serve` and `queue:work` need `APP_KEY` and refuse to start on a `MAIL_` setting that cannot work, before any job loses a try. Queued mail and notifications are encrypted with `APP_KEY` in the `jobs` table; keys in `APP_PREVIOUS_KEYS` still open them, and jobs queued before an upgrade are delivered as they are. Without a key they are stored in the clear with a warning.
 
+A message is from `MAIL_FROM_ADDRESS` unless it sets its own `from` (`from: "Billing <billing@example.com>"`), which the server is then told too, so it must be an address your server lets you send as. Never take it from a visitor; put theirs in `reply_to`. `marrow.send_mail(mail, true, 3600)` queues a message to be delivered no sooner than an hour from now. Printed mail is not delayed.
+
 A 5xx reply fails the job at once (`queue:retry` gives its tries back). A 4xx reply or a network error is tried again after 10 seconds, then 60. Every message has `Date` and a `Message-ID` that is the same on each try.
 
 An address needs an `@`, at most 64 bytes before it and 254 in all, a domain of letters, digits and hyphens, and only ASCII; a subject has no control characters. `send_mail` and `queue_notification` queue nothing that fails this and print why; `marrow.mail_fault(mail)` tells you first.
@@ -559,7 +563,7 @@ Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `ca
 
 ## Notifications
 
-`marrow.notify(user_id, message, url)` stores one for the `/notifications` page, which links `url` only when it is a path of this site (one leading `/`, no backslash or control character); `unread_count`, `mark_read` and `mark_all_read` go with it. To queue it, with mail alongside (needs `queue:work`):
+`marrow.notify(user_id, message, url)` stores one for the `/notifications` page, which links `url` only when it is a path of this site (one leading `/`, no backslash or control character); `unread_count`, `mark_read` and `mark_all_read` go with it. The page shows 50 at a time, with links to older ones (`?page=2`); a screen of your own has them in `screen.newer` and `screen.older`. In your code `marrow.notifications_for(user_id)` is the latest 50, `notifications_for(user_id, page, per_page)` any page, and `notification_page(user_id, asked)` also says whether an older one follows. To queue it, with mail alongside (needs `queue:work`):
 
 ```blood
 marrow.queue_notification(user.id, marrow.Notice {
@@ -825,7 +829,7 @@ marrow.island_with("counter", state, ui.counter(state), .{ load: .Visible })   /
 
 `make:island` writes `ui/counter.blood` (the `@derive(std.Json)` props and the render function), `islands/counter/` (the event logic), `public/islands.js`, and adds `ui` and the island to `package.blood` and `workspace.blood`. `ui/` is compiled for both sides, so it cannot depend on Marrow. The props are printed into the page: never put a secret there, nor anything about one visitor on a public page. `marrow.island(name, props, fallback)` still passes text. The server HTML stays if JavaScript or the module fails, and only a page with an island loads `/islands.js`, preloads the module and allows `'wasm-unsafe-eval'`. An island inside a lazy part is not started.
 
-**`wasm-ld`.** Building an island needs it; an app without `islands/` does not. It comes with LLVM (`brew install lld`, `apt install lld`), and rustup ships one at `~/.rustup/toolchains/<host>/lib/rustlib/<target>/bin/gcc-ld/wasm-ld`. When it is not on `PATH`, set `BLOOD_WASM_LD` to it. Marrow downloads nothing.
+**`wasm-ld`.** Building an island needs it; an app without `islands/` does not. It comes with LLVM (`brew install lld`, `apt install lld`), and rustup ships one at `~/.rustup/toolchains/<host>/lib/rustlib/<target>/bin/gcc-ld/wasm-ld`. When it is not on `PATH`, set `BLOOD_WASM_LD` to it. Marrow downloads nothing. A build that is refused says why on stderr, such as an island that did not compile.
 
 **Options** of `island_with`: `load` (`.Load`, `.Idle` or `.Visible`), `subscribe` and `events` (broadcasting), `resync`, `tick_ms`.
 
@@ -1335,11 +1339,11 @@ Apps made earlier: copy `bootstrap/`, `configuration/` and `embedded/`, and the 
 
 ## Flags, commands, pages and languages
 
-- `marrow.feature_enabled("name")`, switched with `marrow feature:on name`. Needs `marrow.feature_migrations(n)`.
+- `marrow.feature_enabled("name")`, switched with `marrow feature:on name`. `feature:off name` is a kill switch: no scope has the flag on, whatever was stored for it, and no resolver is asked, until `feature:on` (which leaves stored values as they were) or `feature:purge`. Needs `marrow.feature_migrations(n)`.
 - Per user or other scope: `marrow.feature_value("button", marrow.user_scope(id), || -> str { "blue" })` asks the closure once and keeps the answer (`feature_active` for on/off; `"false"` is inactive). Change it with `activate_feature`, `deactivate_feature`, `forget_feature`, `set_feature_everyone` (stored scopes only) or `feature:purge name`. Needs `marrow.feature_scope_migrations(n)`.
-- Guard a route with flags: `feature:a,b` answers 400 unless all are on, `feature.any:a,b` unless one is, and `feature.redirect:/upgrade,a` sends the visitor to `/upgrade` instead. The signed-in user's stored value (the guests' for a visitor) wins over the global switch; the middleware asks no resolver, so call `feature_active` first where one should decide. Needs both feature migrations.
+- Guard a route with flags: `feature:a,b` answers 400 unless all are on, `feature.any:a,b` unless one is, and `feature.redirect:/upgrade,a` sends the visitor to `/upgrade` instead. Unless the flag is switched off, the signed-in user's stored value (the guests' for a visitor) wins over the global switch; the middleware asks no resolver, so call `feature_active` first where one should decide. Needs both feature migrations.
 - In a test, `marrow.fake_feature("name")`, `fake_feature("name", false)` or `fake_feature_value("button", "red")` pins what every scope gets, without asking resolvers. It writes to the test's database.
-- Add your own commands in `console/commands.blood`, or with `marrow make:command`; `list()` there names them for `marrow list`, and a name it lacks is refused with a failure before anything is migrated. An app made earlier needs that `list()`, and the `// marrow:commands`, `// marrow:run` and `// marrow:jobs` markers, before the generators work.
+- Add your own commands in `console/commands.blood`, or with `marrow make:command`; `list()` there names them for `marrow list`, and a name it lacks is refused with a failure before anything is migrated. A command that did not work says so with `fail marrow.CommandFailed { why: "no account has that email" }`, which prints `why` and exits with status 1, or with `code: 3`; any other error it fails with exits non-zero too. An app made earlier needs that `list()`, and the `// marrow:commands`, `// marrow:run` and `// marrow:jobs` markers, before the generators work.
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`. `Meta` and `PublicPage` also take `head: marrow.Head { .. }` for Open Graph, Twitter cards, `robots` and JSON-LD; see [head metadata](#head-metadata).
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
 - Set `SessionConfig { .., languages: marrow.languages(["en", "pl"]) }` and rejected forms and flash messages follow the visitor's choice, else `Accept-Language`. In `lang/pl.txt`, a rule's line is `validation.min_length=:Attribute: co najmniej :min` (or `validation.field.rule`), an upload's rules are `file_type` (`:values`) and `file_size` (`:max`, in bytes), a name is `validation.attributes.email=adres`, and any other message is keyed by its English text (`Signed out.=Wylogowano.`). Start translated messages with a capital. `session.t(key, values)` and `session.t_choice(key, count)` (`plik|pliki|plików`, `{0}`, `[5,*]`) translate your own pages. The built-in pages' headings and labels are keyed by their English text too (`Sign in=Zaloguj się`), as are an `abort`'s message and status name on `marrow.abort_page`. The 403, 404 and 500 pages of `http/errors.blood` are keyed the same way (`Not found=Nie znaleziono`). The sign-in pages' emails are translated too, into the account's saved language (see [Mail extras](#mail-extras)); `marrow.account_links` and token scope names stay English.
@@ -2139,6 +2143,8 @@ let response = marrow.Http.new().base_url("https://api.example.com").with_token(
 let result = marrow.Process.new("git", ["log", "-1"]).in_dir(repo).timeout(30).run()?
 ```
 
+`with_header`, `with_token`, `with_basic_auth` and `accept_json` set a header, replacing one of the same name.
+
 - `marrow.Http` returns Blood's `http.ClientResponse` (`is_ok`, `text`, `json<T>`, `header`, `filter_status_ok`). It times out after 30 seconds and retries only methods safe to repeat unless told otherwise. It follows redirects: to another scheme, host or port only a GET or HEAD goes on, without your headers or body, and another method gets the 3xx answer back. A full address ignores `base_url` but is still sent your token, so never pass one a visitor chose. No multipart, pools or response streaming; use `http.Client` itself for those.
 - Calls need `http.Client` and `std.sys.Clock`. New apps provide the client at their root (earlier ones add it): `provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live }`. `http.Client.Live` refuses `http://` and private addresses; for a service on your own network use `http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })`, and never for addresses users supply.
 - `marrow.Process` passes each argument as it is, with no shell. It stops a program after 60 seconds. `environment(pairs)` replaces the whole environment; without it the program inherits yours, secrets included. No input pipe, pools or background processes.
@@ -2147,14 +2153,14 @@ let result = marrow.Process.new("git", ["log", "-1"]).in_dir(repo).timeout(30).r
 
 **One test.** A failure ends with a `rerun:` line naming the test in full, quoted: `blood test 'app.a visitor can register, sign out and sign in again' --engine native`, which `marrow test` takes too. Copy the whole name, namespace and all. `marrow test -k 'register'` runs every test whose name contains the text.
 
-`marrow.tested(response)` wraps what `http.call` returned. Its assertions chain, and a failure says what was expected and what the response held instead: the status, `Location`, session errors and the start of the body, and, from `marrow.client()`, the request (`request: POST /posts`). Blood gives a helper no way to learn its caller's line, so the file and line shown are the framework's; the test's name and that request line say where to look.
+`marrow.call(method, path, headers, body)` sends a request through the server's own parsing and limits, so a body over a limit is 413 and a `HEAD` has no body, and `marrow.tested(response)` wraps what it returned. Blood's `http.call` hands the app anything, so use it only where no limit matters. The assertions chain, and a failure says what was expected and what the response held instead: the status, `Location`, session errors and the start of the body, and, from `marrow.client()`, the request (`request: POST /posts`). Blood gives a helper no way to learn its caller's line, so the file and line shown are the framework's; the test's name and that request line say where to look.
 
 ```blood
-let _ = marrow.tested(http.call(.Post, "/posts", marrow.acting_as(1), "_token=t&title="))
+let _ = marrow.tested(marrow.call(.Post, "/posts", marrow.acting_as(1), "_token=t&title="))
     .assert_redirect_to("/posts/create")
     .assert_invalid(["title"])
     .assert_authenticated(1)
-let _ = marrow.tested(http.call(.Get, "/api/posts"))
+let _ = marrow.tested(marrow.call(.Get, "/api/posts"))
     .assert_ok()
     .assert_json_path("data.0.title", "Hello")
     .assert_json_path("data.0.id", 1i64)
@@ -2172,7 +2178,7 @@ Jobs and mail stay in the test's database until something works them, so no swit
 
 ### Building requests
 
-`marrow.client()` builds a request piece by piece and returns the same `TestResponse`. It sends only what a browser or API client could: a session signed with the key of the configuration you give it (`marrow.client(config)`, else `testing_config()`), and that session's CSRF token. Nothing in the app is switched off.
+`marrow.client()` builds a request piece by piece and returns the same `TestResponse`. It sends only what a browser or API client could: a session signed with the key of the configuration you give it (`marrow.client(config)`, else `testing_config()`), and that session's CSRF token. Nothing in the app is switched off. A request that cannot be sent (a space in the path, a line break in a header) fails the test. Cookies are sent only where their `Path` covers the request, removed only by a matching name and path, and dropped once their `Max-Age` has passed on the test's clock (`TestTime`); `Expires` and `Domain` are not read.
 
 ```blood
 let _ = marrow.client().acting_as(1)

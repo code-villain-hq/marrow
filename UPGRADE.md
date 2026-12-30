@@ -417,6 +417,15 @@ Copying `vendor/marrow/` gives some of these. The rest are in `main.blood`, whic
 
 An `i64` field of a `@derive(marrow.Input)` struct now takes negative numbers; before, it refused them unless the field said otherwise. Add `@marrow.Input(min: 0)` to a field that must not be negative, such as a quantity or an amount, and check command arguments read the same way. A field with a `min` of its own is unchanged, and one with only a `max` now needs `min: 0` as well.
 
+## Commands that fail, and senders
+
+Nothing needs changing: `send_mail` takes its delay as an optional third argument, and existing `notifications_for(id)` calls still get the latest 50.
+
+For a command of your own to fail with `marrow.CommandFailed`:
+
+- add it to the `fails` of `run` in `console/commands.blood` (and in `bootstrap/providers.blood`, for packages' commands), and of `main`, `observed_console` and `console` in `main.blood`;
+- copy `run_console` from `starter/main.blood`, and call it where `main` calls `observed_console`.
+
 ## Password hashing cost
 
 New passwords are hashed with Argon2id at 64 MiB and 4 passes (before: 19 MiB and 2). This applies to any app once it has the new `vendor/marrow/`; nothing needs to change in your code, and there is no migration.
@@ -433,3 +442,7 @@ New passwords are hashed with Argon2id at 64 MiB and 4 passes (before: 19 MiB an
 ## Stopping while starting
 
 A SIGTERM sent after "warmed" but before the server listens ends the process without a drain, and on Linux the background threads started in `serve_app` can take the signal that way at any time. In `main.blood`, in `serve_app`, add `let signals = marrow.stop_signals()?` just after `bootstrap.boot()?` and pass `.Some(signals)` as the last argument of `marrow.serve_ticking` (or of `marrow.serve` or `marrow.serve_broadcasting`).
+
+## Flags switched off
+
+`feature:off` now overrides stored per-scope values and resolvers. A flag that an app switched off earlier, and gave to some users with `activate_feature`, is off for them too: run `feature:on name` or `feature:purge name`.
