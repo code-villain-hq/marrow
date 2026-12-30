@@ -506,3 +506,11 @@ Both are opt-in: an app keeps working as it is, and its `main.blood` goes on ref
 ## A group's `/` route
 
 It answers both `/prefix` and `/prefix/`. An app that also declares `/prefix/` itself, beside such a group, now has two routes for one path and does not start: remove one.
+
+## Listeners inside a transaction
+
+A `marrow.listener` now waits for the transaction around the dispatch to commit, as in Laravel Rust; before, it ran at once. Nothing changes outside a transaction, or for queued listeners. Where your code dispatches inside a transaction, `events.dispatch` now fails with `sql.Error.Transaction` if the event has a `marrow.listener`. It cannot hold the listener there, so it refuses. For each such place, do one of these:
+
+- In `marrow.transaction`: copy `dispatch_in` and `run_held` from `starter/events/listeners.blood`, call `events.dispatch_in(mut work, event)`, and give the payloads named `marrow.LISTENER_JOB` to `events.run_held` in the transaction's last closure. A closure that leaves them out runs nothing for them, so check every transaction that dispatches.
+- In `sql.tx_write`: dispatch after it returns.
+- To keep the old behaviour: name the listener with `marrow.at_dispatch_listener`.

@@ -660,7 +660,17 @@ fn listeners(event: Event) -> Vec<marrow.Listener> {
 
 `events.dispatch(events.Event.Shipped { order })?` takes the listeners in order. One added with `marrow.listener` runs at once, and the first failure stops the rest and comes back to the caller. One added with `marrow.queued_listener` becomes a job of its own, run by `queue:work` with the delay, tries, backoff and queue given (it needs `queue_migrations`). `listeners` receives the event, so it can leave one out for some events.
 
-Inside a transaction, queued listeners run only if it commits. The others run at once, inside it: their writes roll back with it, but anything else they do (printing, calling another server) is not undone.
+Inside a transaction, listeners wait for the commit and never hear an event that rolls back, as in Laravel Rust. Inside `marrow.transaction`, dispatch with `events.dispatch_in(mut work, event)` and run what it held in the transaction's last closure:
+
+```blood
+{ name, payload => if name == marrow.LISTENER_JOB { events.run_held(payload)? } }
+```
+
+A closure that leaves those names out runs nothing for them. The transaction body returns a `Result` made with `try`, which takes one kind of failure, so catch `marrow.Abort` around `dispatch_in` there.
+
+A plain `dispatch` cannot hold a listener: it has no `work` to name it to, and Blood cannot keep the listener in a value. In a transaction whose queries run under `sql.InTx` (`sql.tx_write` too) it fails with `sql.Error.Transaction` before any listener runs, rather than run one early or lose it. With `sql.tx_write`, dispatch after it returns. Outside a transaction listeners run at once.
+
+A listener added with `marrow.at_dispatch_listener` runs at the dispatch even inside a transaction: its writes roll back with it, but anything else it does (printing, calling another server) is not undone. Queued listeners are queued by either `dispatch` and run only if the transaction commits. [UPGRADE.md](UPGRADE.md#listeners-inside-a-transaction) says what an app made earlier changes.
 
 A test keeps events from their listeners with `marrow.Events.Fake`, or `marrow.Events.Only(["Shipped"])` or `marrow.Events.Except([..])` by variant name, and reads them back:
 
