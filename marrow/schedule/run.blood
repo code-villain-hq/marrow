@@ -84,13 +84,44 @@ pub fn schedule_run(tasks: Vec<Task>) -> ScheduleRun needs { std.sys.Clock, std.
             false
         }
         if due {
-            run.tasks.push(task.clone())
+            run.tasks.push(captured(task.clone()))
             run.next_at.push(NEVER)
             run.elected.push(0)
         }
     }
     run
 }
+
+/// `schedule:test`: a run of the task `name` alone, due or not. Its schedule,
+/// windows, environments and `one_server` are passed over; its overlap lock,
+/// pings and mail are not. `.None` when no task has the name.
+pub fn schedule_test(tasks: Vec<Task>, name: str) -> Option<ScheduleRun> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let minute = std.sys.Clock.wall().ns / SECOND / 60
+    for task in tasks {
+        if task.name != name { continue }
+        let one = task.clone()
+        one.one_server = false
+        one.every_seconds = 0
+        return .Some(ScheduleRun { tasks: [captured(one)], next_at: [NEVER], elected: [0], position: 0, minute, signal: .None, interrupted: false })
+    }
+    .None
+}
+
+/// A task whose output is to be mailed keeps it in a file, of its own if it
+/// names none.
+fn captured(move task: Task) -> Task needs { std.sys.Fs, std.sys.Stdio } {
+    if !task.output.is_empty() || !task.mails() { return task }
+    try {
+        std.sys.Fs.make_dir_all("storage/logs")?
+        let digest = std.crypto.hkdf_sha256_extract("marrow/schedule-output", task.name)
+        task.output = "storage/logs/schedule-${std.enc.hex_str(digest[0..8])}.log"
+    } catch {
+        e => std.sys.Stdio.eprintln("task ${task.name}: its output cannot be kept: $e")
+    }
+    task
+}
+
+fn Task.mails(t: Task) -> bool { !t.email_output_to.is_empty() || !t.email_written_output_to.is_empty() || !t.email_output_on_failure.is_empty() }
 
 /// The next task to try: each due one in turn, then whichever repeats next,
 /// after waiting for its time. `.None` ends the run. After
@@ -163,14 +194,50 @@ pub fn ScheduleRun.start(mut run: ScheduleRun, task: Task) -> Option<Started> ne
 }
 
 /// `finish_task`, then the task's pings.
-pub fn ScheduleRun.finish(mut run: ScheduleRun, started: Started, error: Option<str>) -> TaskResult needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } fails { sql.Error } {
+pub fn ScheduleRun.finish(mut run: ScheduleRun, started: Started, error: Option<str>) -> TaskResult needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } fails { sql.Error } {
     let after = started.ping_after.clone()
     let success = started.ping_success.clone()
     let failure = started.ping_failure.clone()
+    let written = started.email_written_output_to.clone()
+    let always = started.email_output_to.clone()
+    let on_failure = started.email_output_on_failure.clone()
     let result = finish_task(started, error)?
+    email_output(result, always, written, on_failure)
     ping(after, result.name, "ping_after")
     if result.failed() { ping(failure, result.name, "ping_failure") } else { ping(success, result.name, "ping_success") }
     result
+}
+
+/// Mails what the task wrote, at once rather than queued, as Laravel's
+/// scheduler does. With no mail server it is printed as other mail is. What
+/// goes wrong is noted on stderr and changes nothing else.
+fn email_output(result: TaskResult, always: Vec<str>, written: Vec<str>, on_failure: Vec<str>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } {
+    if always.is_empty() && written.is_empty() && on_failure.is_empty() { return }
+    let text = try { if result.output.is_empty() || !std.sys.Fs.exists(result.output)? { "" } else { std.sys.Fs.read_text(result.output)? } } catch {
+        _ => {
+            std.sys.Stdio.eprintln("task ${result.name}: its output cannot be read, so it is not mailed")
+            return
+        }
+    }
+    let to: Vec<str> = []
+    for one in always { to.push(one.clone()) }
+    if !text.is_empty() {
+        for one in written { to.push(one.clone()) }
+    }
+    if result.failed() {
+        for one in on_failure { to.push(one.clone()) }
+    }
+    for address in to {
+        send_now(Mail { to: address.clone(), subject: "Scheduled Job Output For [${result.name}]", body: text.clone() }, result.name)
+    }
+}
+
+fn send_now(mail: Mail, task: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } {
+    let why: Option<str> = try { deliver_now(mail, mail_config()?) } catch {
+        std.Malformed { .. } => .Some("the mail settings cannot be read")
+        std.Overflow { .. } => .Some("the mail settings cannot be read")
+    }
+    if why is .Some(reason) { std.sys.Stdio.eprintln("task $task: its output was not mailed: $reason") }
 }
 
 /// Asks for `url`, giving up after ten seconds. The address is the app's own
@@ -197,7 +264,7 @@ fn send_ping(url: str, task: str, kind: str) needs { http.Client, std.sys.Stdio 
 
 /// Whether the task is run by `run_declared` rather than by `run_task`: it has
 /// a declared action, or an `output` file.
-pub fn Task.runs_itself(t: Task) -> bool { t.declared() > 0 || !t.output.is_empty() }
+pub fn Task.runs_itself(t: Task) -> bool { t.declared() > 0 || !t.output.is_empty() || t.mails() }
 
 fn Task.declared(t: Task) -> i64 {
     let count: i64 = 0

@@ -14,6 +14,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **An app made before Blood 0.0.28** also follows [Blood 0.0.28](#blood-0028) below, together with the steps here.
 
+**`model:prune`, `schedule:test`, `--connection`:** copy `console/pruning.blood` and, in `main.blood`, `on_queue_database`, `operate`, `test_schedule`, `prune_models`, their branches and `scheduled_failed` from a new app. A loop of your own around `ScheduleRun.finish` now also needs `std.sys.Env` and `std.sys.Fs`.
+
 ## 1. Back up and stop
 
 Stop the server, the `queue:work` workers and cron, then copy the database:
@@ -512,3 +514,11 @@ It answers both `/prefix` and `/prefix/`. An app that also declares `/prefix/` i
 ## Links without the route table
 
 `routes.url(..)` builds the route table on every call. Apps made now have `make:resource` and `route:urls` write typed URL functions that hold the path itself, and their views call them. An app made earlier gains nothing by copying a newer `vendor/marrow/`: its views and handlers still call `routes.url`, as hand-written ones may. To speed up a list, call `routes.posts_show_url(id)` there and write that function with the path, or delete `routes/urls.blood` and run `marrow route:urls` again, with no hand-written function of the same name. Change the written paths when you move a route; the tests beside them say which.
+
+## Listeners inside a transaction
+
+A `marrow.listener` now waits for the transaction around the dispatch to commit, as in Laravel Rust; before, it ran at once. Nothing changes outside a transaction, or for queued listeners. Where your code dispatches inside a transaction, `events.dispatch` now fails with `sql.Error.Transaction` if the event has a `marrow.listener`. It cannot hold the listener there, so it refuses. For each such place, do one of these:
+
+- In `marrow.transaction`: copy `dispatch_in` and `run_held` from `starter/events/listeners.blood`, call `events.dispatch_in(mut work, event)`, and give the payloads named `marrow.LISTENER_JOB` to `events.run_held` in the transaction's last closure. A closure that leaves them out runs nothing for them, so check every transaction that dispatches.
+- In `sql.tx_write`: dispatch after it returns.
+- To keep the old behaviour: name the listener with `marrow.at_dispatch_listener`.

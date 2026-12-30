@@ -98,7 +98,7 @@ Settings come from the environment or `.env`: `APP_ENV` (unset is `production`; 
 
 Form fields are trimmed of leading and trailing whitespace (Unicode spaces too) and NUL bytes, as Laravel's `TrimStrings` does, except `password`, `password_confirmation` and `current_password`, also in a group such as `user[password]`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
 
-Sign-in is at `/register` and `/login`. **A resource is private unless you make it public**: `make:resource contact name:string` shows its records to signed-in visitors only and stores none of its pages, and `make:resource post title:string public` lets guests read it and builds its pages once for everyone. Every record has an owner (`user_id`). The model's [policy](#policies) decides who may see, make, edit and delete it: the owner or an admin changes it. Make an admin with `marrow user:admin ada@example.com`; the `admin` middleware limits a route to admins.
+Sign-in is at `/register` and `/login`. **A resource is private unless you make it public**: `make:resource contact name:string` shows its records to signed-in visitors only and stores none of its pages, and `make:resource post title:string public` lets guests read it and builds its pages once for everyone. Every record has an owner (`user_id`). The model's [policy](#policies) decides who may see, make, edit and delete it: the owner or an admin changes it. With `ownerless` (as for tags or categories) there is no `user_id`: admins make, change and delete, and factories take no owner (`Tag.factory(3)`). Make an admin with `marrow user:admin ada@example.com`; the `admin` middleware limits a route to admins.
 
 A `references` column also lists the new records on the parent's page. Generated lists and child lists show 20 records a page ([pagination](#pagination)). Edit `http/errors.blood` to change the 403, 404 and 500 pages.
 
@@ -523,7 +523,9 @@ return session.receive_upload(req, marrow.public_disk())
 
 ### Using more in a handler
 
-What a handler may do is what `needs` and `fails` say on it and on each function that calls it: a new app's allow the database, the clock, files, randomness (`store_upload`) and printing. The compiler reports one missing name at a time, going up the callers. Apps made earlier copy the two signatures from `starter/routes/web.blood` and the `IoError` and `Errno` arms from `starter/app.blood`.
+What a handler may do is what `needs` and `fails` say on it and on each function that calls it: a new app's web routes allow the database, the clock, files, randomness (`store_upload`), printing and the environment (`marrow.send_mail`, `marrow.setting`). The compiler reports one missing name at a time, going up the callers. API handlers (`routes/api.blood`) get only the database, the clock and printing.
+
+The environment a handler reads is a copy taken when the server starts, which `main.blood` puts in `config.environment` (the server's threads cannot share `std.sys.Env`). In a test it is empty unless the test sets `config.environment` before `provide { App.Web(config) }`; `std.sys.Env.Test` does not reach a handler. `.env` is read as before. A handler can therefore read every variable of the server, `APP_KEY` and passwords among them.
 
 **Send mail from a job** and nothing else changes: a job from `make:job` may already read the database, the settings and files. With `marrow make:job welcome_email` and `marrow make:mail welcome`:
 
@@ -541,17 +543,16 @@ pub fn handle() -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Err
 
 A handler that now fails is called with `?` in `routes/web.blood`: `return reports.handle()?`.
 
-**To send from the handler itself** (`marrow.send_mail` needs `std.sys.Env`), change all of these:
-
-1. The handler: `needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error }`.
-2. `routes/web.blood`: add `std.sys.Env` to the `needs` of `dispatch` and `answer`.
-3. `app.blood`: add it to `App.Web`, `through_global` and `answer`.
-4. `tests/`: add `std.sys.Env.Test` to each `provide` that has `App.Web`.
-5. `main.blood`: the server's threads cannot share `std.sys.Env`, so give them a copy. In `serve_app`, above `bootstrap.boot()?`, add the first line below, and put `provide { std.sys.Env.Fixed(web) } { ... }` around the whole `provide { App.Web(config) } { ... }` block.
+**To send from the handler itself**, give the handler what `marrow.send_mail` needs, and call it with `?` in `routes/web.blood`:
 
 ```blood
-let web = std.sys.EnvMap.from(std.sys.Env.vars()) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+pub fn handle() -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+    let _ = marrow.send_mail(mail.welcome("ada@example.com"), true)?
+    http.Response.text(200, "Sent")
+}
 ```
+
+Apps made earlier give handlers the environment by copying these from `starter/`: in `app.blood`, the `let env` and `let bare` lines of `App.Web` with their two functions, `std.sys.Env.Fixed(env.clone())` in its `provide`, `through_global` taking `bare`, and `std.sys.Env` in the `needs` of `through_global` and `answer`; `std.sys.Env` in the `needs` of `dispatch` and `answer` in `routes/web.blood`; and `environment: std.sys.Env.vars()` in the `marrow.SessionConfig` of `main.blood`. Older rows may also lack `Fs`, `Random` and `Stdio`, with the `IoError` and `Errno` arms in `app.blood`.
 
 ## Sending mail
 
@@ -659,7 +660,17 @@ fn listeners(event: Event) -> Vec<marrow.Listener> {
 
 `events.dispatch(events.Event.Shipped { order })?` takes the listeners in order. One added with `marrow.listener` runs at once, and the first failure stops the rest and comes back to the caller. One added with `marrow.queued_listener` becomes a job of its own, run by `queue:work` with the delay, tries, backoff and queue given (it needs `queue_migrations`). `listeners` receives the event, so it can leave one out for some events.
 
-Inside a transaction, queued listeners run only if it commits. The others run at once, inside it: their writes roll back with it, but anything else they do (printing, calling another server) is not undone.
+Inside a transaction, listeners wait for the commit and never hear an event that rolls back, as in Laravel Rust. Inside `marrow.transaction`, dispatch with `events.dispatch_in(mut work, event)` and run what it held in the transaction's last closure:
+
+```blood
+{ name, payload => if name == marrow.LISTENER_JOB { events.run_held(payload)? } }
+```
+
+A closure that leaves those names out runs nothing for them. The transaction body returns a `Result` made with `try`, which takes one kind of failure, so catch `marrow.Abort` around `dispatch_in` there.
+
+A plain `dispatch` cannot hold a listener: it has no `work` to name it to, and Blood cannot keep the listener in a value. In a transaction whose queries run under `sql.InTx` (`sql.tx_write` too) it fails with `sql.Error.Transaction` before any listener runs, rather than run one early or lose it. With `sql.tx_write`, dispatch after it returns. Outside a transaction listeners run at once.
+
+A listener added with `marrow.at_dispatch_listener` runs at the dispatch even inside a transaction: its writes roll back with it, but anything else it does (printing, calling another server) is not undone. Queued listeners are queued by either `dispatch` and run only if the transaction commits. [UPGRADE.md](UPGRADE.md#listeners-inside-a-transaction) says what an app made earlier changes.
 
 A test keeps events from their listeners with `marrow.Events.Fake`, or `marrow.Events.Only(["Shipped"])` or `marrow.Events.Except([..])` by variant name, and reads them back:
 
@@ -903,7 +914,7 @@ While developing, compile the islands with `marrow build --assets`, and again af
 
 `make:island` writes `ui/counter.blood` (the `@derive(std.Json)` props and the render function), `islands/counter/` (the event logic), `public/islands.js`, and adds `ui` and the island to `package.blood` and `workspace.blood`. `ui/` is compiled for both sides, so it cannot depend on Marrow. The props are printed into the page: never put a secret there, nor anything about one visitor on a public page. `marrow.island(name, props, fallback)` still passes text. The server HTML stays if JavaScript or the module fails, and only a page with an island loads `/islands.js`, preloads the module and allows `'wasm-unsafe-eval'`. An island inside a lazy part is not started.
 
-**`wasm-ld`.** Building an island needs it; an app without `islands/` does not. It comes with LLVM (`brew install lld`, `apt install lld`), and rustup ships one at `~/.rustup/toolchains/<host>/lib/rustlib/<target>/bin/gcc-ld/wasm-ld`. When it is not on `PATH`, set `BLOOD_WASM_LD` to it. Marrow downloads nothing. A build that is refused says why on stderr, such as an island that did not compile.
+**`wasm-ld`.** Building an island needs it; an app without `islands/` does not. It comes with LLVM (`brew install lld`, `apt install lld`), and rustup ships one at `~/.rustup/toolchains/<host>/lib/rustlib/<target>/bin/gcc-ld/wasm-ld`. When it is not on `PATH` and `BLOOD_WASM_LD` is unset, `marrow dev` and `marrow build` use rustup's; `BLOOD_WASM_LD` names another. Marrow downloads nothing. A build that is refused says why on stderr, such as an island that did not compile.
 
 **Options** of `island_with`: `load` (`.Load`, `.Idle` or `.Visible`), `subscribe` and `events` (broadcasting), `resync`, `tick_ms`. `resync` is a path the loader fetches each time the stream opens, the first time too, so that nothing sent while it was closed is missed. Its answer can arrive after newer events, so number your changes. [examples/emoji-grid](examples/emoji-grid) is a whole app built this way: a grid everyone shares and sees change live.
 
@@ -1312,7 +1323,17 @@ if name == "auth:key" {
 }
 ```
 
-`key_owner` is yours and returns `Option<marrow.User>`; `.None` is a 401. It works only under `/api/`, refuses another site's requests, counts the account's 60 requests a minute, and gives no scopes unless you pass them (`mut session, "posts:write"`). Right keys use none of the limit for wrong ones. Behind a trusted proxy (`SessionConfig.trust_proxy`), an address refused 20 times in a minute gets a 429 for every guarded request, right key or not, so people sharing that address wait too. Without one, visitors cannot be told apart and wrong keys are not limited: make keys long and random and store a digest. There is one `users` table and one session guard, so no second kind of user with a table of its own; tell admins from others by role.
+`key_owner` is yours and returns `Option<marrow.User>`; `.None` is a 401. It works only under `/api/`, refuses another site's requests, counts the account's 60 requests a minute, and gives no scopes unless you pass them (`mut session, "posts:write"`). Right keys use none of the limit for wrong ones. Behind a trusted proxy (`SessionConfig.trust_proxy`), an address refused 20 times in a minute gets a 429 for every guarded request, right key or not, so people sharing that address wait too. Without one, visitors cannot be told apart and wrong keys are not limited: make keys long and random and store a digest. There is one `users` table and one session guard, as in Laravel Rust; tell admins from others by role.
+
+**Callers of another kind** (API clients, devices, partners) keep a table of your own and get a guard of their own, which is a `RequestGuard` with another `User` type:
+
+```blood
+if name == "auth:client" {
+    return marrow.request_guard_for(req, name, "client", client_of(req)?, mut session)?
+}
+```
+
+`client_of` is yours and returns `Option<i64>`, and must not find a client you have switched off. The handler reads `session.guarded("client")` and loads that row itself. Nobody is signed in: `current_user` finds nothing, `auth` refuses and no policy mistakes client 1 for user 1. The limits and refusals are those of `request_guard`, and each client has its own 60 requests a minute. A request is one caller: a later guard replaces the earlier. There are no sign-in pages or sessions for them.
 
 ### API tokens
 
@@ -1356,7 +1377,8 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - The register page can ask for more: list `marrow.RegisterField { name: "company", label: "Company" }` in `SessionConfig.register_fields` and add the column to `users` in a migration. Only listed fields are read, and never a column Marrow keeps (`role`, `id` and SQLite's `rowid` and `oid` among them). Pages of your own read them with `session.old("/register")`; editing them later is up to your app.
 - To sign in by a username in place of the email, as Laravel Rust's `#[auth(username)]`, set `config.login_field = .Some(marrow.RegisterField { name: "username", label: "Username", max: 40 })` and add `marrow.username_migrations(n)` to your migrations. The sign-in page, `POST /api/tokens` (its JSON field is then `username`) and `auth.basic` take the username only; give `marrow.once` the column too (`once(name, password, config.hashing, "username")`). Registration asks for name, email and the username. Usernames are letters, digits, `.`, `-` and `_`, and are saved and compared in lowercase. Tries are counted for the account, whichever name asked, and mail, verification and password reset still go by the email. Accounts made before have no username and cannot sign in with a password until you give them one; signed-in sessions, remember me and API tokens carry on. Registering says when a username is taken, as it does for an address. Changing a username is up to your app. A sign-in page of your own names its input `username` (what was typed is still `ScreenData.Login`'s `email`), and a registration page of your own adds that input.
 - To read columns you added to `users` as a type of your own, `@derive(sql.Row)` a struct and call `marrow.user_record<Member>(user, ["id", "company"])?`; `marrow.User` itself stays `id`, `name`, `email` and `role`.
-- To keep an account out, as with "active users only", call `marrow.disable_account(id)`; `marrow.enable_account(id)` lets it back in, and `marrow.account_id(email)` finds the id for a command of your own. A disabled account cannot sign in by password, Basic header or reset link, its sessions, remember me, API tokens and reset link are removed for good, and `current_user`, `signed_in`, `user_by_id`, `user_by_email`, the token middleware and `request_guard` do not find it. A wrong password, an unknown address and a disabled account get the same answer. No migration is needed: it is kept in `session_version`, so do not write that column yourself. Two things do not check it: `session.user_id()` is only what the cookie says (as after any sign-out), so act for a visitor only behind the `auth` middleware or `current_user`; and your own queries of `users` need `AND session_version >= 0`. Marrow reads no column of your own for this, such as `active`: call these functions where yours changes.
+- To say who may sign in, set `config.sign_in_when = .Some(sql"active = 1")` in `main.blood`, a condition on the `users` row with columns your migrations add. It is Laravel Rust's `find_for_login`: the sign-in page, `POST /api/tokens` and `auth.basic` answer an account that fails it as they do a wrong password, registration makes the account without signing it in, and `marrow.once` takes it as its last argument. It asks only at sign-in, so sessions, remember me and tokens already made carry on, and a password reset still works; `disable_account` ends those.
+- To keep an account out, as with "active users only", call `marrow.disable_account(id)`; `marrow.enable_account(id)` lets it back in, and `marrow.account_id(email)` finds the id for a command of your own. A disabled account cannot sign in by password, Basic header or reset link, its sessions, remember me, API tokens and reset link are removed for good, and `current_user`, `signed_in`, `user_by_id`, `user_by_email`, the token middleware and `request_guard` do not find it. A wrong password, an unknown address and a disabled account get the same answer. No migration is needed: it is kept in `session_version`, so do not write that column yourself. Two things do not check it: `session.user_id()` is only what the cookie says (as after any sign-out), so act for a visitor only behind the `auth` middleware or `current_user`; and your own queries of `users` need `AND session_version >= 0`. A column of your own, such as `active`, stops new sign-ins through `sign_in_when` above; to end the ones already made, call these functions where it changes.
 - Passwords are Argon2id (64 MiB, 4 passes, 1 lane, as Laravel Rust's Argon drivers), the only algorithm. `SessionConfig { hashing: marrow.hash_cost(), .. }` reads `ARGON_MEMORY` (KiB) and `ARGON_TIME` (new apps have it; earlier ones add it to `main.blood`). Either may be lowered for a small server, but not below 19456 KiB and 2 passes; a lower value is read as that minimum. A hash takes about a tenth of a second or more of one CPU.
 
 - "Remember me" keeps a visitor signed in for 30 days. Signing out ends that device's sign-in; `/sessions` lists them and signs out the others. A sign-in lasts at most 90 days. Apps made earlier need `marrow.sign_in_migrations(n)`.
@@ -1400,6 +1422,8 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - `overlap: 3600` skips the task while its last run still holds its lock, for an hour at most. `one_server: true` runs it (with its repeats) on one of the servers sharing the database.
 - `before(name)` runs ahead of a task and can stop it with `.Some(reason)`. `after(result)` sees `result.failed()`, `result.error` and `result.output`: report failures or successes there. A task that fails, a database error in `wanted` or around the run included, does not stop the others, and `schedule:run` then exits with a failure.
 - `output: "storage/report.log"` (with `append: true` to add to it) keeps what the task writes to stdout and stderr. The task then runs in its own process, so a crash in it counts as its failure; without `output`, a crash ends the whole `schedule:run`. The folder must exist. `run_task` there sees a new process.
+- `email_output_to: ["ops@example.com"]` mails what the task wrote after each run, `email_written_output_to` only when it wrote something, `email_output_on_failure` only when it failed. The mail is sent at once, not queued; without an `output` the text is kept in `storage/logs/`. A `job` only queues, so it writes nothing there.
+- `schedule:test` (or `schedule:test --name=report`) runs one task now, due or not and whether or not `wanted`, in any environment; its overlap lock still counts.
 - `schedule:work` starts `schedule:run` every minute without waiting for the one before. Ctrl+C lets the runs in hand finish.
 - An app made earlier keeps working with its old loop, which leaves out tasks with `zone` or `environments` and ignores `every_seconds`, `wanted`, pings and the declared actions: copy `console/schedule.blood` and `run_schedule` of `main.blood` from a new app to get them. `marrow.due(n)`, `daily_at`, `cron` and the other questions still answer for the current minute.
 - Apps made earlier need `marrow.limit_migrations(n)`.
@@ -1658,7 +1682,7 @@ let tag = marrow.first_or_create<models.Tag>("tags", [("name", sql.text("blood")
 let seat = marrow.update_or_create<models.Seat>("seats", [("user_id", sql.int(id))], [("row", sql.int(4))])?
 ```
 
-Calls that arrive at once make one row: the search and insert share a write transaction, with a lock on the table's name on PostgreSQL. Add a unique index on the columns you search too, which also holds against inserts made any other way. They run no model hooks; `update_or_create` sets `updated_at` on a row it writes.
+Calls that arrive at once make one row: the search and insert share a write transaction, with a lock on the table's name on PostgreSQL. Add a unique index on the columns you search too, which also holds against inserts made any other way. They run no model hooks (a generated model's `Tag.first_or_create([("name", sql.text("blood"))], record)` and `Tag.update_or_create(.., record, edit)` do); `update_or_create` sets `updated_at` on a row it writes.
 
 **Distinct.** `marrow.query("posts").select(["user_id"]).distinct()` leaves out repeated rows. `count`, `sum`, `min`, `max` and `avg` are then over the rows that remain. `load_by` refuses `distinct` with `take` or `skip`.
 
@@ -1745,6 +1769,8 @@ Call `marrow.dispatch("report", payload, delay)?` from a handler, after the writ
 `queue:work --connection=mail` (or `queue:work mail`) takes its jobs from [another database](#several-databases), named by `DB_MAIL_PATH`, or `DB_MAIL_CONNECTION=pgsql` with `DB_MAIL_URL`. Handlers still run on the app's own database; the reservation, retries, chains, batches, failed jobs and what `release_job`, `delete_job` and `fail_job_now` ask go to the connection, and a `dispatch` from a handler goes to the default queue. Migrate that database first: `DB_PATH=mail.db ./app migrate`. The worker reads `queue:restart` from the default database. The other `queue:` commands work on the default one; to look after a SQLite connection's, run them with `DB_PATH=mail.db`.
 
 **After a deploy**, `queue:restart` tells every worker on the database to stop once its job is done, so that the supervisor starts it on the new code. It does not start anything itself. A worker started after the command is not affected.
+
+**Another connection's queue.** `queue:failed`, `retry`, `forget`, `flush`, `prune-failed`, `prune-batches`, `retry-batch`, `clear`, `pause` and `continue` take `--connection=mail`; `queue:clear mail` and `queue:pause mail:default` work too. `queue:restart` already reaches every worker.
 
 **Pause, clear, retry a batch.**
 
@@ -1914,7 +1940,7 @@ marrow make:resource event title:string venue:references:nullable done:boolean d
 ```
 
 - A column is `name:type` (`string`, `text`, `integer`, `decimal`, `float`, `boolean`, `date`, `timestamp`, `enum`, `json`, `file`, `image`) or `other:references`, followed by `:nullable`, `:unique`, `:hidden` and, last, `:default=value`. `timestamps` adds `created_at` and `updated_at`.
-- `price:decimal:10,2` is Laravel Rust's `decimal(total, places)`; without a size it is `8,2`, and `total` is at most 65. `status:enum:draft,live` lists the values (letters, digits, `-`, `_`). The size and the values come before any flag. `meta:json` holds any JSON; see [Decimal, float, enum and JSON columns](#decimal-float-enum-and-json-columns).
+- `price:decimal:10,2` is Laravel Rust's `decimal(total, places)`; without a size it is `8,2`, and `total` is at most 65. `status:enum:draft,live` lists the values (letters, digits, `-`, `_`). The size and the values come before any flag. `meta:json` holds any JSON; see [Decimal, float, enum and JSON columns](#decimal-float-enum-and-json-columns). `tags:array` is `marrow.Json<Vec<str>>` (Laravel's `array` cast): a form sends it as JSON text, the API as a list. `token:encrypted` is `marrow.Encrypted`, sealed by the generated handlers under the context `"<table>.<column>"`, never shown, searched or sent by the API, and kept when a change leaves it blank. A factory has no key, so a required one reveals `.None` there.
 - `name:uuid` or `name:ulid` adds a unique key the model fills when a record is saved; see [UUID and ULID keys](#uuid-and-ulid-keys).
 - Forms use number, checkbox, date and date-and-time inputs, and each value is validated. Nullable columns are `Option` fields in the model, and may be left blank. A default fills the new-record form and the database column.
 - `api` also adds a JSON API at `/api/<names>`: `GET` and `POST` on the list, `GET`, `PUT` and `DELETE` on one record, behind the `token` middleware, with the same validation and policies as the pages, and a test of it. `PUT` replaces the whole record. The API has no `deleted_at` or timestamp fields. Apps made earlier need a `// marrow:api` line in `routes/api.blood`, above its final 404.
@@ -2120,7 +2146,7 @@ let saved = post.change({ move next =>
 })?
 ```
 
-**Pruning.** Return a query from `Post.prunable()` and call `models.Post.prune()?` from `console/schedule.blood`. Each record it names is removed for good, soft-deleting models included, in its own transaction with the `deleting` and `deleted` hooks. One that `deleting` refuses is left. There is no `model:prune` command: without reflection the app has to name its models.
+**Pruning.** Return a query from `Post.prunable()` and call `models.Post.prune()?` from `console/schedule.blood`. Each record it names is removed for good, soft-deleting models included, in its own transaction with the `deleting` and `deleted` hooks. One that `deleting` refuses is left. Without reflection the app names its models in `console/pruning.blood` for `model:prune` (`--model=Post`, `--except=Post`, `--pretend`, which counts).
 
 ```blood
 pub fn Post.prunable() -> Option<marrow.Select> { .Some(Post.query().where_eq("done", true)) }
@@ -2267,12 +2293,12 @@ let _ = marrow.tested(marrow.call(.Get, "/api/posts"))
     .assert_json_structure("""{"data": {"*": ["id", "title"]}}""")
 ```
 
-- Status and headers: `assert_status`, `assert_ok`, `assert_created`, `assert_no_content`, `assert_successful`, `assert_unauthorized`, `assert_forbidden`, `assert_not_found`, `assert_unprocessable`, `assert_header`, `assert_header_missing`, `assert_download`, `assert_cookie`, `assert_cookie_missing`, `assert_redirect`, `assert_redirect_to`.
+- Status and headers: `assert_status`, `assert_ok`, `assert_created`, `assert_no_content`, `assert_successful`, `assert_unauthorized`, `assert_forbidden`, `assert_not_found`, `assert_unprocessable` and the other named statuses (`assert_accepted`, `assert_conflict`, `assert_too_many_requests` and so on), `assert_client_error`, `assert_server_error`, `assert_header`, `assert_header_missing`, `assert_download`, `assert_cookie`, `assert_cookie_missing`, `assert_redirect`, `assert_redirect_to`.
 - Page: `assert_see`, `assert_dont_see`, `assert_see_in_order` (plain or HTML-escaped), `assert_see_text`, `assert_dont_see_text` (without tags). `assert_see(text, false)` and `assert_dont_see(text, false)` match the body only as written, to check escaping: `.assert_dont_see("<script>", false)`.
 - Views: a view is a function, so call it with the data you expect, as in `.assert_view(views.posts.show(record))`; `assert_view_missing` is the opposite. The body must hold that markup exactly. There is no `assertViewHas` by name.
 - Session, read from the response's cookie: `assert_session_has`, `assert_session_missing`, `assert_flashed`, `assert_old_input`, `assert_authenticated`, `assert_guest`. Pass the app's configuration as `tested`'s second argument when it is not `testing_config()`.
 - Validation, from the session or a JSON 422: `assert_invalid`, `assert_invalid_message`, `assert_valid`. A 422 HTML page has no list to read: use `assert_see`.
-- JSON: `assert_json_path`, `assert_json_missing_path`, `assert_json_count`, `assert_json`, `assert_exact_json`, `assert_json_fragment`, `assert_json_missing`, `assert_json_structure`. Documents are JSON text; a number given to `assert_json_path` needs its type (`1i64`).
+- JSON: `assert_json_path`, `assert_json_missing_path`, `assert_json_count`, `assert_json`, `assert_exact_json`, `assert_json_fragment`, `assert_json_missing`, `assert_json_structure`, `assert_exact_json_structure`, `assert_similar_json` (list items in any order), `assert_json_path_where`. Documents are JSON text; a number given to `assert_json_path` needs its type (`1i64`).
 
 Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed: provide `std.sys.Stdio.Capture` and use `assert_mail_sent(to, subject, containing)`, `assert_mail_sent_times(times, to, subject)` or `assert_mail_not_sent(to, subject)`, which see the printed text (not the HTML); `marrow.sent_mail()` lists it. Account mail is printed only with `print_mail: true` in the session configuration. For queued mail set `queue_mail: true`, and give each `assert_mail_*` the key the mail was queued with as its last argument (arguments are positional, so pass `""` for a filter you skip).
 

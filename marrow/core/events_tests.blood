@@ -11,7 +11,7 @@ struct SampleRefused {}
 
 fn sample_listeners(event: SampleEvent) -> Vec<Listener> {
     match event {
-        .Shipped { .. } => [listener("note"), queued_listener("invoice", JobOptions { tries: 5 }), listener("note")]
+        .Shipped { .. } => [at_dispatch_listener("note"), queued_listener("invoice", JobOptions { tries: 5 }), at_dispatch_listener("note")]
         .Closed => []
     }
 }
@@ -126,5 +126,61 @@ test "authentication events can be dispatched" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Events.Fake } {
         emit(AuthEvent.LoggedOut { user: 4 }, [], { _, _ => })?
         assert faked_events("LoggedOut").len() == 1
+    }
+}
+
+fn commit_listeners() -> Vec<Listener> { [listener("later"), at_dispatch_listener("now")] }
+
+fn heard_by(name: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM heard WHERE name = $name".scalar<i64>()?
+}
+
+fn ship_in_transaction(rollback: bool) needs { Events, sql.Db, std.sys.Clock } fails { sql.Error, SampleRefused, std.json.Bad } {
+    transaction(1, { mut work => try {
+        provide { sql.InTx(work.tx) } {
+            emit_in(mut work, SampleEvent.Shipped { order: 2 }, commit_listeners(), { name, heard => sample_listen(name, heard)? }) catch {
+                SampleRefused {} => fail sql.Error.Usage
+                _ => ?
+            }
+            // Only the listener that asked not to wait has run.
+            assert heard_by("now")? == 1 && heard_by("later")? == 0
+            if rollback { fail sql.Error.Usage }
+        }
+    } }, { name, payload =>
+        assert name == LISTENER_JOB
+        run_held_listener(payload, { listener, heard: SampleEvent => sample_listen(listener, heard)? })?
+    })?
+}
+
+test "a listener hears an event once its transaction commits, unless at dispatch" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Events.Live } {
+        sample_tables()?
+        let undone = try {
+            ship_in_transaction(true)?
+            false
+        } catch {
+            sql.Error.Usage => true
+            _ => ?
+        }
+        assert undone
+        assert heard_count()? == 0
+        ship_in_transaction(false)?
+        assert heard_by("now")? == 1 && heard_by("later")? == 1
+        // Outside a transaction there is nothing to wait for.
+        emit(SampleEvent.Shipped { order: 3 }, commit_listeners(), { name, heard => sample_listen(name, heard)? })?
+        assert heard_by("later")? == 2
+        // A dispatch that cannot hold the listener is refused, not run early.
+        let refused = try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    emit(SampleEvent.Closed, commit_listeners(), { name, heard => sample_listen(name, heard)? })?
+                }
+            })?
+            false
+        } catch {
+            sql.Error.Transaction => true
+            _ => ?
+        }
+        assert refused && heard_count()? == 4
     }
 }
