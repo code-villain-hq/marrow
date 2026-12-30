@@ -1,12 +1,12 @@
 namespace marrow
 
 /// Who may see a route's page. `Fixed` pages depend only on their address;
-/// `Live` pages also read the database. Everything else is `Private`.
+/// `Data` pages also read the database. Everything else is `Private`.
 @derive(Copy, Eq, Show)
 pub enum RouteKind {
     Private
     Fixed
-    Live
+    Data
 }
 
 /// All a public page is told about a request: which route, the parts of the
@@ -53,37 +53,83 @@ pub struct PublicPage {
 /// the compiler proves those pages read nothing but their address.
 pub service Pages {
     fn fixed(visit: Visit) -> Option<PublicPage>;
-    fn live(visit: Visit) -> Option<PublicPage> fails { sql.Error };
+    fn data(visit: Visit) -> Option<PublicPage> fails { sql.Error };
     /// What only this signed-in visitor sees on the page, such as the owner's
     /// buttons. Asked on every request and never stored. `token` is their CSRF
     /// token, for forms.
     fn own(visit: Visit, user: User, token: str) -> html.Html fails { sql.Error };
 }
 
-/// Marks the GET route `name` public: its page comes from the address alone.
-pub fn Routes.public_fixed(mut r: Routes, name: str) { r.publish(name, .Fixed, [], "public_fixed") }
+/// What a page built from the database depends on.
+pub struct DataPage {
+    /// The tables it reads, every join and child list included: it is built
+    /// again after a write to one of them. `"tag:weather"` is dropped by
+    /// `purge("weather")`. Left empty, any write rebuilds it: slow, not wrong.
+    /// Listing too few leaves it stale until one of those listed changes.
+    pub reads: Vec<str> = []
+    /// The query values the page reads.
+    pub vary: Vec<str> = []
+    /// For a page that depends on the time: built again after this many
+    /// seconds. 0 keeps it until the data changes.
+    pub max_age: i64 = 0
+}
+
+/// Marks the GET route `name` public: its page comes from the address alone, so
+/// it is built once, by `./app build` or at startup.
+pub fn Routes.fixed_page(mut r: Routes, name: str) { r.publish(name, .Fixed, DataPage {}, "fixed_page") }
 
 /// Marks the GET route `name` public: its page comes from the address and the
-/// database. `vary` names the query values it reads.
-pub fn Routes.public_live(mut r: Routes, name: str, vary: [str] = []) { r.publish(name, .Live, vary, "public_live") }
+/// database, and is kept until what it reads changes.
+pub fn Routes.data_page(mut r: Routes, name: str, options: DataPage = DataPage {}) { r.publish(name, .Data, options, "data_page") }
 
-fn Routes.publish(mut r: Routes, name: str, kind: RouteKind, vary: [str], option: str) {
+fn Routes.publish(mut r: Routes, name: str, kind: RouteKind, options: DataPage, option: str) {
     for i in r.named(name, option) {
         if r.list[i].method != .Get || r.list[i].fallback || r.list[i].status != 0 || r.list[i].any_method { continue }
         r.list[i].kind = kind
+        r.list[i].max_age = options.max_age
         r.list[i].vary = []
-        for v in vary { r.list[i].vary.push(v.clone()) }
+        for v in options.vary { r.list[i].vary.push(v.clone()) }
+        r.list[i].reads = []
+        for t in options.reads { r.list[i].reads.push(t.clone()) }
     }
 }
 
 /// Adds a query value that a public route reads, so that each of its values has
 /// its own stored page: the page number of a child list, say. Call it after
-/// `public_live`; on a private route it does nothing.
+/// `data_page`; on a private route it does nothing.
 pub fn Routes.also_vary(mut r: Routes, name: str, query: str) {
     for i in r.named(name, "also_vary") {
         if r.list[i].method != .Get || r.list[i].kind == .Private { continue }
         r.list[i].vary.push(query.clone())
     }
+}
+
+/// Adds a table that a data page reads, for a list added to the page later. A
+/// route that names none already rebuilds after any write.
+pub fn Routes.also_reads(mut r: Routes, name: str, table: str) {
+    for i in r.named(name, "also_reads") {
+        if r.list[i].method != .Get || r.list[i].kind != .Data || r.list[i].reads.is_empty() { continue }
+        r.list[i].reads.push(table.clone())
+    }
+}
+
+/// How a public route's page is kept.
+struct PagePolicy {
+    kind: RouteKind
+    reads: Vec<str>
+    max_age: i64
+}
+
+fn Routes.policy(r: Routes, id: u32) -> PagePolicy {
+    let kind = r.kind(id)
+    let reads: Vec<str> = []
+    let max_age: i64 = 0
+    for route in r.list {
+        if route.id != id || route.method != .Get { continue }
+        for t in route.reads { reads.push(t.clone()) }
+        max_age = route.max_age
+    }
+    PagePolicy { kind, reads, max_age }
 }
 
 /// Every query value the visit was given: those the route declared.
@@ -184,11 +230,11 @@ fn public_tag(body: [u8], asset_url: str) -> str {
 /// Answers a public route.
 ///
 /// Only the shared part is ever stored: it is built by `Pages.fixed` or
-/// `Pages.live`, which are not told who is asking. A visitor with no session gets a public
+/// `Pages.data`, which are not told who is asking. A visitor with no session gets a public
 /// response that caches may keep and revalidate. A visitor with one gets the
 /// same shared part under their own menu and message, `private, no-store`.
-pub fn public_response(req: http.Request, visit: Visit, kind: RouteKind, cache: PageCache, config: SessionConfig) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
-    let page = match cache.fetch(visit, kind)? {
+pub fn public_response(req: http.Request, table: Routes, visit: Visit, cache: PageCache, config: SessionConfig) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    let page = match cache.fetch(visit, table.policy(visit.route))? {
         .Some(found) => found
         .None => return not_found()
     }

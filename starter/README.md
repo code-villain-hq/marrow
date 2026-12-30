@@ -26,7 +26,7 @@ Then open http://localhost:3000. Set `APP_KEY` (at least 32 characters) to keep 
 - `resources/views/`: one module per resource
 - `vendor/marrow/`: the framework
 - `public/`: files served as they are
-- public pages: the home page and the lists and record pages of generated resources are built once and served to everyone, with each visitor's menu, message and owner buttons added per request. Opt in your own with `r.public_fixed(name)` or `r.public_live(name, vary)` in `routes/web.blood`; `./app build` prebuilds the fixed ones into `dist/`
+- public pages: the home page and the lists and record pages of generated resources are built once and served to everyone, with each visitor's menu, message and owner buttons added per request. Opt in your own with `r.fixed_page(name)` or `r.data_page(name, .{ reads: ["posts"] })` (the tables it reads) in `routes/web.blood`; `./app build` prebuilds the fixed ones into `dist/`
 - `islands/`: WebAssembly islands, from `marrow make:island <name>`
 - `jobs/handle.blood`: queued jobs
 - `events/listeners.blood`: the app's events and who listens to them
