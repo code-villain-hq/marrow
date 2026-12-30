@@ -1,13 +1,22 @@
 namespace marrow
 
 /// The signed-in user's own settings.
-fn account_page(user: User, session: Session, said: str, found: Errors) -> http.Response {
+fn account_page(user: User, session: Session, said: str, found: Errors, config: SessionConfig) -> http.Response needs { sql.Db } fails { sql.Error } {
     let csrf = csrf_field(session.token())
     let note = notice(said)
     let told = session.translated(found)
     let errors = error_list(told)
     let name = text_field("name", session.t("Name"), user.name)
     let email = text_field("email", session.t("Email"), user.email)
+    let more: Vec<html.Html> = []
+    let own: Vec<ShownField> = []
+    if profile_fields(config) is .Some(fields) {
+        for field in fields {
+            let value = account_value(user.id, field.name)?
+            more.push(text_field(field.name, session.t(field.label), value))
+            own.push(ShownField { name: field.name.clone(), label: session.t(field.label), value: value.clone() })
+        }
+    }
     let confirm = password_field("current_password", session.t("Current password (needed to change the email)"))
     let current = password_field("current_password", session.t("Current password"))
     let password = password_field("password", session.t("New password"))
@@ -18,12 +27,12 @@ fn account_page(user: User, session: Session, said: str, found: Errors) -> http.
     let remove = session.t("Delete account")
     let home = session.t("Home")
     let body = html"""
-        $note<h1>$title</h1>$errors<form method="post" action="/account/profile">$csrf$name$email$confirm<button>$save</button></form>
+        $note<h1>$title</h1>$errors<form method="post" action="/account/profile">$csrf$name$email$more$confirm<button>$save</button></form>
         <h2>$change</h2><form method="post" action="/account/password">$csrf$current$password$repeated<button>$change</button></form>
         <p><a href="/account/delete">$remove</a></p><p><a href="/">$home</a></p>
         """
     let shown = ScreenData.Account { name: user.name.clone(), email: user.email.clone() }
-    session.screen(200, "Your account", shown, body, told, said)
+    session.screen(200, "Your account", shown, body, told, said, "", "", own)
 }
 
 fn delete_account_page(session: Session) -> http.Response {
@@ -127,6 +136,19 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
     errors.max_length("name", name, 100)
     errors.email("email", email)
     errors.max_length("email", email, 200)
+    let .Some(fields) = profile_fields(config) else {
+        std.sys.Stdio.eprintln("a field in `register_fields` cannot be changed on /account")
+        return server_error()
+    }
+    let own: Vec<(str, str)> = []
+    for field in fields {
+        // One a page of your own left out stays as it is.
+        if !form.has(field.name) && !field.required { continue }
+        let value = form.text(field.name).trim()
+        if field.required { errors.presence(field.name, value) }
+        errors.max_length(field.name, value, field.max)
+        own.push((field.name.clone(), value.clone()))
+    }
     let moved = email != user.email
     if moved && two_factor_enabled(id)? { errors.add("email", EMAIL_LOCKED) }
     if moved && errors.is_empty() {
@@ -146,13 +168,17 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
         take_back(refusals)?
         errors.add("email", "was changed too often: try again in an hour")
     }
-    if !errors.is_empty() { return account_page(user, session, "", errors) }
+    if !errors.is_empty() { return account_page(user, session, "", errors, config)? }
     let version = session.version()
-    if !change_profile(user, version, name, email, config, session.locale())? {
+    if !change_profile(user, version, name, email, config, session.locale(), own.view_of())? {
         if moved { take_back(changes)? }
         if !version_stands(id, version)? { return to_login(req, mut session) }
-        errors.add("email", if two_factor_enabled(id)? { EMAIL_LOCKED } else { "is already registered" })
-        return account_page(user, session, "", errors)
+        let taken = taken_fields(own.view_of(), id)?
+        for field in taken { errors.add(field, "is already registered") }
+        if moved || errors.is_empty() {
+            errors.add("email", if two_factor_enabled(id)? { EMAIL_LOCKED } else { "is already registered" })
+        }
+        return account_page(user, session, "", errors, config)?
     }
     if moved { take_back(refusals)? }
     session.flash("Saved.")
@@ -164,17 +190,35 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
 /// sign-in is on or the account's session counter is no longer `version`, the
 /// one the request was signed in with. All are checked under the write lock, so
 /// no other request can change them before the address is written.
-fn change_profile(user: User, version: i64, name: str, email: str, config: SessionConfig, locale: str = "") -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+fn change_profile(user: User, version: i64, name: str, email: str, config: SessionConfig, locale: str = "", own: [(str, str)] = []) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     // PostgreSQL lets two transactions look at once; the unique index then
     // refuses the second, which saves nothing.
     try {
         sql.tx_write(|mut tx: sql.Tx| -> bool {
-            provide { sql.InTx(tx.id()) } { save_profile(user, version, name, email, config, locale)? }
+            provide { sql.InTx(tx.id()) } {
+                let saved = save_profile(user, version, name, email, config, locale)?
+                if saved { save_fields(user.id, own)? }
+                saved
+            }
         })?
     } catch {
         sql.Error.UniqueViolation => false
         e => fail e
     }
+}
+
+/// Writes the account's fields of your own, in the transaction that has just
+/// written its row.
+fn save_fields(id: i64, own: [(str, str)]) needs { sql.Db } fails { sql.Error } {
+    if own.is_empty() { return }
+    let sets: Vec<sql.Query> = []
+    for pair in own {
+        let field = sql.ident(pair.0)
+        let value = pair.1
+        sets.push(sql"$field = $value")
+    }
+    let assigned = sql.join_queries(sets, ", ")
+    let _ = sql"UPDATE users SET $assigned WHERE id = $id".exec()?
 }
 
 /// The writes of a profile change.
@@ -211,7 +255,7 @@ fn update_password(req: http.Request, mut session: Session, user: User, config: 
             .None => return too_many_attempts(session)
         }
     }
-    if !errors.is_empty() { return account_page(user, session, "", errors) }
+    if !errors.is_empty() { return account_page(user, session, "", errors, config)? }
     let hashed = hash_password(password, config.hashing)?
     let email = user.email
     let held = session.version()

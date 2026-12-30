@@ -1,0 +1,125 @@
+namespace marrow
+
+fn fields_config() -> SessionConfig {
+    let config = testing_config()
+    config.register_fields = [
+        RegisterField { name: "company", label: "Company", profile: true },
+        RegisterField { name: "code", label: "Code", required: false, max: 10 },
+        RegisterField { name: "bio", label: "About you", required: false, register: false, profile: true },
+    ]
+    config
+}
+
+layer FieldPages: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = fields_config()
+        let session = try { Session.open(req, config)? } catch {
+            e => return server_error()
+        }
+        if !session.allows(req) { return forbidden() }
+        if req.header("x-own-pages").is_some() { session.use_screens(Screens { body: .Some(listed_fields) }) }
+        match auth(req, mut session, config) {
+            .Some(answer) => session.save(answer, config)
+            .None => not_found()
+        }
+    }
+}
+
+/// A page of the app's own, which lists the fields it is given.
+fn listed_fields(screen: Screen) -> Option<html.Html> {
+    let items: Vec<html.Html> = []
+    for field in screen.fields { items.push(html"<li>${field.name}=${field.value};</li>") }
+    .Some(html"<ul>$items</ul>")
+}
+
+fn field_migrations() -> Vec<sql.Migration> {
+    let all = token_setup_migrations()
+    all.append_move(token_migrations(20))
+    all.push(sql.Migration { version: 50, name: "add_company", up: "ALTER TABLE users ADD COLUMN company TEXT NOT NULL DEFAULT ''" })
+    all.push(sql.Migration { version: 51, name: "add_code", up: "ALTER TABLE users ADD COLUMN code TEXT" })
+    all.push(sql.Migration { version: 52, name: "add_bio", up: "ALTER TABLE users ADD COLUMN bio TEXT" })
+    all.push(sql.Migration { version: 53, name: "unique_company", up: "CREATE UNIQUE INDEX users_company_unique ON users(company)" })
+    all
+}
+
+fn joiner(email: str, company: str) -> str {
+    "_token=t&name=Cy&email=$email&company=$company&code=x1&bio=sneaked&role=admin&password=long+enough+pass&password_confirmation=long+enough+pass"
+}
+
+fn column_of(email: str, column: str) -> str needs { sql.Db } fails { sql.Error } {
+    let field = sql.ident(column)
+    sql"SELECT COALESCE($field, '-') FROM users WHERE email = $email".scalar<str>()?
+}
+
+/// Registers, edits and collides, on whichever database is in scope.
+fn check_own_fields() needs { sql.Db, http.App, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { sql.Error } {
+    let guest = headers_for(test_cookie(Session.new("t", TEST_EXPIRY)))
+    let form = body_text(http.call(.Get, "/register", guest))
+    assert form.contains("name=\"company\"") && form.contains("name=\"code\"") && !form.contains("name=\"bio\"")
+
+    let made = http.call(.Post, "/register", guest, joiner("cy%40example.com", "Acme"))
+    assert made.status == 303 && made.header("Location") is .Some(home) && home == "/"
+    assert column_of("cy@example.com", "company")? == "Acme"
+    assert column_of("cy@example.com", "code")? == "x1"
+    // A profile-only field and the role are not read by registration.
+    assert column_of("cy@example.com", "bio")? == "-"
+    assert column_of("cy@example.com", "role")? == "user"
+
+    // A column the app made unique is refused as taken, not as a server error.
+    let second = headers_for(test_cookie(Session.new("t", TEST_EXPIRY)))
+    let taken = http.call(.Post, "/register", "${second}accept: application/json\r\n", joiner("di%40example.com", "Acme"))
+    assert taken.status == 422 && body_text(taken).contains("\"company\"")
+    assert http.call(.Post, "/register", guest, joiner("di%40example.com", "Other")).status == 303
+
+    let signed = headers_after(made)
+    let page = body_text(http.call(.Get, "/account", signed))
+    assert page.contains("name=\"company\" value=\"Acme\"") && page.contains("name=\"bio\" value=\"\"")
+    assert !page.contains("name=\"code\"")
+    let csrf = body_token(page)
+    let own = body_text(http.call(.Get, "/account", "${signed}x-own-pages: 1\r\n"))
+    assert own.contains("<li>company=Acme;</li><li>bio=;</li>")
+    let saved = http.call(.Post, "/account/profile", signed, "_token=$csrf&name=Cyd&email=cy%40example.com&company=Initech&bio=Hello&code=zz&role=admin")
+    assert saved.status == 303
+    assert column_of("cy@example.com", "company")? == "Initech"
+    assert column_of("cy@example.com", "bio")? == "Hello"
+    assert column_of("cy@example.com", "code")? == "x1"
+    assert column_of("cy@example.com", "role")? == "user"
+
+    // Someone else's company saves nothing, the name included.
+    let clash = http.call(.Post, "/account/profile", signed, "_token=$csrf&name=Zed&email=cy%40example.com&company=Other&bio=Bye")
+    assert body_text(clash).contains("registered")
+    assert column_of("cy@example.com", "name")? == "Cyd" && column_of("cy@example.com", "bio")? == "Hello"
+    // A required field sent empty is refused; one left out stays.
+    let _ = http.call(.Post, "/account/profile", signed, "_token=$csrf&name=Zed&email=cy%40example.com&company=&bio=Bye")
+    assert column_of("cy@example.com", "name")? == "Cyd"
+    let fewer = http.call(.Post, "/account/profile", signed, "_token=$csrf&name=Cyd&email=cy%40example.com&company=Initech")
+    assert fewer.status == 303 && column_of("cy@example.com", "bio")? == "Hello"
+}
+
+@tag("slow")
+test "own fields are asked at registration and changed on the account page" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, FieldPages } {
+        let _ = sql.migrate(field_migrations())?
+        check_own_fields()?
+    }
+}
+
+@tag("slow")
+test "PostgreSQL: own fields are asked at registration and changed on the account page" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_late_usermodel_fields")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres, FieldPages } {
+            let _ = migrate(field_migrations())?
+            check_own_fields()?
+        }
+    } }
+}
