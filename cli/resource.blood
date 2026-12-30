@@ -12,6 +12,8 @@ pub struct Column {
     pub policed: bool = false
     /// Whether the referenced model has a `factory`.
     pub made: bool = false
+    /// Whether the referenced model has no owner.
+    pub ownerless: bool = false
     /// Whether the referenced model is soft deleted.
     pub soft: bool = false
     /// Whether the referenced model has `query`, with its global scopes.
@@ -667,7 +669,7 @@ fn fake_for(c: Column) -> str {
 }
 
 /// Method names a generated model already has.
-const METHODS: [str; 78] = ["sees_all", "route_key", "route_value", "id_for_route", "fill", "fillable", "retrieved", "retrieved_all", "added", "replaced", "create_quietly", "update_quietly", "delete_quietly", "quietly_inserted", "quietly_rewritten", "quietly_removed", "viewable", "changeable", "touched", "touch_parents", "all", "c", "can_change", "can_create", "can_delete", "can_view", "count", "create", "created", "creating", "delete", "deleted", "deleting", "factory", "factory_created", "factory_each", "factory_with", "fake", "find", "find_trashed", "force_delete", "global", "listed", "live", "numbered", "open", "page", "placed", "query", "restore", "restored", "restoring", "revived", "trashed", "updated", "updating", "shown", "update", "validate", "visible", "change", "create_many", "dirty", "find_many", "fresh", "inserted", "inserted_all", "patched", "prunable", "prune", "pruned", "purged", "refresh", "removed", "rewritten", "saved", "saving", "stored"]
+const METHODS: [str; 82] = ["first_or_create", "update_or_create", "found_or_inserted", "holding", "sees_all", "route_key", "route_value", "id_for_route", "fill", "fillable", "retrieved", "retrieved_all", "added", "replaced", "create_quietly", "update_quietly", "delete_quietly", "quietly_inserted", "quietly_rewritten", "quietly_removed", "viewable", "changeable", "touched", "touch_parents", "all", "c", "can_change", "can_create", "can_delete", "can_view", "count", "create", "created", "creating", "delete", "deleted", "deleting", "factory", "factory_created", "factory_each", "factory_with", "fake", "find", "find_trashed", "force_delete", "global", "listed", "live", "numbered", "open", "page", "placed", "query", "restore", "restored", "restoring", "revived", "trashed", "updated", "updating", "shown", "update", "validate", "visible", "change", "create_many", "dirty", "find_many", "fresh", "inserted", "inserted_all", "patched", "prunable", "prune", "pruned", "purged", "refresh", "removed", "rewritten", "saved", "saving", "stored"]
 
 /// The name of the method that reads the related `name`.
 fn accessor(name: str, prefix: str) -> str {
@@ -1417,6 +1419,62 @@ fn __Model__.inserted_all(records: Vec<__Model__>) -> Vec<__Model__> needs { sql
     made
 }
 
+/// Laravel's `firstOrCreate`, hooks and all: the record whose columns hold
+/// `matching`, or `record` saved as `create` does when there is none. `record`
+/// must hold what is searched for, or this fails with `sql.Error.Usage` and
+/// saves nothing. A record that is found is left as it is.
+///
+///     __Model__.first_or_create([("id", sql.int(1))], record)?
+pub fn __Model__.first_or_create(matching: [(str, sql.Val)], record: __Model__) -> marrow.Found<__Model__> needs { sql.Db } fails { sql.Error } {
+    if matching.is_empty() { fail sql.Error.Usage }
+    if __Model__.holding(__Model__.query(), matching).first<__Model__>()? is .Some(found) {
+        __Model__.retrieved(found)?
+        return marrow.Found { record: found, created: false }
+    }
+    let done = try {
+        sql.tx_write(|mut tx: sql.Tx| -> marrow.Found<__Model__> {
+            provide { sql.InTx(tx.id()) } { __Model__.found_or_inserted(matching, record)? }
+        })?
+    }
+    match done {
+        .Ok(found) => found
+        .Err(error) => {
+            // A write that does not take the lock got there first.
+            if error is .UniqueViolation && __Model__.holding(__Model__.query(), matching).first<__Model__>()? is .Some(found) {
+                return marrow.Found { record: found, created: false }
+            }
+            fail error
+        }
+    }
+}
+
+/// Laravel's `updateOrCreate`: as `first_or_create`, but a record that is found
+/// is changed by `edit` as `change` does, hooks and all.
+pub fn __Model__.update_or_create(matching: [(str, sql.Val)], record: __Model__, edit: (move __Model__) -> __Model__) -> marrow.Found<__Model__> needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    let first = __Model__.first_or_create(matching, record)?
+    if first.created { return first }
+    let .Some(saved) = __Model__.change(first.record, edit)? else { fail sql.Error.NotFound }
+    marrow.Found { record: saved, created: false }
+}
+
+fn __Model__.found_or_inserted(matching: [(str, sql.Val)], record: __Model__) -> marrow.Found<__Model__> needs { sql.Db } fails { sql.Error } {
+    // Two requests at once get one record between them.
+    marrow.lock_for_transaction("first_or_create:__many__")?
+    if __Model__.holding(__Model__.query(), matching).first<__Model__>()? is .Some(found) { return marrow.Found { record: found, created: false } }
+    let made = __Model__.inserted(record)?
+    // One that does not hold what was searched for would be made on every call.
+    if !__Model__.holding(marrow.query("__many__")__scoped__.where_eq("id", made.id), matching).exists()? { fail sql.Error.Usage }
+    marrow.Found { record: made, created: true }
+}
+
+fn __Model__.holding(move q: marrow.Select, matching: [(str, sql.Val)]) -> marrow.Select {
+    for pair in matching {
+        let (column, value) = pair
+        q = if value.is_null() { q.where_null("__many__.$column") } else { q.where_eq("__many__.$column", value.clone()) }
+    }
+    q
+}
+
 fn __Model__.inserted(record: __Model__) -> __Model__ needs { sql.Db } fails { sql.Error } {
     let next = __Model__.creating(__Model__.saving(record.clone())?)?
     let made = __Model__.added(next)?
@@ -1895,6 +1953,8 @@ pub fn __Target__.has___many__(parent: __Target__, count: i64) -> Vec<__Model__>
 "##
         }
         let has = if c.str_key { has.replace("let id = parent.id\n", "let id = parent.id.clone()\n") } else { has.clone() }
+        // A parent with no owner is told whose its records are.
+        if c.ownerless { has = has.replace("(parent: __Target__, count: i64)", "(parent: __Target__, count: i64, user_id: i64)").replace("(parent: __Target__)", "(parent: __Target__, user_id: i64)").replace("parent.user_id", "user_id").replace(", for its owner.", ".") }
         out.push(has.replace("__held__", held).replace("__Target__", type_name(c.target)).replace("__target__", c.target).replace("__c__", c.name))
     }
     out
@@ -3613,6 +3673,7 @@ priv struct ResourceSpec {
     soft: bool
     api: bool
     public: bool
+    owned: bool
     primary: str
     named_key: str
     route_key: str
@@ -3627,7 +3688,8 @@ fn resource_spec(specs: Vec<str>) -> ResourceSpec needs { std.sys.Fs } fails { s
     let (opened, public) = without_flag(flagged, "public")
     let (closed, private) = without_flag(opened, "private")
     if public && private { fail Refused { reason: "a resource is public or private, not both" } }
-    let (unkeyed, primary, named_key) = without_primary(closed)?
+    let (shared, ownerless) = without_flag(closed, "ownerless")
+    let (unkeyed, primary, named_key) = without_primary(shared)?
     let (unrouted, route_key) = without_route_key(unkeyed)?
     let (rest, keys) = without_keys(unrouted)?
     let (given, stamped) = read_columns(rest)?
@@ -3675,7 +3737,7 @@ fn resource_spec(specs: Vec<str>) -> ResourceSpec needs { std.sys.Fs } fails { s
         if !fits { fail Refused { reason: "route_key= names a uuid or ulid column, or a column:string:unique that is neither nullable nor hidden and has no default" } }
         check_framework(lacks("database/keys.blood", "fn last_param(")?)?
     }
-    ResourceSpec { columns, keys, stamped, cursored, soft, api, public, primary, named_key, route_key }
+    ResourceSpec { columns, keys, stamped, cursored, soft, api, public, owned: !ownerless, primary, named_key, route_key }
 }
 
 /// Fills in what each reference needs to know of the model it points at.
@@ -3690,6 +3752,7 @@ fn read_parents(mut columns: Vec<Column>) needs { std.sys.Fs } fails { std.sys.I
         c.policed = text.contains("fn ${type_name(c.target)}.can_view(")
         c.made = text.contains("fn ${type_name(c.target)}.factory(")
         c.soft = text.contains("fn ${type_name(c.target)}.trashed(")
+        c.ownerless = text.contains("fn ${type_name(c.target)}.fake(n: i64)")
         c.scoped = text.contains("fn ${type_name(c.target)}.query(")
         c.keyed = text.contains("fn ${type_name(c.target)}.route_key(")
         c.str_key = text_keyed(text, type_name(c.target))
@@ -3947,12 +4010,30 @@ pub fn make_resource(one: str, specs: Vec<str>) -> Vec<str> needs { std.sys.Fs }
         tests = tests.replace(numbered, named).replace("/$many/$$id", "/$many/$$key")
     }
     if has_gate()? { modelled = gated(modelled, many) }
+    let migrated = migration_file(columns, one, many, version, stamped, soft, keys, primary, named_key)
+    tests = test_for(shared, tests)
+    if !spec.owned {
+        modelled = disowned_model(modelled, many)
+        migrated = disowned_migration(migrated)
+        handled = disowned_handlers(handled)
+        tests = disowned_tests(tests)
+    }
+    // Factories of models with no owner are called without one.
+    let disowned: Vec<str> = []
+    if !spec.owned { disowned.push(type_name(one)) }
+    for c in columns {
+        if c.ownerless { disowned.push(type_name(c.target)) }
+    }
+    for name in disowned {
+        modelled = disowned_calls(modelled, name)
+        tests = disowned_calls(tests, name)
+    }
     let files = [
         File { path: model.clone(), text: modelled },
-        File { path: "database/migrations/${version}_create_$many.blood", text: migration_file(columns, one, many, version, stamped, soft, keys, primary, named_key) },
+        File { path: "database/migrations/${version}_create_$many.blood", text: migrated },
         File { path: "resources/views/$many.blood", text: viewed },
         File { path: "http/handlers/$many.blood", text: handled },
-        File { path: tested, text: test_for(shared, tests) },
+        File { path: tested, text: tests },
     ]
     let (parents, skipped) = parent_files(one, many, columns, mut routed)?
 
@@ -3971,7 +4052,9 @@ pub fn make_resource(one: str, specs: Vec<str>) -> Vec<str> needs { std.sys.Fs }
                 r##"    let _ = models.__Model__.factory(10, 1)?
 "##
             }
-            let seeded = insert(text, "seeds", fill(lines, one, many))?
+            let seeding = fill(lines, one, many)
+            if !spec.owned { seeding = disowned_calls(seeding, type_name(one)) }
+            let seeded = insert(text, "seeds", seeding)?
             parents.push(File { path: seeds, text: if named { insert(seeded, "seeders", "    all.push(\"$many\")\n")? } else { seeded } })
         }
     }
