@@ -661,6 +661,14 @@ fn listeners(event: Event) -> Vec<marrow.Listener> {
 
 Inside a transaction, queued listeners run only if it commits. The others run at once, inside it: their writes roll back with it, but anything else they do (printing, calling another server) is not undone.
 
+A listener added with `marrow.after_commit_listener` waits for the commit, and never hears an event that rolls back. Inside `marrow.transaction`, dispatch with `events.dispatch_in(mut work, event)` and run what it held in the transaction's last closure:
+
+```blood
+{ name, payload => if name == marrow.LISTENER_JOB { events.run_held(payload)? } }
+```
+
+The transaction body returns a `Result` made with `try`, which takes one kind of failure, so catch `marrow.Abort` around `dispatch_in` there. A plain `dispatch` of such an event inside any transaction fails with `sql.Error.Transaction` rather than run the listener early. Outside a transaction the listener runs at once. Unlike Laravel Rust, waiting is asked for by the listener, not the default. Apps made earlier copy `dispatch_in` and `run_held` from a new project.
+
 A test keeps events from their listeners with `marrow.Events.Fake`, or `marrow.Events.Only(["Shipped"])` or `marrow.Events.Except([..])` by variant name, and reads them back:
 
 ```blood

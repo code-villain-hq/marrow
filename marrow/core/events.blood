@@ -32,11 +32,21 @@ pub struct Listener {
     pub name: str
     /// `.Some` leaves the listener to the queue worker.
     pub queued: Option<JobOptions> = .None
+    /// Waits for the transaction around the dispatch to commit. A queued
+    /// listener always does.
+    pub after_commit: bool = false
 }
 
 /// A listener that runs as the event is dispatched.
 pub fn listener(name: str) -> Listener {
     Listener { name: name.clone() }
+}
+
+/// A listener that runs as the event is dispatched, or, inside a transaction,
+/// once it has committed: see `emit_in`. It never hears an event whose
+/// transaction rolls back.
+pub fn after_commit_listener(name: str) -> Listener {
+    Listener { name: name.clone(), after_commit: true }
 }
 
 /// A listener that `queue:work` runs later, with its own delay, tries, backoff
@@ -142,10 +152,15 @@ pub fn faked_events(name: str = "") -> Vec<FakedEvent> needs { Events } {
 /// each one that is not queued, and a job is queued for each one that is. The
 /// first failure stops the rest. Inside a transaction, queued listeners are
 /// seen by workers only once it commits and are dropped if it rolls back; the
-/// others run at once, inside it.
+/// others run at once, inside it. It cannot hold an `after_commit_listener`
+/// back, so inside a transaction an event that has one fails with
+/// `sql.Error.Transaction` before any listener runs: use `emit_in` there.
 pub fn emit<T: std.Json>(event: T, listeners: Vec<Listener>, run: (str, T) -> () fails E) needs { Events, sql.Db, std.sys.Clock } fails { sql.Error, E } {
     let payload = std.json.encode(event)
     if Events.take(event_name(payload), payload) { return }
+    for listener in listeners {
+        if listener.after_commit && listener.queued.is_none() && in_transaction()? { fail sql.Error.Transaction }
+    }
     for listener in listeners {
         match listener.queued {
             .None => run(listener.name, event)?
@@ -157,10 +172,43 @@ pub fn emit<T: std.Json>(event: T, listeners: Vec<Listener>, run: (str, T) -> ()
     }
 }
 
+/// `emit` inside `marrow.transaction`, under `provide { sql.InTx(work.tx) }`.
+/// An `after_commit_listener` is named to `work.after_commit` as
+/// `LISTENER_JOB`, so the transaction's `run` must give that payload to
+/// `run_held_listener`. The other listeners are as `emit` has them. A rollback,
+/// of the transaction or of the `nested` part that dispatched, forgets the
+/// held ones.
+pub fn emit_in<T: std.Json>(mut work: Work, event: T, listeners: Vec<Listener>, run: (str, T) -> () fails E) needs { Events, sql.Db, std.sys.Clock } fails { sql.Error, E } {
+    let payload = std.json.encode(event)
+    if Events.take(event_name(payload), payload) { return }
+    for listener in listeners {
+        match listener.queued {
+            .None => {
+                if listener.after_commit {
+                    let held = ListenerJob { listener: listener.name.clone(), event: payload.clone() }
+                    work.after_commit(LISTENER_JOB, std.json.encode(held))
+                } else {
+                    run(listener.name, event)?
+                }
+            }
+            .Some(options) => {
+                let job = ListenerJob { listener: listener.name.clone(), event: payload.clone() }
+                push_job(LISTENER_JOB, std.json.encode(job), options, "", "", 0)?
+            }
+        }
+    }
+}
+
 /// Runs the listener a `LISTENER_JOB` holds. A payload that no longer matches
 /// the event enum fails with `std.json.Bad`.
 pub fn run_listener<T: std.Json>(job: Job, run: (str, T) -> () fails E) fails { std.json.Bad, E } {
-    let queued = std.json.decode<ListenerJob>(job.payload)?
+    run_held_listener(job.payload, run)?
+}
+
+/// Runs the listener `emit_in` held for after the commit, from the payload the
+/// transaction's `run` was given.
+pub fn run_held_listener<T: std.Json>(payload: str, run: (str, T) -> () fails E) fails { std.json.Bad, E } {
+    let queued = std.json.decode<ListenerJob>(payload)?
     let event = std.json.decode<T>(queued.event)?
     run(queued.listener, event)?
 }
