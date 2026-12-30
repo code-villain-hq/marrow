@@ -20,6 +20,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **Sign-in for the whole app** (optional): in `through_global` of `app.blood`, replace `.None => answer(mut req, config, pages, table)` with the `match marrow.sign_in_wall(..)` of `starter/app.blood`, copy `starter/tests/access_tests.blood`, then call `r.require_sign_in()` in `routes/web.blood`. Without the `app.blood` lines the call does nothing, so run that test. Copy the tests of `starter/tests/` too where yours are still the ones the app came with: the older ones expect guests to get `/` and `/up`. See README, "Sign-in for the whole app".
 
+**Lists with `exists`** on a derived `Input` field without a `max` now hold at most 1,000 items; declare a `max` for more.
+
 **Route table mistakes** need no edit. A table the server would refuse now also fails `./app build` and `marrow dev`, and `protect_reads` of a resource that is not mounted is refused where it was ignored: remove the line, or fix the name. `marrow dev` needs the rebuilt `marrow` command and the `route:list` branch in `main.blood` for this; without them the server still says why when it starts.
 
 **Faster, smaller starts:** in `serve` of `main.blood`, pass `build: marrow.serving_identity()` in place of `marrow.build_identity()` (`build` keeps the latter), and put the `start_again` loop inside `if marrow.needs_wal_switch(path) { ... }`, as in a new app. Without these edits an app works as before.
