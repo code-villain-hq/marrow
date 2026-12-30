@@ -1643,7 +1643,7 @@ marrow make:resource event title:string venue:references:nullable done:boolean d
 - Forms use number, checkbox, date and date-and-time inputs, and each value is validated. Nullable columns are `Option` fields in the model, and may be left blank. A default fills the new-record form and the database column.
 - Times are UTC, stored as `YYYY-MM-DD HH:MM:SS`; the form says so and does not convert from the visitor's time zone.
 - With `timestamps`, `update` moves `updated_at` and leaves `created_at` alone, whatever the struct holds. (This changed: new models have no `revise`, and older ones keep theirs.)
-- A boolean cannot be nullable or unique, and SQL keywords such as `order` or `on` cannot name columns. A default may not contain quotes, backslashes, `$`, braces, `;`, `?` or `__`.
+- A boolean cannot be nullable or unique, and SQL keywords such as `order` or `on` cannot name columns, and neither can `html` or `marrow` in `make:resource`, whose views call those modules. A default may not contain quotes, backslashes, `$`, braces, `;`, `?` or `__`.
 
 ### File and image columns
 
