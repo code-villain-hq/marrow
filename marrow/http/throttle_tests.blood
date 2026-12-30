@@ -66,3 +66,85 @@ test "a limit that does not parse refuses the request" {
         }
     }
 }
+
+/// Sign-in's limit by client address, on its own.
+layer ClientLimited: http.App needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/x", 1)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = testing_config()
+        config.trust_proxy = true
+        try {
+            http.Response.text(200, "${client_limited(req, config, "login", 2)?}")
+        } catch { e => {
+            std.sys.Stdio.eprintln("$e")
+            server_error()
+        } }
+    }
+}
+
+fn hit_at(key: str, age: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = std.sys.Clock.wall().ns / 1_000_000_000 - age
+    let _ = sql"INSERT INTO rate_hits(key, at) VALUES ($key, $at)".exec()?
+}
+
+fn hits_of(key: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM rate_hits WHERE key = $key".scalar<i64>()?
+}
+
+/// The removal of expired rows takes what it took before its indexes, and no
+/// more.
+fn cleanup_removes_only_its_expired_rows() needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    throttle_setup()?
+    let _ = sql.migrate(limit_cleanup_migrations(36))?
+    hit_at("client:login:10.0.0.9", 61)?
+    hit_at("client:login:10.0.0.8", 30)?
+    hit_at("other:10.0.0.9", 100_000)?
+    hit_at("throttle:5,1,|ip:10.0.0.9", 86_401)?
+    hit_at("throttle:5,1,|ip:10.0.0.8", 61)?
+    hit_at("throttle:5,1,|user:1", 100_000)?
+    let one = "x-forwarded-for: 10.0.0.1\r\n"
+    provide { ClientLimited } {
+        assert body_text(http.call(.Get, "/x", one)) == "false"
+    }
+    assert hits_of("client:login:10.0.0.9")? == 0
+    assert hits_of("client:login:10.0.0.8")? == 1
+    assert hits_of("throttle:5,1,|ip:10.0.0.9")? == 1
+    assert hits_of("other:10.0.0.9")? == 1
+    provide { ThrottledPages } {
+        assert http.call(.Get, "/x", one).status == 200
+    }
+    assert hits_of("throttle:5,1,|ip:10.0.0.9")? == 0
+    assert hits_of("throttle:5,1,|ip:10.0.0.8")? == 1
+    assert hits_of("throttle:5,1,|user:1")? == 1
+    assert hits_of("other:10.0.0.9")? == 1
+    provide { ClientLimited } {
+        assert body_text(http.call(.Get, "/x", one)) == "false"
+        assert body_text(http.call(.Get, "/x", one)) == "true"
+    }
+    // Only the newest use is taken back, and only of the key asked for.
+    take_back("throttle:5,1,|ip:10.0.0.8")?
+    assert hits_of("throttle:5,1,|ip:10.0.0.8")? == 0
+    assert hits_of("client:login:10.0.0.1")? == 2
+}
+
+test "expired rate-limit rows are removed, and no others" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        cleanup_removes_only_its_expired_rows()?
+    }
+}
+
+test "PostgreSQL: expired rate-limit rows are removed, and no others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(url) = scratch_schema("marrow_perf_hot_paths_limits")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, sql.pg.Pooled(pool), Postgres } {
+            cleanup_removes_only_its_expired_rows()?
+            drop_schema("marrow_perf_hot_paths_limits")?
+        }
+    }
+}
