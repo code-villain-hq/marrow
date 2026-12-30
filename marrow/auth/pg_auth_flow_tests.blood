@@ -362,3 +362,100 @@ test "PostgreSQL: an account is deleted only after the password is confirmed" {
         drop_schema("marrow_t_pgflow_auth")?
     } } } }
 }
+
+/// Holds the account's API tokens until two other transactions wait behind it,
+/// or a few seconds have gone. Returns how many did.
+fn hold_tokens() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql"SELECT id FROM api_tokens FOR UPDATE".query_as<Numbered>()?
+            let waiting: i64 = 0
+            for _ in 0..600 {
+                waiting = waiting_here()?
+                if waiting >= 2 { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            waiting
+        }
+    })?
+}
+
+/// The connections waiting for a lock while holding one on a table of this
+/// schema.
+fn waiting_here() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(DISTINCT l.pid) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relnamespace = CAST(CAST(current_schema() AS TEXT) AS regnamespace) AND cardinality(pg_blocking_pids(l.pid)) > 0".scalar<i64>()?
+}
+
+/// How an account is closed: by the app, by its owner or by disabling it.
+@derive(Copy)
+enum Closing { Deleted, DeletedByOwner, Disabled }
+
+/// Closes account 1 while a reset of its password is under way.
+fn close_during_reset(how: Closing) needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sql.Error, std.os.Errno } {
+    let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', 'old')".exec()?
+    let _ = create_token(1, "cli")?
+    let reset = create_reset("ada@example.com")? ?? ""
+    scope {
+        let holder = fork { try hold_tokens() }
+        // Nothing here may return early: the tasks have to be joined.
+        eventually(false)
+        let closing = fork { try close_account(how) }
+        eventually(true)
+        let resetting = fork { closed_to_reset(reset) }
+        assert std.tasks.Task.join_ok(move holder).ok() == .Some(2i64)
+        assert std.tasks.Task.join_ok(move closing).is_ok()
+        assert std.tasks.Task.join_ok(move resetting)
+    }
+}
+
+/// Waits a few seconds at most until the tokens are held, or with `waiting`
+/// until a transaction waits behind their holder.
+fn eventually(waiting: bool) needs { sql.Db, std.sys.Clock } {
+    for _ in 0..600 {
+        if (if waiting { one_waits() } else { tokens_held() }) { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+fn tokens_held() -> bool needs { sql.Db } {
+    let free: Option<Vec<Numbered>> = try sql"SELECT id FROM api_tokens FOR UPDATE SKIP LOCKED".query_as<Numbered>()
+    match free { .Some(rows) => rows.is_empty(), .None => false }
+}
+
+fn one_waits() -> bool needs { sql.Db } {
+    let waiting: Option<i64> = try waiting_here()
+    (waiting ?? 0) >= 1
+}
+
+/// Whether the reset failed to take, without an error.
+fn closed_to_reset(token: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let answer: Option<bool> = try reset_password("ada@example.com", token, "yet another pass", testing_cost())
+    answer == .Some(false)
+}
+
+fn close_account(how: Closing) needs { sql.Db } fails { sql.Error } {
+    match how {
+        .Deleted => delete_account(1)?
+        .DeletedByOwner => { let _ = delete_account_while(1, 0)? }
+        .Disabled => { let _ = disable_account(1)? }
+    }
+}
+
+test "PostgreSQL: closing an account and resetting its password do not deadlock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        for how in [Closing.Deleted, Closing.DeletedByOwner, Closing.Disabled] {
+            let .Some(pg_url) = scratch_schema("marrow_db_review_reset")? else {
+                std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+                return
+            }
+            let pg_pool = sql.pg.Pool.open_url(pg_url)?
+            defer sql.pg.Pool.close(move pg_pool)
+            provide { sql.pg.Pooled(pg_pool), Postgres } {
+                let _ = sql.migrate(all_migrations())?
+                close_during_reset(how)?
+                assert query("password_resets").count()? == 0 && query("api_tokens").count()? == 0
+                drop_schema("marrow_db_review_reset")?
+            }
+        }
+    } }
+}

@@ -2003,7 +2003,12 @@ fn delete_account_page(session: Session) -> http.Response {
 /// codes. The app's own rows go where their foreign key cascades.
 pub fn delete_account(id: i64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| {
-        provide { sql.InTx(tx.id()) } { remove_account(id)? }
+        provide { sql.InTx(tx.id()) } {
+            // The account's row first, as a password reset takes it, so that on
+            // PostgreSQL the two cannot deadlock.
+            let _ = sql"UPDATE users SET session_version = session_version WHERE id = $id".exec()?
+            remove_account(id)?
+        }
     })?
 }
 
@@ -2270,7 +2275,12 @@ pub fn reset_password(email: str, token: str, password: str, cost: HashCost) -> 
 
 /// The writes of a password reset, run in one transaction.
 fn use_reset(email: str, hash: str, now: i64, hashed: str) -> bool needs { sql.Db } fails { sql.Error } {
-    // The token is used up first, so one link cannot be used twice at once.
+    // The account's row first, the order in which deleting, disabling and
+    // changing an account take these rows: PostgreSQL would otherwise deadlock.
+    // Written rather than read, so that it is held from here on.
+    if sql"UPDATE users SET session_version = session_version WHERE email = $email AND session_version >= 0".exec()? == 0 { return false }
+    // The token is used up before the password, so one link cannot be used
+    // twice at once.
     if sql"DELETE FROM password_resets WHERE email = $email AND hash = $hash AND expires > $now".exec()? == 0 { return false }
     if sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE email = $email AND session_version >= 0".exec()? == 0 { return false }
     let _ = sql"DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM users WHERE email = $email)".exec()?
@@ -16936,7 +16946,8 @@ fn Select.load_filed<K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone,
         let take = narrowed.limit ?? (std.i64.MAX - past)
         let last = if take > std.i64.MAX - past { std.i64.MAX } else { past + take }
         let partition = column_ref(column)
-        sql"SELECT * FROM (SELECT $columns, $parent AS marrow_parent, ROW_NUMBER() OVER (PARTITION BY $partition $order) AS marrow_row $source $grouping) AS ranked WHERE marrow_row > $past AND marrow_row <= $last ORDER BY marrow_parent, marrow_row".query_as<T>()?
+        let ranked = sql.order_by(narrowed.spelled_orders()?)
+        sql"SELECT * FROM (SELECT $columns, $parent AS marrow_parent, ROW_NUMBER() OVER (PARTITION BY $partition $ranked) AS marrow_row $source $grouping) AS ranked WHERE marrow_row > $past AND marrow_row <= $last ORDER BY marrow_parent, marrow_row".query_as<T>()?
     }
     filed<K, T>(rows, values, key)?
 }
@@ -18122,6 +18133,8 @@ pub struct Select {
     priv gone: str = "deleted_at"
     /// The column that bulk writes set to now: empty for none.
     priv stamp: str = ""
+    /// What each name given to a selected expression stands for.
+    priv named: Vec<(str, sql.Query)> = []
 }
 
 struct Scoped {
@@ -18273,6 +18286,35 @@ fn Select.selecting(move q: Select, item: sql.Query) -> Select {
     next
 }
 
+/// Reads `expression` as well, under a name the query can be sorted by.
+fn Select.reading(move q: Select, expression: sql.Query, alias: str) -> Select {
+    let value = expression.clone()
+    let other = sql.ident(alias)
+    let next = q
+    next.named.push((alias.clone(), expression.clone()))
+    next.selecting(sql"$value AS $other")
+}
+
+/// The sorts, with each name given to an expression replaced by the expression:
+/// inside `OVER (ORDER BY ..)` neither database knows the name.
+fn Select.spelled_orders(q: Select) -> Vec<sql.Query> needs { sql.Db } fails { sql.Error } {
+    let dialect = sql.Db.dialect()
+    let orders: Vec<sql.Query> = []
+    for order in q.orders {
+        let (text, _) = order.clone().build(dialect)?
+        let spelled = order.clone()
+        for entry in q.named {
+            let (alias, expression) = entry
+            let value = expression.clone()
+            let (up, _) = sql.asc(column_ref(alias)).build(dialect)?
+            let (down, _) = sql.desc(column_ref(alias)).build(dialect)?
+            if text == up { spelled = sql.asc(value) } else if text == down { spelled = sql.desc(value) }
+        }
+        orders.push(spelled)
+    }
+    orders
+}
+
 /// Reads these columns instead of all of them, after any already chosen.
 pub fn Select.select(move q: Select, columns: [str]) -> Select {
     let next = q
@@ -18282,9 +18324,7 @@ pub fn Select.select(move q: Select, columns: [str]) -> Select {
 
 /// A column under another name.
 pub fn Select.select_as(move q: Select, column: str, alias: str) -> Select {
-    let name = column_ref(column)
-    let other = sql.ident(alias)
-    q.selecting(sql"$name AS $other")
+    q.reading(column_ref(column), alias)
 }
 
 /// An expression under a name, with any values bound:
@@ -18294,9 +18334,7 @@ pub fn Select.select_as(move q: Select, column: str, alias: str) -> Select {
 /// Like `select`, it adds to what is read; select `posts.*` first to keep every
 /// column.
 pub fn Select.select_raw(move q: Select, expression: sql.Query, alias: str) -> Select {
-    let value = expression.clone()
-    let other = sql.ident(alias)
-    q.selecting(sql"$value AS $other")
+    q.reading(expression, alias)
 }
 
 /// What `sub` reads, one column of one row, under a name. Tie it to the query
@@ -18306,8 +18344,7 @@ pub fn Select.select_raw(move q: Select, expression: sql.Query, alias: str) -> S
 ///     marrow.query("posts").select(["posts.*"]).select_sub(last, "last_comment")
 pub fn Select.select_sub(move q: Select, sub: Select, alias: str) -> Select {
     let rows = sub.inner()
-    let other = sql.ident(alias)
-    q.selecting(sql"($rows) AS $other")
+    q.reading(sql"($rows)", alias)
 }
 
 /// Leaves out rows that are the same in every selected column. `count`, `sum`,
@@ -18369,35 +18406,30 @@ fn Select.locked(q: Select, move rows: sql.Query) -> sql.Query needs { sql.Db } 
 
 /// The number of rows, of each group when grouped.
 pub fn Select.select_count(move q: Select, alias: str) -> Select {
-    let other = sql.ident(alias)
-    q.selecting(sql"COUNT(*) AS $other")
+    q.reading(sql.frag("COUNT(*)"), alias)
 }
 
 /// The total of a column. Read it into a `marrow.Decimal`: PostgreSQL adds
 /// whole numbers up into a decimal too. A group with no value gives null.
 pub fn Select.select_sum(move q: Select, column: str, alias: str) -> Select {
     let name = column_ref(column)
-    let other = sql.ident(alias)
-    q.selecting(sql"SUM($name) AS $other")
+    q.reading(sql"SUM($name)", alias)
 }
 
 pub fn Select.select_min(move q: Select, column: str, alias: str) -> Select {
     let name = column_ref(column)
-    let other = sql.ident(alias)
-    q.selecting(sql"MIN($name) AS $other")
+    q.reading(sql"MIN($name)", alias)
 }
 
 pub fn Select.select_max(move q: Select, column: str, alias: str) -> Select {
     let name = column_ref(column)
-    let other = sql.ident(alias)
-    q.selecting(sql"MAX($name) AS $other")
+    q.reading(sql"MAX($name)", alias)
 }
 
 /// The average, read as an `f64`.
 pub fn Select.select_avg(move q: Select, column: str, alias: str) -> Select {
     let name = column_ref(column)
-    let other = sql.ident(alias)
-    q.selecting(sql"CAST(AVG($name) AS DOUBLE PRECISION) AS $other")
+    q.reading(sql"CAST(AVG($name) AS DOUBLE PRECISION)", alias)
 }
 
 /// One row for each combination of values in these columns. Select only them
@@ -19105,8 +19137,8 @@ pub fn next_id(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
 /// Inserts a row, or updates the one that already has the same values in
 /// `unique_by`, which needs a unique index or primary key. With no other
 /// column to change, the existing row is left alone. Returns how many rows
-/// were written. A row that is changed in a table with `updated_at` gets the
-/// time, unless `row` gives one.
+/// were written. A row that is changed in a table with a text `updated_at`
+/// gets the time, unless `row` gives one.
 ///
 ///     marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabled", sql.int(1))])?
 pub fn upsert(table: str, unique_by: [str], row: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -19154,7 +19186,20 @@ fn stamps(table: str, given: [str]) -> bool needs { sql.Db } fails { sql.Error }
     for column in given {
         if std.text.ascii_lower_str(column) == "updated_at" { return false }
     }
-    has_column(table, "updated_at")?
+    // Only a column that holds the time as text takes it: one of another type,
+    // such as Unix seconds, is left to the app.
+    for c in columns(table)? {
+        if std.text.ascii_lower_str(c.name) == "updated_at" { return holds_text_time(c.type_name) }
+    }
+    false
+}
+
+fn holds_text_time(type_name: str) -> bool needs { sql.Db } {
+    let kind = std.text.ascii_lower_str(type_name)
+    // PostgreSQL's own time types refuse text.
+    if on_postgres() { return kind == "text" || kind.starts_with("character") }
+    // SQLite stores it under any of these, and under no type at all.
+    kind.is_empty() || kind.contains("char") || kind.contains("text") || kind.contains("clob") || kind.contains("date") || kind.contains("time")
 }
 
 /// Inserts the rows that no unique index or primary key stands in the way of,
@@ -19936,6 +19981,7 @@ fn Select.beside(move q: Select, value: sql.Query, alias: str) -> Select {
     let next = q
     if next.selects.is_empty() && next.groups.is_empty() { next.selects.push(column_ref("${next.table}.*")) }
     let name = sql.ident(alias)
+    next.named.push((alias.clone(), value.clone()))
     next.selects.push(sql"$value AS $name")
     next
 }
