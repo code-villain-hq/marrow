@@ -29,7 +29,7 @@ Open http://localhost:3000 and sign in as one of the accounts in [database/seede
 
 Each open board holds one stream. Over HTTP/1.1 a browser allows six connections to a site, so more than five boards open in tabs of one browser would stall; put a proxy that speaks HTTP/2 in front.
 
-The app has no `http.Client`: an app that has one does not compile with `marrow.serve_broadcasting`.
+The web app has no `http.Client`: Blood does not build an app that has one with `marrow.serve_broadcasting`, so an app like this calls other services from queued jobs.
 
 ## Tests
 

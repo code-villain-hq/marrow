@@ -126,6 +126,11 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, http.C
     }
 }
 
+/// Your own markup around every page Marrow makes: public and generated pages,
+/// and the built-in ones. `.Some(views.shell.frame)`, say, for a
+/// `fn frame(f: marrow.Frame) -> html.Html`.
+pub fn frame() -> Option<fn(marrow.Frame) -> html.Html> { .None }
+
 fn environment(config: marrow.SessionConfig) -> std.sys.EnvMap {
     std.sys.EnvMap.from(config.environment) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
 }
@@ -225,7 +230,7 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
     if marrow.precognition_refusal(req, table) is .Some(refused) { return marrow.secure(refused) }
     if table.visit(req) is .Some(visit) {
         let answer = provide { App.Pages } {
-            try { marrow.public_response(req, table, visit, pages, config)? } catch {
+            try { marrow.public_response(req, table, visit, pages, config, frame())? } catch {
                 e => {
                     marrow.report_error(config, "$e")
                     marrow.failed(req, config, "$e")
@@ -246,6 +251,8 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
             return marrow.secure(errors.respond(req, config, marrow.server_error()))
         }
     }
+    // Pages made from here on are put inside `frame`, below.
+    session.use_frame(frame())
     if !exempt && !session.allows(req) { return marrow.secure(errors.respond(req, config, marrow.forbidden())) }
     let signed = marrow.auth_reported(req, mut session, config)
     events.heard(config, session.auth_events())
@@ -981,7 +988,7 @@ fn cache_limits() -> marrow.CacheLimits needs { std.sys.Env, std.sys.Fs } {
 fn build(require_database: bool, fast: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, std.os.Errno, marrow.BuildRefused, marrow.BadDatabase } {
     for file in marrow.build_islands(fast)? { std.sys.Stdio.eprintln("built $file") }
     let identity = marrow.build_identity()
-    for file in marrow.prebuild(routes.table(), routes.fixed_pages, identity)? { std.sys.Stdio.eprintln("built $file") }
+    for file in marrow.prebuild(routes.table(), routes.fixed_pages, identity, app.frame())? { std.sys.Stdio.eprintln("built $file") }
     let later = marrow.data_routes(routes.table())
     if later.is_empty() { return }
     let why = "there is no database"
@@ -10228,7 +10235,7 @@ fn refuse_build(reason: str) needs { std.sys.Stdio } fails { BuildRefused } {
 ///
 /// `pages` is a plain function: it has no effects, so it can be run before the
 /// database exists.
-pub fn prebuild(r: Routes, pages: fn(Visit) -> Option<PublicPage>, build: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, BuildRefused } {
+pub fn prebuild(r: Routes, pages: fn(Visit) -> Option<PublicPage>, build: str, framing: Option<fn(Frame) -> html.Html> = .None) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, BuildRefused } {
     // The server would not start: say so while building, not while deploying.
     let why = route_problem(r)
     if !why.is_empty() { refuse_build("$REFUSED$why")? }
@@ -10266,7 +10273,7 @@ pub fn prebuild(r: Routes, pages: fn(Visit) -> Option<PublicPage>, build: str) -
                 .Inline(_, _) => { joined = true }
             }
         }
-        let response = stamped(public_document(page, html.Html.concat(markup.view_of()), shared_menu(page.account), html.Html.empty()))
+        let response = stamped(public_document(page, html.Html.concat(markup.view_of()), shared_menu(page.account), html.Html.empty(), framing))
         if personal(response) { refuse_build("$path holds something meant for one visitor")? }
         let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
         if !joined {
@@ -18738,6 +18745,51 @@ impl sql.ToVal for Decimal {
 impl sql.Param for Decimal {
     fn write_sql(x: Decimal, mut b: sql.QueryBuilder) { b.push_val(sql.text(x.text)) }
 }
+
+/// The cents of an amount such as `12.50`, `7` or `-0.5`. `.None` for anything
+/// else, for more than two places, and beyond ten digits before the point.
+pub fn optional_money(text: str) -> Option<i64> {
+    let .Some(found) = decimal_parts(text) else { return .None }
+    let (negative, whole, fraction) = found
+    if fraction.len() > 2 || whole.len() > 10 { return .None }
+    let digits = "0$whole$fraction"
+    for _ in fraction.len()..2 { digits.push("0") }
+    let cents = optional_int(digits)?
+    .Some(if negative { 0 - cents } else { cents })
+}
+
+/// What a `money` field of a form holds, in cents. Zero for text `Errors.money`
+/// rejects.
+pub fn money_value(text: str) -> i64 { optional_money(text) ?? 0 }
+
+/// Cents as the amount with two places: 1250 is `12.50`.
+pub fn money(cents: i64) -> str {
+    let digits = "$cents"
+    let sign = ""
+    if digits.starts_with("-") {
+        sign = "-"
+        let rest: view str = digits[1..digits.len()]
+        digits = rest.to_owned()
+    }
+    while digits.len() < 3 { digits = "0$digits" }
+    let split = digits.len() - 2
+    let whole: view str = digits[0..split]
+    let part: view str = digits[split..digits.len()]
+    "$sign${whole.to_owned()}.${part.to_owned()}"
+}
+
+/// `money` for a column that may be empty: empty when it is.
+pub fn money_or_blank(cents: Option<i64>) -> str {
+    match cents {
+        .Some(found) => money(found)
+        .None => ""
+    }
+}
+
+/// Rejects text that is not an amount with at most two places.
+pub fn Errors.money(mut e: Errors, field: str, value: str) {
+    if optional_money(value) is .None { e.reject(field, "money", "must be an amount such as 12.50") }
+}
 "## },
         File { path: "vendor/marrow/database/dump.blood", text: r##"namespace marrow
 
@@ -24256,11 +24308,14 @@ pub fn wants_json(req: http.Request) -> bool {
     (req.header("x-requested-with") ?? "") == "XMLHttpRequest" && (accept.is_empty() || accept.starts_with("*/*"))
 }
 
-/// An error page turned into `{"message": ...}`. Other responses, and errors
-/// already in JSON, pass through.
+/// An error page turned into `{"message": ...}`. The text a handler answered
+/// a 409 or 422 with is kept as the message. Other responses, and errors already in
+/// JSON, pass through.
 pub fn json_error(move response: http.Response) -> http.Response {
     if response.status < 400 || response.content_type.starts_with("application/json") { return response }
-    let answer = api_error(response.status, status_name(response.status))
+    let own = if (response.status == 409 || response.status == 422) && response.content_type.starts_with("text/plain") { std.text.from_utf8_slice(response.body.as_bytes()) ?? "" } else { "" }
+    let message = if own.is_empty() { status_name(response.status) } else { own.clone() }
+    let answer = api_error(response.status, message)
     answer.headers = response.headers.clone()
     answer
 }
@@ -24841,6 +24896,7 @@ fn CacheHeaders.value(h: CacheHeaders) -> str {
 /// `Authorization` header, or a response with a cookie or a CSRF token, is never
 /// given these, and may not be `public`.
 pub fn Routes.cached(r: Routes, req: http.Request, move response: http.Response) -> http.Response {
+    if response.header(GUEST_FILE) is .Some(_) { return r.guest_file(req, without_header(response, "marrow-guest-file:")) }
     if has_identity(req) || personal(response) {
         if !is_public(response) { return response }
         return response.with_header("Cache-Control", "private, no-store")
@@ -24871,6 +24927,21 @@ pub fn Routes.cached(r: Routes, req: http.Request, move response: http.Response)
     let vary = varied.header("Vary") ?? ""
     let empty = http.Response.empty(304).with_header("Cache-Control", value).with_header("ETag", tag)
     if vary.is_empty() { empty } else { empty.with_header("Vary", vary) }
+}
+
+/// Marks what `serve_upload` was told anyone may have. `cached` takes it off.
+const GUEST_FILE: str = "Marrow-Guest-File"
+
+/// A file anyone may have is left `private, no-store` unless nothing about this
+/// request or route says otherwise.
+fn Routes.guest_file(r: Routes, req: http.Request, move response: http.Response) -> http.Response {
+    let method = req.method()
+    if (method != .Get && method != .Head) || has_identity(req) || response.header("Set-Cookie") is .Some(_) || r.wall is .Some(_) { return response }
+    let id = req.route_id()
+    for route in r.list {
+        if route.id == id && !route.middleware.is_empty() { return response }
+    }
+    add_vary(response.with_header("Cache-Control", "public, max-age=0, must-revalidate"), "Cookie, Authorization")
 }
 
 /// Adds names to `Vary` without dropping what is there.
@@ -27806,7 +27877,18 @@ pub struct Viewer {
     /// What the form named by `PersonalPart.form` was sent and why it was
     /// refused, once. Empty otherwise.
     pub old: Old
-    priv seal: u8
+    /// What the app `put` in the visitor's session, to read: see `get`.
+    priv values: Vec<Field>
+}
+
+/// What the session holds under `key`, such as a cart. A personal part is made
+/// for one request and never stored, so it may show it. It cannot change it.
+pub fn Viewer.get(v: Viewer, key: str) -> Option<str> { field_value(v.values, key) }
+
+/// `get` for what `put_json` kept.
+pub fn Viewer.get_json<T: std.Json>(v: Viewer, key: str) -> Option<T> {
+    let .Some(text) = v.get(key) else { return .None }
+    try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None }
 }
 
 /// What `Routes.personal_part` may say.
@@ -27859,7 +27941,9 @@ fn viewer_for(mut session: Session, user: Option<User>, form: str, ahead: bool) 
         .Some(found) => .Some(User { id: found.id, name: found.name.clone(), email: found.email.clone(), role: found.role.clone() })
         .None => .None
     }
-    Viewer { user: seen, token: session.token(), old, seal: 0 }
+    let values: Vec<Field> = []
+    for field in session.data.values { values.push(Field { name: field.name.clone(), value: field.value.clone() }) }
+    Viewer { user: seen, token: session.token(), old, values }
 }
 
 /// The visit a part gets when it is joined into a page.
@@ -28019,6 +28103,19 @@ fn private_menu(menu: AccountMenu, user: Option<User>, session: Session) -> html
     if menu is .Hidden { return html.Html.empty() }
     let out = account_links(user, session.token(), session.api_tokens)
     html"<div data-account>$out</div>"
+}
+
+/// What the app's frame puts its own markup around. The frame returns what goes
+/// in `<body>` and decides where the menu and message go. Pages are shared and
+/// cached, and it is told nothing of who is asking: what is personal in it,
+/// such as a cart count, is a `lazy` personal part.
+pub struct Frame {
+    pub title: str
+    /// The account menu, or nothing on a page that shows none.
+    pub account: html.Html
+    /// The message waiting for the visitor, or nothing.
+    pub flash: html.Html
+    pub body: html.Html
 }
 
 /// The shared part of a page: what goes under the account menu. Whoever builds
@@ -28189,16 +28286,75 @@ pub fn Routes.visit(r: Routes, req: http.Request) -> Option<Visit> {
 /// The whole document: the account menu and message around the page, `body`
 /// being the page's pieces joined. They are joined here rather than by
 /// replacing markers, so nothing a user typed can move or fake a part.
-pub fn public_document(page: PublicPage, body: html.Html, account: html.Html, flash: html.Html) -> http.Response {
+pub fn public_document(page: PublicPage, body: html.Html, account: html.Html, flash: html.Html, framing: Option<fn(Frame) -> html.Html> = .None) -> http.Response {
+    framed_page(200, Meta { title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), head: page.head.clone() }, !(page.account is .Hidden), account, flash, body, framing)
+}
+
+/// A document with `body` under the menu and message, inside the app's frame
+/// when it has one.
+fn framed_page(status: u16, meta: Meta, menu: bool, account: html.Html, flash: html.Html, body: html.Html, framing: Option<fn(Frame) -> html.Html>) -> http.Response {
+    let content = framed_content(meta.title, account.clone(), flash.clone(), body.clone(), framing)
     // A page with a `lazy` place needs the script, and one with a menu has it
     // so that pointing at a link fetches ahead. Escaped text cannot spell the
     // tag, so nothing a user typed can ask for it.
-    let wanted = !(page.account is .Hidden) || html"$body".into_str().contains("<div data-part=\"")
+    let wanted = menu || html"$content".into_str().contains("<div data-part=\"")
     let script = if wanted { html"<script src=\"/marrow.js\" defer></script>" } else { html.Html.empty() }
-    let content = html"""
-        $account$flash$body$script
-        """
-    page_with(200, Meta { title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), head: page.head.clone() }, content)
+    page_with(status, meta, html"""
+        $content$script
+        """)
+}
+
+fn framed_content(title: str, move account: html.Html, move flash: html.Html, move body: html.Html, framing: Option<fn(Frame) -> html.Html>) -> html.Html {
+    if framing is .Some(shape) {
+        let made = shape(Frame { title: title.clone(), account, flash, body })
+        return made.clone()
+    }
+    html"$account$flash$body"
+}
+
+/// Gives this request's pages the app's frame: what handlers make and
+/// the built-in pages. app.blood calls it once it has the session.
+pub fn Session.use_frame(mut s: Session, framing: Option<fn(Frame) -> html.Html>) { s.framing = framing }
+
+/// `page` for this visitor: with the waiting message, which is then used up,
+/// and the account menu, inside the app's frame when it has one. Use it where
+/// a handler makes its own page, such as a form, so that "Saved." and a way to
+/// sign out are there without JavaScript.
+pub fn Session.page(mut s: Session, status: u16, title: str, body: html.Html) -> http.Response {
+    s.page_with(status, Meta { title: title.clone() }, body)
+}
+
+/// `page` with more in its head than a title.
+pub fn Session.page_with(mut s: Session, status: u16, meta: Meta, body: html.Html) -> http.Response {
+    // Made without asking the database. `marrow.js` puts the whole menu, with
+    // the name, in the place of this one.
+    let links = if s.user_id() == 0 {
+        account_links(.None, "")
+    } else {
+        let csrf = csrf_field(s.token())
+        html"""
+            <p><a href="/account">Account</a></p>
+            <form method="post" action="/logout">$csrf<button>Sign out</button></form>
+            """
+    }
+    let account = html"<div data-account data-part=\"/_account\">$links</div>"
+    let flash = notice(s.take_notice())
+    framed_page(status, meta, true, account, flash, body, s.framing)
+}
+
+/// `page_or_fragment` whose whole page is this visitor's, as `Session.page`
+/// makes it. A fragment is left as it is, and the message waits.
+pub fn Session.page_or_fragment(mut s: Session, req: http.Request, status: u16, meta: Meta, before: html.Html, fragment: html.Html, after: html.Html = html.Html.empty()) -> http.Response {
+    let response = if wants_fragment(req) {
+        http.Response.html(status, fragment.clone())
+    } else {
+        let body: Vec<html.Html> = []
+        body.push(before.clone())
+        body.push(fragment.clone())
+        body.push(after.clone())
+        s.page_with(status, meta, html.Html.concat(body.view_of()))
+    }
+    response.with_header("Vary", "X-Requested-With, HX-Request")
 }
 
 /// A shared page built for this request alone, for a route that is not public
@@ -28238,7 +28394,7 @@ pub fn page_for_parts(mut session: Session, page: Option<PublicPage>) -> http.Re
 
 fn private_page(mut session: Session, page: PublicPage, body: html.Html) -> http.Response needs { sql.Db } fails { sql.Error } {
     let user = current_user(session)?
-    public_document(page, body, private_menu(page.account, user, session), notice(session.take_notice()))
+    public_document(page, body, private_menu(page.account, user, session), notice(session.take_notice()), session.framing)
 }
 
 /// The shared pieces of `page` joined, each part from the cache or made now.
@@ -28288,7 +28444,7 @@ fn PageCache.shared_piece(cache: PageCache, table: Routes, id: u32, args: Vec<st
 
 /// A personal part asked for at its own address: bare for `marrow.js`, and a
 /// whole page for a browser that followed a link to it.
-fn personal_response(req: http.Request, table: Routes, visit: Visit, cache: PageCache, config: SessionConfig) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+fn personal_response(req: http.Request, table: Routes, visit: Visit, cache: PageCache, config: SessionConfig, framing: Option<fn(Frame) -> html.Html>) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
     let session = try { Session.open(req, config)? } catch {
         std.os.Errno { .. } => return server_error()
     }
@@ -28304,7 +28460,7 @@ fn personal_response(req: http.Request, table: Routes, visit: Visit, cache: Page
     } else {
         let page = PublicPage { title: "", head: Head { robots: "noindex" }, body: [] }
         let flash = if ahead { html.Html.empty() } else { notice(session.take_notice()) }
-        public_document(page, shown, private_menu(.Inline, user, session), flash)
+        public_document(page, shown, private_menu(.Inline, user, session), flash, framing)
     }
     let response = cache.stamped(response).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie, Marrow-Part").with_header("X-Robots-Tag", "noindex")
     if ahead { response } else { session.save(response, config) }
@@ -28348,9 +28504,9 @@ fn public_tag(body: [u8], asset_url: str) -> str {
 /// response that caches may keep and revalidate. A visitor with one is given
 /// it too, unless the response has to be their own: then it is the same shared
 /// part under their menu and message, `private, no-store`.
-pub fn public_response(req: http.Request, table: Routes, visit: Visit, cache: PageCache, config: SessionConfig) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+pub fn public_response(req: http.Request, table: Routes, visit: Visit, cache: PageCache, config: SessionConfig, framing: Option<fn(Frame) -> html.Html> = .None) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
     let policy = table.policy(visit.route)
-    if policy.kind == .PersonalPart { return personal_response(req, table, visit, cache, config)? }
+    if policy.kind == .PersonalPart { return personal_response(req, table, visit, cache, config, framing)? }
     let page = match cache.fetch(visit, policy)? {
         .Some(found) => found
         .None => return not_found()
@@ -28363,7 +28519,7 @@ pub fn public_response(req: http.Request, table: Routes, visit: Visit, cache: Pa
         let response = cache.stamped(http.Response.html(200, shown))
         return revalidated(req, response, config, table.shared_seconds(visit.route)).with_header("Vary", "Marrow-Part").with_header("X-Robots-Tag", "noindex")
     }
-    let answer = shared_document(req, table, visit, cache, config, page, body)?
+    let answer = shared_document(req, table, visit, cache, config, page, body, framing)?
     if policy.kind != .SharedPart { return answer }
     answer.with_added_header("Vary", "Marrow-Part").with_header("X-Robots-Tag", "noindex")
 }
@@ -28377,7 +28533,7 @@ fn revalidated(req: http.Request, move response: http.Response, config: SessionC
     answer.with_header("Cache-Control", cached).with_header("ETag", tag)
 }
 
-fn shared_document(req: http.Request, table: Routes, visit: Visit, cache: PageCache, config: SessionConfig, page: PublicPage, body: Option<html.Html>) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+fn shared_document(req: http.Request, table: Routes, visit: Visit, cache: PageCache, config: SessionConfig, page: PublicPage, body: Option<html.Html>, framing: Option<fn(Frame) -> html.Html>) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
     // The shared copy is the same for every visitor. A response is made for one
     // when a message waits for them, when the menu is inline and they are
     // signed in, or when their session, a guest's too, is due to be saved
@@ -28391,7 +28547,7 @@ fn shared_document(req: http.Request, table: Routes, visit: Visit, cache: PageCa
         .None => false
     }
     if body is .Some(shared) && !own {
-        let response = cache.stamped(public_document(page, shared, shared_menu(page.account), html.Html.empty()))
+        let response = cache.stamped(public_document(page, shared, shared_menu(page.account), html.Html.empty(), framing))
         let answer = revalidated(req, response, config, table.shared_seconds(visit.route))
         return if page.account is .Inline { answer.with_header("Vary", "Cookie") } else { answer }
     }
@@ -28404,7 +28560,7 @@ fn shared_document(req: http.Request, table: Routes, visit: Visit, cache: PageCa
         .Some(shared) => shared
         .None => cache.compose_personal(table, page, mut session, user, ahead)?
     }
-    let response = cache.stamped(public_document(page, shown, private_menu(page.account, user, session), flash)).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie")
+    let response = cache.stamped(public_document(page, shown, private_menu(page.account, user, session), flash, framing)).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie")
     if ahead { response } else { session.save(response, config) }
 }
 
@@ -31353,7 +31509,11 @@ fn Session.screen(s: Session, status: u16, title: str, move data: ScreenData, mo
         phrases: copy_of(s.phrases),
     }
     let inner = s.screens.inner(screen)
-    let document = s.screens.around(screen, inner)
+    let document = match s.screens.layout {
+        .Some(_) => s.screens.around(screen, inner)
+        // The app's frame, when the screens have no document of their own.
+        .None => framed_screen(screen, inner, s.framing)
+    }
     http.Response.html(status, with_csrf(move document, s.data.token))
 }
 
@@ -31372,6 +31532,13 @@ fn Screens.around(s: Screens, screen: Screen, body: html.Html) -> html.Html {
         return made.clone()
     }
     layout_with(Meta { title: screen.title.clone(), lang: screen.locale.clone() }, body)
+}
+
+fn framed_screen(screen: Screen, move body: html.Html, framing: Option<fn(Frame) -> html.Html>) -> html.Html {
+    let content = framed_content(screen.title, html.Html.empty(), html.Html.empty(), body.clone(), framing)
+    let wanted = html"$content".into_str().contains("<div data-part=\"")
+    let script = if wanted { html"<script src=\"/marrow.js\" defer></script>" } else { html.Html.empty() }
+    layout_with(Meta { title: screen.title.clone(), lang: screen.locale.clone() }, html"$content$script")
 }
 
 /// Gives the token to every form that posts to this site without it.
@@ -32275,6 +32442,8 @@ pub struct Session {
     priv known: Vec<str> = []
     /// How the built-in pages look. Never saved.
     priv screens: Screens = Screens {}
+    /// The routes' `frame`, from `use_frame`. Never saved.
+    priv framing: Option<fn(Frame) -> html.Html> = .None
     /// What each "throttle" middleware of this request counted. Never saved.
     priv counted: Vec<RouteCount> = []
     /// What the sign-in pages did in this request, until the app takes it. Never saved.
@@ -34218,9 +34387,16 @@ pub fn remove_upload(name: str) needs { std.sys.Fs, std.sys.Stdio } {
 
 /// Serves a stored upload, as `Disk.response` does. Anything that is not a
 /// stored name is not found. Check first that this visitor may have it.
-pub fn serve_upload(req: http.Request, name: str) -> http.Response needs { std.sys.Fs } {
+///
+/// Say `guests` only when anyone at all may have the file, signed in or not:
+/// shared caches may then keep it, and ask again before each use. That still
+/// takes a route with no middleware, no `require_sign_in`, and a request with
+/// no session cookie or `Authorization`: see `Routes.cached`.
+pub fn serve_upload(req: http.Request, name: str, guests: bool = false) -> http.Response needs { std.sys.Fs } {
     if !stored_name(name) { return not_found() }
-    disk("storage/uploads").response(req, name)
+    let response = disk("storage/uploads").response(req, name)
+    if !guests || (response.status != 200 && response.status != 206 && response.status != 304) { return response }
+    response.with_header(GUEST_FILE, "1")
 }
 
 /// A file input. Its form needs `enctype="multipart/form-data"`.
@@ -34898,6 +35074,13 @@ pub fn check_field(name: str, label: str, checked: bool = false) -> html.Html {
 pub fn number_field(name: str, label: str, value: str) -> html.Html {
     html"""
         <label>$label<input type="number" name="$name" value="$value"></label>
+        """
+}
+
+/// A number field for an amount with two places, as `money` writes it.
+pub fn money_field(name: str, label: str, value: str) -> html.Html {
+    html"""
+        <label>$label<input type="number" step="0.01" name="$name" value="$value"></label>
         """
 }
 
@@ -45783,7 +45966,18 @@ pub fn Errors.reject_with(mut e: Errors, field: str, rule: str, default: str, va
 /// (it starts with a capital or with the field's name) is not prefixed.
 pub fn FieldError.sentence(e: FieldError) -> str {
     let capital = !e.message.is_empty() && e.message.byte(0) >= 'A' && e.message.byte(0) <= 'Z' || !e.message.is_empty() && e.message.byte(0) >= 128
-    if capital || e.message.starts_with("${e.field} ") { e.message.clone() } else { "${e.field} ${e.message}" }
+    if capital || e.message.starts_with("${e.field} ") { e.message.clone() } else { "${field_label(e.field)} ${e.message}" }
+}
+
+/// A field's name as a label: `price_cents` is `Price cents`, and a
+/// reference's `category_id` is `Category`.
+pub fn field_label(field: str) -> str {
+    let name = field.clone()
+    if name.len() > 3 && name.ends_with("_id") {
+        let stem: view str = name[0..name.len() - 3]
+        name = stem.to_owned()
+    }
+    capitalised(name.replace("_", " "))
 }
 
 /// Rejects a value that differs from that of `other`, another field given as
@@ -46003,11 +46197,14 @@ pub fn Errors.one_of(mut e: Errors, field: str, value: str, allowed: [str]) {
 
 /// Rejects text that is not a whole number from `min` to `max`.
 pub fn Errors.integer(mut e: Errors, field: str, value: str, min: i64, max: i64) {
-    let fits = match optional_int(value) {
+    let found = optional_int(value)
+    let fits = match found {
         .Some(number) => number >= min && number <= max
         .None => false
     }
-    if !fits { e.reject_with(field, "integer", "must be a whole number from $min to $max", [("min", "$min"), ("max", "$max")]) }
+    // Text that is no number is not told the range.
+    let said = if found is .Some(_) { "must be a whole number from $min to $max" } else { "must be a whole number" }
+    if !fits { e.reject_with(field, "integer", said, [("min", "$min"), ("max", "$max")]) }
 }
 
 /// Rejects anything but an `http://` or `https://` address without spaces, so
