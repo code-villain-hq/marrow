@@ -222,6 +222,26 @@ r.get("archive", "/archive/{year?}/{month?}", ARCHIVE)
 
 `/archive`, `/archive/2026` and `/archive/2026/10` all reach `ARCHIVE`; `req.param(0)` is `.None` when that part is missing. `routes.url("archive", [])`, `["2026"]` and `["2026", "10"]` build each form. The id must be below 1,000,000. Blood's router gives each pattern its own id, so the shorter ones get an internal id, which `marrow.spoof_method` (web) and `table.fall_back` (`/api/`) turn back before anything reads it; `starter/app.blood` calls both.
 
+### Path parameters and routes by hand
+
+`marrow make:route` adds one route and its handler:
+
+```
+marrow make:route posts.archive '/posts/{year:integer}/{slug}'
+marrow make:route keys.drop '/keys/{id:uuid}' delete
+```
+
+It writes the id and the route in `routes/web.blood`, `http/handlers/posts_archive.blood`, and this line in the dispatch, which reads each part by name:
+
+```blood
+if req.route_id() == POSTS_ARCHIVE { return posts_archive.handle(built.integer(req, "year")?, built.text(req, "slug")?) }
+```
+
+- A type is `integer` (an `i64`), `uuid` (lowercase) or `text`, which is the default. A method other than `get` also gets the `auth` middleware. `integer` and `uuid` parts get `where_number` and `where_uuid`, so `route:urls` types them; `where_number` refuses negative numbers, so remove that line if the route takes them.
+- `routes.text`, `integer` and `uuid` work on any route you write yourself. A value that does not parse is a 404. A name the route does not have, or a `{name?}` part left out of the path, is a 500 that the report names. Read an optional part with `optional_text`, `optional_integer` or `optional_uuid`.
+- Text is percent-decoded once (`req.param` gives it as sent). Do not use it as a file name without checking it. The server itself refuses an encoded `/` (400).
+- The handler has no `needs`. Add to it, and to the dispatch line, what yours uses, such as `session` or a model's `viewable`.
+
 ### Route model binding
 
 The handlers `make:resource` writes for one record are given it, for web and API routes: `show(record: models.Comment, ..)`, `edit`, `update`, `destroy` and their `api_` forms. The dispatch in `routes/web.blood` and `api.blood` loads it by id, answers 404 when there is none, asks the policy (403 or 404, as above) and only then calls the handler. So a handler you add beside them that takes a record must be given one the same way.
@@ -2295,6 +2315,7 @@ Run in the app's folder. None overwrites a file, and a name is lowercase letters
 | `marrow make:job send_report` | `jobs/send_report.blood` and its line in `jobs/handle.blood`; a job may read the database, send mail (`marrow.user_by_id(record.user_id)` gives the owner's address) and use files |
 | `marrow make:mail welcome` | `mail/welcome.blood`: `mail.welcome(address)` returns a `marrow.Mail` |
 | `marrow make:policy reports.view` | an ability in `policies/`, defined in `http/abilities.blood` |
+| `marrow make:route posts.archive '/posts/{year:integer}/{slug}'` | a route in `routes/web.blood` and `http/handlers/posts_archive.blood` |
 | `marrow make:middleware business_hours` | `http/middleware/business_hours.blood` and its branch in `app.blood` |
 | `marrow make:test comments` | `tests/comments_tests.blood` |
 | `marrow make:seeder demo_accounts` | `database/seeders/demo_accounts.blood`, listed for `db:seed` |
