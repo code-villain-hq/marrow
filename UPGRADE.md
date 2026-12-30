@@ -377,6 +377,8 @@ For syslog sending (`LOG_SYSLOG_ADDR`), trace export (`OTEL_EXPORTER_OTLP_ENDPOI
 
 For `uploads:prune`, which deletes uploaded files that no row names (README.md says when not to use it), add the `uploads:prune` branch of `console` in `starter/main.blood` to your `main.blood`.
 
+To read `.env` once at start rather than at every lookup, add `marrow.DotEnv` to the `provide` at the top of `main` in `main.blood`, and around the loop in `work_background`, as `starter/main.blood` does. The running program then reads an edit to `.env` when it is restarted (a `queue:work` worker too). Without this, the log, server and mail settings are still read in one go each, and every other lookup reads the file again.
+
 The steps above keep the app behaving as before, with these differences: form fields other than passwords are trimmed, and queued mail is encrypted with `APP_KEY`. Newer features (CORS, trusted hosts, public pages, `_method`, the mail settings check, request logging and so on) need their wiring copied from `starter/`; [README.md](README.md) says what each needs under "Apps made earlier".
 
 ## `key:generate` writes `.env`

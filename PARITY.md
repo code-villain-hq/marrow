@@ -15,7 +15,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 |---|---|---|
 | Installation | Done | `marrow new` |
 | Directory structure | Done | same folders |
-| Configuration | Partial | environment and `.env`, read into typed structs in `configuration/` with checked readers; no config files (TOML) |
+| Configuration | Partial | environment and `.env`, `.env` read once at start, read into typed structs in `configuration/` with checked readers; no config files (TOML) |
 | Development | Partial | `marrow dev` rebuilds and restarts on changes (no browser reload); `marrow test`, `marrow build` and `marrow <command>` cover the rest |
 | Request lifecycle | Partial | one application layer, `app.blood` |
 | Service container | Blood | `provide` and `needs` |
