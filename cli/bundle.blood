@@ -9708,13 +9708,81 @@ pub fn check_env_file() needs { std.sys.Fs } fails { BadSetting } {
 
 /// A setting from the environment, else from `.env` in the working directory,
 /// else `fallback`.
+///
+/// Earlier versions kept single quotes and a ` #` comment as part of a value,
+/// so an app's sessions and two-factor secrets may be sealed under an
+/// `APP_KEY` read that way. `APP_PREVIOUS_KEYS` therefore also lists the old
+/// reading of the keys in `.env`, which `parse_keys` takes.
 pub fn setting(name: str, fallback: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var_non_empty(name) is .Some(value) { return value }
+    let given = std.sys.Env.var_non_empty(name)
+    let listing = name == "APP_PREVIOUS_KEYS"
+    if !listing && given is .Some(value) { return value.clone() }
     let text = try { std.sys.Fs.read_text(".env")? } catch {
-        std.sys.IoError { .. } => return fallback.clone()
-        std.Malformed { .. } => return fallback.clone()
+        std.sys.IoError { .. } => return given ?? fallback.clone()
+        std.Malformed { .. } => return given ?? fallback.clone()
     }
-    dotenv_value(text, name) ?? fallback.clone()
+    if listing {
+        let own_list = given is .None
+        let listed = given ?? dotenv_value(text, name) ?? fallback.clone()
+        let own_key = std.sys.Env.var_non_empty("APP_KEY") is .None
+        return with_old_readings(text, listed, own_key, own_list)
+    }
+    let value = dotenv_value(text, name) ?? fallback.clone()
+    if name == "APP_KEY" && value.len() < 32 && !value.is_empty() {
+        // Too short to run with, but its quotes made it long enough before.
+        let old = first_reading(text, name) ?? ""
+        if old.len() >= 32 && old == "'$value'" { return old }
+    }
+    value
+}
+
+/// The value of `name` as the first versions read `.env`: only `NAME=`, and
+/// only double quotes taken off.
+fn first_reading(text: str, name: str) -> Option<str> {
+    for line in text.split("\n") {
+        let entry = line.trim_view().to_owned()
+        if entry.starts_with("#") || !entry.starts_with("$name=") { continue }
+        let raw: view str = entry[name.len() + 1..]
+        let value = raw.trim_view().to_owned()
+        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+            let inner: view str = value[1..value.len() - 1]
+            return .Some(inner.to_owned())
+        }
+        return .Some(value)
+    }
+    .None
+}
+
+/// Marks an entry of a key list that is one key, to be taken as it is.
+const WHOLE_KEY: str = "\u{1f}"
+/// Stands for a comma inside such a key.
+const KEY_COMMA: str = "\u{1e}"
+
+/// `listed`, with the keys of `.env` as `first_reading` gave them where that
+/// differs. Only beside a value that reads as a key now: a comment alone, which
+/// a template may publish, never becomes one.
+fn with_old_readings(text: str, listed: str, own_key: bool, own_list: bool) -> str {
+    let entries: Vec<str> = []
+    if !listed.is_empty() { entries.push(listed.clone()) }
+    let now = if own_key { dotenv_value(text, "APP_KEY") ?? "" } else { "" }
+    if now.len() >= 32 {
+        let old = first_reading(text, "APP_KEY") ?? ""
+        if old.len() >= 32 && old != now { entries.push("$WHOLE_KEY${old.replace(",", KEY_COMMA)}") }
+    }
+    if own_list {
+        let keys = parse_keys(listed)
+        for part in (first_reading(text, "APP_PREVIOUS_KEYS") ?? "").split(",") {
+            let old = part.trim_view().to_owned()
+            if keys.contains(old) { continue }
+            for key in keys {
+                if old.contains(key) {
+                    entries.push(old.clone())
+                    break
+                }
+            }
+        }
+    }
+    std.text.join(entries, ",")
 }
 
 /// The environment the app runs in: `APP_ENV`, or `production` if it is unset
@@ -9731,17 +9799,32 @@ pub fn developing() -> bool needs { std.sys.Env, std.sys.Fs } {
     env == "local" || env == "development" || env == "testing"
 }
 
+/// What to do about an `APP_KEY` under 32 bytes. Never quotes it.
+fn short_key() -> str needs { std.sys.Env, std.sys.Fs } {
+    let short = "is unset or shorter than 32 bytes"
+    if std.sys.Env.var_non_empty("APP_KEY") is .Some(_) { return short }
+    let text = try { std.sys.Fs.read_text(".env")? } catch {
+        std.sys.IoError { .. } => return short
+        std.Malformed { .. } => return short
+    }
+    let now = dotenv_value(text, "APP_KEY") ?? ""
+    let old = first_reading(text, "APP_KEY") ?? ""
+    if now.is_empty() || old.len() < 32 || old == now { return short }
+    "$short: quotes and a ` #` comment in .env are no longer part of it. To keep the key this app ran with, put double quotes around everything after `APP_KEY=` on that line (with a \\ before each \" and \\ inside)"
+}
+
 /// The key `serve` runs with: `APP_KEY`, at least 32 bytes. Without one only a
 /// developing app starts, on a temporary key; a server would seal two-factor
 /// secrets that its next start cannot open.
 pub fn serving_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { BadSetting, std.os.Errno } {
     let key = setting("APP_KEY", "")
     if key.len() >= 32 { return key }
+    let reason = short_key()
     if !developing() {
-        std.sys.Stdio.eprintln("APP_KEY is unset or shorter than 32 bytes: set it (`key:generate` prints one), or APP_ENV=local on your own machine")
-        fail BadSetting { name: "APP_KEY", reason: "is unset or shorter than 32 bytes" }
+        std.sys.Stdio.eprintln("APP_KEY $reason. Set it (`key:generate` prints one), or APP_ENV=local on your own machine")
+        fail BadSetting { name: "APP_KEY", reason }
     }
-    std.sys.Stdio.eprintln("APP_KEY is unset or shorter than 32 bytes: using a temporary key, so sessions end and two-factor codes stop working on restart")
+    std.sys.Stdio.eprintln("APP_KEY $reason. Using a temporary key, so sessions end and two-factor codes stop working on restart")
     random_hex(32)?
 }
 
@@ -9937,7 +10020,11 @@ const COLUMN_LABEL: str = "marrow/encrypt/v1"
 pub fn parse_keys(list: str) -> Vec<str> {
     let keys: Vec<str> = []
     for part in list.split(",") {
-        let key = part.trim_view().to_owned()
+        // An old reading of a key in `.env` (see `setting`) is taken whole.
+        let key = if part.starts_with(WHOLE_KEY) {
+            let whole: view str = part[1..]
+            whole.to_owned().replace(KEY_COMMA, ",")
+        } else { part.trim_view().to_owned() }
         if key.len() >= 32 { keys.push(key) }
     }
     keys
@@ -11869,7 +11956,9 @@ pub fn choose(text: str, count: i64, locale: str = "en") -> str {
             .None => plain.push(part)
         }
     }
-    let n = if count < 0 { 0 - count } else { count }
+    // The rules need only the last two digits, and whether the count is 1 or
+    // small. The smallest i64 has no positive form, so it is never negated.
+    let n = if count >= 0 { count } else if count > -100 { 0 - count } else { 100 - count % 100 }
     let language = locale_key(locale).split("-")[0].clone()
     let tail = n % 10
     let few = tail >= 2 && tail <= 4 && (n % 100 < 12 || n % 100 > 14)

@@ -2204,7 +2204,7 @@ if secrets is .Some(e) {
 
 Keep the result in a `TEXT` column; encrypt before writing and decrypt after reading, or make the model's field a [`marrow.Encrypted`](#hidden-columns-fill-hooks-and-casts). The first argument names the place and is authenticated: a value copied to another row or column does not open there.
 
-To replace `APP_KEY`, set the new one and list the old one in `APP_PREVIOUS_KEYS` (comma-separated, each at least 32 bytes). Sessions, signed URLs, verification links, two-factor secrets and encrypted values made with a previous key are still read; everything new is written with the current key. A two-factor secret moves to the current key when next used. Your own columns move only when you write them again, so keep the old key listed until then. Never list a key that leaked: whoever holds it could still make sessions and links.
+To replace `APP_KEY`, set the new one and list the old one in `APP_PREVIOUS_KEYS` (comma-separated, each at least 32 bytes). Sessions, signed URLs, verification links, two-factor secrets and encrypted values made with a previous key are still read; everything new is written with the current key. A two-factor secret moves to the current key when next used. Your own columns move only when you write them again, so keep the old key listed until then. Never list a key that leaked: whoever holds it could still make sessions and links. For a key in `.env` that earlier versions read with its quotes or ` #` comment, the old reading is listed for you (UPGRADE.md).
 
 ## Layout
 
