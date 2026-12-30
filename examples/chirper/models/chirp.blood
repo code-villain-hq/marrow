@@ -65,13 +65,18 @@ pub fn Chirp.page(q: str, paging: marrow.Paging) -> Vec<Chirp> needs { sql.Db } 
 /// Whether every guest may see every record, so that the list and record pages
 /// are built once and shared by all visitors. This resource was made private: only signed-in
 /// visitors see it, and no page of it is stored. To publish it, return true here
-/// and in `sees_all`, and let `can_view` allow guests.
+/// and in `sees_all`, false in `sees_none`, and let `can_view` allow guests.
 pub fn Chirp.open() -> bool { false }
 
 /// Whether this visitor may see every record, so that lists and counts come
 /// straight from the database. Return false for anyone `can_view` refuses any
 /// record, or the number of pages tells of what is hidden.
 pub fn Chirp.sees_all(user: Option<marrow.User>) -> bool { user is .Some(_) }
+
+/// Whether this visitor may see no record at all. Then nothing is read for them,
+/// and the routes of the list and record pages send a guest to sign in. Return
+/// false for anyone `can_view` allows some record.
+pub fn Chirp.sees_none(user: Option<marrow.User>) -> bool { user is .None }
 
 /// Who may see a record. `.Deny("why")` answers 403 and `.NotFound` answers 404,
 /// as if there were no such record. A shared page only ever holds what this
@@ -103,18 +108,21 @@ pub fn Chirp.can_delete(record: Chirp, user: Option<marrow.User>) -> marrow.Acce
 // policy's answer for someone who may not. Handlers start with one of these.
 
 pub fn Chirp.viewable(id: i64, user: Option<marrow.User>) -> Chirp needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    marrow.access_if(!Chirp.sees_none(user)).authorize()?
     let record = Chirp.find_or_fail(id)?
     record.can_view(user).authorize()?
     record
 }
 
 pub fn Chirp.changeable(id: i64, user: Option<marrow.User>) -> Chirp needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    marrow.access_if(!Chirp.sees_none(user)).authorize()?
     let record = Chirp.find_or_fail(id)?
     record.can_change(user).authorize()?
     record
 }
 
 pub fn Chirp.deletable(id: i64, user: Option<marrow.User>) -> Chirp needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    marrow.access_if(!Chirp.sees_none(user)).authorize()?
     let record = Chirp.find_or_fail(id)?
     record.can_delete(user).authorize()?
     record
@@ -146,6 +154,7 @@ pub fn Chirp.placed(id: i64, parents: [marrow.Parent]) needs { sql.Db } fails { 
 
 /// The page of the list that `user` sees, newest first.
 pub fn Chirp.listed(q: str, number: str, user: Option<marrow.User>, per_page: i64 = 20) -> (Vec<Chirp>, marrow.Paging) needs { sql.Db } fails { sql.Error } {
+    if Chirp.sees_none(user) { return marrow.paged([], number, per_page) }
     if Chirp.sees_all(user) {
         let paging = marrow.paging_for(number, Chirp.count(q)?, per_page)
         return (Chirp.visible(Chirp.page(q, paging)?, user), paging)
@@ -176,6 +185,62 @@ fn Chirp.inserted_all(records: Vec<Chirp>) -> Vec<Chirp> needs { sql.Db } fails 
     let made: Vec<Chirp> = []
     for record in records { made.push(Chirp.inserted(record.clone())?) }
     made
+}
+
+/// Laravel's `firstOrCreate`, hooks and all: the record whose columns hold
+/// `matching`, or `record` saved as `create` does when there is none. `record`
+/// must hold what is searched for, or this fails with `sql.Error.Usage` and
+/// saves nothing. A record that is found is left as it is.
+///
+///     Chirp.first_or_create([("id", sql.int(1))], record)?
+pub fn Chirp.first_or_create(matching: [(str, sql.Val)], record: Chirp) -> marrow.Found<Chirp> needs { sql.Db } fails { sql.Error } {
+    if matching.is_empty() { fail sql.Error.Usage }
+    if Chirp.holding(Chirp.query(), matching).first<Chirp>()? is .Some(found) {
+        Chirp.retrieved(found)?
+        return marrow.Found { record: found, created: false }
+    }
+    let done = try {
+        sql.tx_write(|mut tx: sql.Tx| -> marrow.Found<Chirp> {
+            provide { sql.InTx(tx.id()) } { Chirp.found_or_inserted(matching, record)? }
+        })?
+    }
+    match done {
+        .Ok(found) => found
+        .Err(error) => {
+            // A write that does not take the lock got there first.
+            if error is .UniqueViolation && Chirp.holding(Chirp.query(), matching).first<Chirp>()? is .Some(found) {
+                return marrow.Found { record: found, created: false }
+            }
+            fail error
+        }
+    }
+}
+
+/// Laravel's `updateOrCreate`: as `first_or_create`, but a record that is found
+/// is changed by `edit` as `change` does, hooks and all.
+pub fn Chirp.update_or_create(matching: [(str, sql.Val)], record: Chirp, edit: (move Chirp) -> Chirp) -> marrow.Found<Chirp> needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    let first = Chirp.first_or_create(matching, record)?
+    if first.created { return first }
+    let .Some(saved) = Chirp.change(first.record, edit)? else { fail sql.Error.NotFound }
+    marrow.Found { record: saved, created: false }
+}
+
+fn Chirp.found_or_inserted(matching: [(str, sql.Val)], record: Chirp) -> marrow.Found<Chirp> needs { sql.Db } fails { sql.Error } {
+    // Two requests at once get one record between them.
+    marrow.lock_for_transaction("first_or_create:chirps")?
+    if Chirp.holding(Chirp.query(), matching).first<Chirp>()? is .Some(found) { return marrow.Found { record: found, created: false } }
+    let made = Chirp.inserted(record)?
+    // One that does not hold what was searched for would be made on every call.
+    if !Chirp.holding(marrow.query("chirps").where_eq("id", made.id), matching).exists()? { fail sql.Error.Usage }
+    marrow.Found { record: made, created: true }
+}
+
+fn Chirp.holding(move q: marrow.Select, matching: [(str, sql.Val)]) -> marrow.Select {
+    for pair in matching {
+        let (column, value) = pair
+        q = if value.is_null() { q.where_null("chirps.$column") } else { q.where_eq("chirps.$column", value.clone()) }
+    }
+    q
 }
 
 fn Chirp.inserted(record: Chirp) -> Chirp needs { sql.Db } fails { sql.Error } {

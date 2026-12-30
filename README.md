@@ -2546,6 +2546,8 @@ blood run marrow_cli.main -- bundle --check
 blood build marrow_cli.main -o ~/.blood/bin/marrow
 ```
 
+Also run `examples/check-drift.sh` after changing `starter/`: it fails when an app under `examples/` lacks a package or grant a new app declares, or a file of `examples/chirper` that was never changed by hand is no longer the starter's.
+
 ### The example blog
 
 ```bash

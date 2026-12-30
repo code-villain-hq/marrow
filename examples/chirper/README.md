@@ -9,22 +9,18 @@ Needs Blood 0.0.28 and the `marrow` command (see [the root README](../../README.
 ```bash
 mkdir -p vendor/marrow
 rsync -a --delete --exclude '*_tests.blood' ../../marrow/ vendor/marrow/
-printf 'APP_ENV=local\n' > .env    # only if there is no .env yet
-marrow key:generate                # once: stay signed in across restarts
-marrow dev
+[ -f .env ] || echo APP_ENV=local > .env
+marrow key:generate    # once: stay signed in across restarts
+marrow dev             # http://localhost:3000; another port: APP_PORT=3917 marrow dev
 ```
 
-Open http://localhost:3000 (another port: `APP_PORT=3917 marrow dev`). `marrow dev` migrates, serves and works the queue. Register two accounts, post from one, and the mail to the other is printed in that terminal: nothing is sent until `MAIL_PORT` names a mail server.
-
-With `marrow serve` instead of `dev`, run `marrow migrate` first and `marrow queue:work` beside it, or no mail goes out.
+`marrow dev` migrates, serves and works the queue. Register two accounts and post from one: the mail to the other is printed in that terminal, as nothing is sent until `MAIL_PORT` names a mail server. With `marrow serve` instead, run `marrow migrate` first and `marrow queue:work` beside it, or no mail goes out.
 
 ## Tests
 
 ```bash
-marrow test
+marrow test            # the first build takes a few minutes
 ```
-
-The first build takes a few minutes.
 
 ## The copy of the framework
 
@@ -46,5 +42,8 @@ Then by hand:
 - `models/chirp_authors.blood`: the writers' names in one query
 - `jobs/notify_others.blood`, `mail/new_chirp.blood`: the mail to everyone else
 - `routes/web.blood`: the shared public pages taken out, since chirps are private
+- `models/chirp.blood`: the message for an empty chirp
 - `resources/views/home.blood`, `public/app.css`: words and looks
 - `tests/chirps_tests.blood`: the app's behaviour
+
+After `starter/` changes, `../check-drift.sh` says which of these files to bring up to date.
