@@ -68,7 +68,7 @@ Other commands: `marrow migrate:status`, `migrate:rollback [--step=N]`, `migrate
 
 Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource, add `cursor` to page its list by cursor and `soft_deletes` to keep deleted rows. Models have `factory(count, user_id)` for tests and seeders.
 
-Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `DB_PATH`. SQLite is used unless `DB_CONNECTION=pgsql` and `DB_URL=postgres://user:password@host:5432/database` are set. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`marrow user:admin <email>`). Each generated model has a policy (`can_view`, `can_create`, `can_change`, `can_delete`); before `can_view` refuses anyone, make the model's `open()` return false so its pages are no longer shared.
+Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS` (unset, on when `APP_URL` starts with `https://`), `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `DB_PATH`. SQLite is used unless `DB_CONNECTION=pgsql` and `DB_URL=postgres://user:password@host:5432/database` are set. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`marrow user:admin <email>`). Each generated model has a policy (`can_view`, `can_create`, `can_change`, `can_delete`); before `can_view` refuses anyone, make the model's `open()` return false so its pages are no longer shared.
 "## },
         File { path: "app.blood", text: r##"namespace app
 
@@ -758,8 +758,9 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
             }
         }
         let port = app_port()?
-        // Set APP_HTTPS=true behind HTTPS so the cookie is only sent there.
-        let secure = flag("APP_HTTPS", false)?
+        // The cookie is only sent over HTTPS when APP_HTTPS says so or, when it
+        // is unset, when APP_URL is an https:// address.
+        let secure = flag("APP_HTTPS", marrow.served_over_https())?
         // These two need no database.
         if command == "list" || command == "--help" || command == "-h" {
             std.sys.Stdio.write_out(std.bytes.of_str(marrow.command_list(commands.list())))?
@@ -2228,6 +2229,10 @@ fn password_matches(user: i64, password: str) -> bool needs { sql.Db } fails { s
 /// Why the address of an account with two-factor sign-in on stays as it is.
 const EMAIL_LOCKED: str = "cannot be changed while two-factor sign-in is on: turn it off first"
 
+/// Changes of address an account may make in an hour. Each mails the old and the
+/// new address, either of which may be a stranger's.
+const EMAIL_CHANGES: i64 = 3
+
 /// Saves a new name and email. A new email needs the password, has to be free
 /// and has to be verified again; the old address is told. With two-factor
 /// sign-in on it is refused: it would leave the second step in front of the
@@ -2252,6 +2257,10 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
             .Some(right) => { if !right { errors.add("current_password", "is not right") } }
             .None => return too_many_attempts(session)
         }
+    }
+    // Counted last, so that a refused form does not use one up.
+    if moved && errors.is_empty() && too_many("email:$id", EMAIL_CHANGES, 3600)? {
+        errors.add("email", "was changed too often: try again in an hour")
     }
     if !errors.is_empty() { return account_page(user, session, "", errors) }
     let version = session.version()
@@ -4391,7 +4400,7 @@ pub fn sign_in(req: http.Request, mut session: Session, user: i64, version: i64,
     let sid = random_hex(16)?
     let agent = req.header("user-agent") ?? "unknown device"
     let _ = sql"INSERT INTO user_sessions(sid, user_id, agent, created) VALUES($sid, $user, $agent, $now) ON CONFLICT(sid) DO UPDATE SET user_id = excluded.user_id, agent = excluded.agent, created = excluded.created".exec()?
-    session.login(user, version, remember)?
+    login_session(mut session, user, version, remember)?
     session.record(sid)
     // Puts this browser ahead of strangers at `serve`'s hashing places.
     if device_value(session.request.key, user) is .Some(sealed) { session.request.device = sealed }
@@ -9579,6 +9588,7 @@ fn published_texts() -> Vec<str> {
         "is not right",
         "is already registered",
         "cannot be changed while two-factor sign-in is on: turn it off first",
+        "was changed too often: try again in an hour",
         "and password do not match",
         "include one that does not exist",
         "is needed: two-factor sign-in is on",
@@ -10850,6 +10860,12 @@ fn flag_from(name: str, value: str) -> bool fails { BadSetting } {
     if word == "true" || word == "1" || word == "yes" || word == "on" { return true }
     if word == "false" || word == "0" || word == "no" || word == "off" { return false }
     fail BadSetting { name: name.clone(), reason: "is not true or false" }
+}
+
+/// What `APP_HTTPS` is when unset: whether `APP_URL` is an `https://` address,
+/// as Laravel decides for its session cookie.
+pub fn served_over_https() -> bool needs { std.sys.Env, std.sys.Fs } {
+    setting("APP_URL", "").starts_with("https://")
 }
 
 /// A comma-separated list, without blank items; `fallback` when unset.
@@ -29513,11 +29529,14 @@ pub fn Session.token(s: Session) -> str { s.data.token.clone() }
 pub fn Session.user_id(s: Session) -> i64 { s.data.user }
 
 /// Marks the session as user `user` without changing its token. For tests;
-/// sign real visitors in with `login`.
+/// sign real visitors in with `marrow.sign_in`, which records the sign-in so
+/// that signing out ends it.
 pub fn Session.assume_user(mut s: Session, user: i64) { s.data.user = user }
 
-/// Signs a user in. The CSRF token changes so an earlier one stops working.
-pub fn Session.login(mut s: Session, user: i64, version: i64, remember: bool = false) needs { std.sys.Random } fails { std.os.Errno } {
+/// Signs a user in, without a record of it. The CSRF token changes so an
+/// earlier one stops working. Not for apps: a sign-in the server has no record
+/// of cannot be ended, so they sign in with `marrow.sign_in`.
+priv fn login_session(mut s: Session, user: i64, version: i64, remember: bool = false) needs { std.sys.Random } fails { std.os.Errno } {
     s.data.token = random_hex(32)?
     s.keep_values_for(user)
     s.data.user = user

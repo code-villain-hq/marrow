@@ -481,6 +481,12 @@ On a new SQLite file, servers started at the same moment could all stop after fi
 
 They write above four comments in `events/listeners.blood`: `// marrow:events` as the last line of `enum Event`, `// marrow:listeners` as the last of the `match` in `listeners`, `// marrow:listen` before the `abort` in `listen`, and `// marrow:list` in `list`, which builds its rows with `all.push`. Copy those from `starter/events/listeners.blood`; its `list` also shows the listeners of sign-ins.
 
+## Security fixes
+
+- **`session.login` is gone.** A sign-in it made was never recorded, so signing out and "Sign out everywhere else" left a copy of its cookie signed in. Call `marrow.sign_in(req, mut session, user, version, remember)` instead. Cookies `login` already made keep working until they expire; `marrow.sign_out_others` or a password change ends them.
+- **An `https://` `APP_URL` without `APP_HTTPS` sent the session cookie without `Secure`.** In `main.blood`, use `flag("APP_HTTPS", marrow.served_over_https())`, as `starter/main.blood` does. An `APP_HTTPS=false` you have set stays off.
+- An account can change its email address three times an hour. Nothing to change.
+
 ## Flags switched off
 
 `feature:off` now overrides stored per-scope values and resolvers. A flag that an app switched off earlier, and gave to some users with `activate_feature`, is off for them too: run `feature:on name` or `feature:purge name`.
