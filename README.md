@@ -523,7 +523,9 @@ return session.receive_upload(req, marrow.public_disk())
 
 ### Using more in a handler
 
-What a handler may do is what `needs` and `fails` say on it and on each function that calls it: a new app's allow the database, the clock, files, randomness (`store_upload`) and printing. The compiler reports one missing name at a time, going up the callers. Apps made earlier copy the two signatures from `starter/routes/web.blood` and the `IoError` and `Errno` arms from `starter/app.blood`.
+What a handler may do is what `needs` and `fails` say on it and on each function that calls it: a new app's web routes allow the database, the clock, files, randomness (`store_upload`), printing and the environment (`marrow.send_mail`, `marrow.setting`). The compiler reports one missing name at a time, going up the callers. API handlers (`routes/api.blood`) get only the database, the clock and printing.
+
+The environment a handler reads is a copy taken when the server starts, which `main.blood` puts in `config.environment` (the server's threads cannot share `std.sys.Env`). In a test it is empty unless the test sets `config.environment` before `provide { App.Web(config) }`; `std.sys.Env.Test` does not reach a handler. `.env` is read as before. A handler can therefore read every variable of the server, `APP_KEY` and passwords among them.
 
 **Send mail from a job** and nothing else changes: a job from `make:job` may already read the database, the settings and files. With `marrow make:job welcome_email` and `marrow make:mail welcome`:
 
@@ -541,17 +543,16 @@ pub fn handle() -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Err
 
 A handler that now fails is called with `?` in `routes/web.blood`: `return reports.handle()?`.
 
-**To send from the handler itself** (`marrow.send_mail` needs `std.sys.Env`), change all of these:
-
-1. The handler: `needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error }`.
-2. `routes/web.blood`: add `std.sys.Env` to the `needs` of `dispatch` and `answer`.
-3. `app.blood`: add it to `App.Web`, `through_global` and `answer`.
-4. `tests/`: add `std.sys.Env.Test` to each `provide` that has `App.Web`.
-5. `main.blood`: the server's threads cannot share `std.sys.Env`, so give them a copy. In `serve_app`, above `bootstrap.boot()?`, add the first line below, and put `provide { std.sys.Env.Fixed(web) } { ... }` around the whole `provide { App.Web(config) } { ... }` block.
+**To send from the handler itself**, give the handler what `marrow.send_mail` needs, and call it with `?` in `routes/web.blood`:
 
 ```blood
-let web = std.sys.EnvMap.from(std.sys.Env.vars()) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+pub fn handle() -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+    let _ = marrow.send_mail(mail.welcome("ada@example.com"), true)?
+    http.Response.text(200, "Sent")
+}
 ```
+
+Apps made earlier give handlers the environment by copying these from `starter/`: in `app.blood`, the `let env` and `let bare` lines of `App.Web` with their two functions, `std.sys.Env.Fixed(env.clone())` in its `provide`, `through_global` taking `bare`, and `std.sys.Env` in the `needs` of `through_global` and `answer`; `std.sys.Env` in the `needs` of `dispatch` and `answer` in `routes/web.blood`; and `environment: std.sys.Env.vars()` in the `marrow.SessionConfig` of `main.blood`. Older rows may also lack `Fs`, `Random` and `Stdio`, with the `IoError` and `Errno` arms in `app.blood`.
 
 ## Sending mail
 
