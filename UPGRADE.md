@@ -503,3 +503,7 @@ Both are opt-in: an app keeps working as it is, and its `main.blood` goes on ref
 ## A group's `/` route
 
 It answers both `/prefix` and `/prefix/`. An app that also declares `/prefix/` itself, beside such a group, now has two routes for one path and does not start: remove one.
+
+## Links without the route table
+
+`routes.url(..)` builds the route table on every call. Apps made now have `make:resource` and `route:urls` write typed URL functions that hold the path itself, and their views call them. An app made earlier gains nothing by copying a newer `vendor/marrow/`: its views and handlers still call `routes.url`, as hand-written ones may. To speed up a list, call `routes.posts_show_url(id)` there and write that function with the path, or delete `routes/urls.blood` and run `marrow route:urls` again, with no hand-written function of the same name. Change the written paths when you move a route; the tests beside them say which.
