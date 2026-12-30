@@ -1,6 +1,16 @@
 # Upgrading an app
 
-An app keeps its own copy of the framework in `vendor/marrow/`, so nothing changes until you copy in a newer one. These steps take an app made by the first Marrow (resources on SQLite) to the current one. Accounts, records, signed-in sessions, two-factor sign-in, recovery codes, API tokens, reset links and queued mail carry over. **Keep the same `APP_KEY`.**
+An app keeps its own copy of the framework in `vendor/marrow/`, so nothing changes until you copy in a newer one. These steps take an app made by the first Marrow (resources on SQLite) to the current one. Accounts, records and signed-in sessions carry over, and so does whatever else a later app has stored: two-factor sign-in, recovery codes, API tokens, reset links and queued mail. **Keep the same `APP_KEY`.**
+
+**You need Blood 0.0.26**, for the app and for the `marrow` command:
+
+```bash
+blood toolchain install 0.0.26
+blood toolchain default 0.0.26
+export PATH="$HOME/.blood/bin:$PATH"
+```
+
+On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 ## 1. Back up and stop
 
@@ -45,16 +55,94 @@ Then run `blood pkg lock`. Without these, `blood check` stops at "`tls` exceeds 
 
 ## 4. Your code
 
-| File | Change |
-| --- | --- |
-| `http/middleware/app.blood` | add `std.sys.Clock` to the `needs` of `run`, if it is not there |
-| `routes/web.blood` | add `std.sys.Clock` to the `needs` of `dispatch`, if it is not there |
-| `main.blood` | `marrow.deliver_job(job, mail_port()?, ..)` becomes `marrow.deliver_job(job, marrow.mail_config()?)` |
-| `main.blood` | every `sql.migrate(database.migrations())` becomes `marrow.migrate(database.migrations())` |
+An app made by a later Marrow has some of this already: make only the changes it still needs.
 
-**Do not skip the last one.** `sql.migrate` refuses the new migrations below, because your own (101 and up) have already run, and stops with only `sql.Error`.
+### `routes/web.blood`
 
-If your own code calls `marrow.send_mail`, `failed_jobs`, `retry_failed` or `finish_job`, `blood check` names what to add to its `needs`. `smtp_send` now takes a `marrow.MailConfig`.
+`marrow.resources` is gone, and so is `action.writes()`. Resources are now listed by name in a function `table()`, which also gives them their `auth` middleware, and `dispatch` has to run it. For an app with the resources `posts` and `comments`, add `table` and `url`, and change `web`:
+
+```blood
+/// Every resource, by name.
+pub fn table() -> marrow.Routes {
+    let r = marrow.Routes.new()
+    r.resource("posts", "/posts", POSTS)
+    r.resource("comments", "/comments", COMMENTS)
+    // marrow:routes
+    r
+}
+
+/// The path of a named route.
+pub fn url(name: str, args: [str]) -> str { table().url(name, args) }
+
+pub fn web(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    marrow.auth_routes(mut b)?
+    b.add(.Get, "/", HOME)?
+    b.add(.Get, "/up", HEALTH)?
+    table().register(mut b)?
+}
+```
+
+Keep your own `b.add` lines in `web`. Each `marrow.resources(mut b, "/things", THINGS)?` becomes `r.resource("things", "/things", THINGS)` (a fourth argument of `true`, for uploads, stays last). **Move `// marrow:routes` into `table`**, above the final `r`.
+
+In `dispatch`, change the signature to
+
+```blood
+pub fn dispatch(req: http.Request, mut session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { sql.Error, marrow.Abort, std.sys.IoError, std.os.Errno } {
+```
+
+and put this first in its body:
+
+```blood
+    for name in table().middleware(req.route_id()) {
+        if marrow.route_middleware(req, name, mut session)? is .Some(refusal) { return refusal }
+    }
+```
+
+**Do not leave the loop out.** Without it, resources you make from now on let guests create records.
+
+Then delete each of these from `dispatch`, since `auth` now does it:
+
+```blood
+        if action.writes() && marrow.current_user(session)? is .None {
+            session.flash("Sign in first.")
+            return marrow.redirect("/login")
+        }
+```
+
+### `app.blood`
+
+`marrow.auth(req, mut session)` becomes `marrow.auth(req, mut session, config)`.
+
+In the `catch` around `routes.dispatch`, add these arms above `e => ..`, which stays as it is:
+
+```blood
+                marrow.Abort { status, message, errors, .. } => marrow.abort_page(req, session, status, message, errors)
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("request failed: file error: $kind at $path")
+                    marrow.server_error()
+                }
+                std.os.Errno { .. } => {
+                    std.sys.Stdio.eprintln("request failed: no random bytes")
+                    marrow.server_error()
+                }
+```
+
+### `http/handlers/`
+
+`session.owns` is gone. In every handler file, `session.owns(record.user_id)` becomes
+
+```blood
+(session.user_id() != 0 && session.user_id() == record.user_id)
+```
+
+### `main.blood` and `tests/`
+
+Every `sql.migrate(database.migrations())` becomes `marrow.migrate(database.migrations())`, in `main.blood` **and in every file in `tests/`**. `sql.migrate` refuses the new migrations below, because your own (101 and up) have already run, and stops with only `sql.Error`.
+
+### Apps made after the first
+
+- `marrow.deliver_job(job, mail_port()?, ..)` becomes `marrow.deliver_job(job, marrow.mail_config()?)`.
+- If your own code calls `marrow.send_mail`, `failed_jobs`, `retry_failed` or `finish_job`, `blood check` names what to add to its `needs`. `smtp_send` now takes a `marrow.MailConfig`.
 
 ### Breaking changes
 
@@ -68,21 +156,30 @@ These also apply to an app made by a later Marrow than the first.
 
 ## 5. `database/migrations.blood`
 
-Add these after `marrow.workflow_migrations(20)`, above your own:
+Under `all.append_move(marrow.service_migrations(3))`, make the list of Marrow's migrations this one, above your own. The first app has none of these lines; a later app adds those it lacks:
 
 ```blood
-all.append_move(marrow.token_migrations(21))
-all.append_move(marrow.queue_migrations(24))
-all.append_move(marrow.feature_scope_migrations(26))
-all.append_move(marrow.queue_name_migrations(27))
-all.append_move(marrow.job_timeout_migrations(28))
-all.append_move(marrow.failed_time_migrations(29))
-all.append_move(marrow.job_control_migrations(30))
-all.append_move(marrow.job_context_migrations(32))
-all.append_move(marrow.locale_migrations(33))
+    all.append_move(marrow.role_migrations(5))
+    all.append_move(marrow.account_migrations(6))
+    all.append_move(marrow.verify_migrations(9))
+    all.append_move(marrow.limit_migrations(11))
+    all.append_move(marrow.feature_migrations(13))
+    all.append_move(marrow.notification_migrations(14))
+    all.append_move(marrow.two_factor_migrations(15))
+    all.append_move(marrow.sign_in_migrations(19))
+    all.append_move(marrow.workflow_migrations(20))
+    all.append_move(marrow.token_migrations(21))
+    all.append_move(marrow.queue_migrations(24))
+    all.append_move(marrow.feature_scope_migrations(26))
+    all.append_move(marrow.queue_name_migrations(27))
+    all.append_move(marrow.job_timeout_migrations(28))
+    all.append_move(marrow.failed_time_migrations(29))
+    all.append_move(marrow.job_control_migrations(30))
+    all.append_move(marrow.job_context_migrations(32))
+    all.append_move(marrow.locale_migrations(33))
 ```
 
-`blood run -- migrate:status` lists any that are still missing from the file. If one is, the app builds and pages work, but API requests and the queue fail with `Error.Usage`. A line added later, even after the others have run, is run by the next `migrate`.
+Some of these change tables that others make. With the earlier ones missing, `blood test` and `migrate` stop with only `sql.Error`. `blood run -- migrate:status` lists any that are still missing from the file. A line added later, even after the others have run, is run by the next `migrate`.
 
 ## 6. Check, migrate, start
 
@@ -93,19 +190,27 @@ blood run -- migrate
 blood run -- migrate:status
 ```
 
-`migrate` reports how many migrations were missing: 13 for an app made by the first Marrow. Then start the server and workers again.
+`migrate` reports how many migrations were missing: 29 for an app made by the first Marrow. Then start the server and workers again.
 
 `migrate:rollback` undoes the highest version, which is one of **your** tables, not the upgrade, and deletes its rows. To go back, restore the backup and the old `vendor/marrow/`.
 
 ## Making new resources
 
-- Add `// marrow:api` to `routes/api.blood`, on its own line above the final `fail marrow.Abort`, before using `make:resource ... api`.
+- `make:resource` needs `table`, `url` and the middleware loop from step 4.
 - Without public pages (no `// marrow:pages` in `routes/web.blood`), new resources are built without them.
-- A new resource that `references` one made before the upgrade has a factory test that fails (two if the new resource has file columns), because the older model has no `factory` to make the parent with. Add a `factory` to the older model, copied from a new one, or edit the test.
+- A new resource that `references` one made before the upgrade does not compile ("no trait impl providing `fake`"), because the older model has no `fake` for the new factory to make the parent with. Add one to the older model, giving every field, for example in `models/post.blood`:
+
+  ```blood
+  pub fn Post.fake(user_id: i64, n: i64) -> Post {
+      Post { id: 0, user_id, title: "title $n", body: "body $n" }
+  }
+  ```
+
+- `make:resource ... api` needs `routes/api.blood` with `// marrow:api` on its own line above the final `fail marrow.Abort`. The first app has no such file, and these steps do not add the JSON API: its wiring is in a new app's `app.blood`, `routes/` and `http/middleware/`.
 
 ## Optional
 
-To let handlers and jobs do what a new app's can, copy the `needs` and `fails` of `dispatch` and `answer` from `starter/routes/web.blood`, the `IoError` and `Errno` arms from `starter/app.blood`, and the signature of `handle` from `starter/jobs/handle.blood`. An app with a background worker also needs `work_with`, `work_background` and `record_background` from `starter/main.blood`.
+To let jobs do what a new app's can, copy the signature of `handle` from `starter/jobs/handle.blood`. An app with a background worker also needs `work_with`, `work_background` and `record_background` from `starter/main.blood`.
 
 For syslog sending (`LOG_SYSLOG_ADDR`), trace export (`OTEL_EXPORTER_OTLP_ENDPOINT`) and spans for jobs and commands, copy from `starter/main.blood`: `observed_console` and the two calls to it in `main`; the `shipper` thread, `std.sys.Dns` and `std.sys.TlsRoots` in `serve_app`; `work_with`, `work_background`, `record_background` and `report_keys`; and `work` and `run_job`. Without them nothing is sent and jobs and commands get no span.
 
@@ -116,3 +221,11 @@ The steps above keep the app behaving as before, with these differences: form fi
 ## PostgreSQL
 
 The first Marrow had only SQLite. README.md, "PostgreSQL", says how to switch an app; Marrow has no tool that moves existing rows from SQLite.
+
+A later app already on PostgreSQL: `create_table` now puts `.unique(..)` after all the columns, so that SQLite takes it. If a migration **that has run** calls `.unique(..)` before a column or `.id()`, its SQL no longer matches what was recorded, and `migrate` and `serve` stop with `sql.Error` (`MigrationMismatch`). Keep the old SQL. **Before step 2**, print it by putting this first inside `main`'s `provide { std.sys.Host }`, then running `blood run -- migrate:status` (use your migration's name):
+
+```blood
+std.sys.Stdio.eprintln(migrations.create_gadgets().up)
+```
+
+Remove the line, and replace that migration's `up: marrow.create_table(..)...build()` with the printed text as a string, exactly: `up: r#"CREATE TABLE ..."#`.
