@@ -16,6 +16,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **`model:prune`, `schedule:test`, `--connection`:** copy `console/pruning.blood` and, in `main.blood`, `on_queue_database`, `operate`, `test_schedule`, `prune_models`, their branches and `scheduled_failed` from a new app. A loop of your own around `ScheduleRun.finish` now also needs `std.sys.Env` and `std.sys.Fs`.
 
+**Faster, smaller starts:** in `serve` of `main.blood`, pass `build: marrow.serving_identity()` in place of `marrow.build_identity()` (`build` keeps the latter), and put the `start_again` loop inside `if marrow.needs_wal_switch(path) { ... }`, as in a new app. Without these edits an app works as before.
+
 ## 1. Back up and stop
 
 Stop the server, the `queue:work` workers and cron, then copy the database:

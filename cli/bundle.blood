@@ -855,7 +855,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         }
         if command == "serve" {
             marrow.require_mail_settings()?
-            let config = marrow.SessionConfig { key: marrow.serving_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, production: marrow.in_production(), url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, print_mail: marrow.developing(), trust_proxy: flag("APP_TRUST_PROXY", false)?, forwarded: marrow.trusted_forwarded(), log_requests: flag("LOG_REQUESTS", true)?, token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost(), build: marrow.build_identity(), page_cache: cache_limits(), environment: std.sys.Env.vars() }
+            let config = marrow.SessionConfig { key: marrow.serving_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, production: marrow.in_production(), url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, print_mail: marrow.developing(), trust_proxy: flag("APP_TRUST_PROXY", false)?, forwarded: marrow.trusted_forwarded(), log_requests: flag("LOG_REQUESTS", true)?, token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost(), build: marrow.serving_identity(), page_cache: cache_limits(), environment: std.sys.Env.vars() }
             for file in config.languages.broken() { std.sys.Stdio.eprintln("$file cannot be read as texts: nothing is read from it") }
             let options = marrow.server_options(port.to_u16())?
             // `DB_CONNECTION=pgsql` and `DB_URL` pick PostgreSQL. Its pool holds
@@ -875,7 +875,9 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
             // Servers started together on a new file can lock each other out
             // while it is switched to WAL, so the first open is tried again.
             let tries: u64 = 0
-            while marrow.start_again(try { provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } {} }, mut tries)? {}
+            if marrow.needs_wal_switch(marrow.setting("DB_PATH", "app.db")) {
+                while marrow.start_again(try { provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } {} }, mut tries)? {}
+            }
             provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } {
                 let _ = marrow.migrate_from_schema(database.migrations())?
             }
@@ -7515,6 +7517,35 @@ fn read_manifest() -> Option<Manifest> needs { std.sys.Fs } {
     try { std.json.decode_bytes(std.bytes.of_str(found).view_of())? } catch { std.json.Bad { .. } => .None }
 }
 
+/// `fingerprint` of the file at `path`, read in pieces: read whole, the memory
+/// an executable took stays with the process.
+fn file_fingerprint(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let digest = std.crypto.Sha256.new()
+    let piece = std.bytes.Bytes.with_capacity(65536)
+    let at: u64 = 0
+    loop {
+        piece.clear()
+        let got = std.sys.Fs.read_at(file, at, 65536, mut piece)?
+        if got == 0 { break }
+        std.crypto.Sha256.update(mut digest, piece.view_of())
+        at += got
+    }
+    let sum = std.crypto.Sha256.finish(mut digest)
+    let hex = std.enc.hex_str(sum)
+    let short: view str = hex[0..16]
+    short.to_owned()
+}
+
+/// `build_identity` for a server, which only compares it with what
+/// `dist/manifest.json` says: empty, and nothing hashed, when there is none.
+/// `./app build` writes that file, so it asks for `build_identity`.
+pub fn serving_identity() -> str needs { std.sys.Env, std.sys.Fs } {
+    let built: Option<bool> = try std.sys.Fs.exists(BUILD_MANIFEST)
+    if built ?? true { build_identity() } else { "" }
+}
+
 /// What tells one build of the program from another: a hash of the running
 /// executable with `APP_URL` and `ASSET_URL`, which pages can hold. Empty when
 /// the executable cannot be read, and then nothing from `dist/` is used.
@@ -7537,9 +7568,8 @@ pub fn build_identity() -> str needs { std.sys.Env, std.sys.Fs } {
         path = found
     }
     if path.is_empty() { return "" }
-    let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
-    let .Some(program) = read else { return "" }
-    let code = fingerprint(program.view_of())
+    let hashed: Option<str> = try file_fingerprint(path)
+    let .Some(code) = hashed else { return "" }
     let addresses = "${setting("APP_URL", "")} ${setting("ASSET_URL", "")}"
     "$code-${fingerprint(std.bytes.of_str(addresses).view_of())}"
 }
@@ -22761,6 +22791,26 @@ pub fn TableSpec.build(move t: TableSpec) -> str {
 "## },
         File { path: "vendor/marrow/database/starting.blood", text: r##"namespace marrow
 
+/// Whether the SQLite file at `path` may still have to be switched to WAL, so
+/// that its first open must be tried with `start_again`: true unless its header
+/// says it is in WAL already, and so for a file that is not there yet. Ask
+/// before this process opens the file: closing it here would drop the locks a
+/// connection holds.
+pub fn needs_wal_switch(path: str) -> bool needs { std.sys.Fs } {
+    let wal: Option<bool> = try wal_header(path)
+    !(wal ?? false)
+}
+
+/// Bytes 18 and 19 of the header, the file format's write and read versions,
+/// are both 2 in WAL mode.
+fn wal_header(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let header = std.bytes.Bytes.with_capacity(20)
+    let got = std.sys.Fs.read_at(file, 0, 20, mut header)?
+    got == 20 && header.view_of()[18] == 2 && header.view_of()[19] == 2
+}
+
 /// How often a start that stays busy is tried before it is given up.
 const START_TRIES: u64 = 10
 
@@ -22769,7 +22819,9 @@ const START_TRIES: u64 = 10
 /// raised. For the first open of a server:
 ///
 ///     let tries: u64 = 0
-///     while marrow.start_again(try { provide { sql.sqlite.Open(path, .{}) } {} }, mut tries)? {}
+///     if marrow.needs_wal_switch(path) {
+///         while marrow.start_again(try { provide { sql.sqlite.Open(path, .{}) } {} }, mut tries)? {}
+///     }
 ///
 /// Servers that open a new file at once can each hold the lock the others need
 /// to switch it to WAL, until their busy timeouts run out and they fail

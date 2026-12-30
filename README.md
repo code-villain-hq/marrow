@@ -886,7 +886,7 @@ let head = marrow.Head { og_type: "article", image: "https://example.com/cover.p
 - every `fixed_page`, before any database exists, failing if one holds something personal;
 - every data page without `{...}`, and the addresses `page_paths` in `routes/web.blood` lists for one with, when the database is there and migrated. Without one it says what it put off, and `serve` builds those at startup; `build --require-database` fails instead.
 
-It also compiles `islands/`. `serve` reads the pages back from `dist/` (`dist/manifest.json`) and uses a copy only when it was made by this very build (the executable, `APP_URL` and `ASSET_URL`) for this database, its schema and the versions of the tables the page reads. So a page built in CI against another database is rendered again rather than served. To use build-time data pages in production, build against the production database (or the SQLite file you ship), with its settings, and run `build` again after restoring a backup: a restored database repeats old counts. `PAGE_CACHE_PAGES` (200) and `PAGE_CACHE_BYTES` (8000000) limit the pages rendered on demand; built pages are not dropped for those, and what does not fit in memory is read from `dist/`.
+It also compiles `islands/`. `serve` reads the pages back from `dist/` (`dist/manifest.json`) and uses a copy only when it was made by this very build (the executable, `APP_URL` and `ASSET_URL`; `marrow.serving_identity` hashes them only when there is a manifest) for this database, its schema and the versions of the tables the page reads. So a page built in CI against another database is rendered again rather than served. To use build-time data pages in production, build against the production database (or the SQLite file you ship), with its settings, and run `build` again after restoring a backup: a restored database repeats old counts. `PAGE_CACHE_PAGES` (200) and `PAGE_CACHE_BYTES` (8000000) limit the pages rendered on demand; built pages are not dropped for those, and what does not fit in memory is read from `dist/`.
 
 `dist/static/` holds the fixed pages as a signed-out visitor sees them, for a proxy or CDN to serve (see [DEPLOY.md](DEPLOY.md)). The rest of `dist/` is for `serve` alone.
 
@@ -1183,7 +1183,7 @@ Apps made earlier still build and get the request log's channels. For log calls 
 
 One process serves on several threads (on 12 CPUs, 60), so one slow request does not hold up the rest. The threads share one [page cache](#caching-and-public-pages); a write, by any of them or by another process, is seen by the next request.
 
-Servers started together on a new SQLite file can lock each other out while it is switched to WAL, so `main.blood` first opens it in a loop with `marrow.start_again`.
+Servers started together on a new SQLite file can lock each other out while it is switched to WAL, so `main.blood` first opens it in a loop with `marrow.start_again`, unless `marrow.needs_wal_switch` finds it in WAL already.
 
 | Setting | Default | |
 |---|---|---|
