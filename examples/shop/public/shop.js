@@ -52,8 +52,9 @@
     }
   }
 
+  if (drawer) cartRequest('/cart/drawer').catch(() => {});
+  // On the cart page itself the link stays a link.
   if (drawer && typeof drawer.showModal === 'function' && location.pathname !== '/cart') {
-    cartRequest('/cart/drawer').catch(() => {});
     document.addEventListener('click', event => {
       const link = event.target.closest('[data-cart-open]');
       if (!link || event.metaKey || event.ctrlKey || event.shiftKey) return;
