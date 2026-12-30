@@ -81,6 +81,8 @@ Take along when building the items above: an `Access` result for policies, one p
 
 **Needs another look (2026-12-28): the current state of islands and caching is not liked. Review it together before ticking anything here or putting it into main.**
 
+Since then the code has a version of most of this (see [Caching and public pages](README.md#caching-and-public-pages), [Prebuild and prefetch](README.md#prebuild-and-prefetch) and [Islands](README.md#islands)). The boxes stay unticked until that review.
+
 What was wrong: the home page and generated pages are not cached, so the first thing a visitor sees can be slow. Required:
 
 - [ ] The home page is served from cache or prebuilt, for guests and signed-in users; name, flash and owner buttons are filled in per request
@@ -119,5 +121,4 @@ First run (2026-12-29, provisional, `../bench`): ahead on the database page, lev
 
 ## Choices to check (made while you were away)
 
-- API tokens from the page or mobile sign-in never expire; a route without `scope:` accepts any token; a mobile sign-in that names no scopes gets full access.
-- An app cannot revoke its own token over the API (no `DELETE /api/tokens/current`).
+- API tokens from the page or mobile sign-in do not expire unless an expiry is chosen; a route without `scope:` accepts any token; a mobile sign-in that names no scopes gets full access.
