@@ -135,3 +135,15 @@ The steps above keep the app behaving as before, with these differences: form fi
 ## PostgreSQL
 
 The first Marrow had only SQLite. README.md, "PostgreSQL", says how to switch an app; Marrow has no tool that moves existing rows from SQLite.
+
+## Password hashing cost
+
+New passwords are hashed with Argon2id at 64 MiB and 4 passes (before: 19 MiB and 2). This applies to any app once it has the new `vendor/marrow/`; nothing needs to change in your code, and there is no migration.
+
+- Stored hashes still sign in, and each is replaced the next time its owner signs in by the form or `POST /api/tokens`.
+- A hash now takes roughly ten times as long, so a server signs in far fewer people a second. Each takes 64 MiB while it runs. `PASSWORD_HASHES`, the number at once, is now by default one per CPU but at most 512 MiB in all (8). Check that the server has the memory.
+- A value of your own in `ARGON_MEMORY` or `ARGON_TIME` is still used, even where it is now below the default. Remove it unless you mean it.
+- An empty password is now refused by `once`, `auth.basic`, sign-in and password confirmation without being checked, even against a hash of an empty password.
+- `marrow.needs_rehash` is now true for any cost other than the one asked for, not only a lower one, and for a string that is not a hash it can read.
+- To keep the old cost, set `ARGON_MEMORY=19456` and `ARGON_TIME=2`. Going back to the old `vendor/marrow/` also works: it reads the new hashes.
+- A test build is slow at hashing: about a second a hash at the new cost, against a 30 second limit per test. `marrow.testing_config()` now hashes at the old cost; in tests, also pass `marrow.testing_cost()` to `marrow.hash_password`.

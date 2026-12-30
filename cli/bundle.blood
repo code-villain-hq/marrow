@@ -1872,6 +1872,7 @@ fn guess_password(user: i64, password: str) -> Option<bool> needs { sql.Db, std.
 }
 
 fn password_matches(user: i64, password: str) -> bool needs { sql.Db } fails { sql.Error, std.crypto.Argon2Error } {
+    if password.is_empty() { return false }
     let stored = sql"SELECT password FROM users WHERE id = $user".scalar<str>()?
     verify_password(password, stored)?
 }
@@ -2592,7 +2593,8 @@ enum Attempt {
 }
 
 /// Checks a password, for the sign-in page and for API token sign-in alike, so
-/// both count against the same limit. A right one replaces a weaker hash.
+/// both count against the same limit. A right one replaces a hash made at another
+/// cost.
 fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "") -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let found = verify_credentials(typed, password, remember, cost, true, mut heard, column)?
     if found is .Right(account) {
@@ -2640,10 +2642,12 @@ priv fn verify_credentials(typed: str, password: str, remember: bool, cost: Hash
         if found.session_version < 0 { account = .None }
     }
     let stored = match account {
-        .Some(found) => found.password.clone()
+        .Some(found) => checkable(found.password, cost)
         .None => absent_hash(cost)
     }
-    if !verify_evenly(password, stored, cost)? {
+    // No password is hashed where none was sent, whether or not there is an
+    // account, so that such a request costs nothing.
+    if password.is_empty() || !verify_evenly(password, stored, cost)? {
         let user: Option<i64> = match account {
             .Some(found) => .Some(found.id)
             .None => .None
@@ -2674,7 +2678,7 @@ fn take_back_attempt(email: str, now: i64) needs { sql.Db } fails { sql.Error } 
 /// Stores the password that was just checked at today's cost, unless it has
 /// been changed meanwhile. Sessions and tokens stay: the password is the same.
 fn rehash_password(id: i64, password: str, old: str, cost: HashCost) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
-    let hashed = hash_password(password, no_weaker(cost, old))?
+    let hashed = hash_password(password, cost)?
     let _ = sql"UPDATE users SET password = $hashed WHERE id = $id AND password = $old".exec()?
 }
 
@@ -10049,9 +10053,13 @@ pub fn fake_feature(name: str, on: bool = true) needs { sql.Db } fails { sql.Err
 "## },
         File { path: "vendor/marrow/core/hashing.blood", text: r##"namespace marrow
 
-// Argon2id with the OWASP minimum cost. Blood's cryptography is unaudited.
-const MEM_KIB: u32 = 19456
-const ROUNDS: u32 = 2
+// Argon2id at Laravel Rust's Argon cost, one lane. Blood's cryptography is
+// unaudited.
+const MEM_KIB: u32 = 65536
+const ROUNDS: u32 = 4
+/// The least that may be asked for: the OWASP minimum.
+const MIN_MEM_KIB: u32 = 19456
+const MIN_ROUNDS: u32 = 2
 const TAG_BYTES: u64 = 32
 /// The cost of a hash that does not name one, "argon2id:salt:hash". It stays
 /// as it is when the cost above is raised.
@@ -10068,33 +10076,37 @@ fn digest(password: str, salt: str, mem: u32, rounds: u32) -> str fails { std.cr
     std.enc.hex_str(tag.view_of())
 }
 
-/// What a new password hash costs: memory in KiB and passes over it. Nothing
-/// below the default is used, whatever is asked, nor above what a stored hash
-/// may ask for.
+/// What a new password hash costs: memory in KiB and passes over it. It may be
+/// lowered from the default, but nothing below 19456 KiB and 2 passes is used,
+/// whatever is asked, nor anything above what a stored hash may ask for.
 pub struct HashCost {
-    pub mem_kib: u32 = 19456
-    pub rounds: u32 = 2
+    pub mem_kib: u32 = 65536
+    pub rounds: u32 = 4
 }
 
 fn HashCost.memory(c: HashCost) -> u32 {
-    if c.mem_kib < MEM_KIB { MEM_KIB } else if c.mem_kib.to_i64() > MAX_MEM_KIB { MAX_MEM_KIB.to_u32() } else { c.mem_kib }
+    if c.mem_kib < MIN_MEM_KIB { MIN_MEM_KIB } else if c.mem_kib.to_i64() > MAX_MEM_KIB { MAX_MEM_KIB.to_u32() } else { c.mem_kib }
 }
 
 fn HashCost.passes(c: HashCost) -> u32 {
-    if c.rounds < ROUNDS { ROUNDS } else if c.rounds.to_i64() > MAX_ROUNDS { MAX_ROUNDS.to_u32() } else { c.rounds }
+    if c.rounds < MIN_ROUNDS { MIN_ROUNDS } else if c.rounds.to_i64() > MAX_ROUNDS { MAX_ROUNDS.to_u32() } else { c.rounds }
 }
 
 /// The cost `ARGON_MEMORY` (KiB) and `ARGON_TIME` ask for, from the environment
-/// or `.env`, for `SessionConfig.hashing`. A value that is unset, not a number
-/// or below the default gives the default.
+/// or `.env`, for `SessionConfig.hashing`. A value that is unset, negative or
+/// not a number gives the default; one below the minimum gives the minimum.
 pub fn hash_cost() -> HashCost needs { std.sys.Env, std.sys.Fs } {
-    let memory = std.num.parse_i64(setting("ARGON_MEMORY", "")) ?? 0
-    let passes = std.num.parse_i64(setting("ARGON_TIME", "")) ?? 0
     let asked = HashCost {
-        mem_kib: if memory < 0 || memory > MAX_MEM_KIB { MAX_MEM_KIB.to_u32() } else { memory.to_u32() },
-        rounds: if passes < 0 || passes > MAX_ROUNDS { MAX_ROUNDS.to_u32() } else { passes.to_u32() },
+        mem_kib: asked_for(setting("ARGON_MEMORY", ""), MEM_KIB, MAX_MEM_KIB),
+        rounds: asked_for(setting("ARGON_TIME", ""), ROUNDS, MAX_ROUNDS),
     }
     HashCost { mem_kib: asked.memory(), rounds: asked.passes() }
+}
+
+/// A cost setting as a number no larger than `most`.
+fn asked_for(value: str, unset: u32, most: i64) -> u32 {
+    let number = std.num.parse_i64(value) ?? -1
+    if number < 0 { unset } else if number > most { most.to_u32() } else { number.to_u32() }
 }
 
 /// A salted hash to store in place of the password.
@@ -10140,24 +10152,13 @@ pub fn verify_password(password: str, stored: str) -> bool fails { std.crypto.Ar
     }
 }
 
-/// Whether `stored` was made at a lower cost than new hashes are. A costlier
-/// one is left alone: rehashing never weakens a hash.
+/// Whether `stored` should be replaced, as Laravel Rust's `needs_rehash`: it was
+/// made with less or more memory or passes than new hashes are, or is not a hash
+/// that can be read.
 pub fn needs_rehash(stored: str, cost: HashCost = HashCost {}) -> bool {
     match read_hash(stored) {
-        .Some(found) => found.mem < cost.memory() || found.rounds < cost.passes()
-        .None => false
-    }
-}
-
-/// `cost`, raised to whatever `stored` already had, so that a new hash in its
-/// place is weaker in nothing.
-fn no_weaker(cost: HashCost, stored: str) -> HashCost {
-    match read_hash(stored) {
-        .Some(found) => HashCost {
-            mem_kib: if found.mem > cost.memory() { found.mem } else { cost.memory() },
-            rounds: if found.rounds > cost.passes() { found.rounds } else { cost.passes() },
-        }
-        .None => HashCost { mem_kib: cost.memory(), rounds: cost.passes() }
+        .Some(found) => found.mem != cost.memory() || found.rounds != cost.passes()
+        .None => true
     }
 }
 
@@ -10165,6 +10166,12 @@ fn no_weaker(cost: HashCost, stored: str) -> HashCost {
 /// of nothing, which costs as much to check as a new one.
 fn absent_hash(cost: HashCost) -> str {
     "argon2id:${cost.memory()}:${cost.passes()}:00000000000000000000000000000000:0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+/// `stored`, or where it is no hash that can be checked, one of nothing: such an
+/// account then takes as long to refuse as an address with none.
+fn checkable(stored: str, cost: HashCost) -> str {
+    if read_hash(stored) is .Some { stored.clone() } else { absent_hash(cost) }
 }
 
 /// The memory for one more run at `cost.passes()` that makes up what checking
@@ -10189,35 +10196,42 @@ fn verify_evenly(password: str, stored: str, cost: HashCost) -> bool fails { std
     right
 }
 
-test "a cost can be raised and never lowered" {
+test "a cost can be changed and never goes under the minimum" {
     provide { std.sys.Random.Fixed } {
         let low = HashCost { mem_kib: 8, rounds: 1 }
         let asked = hash_password("secret", low)?
-        assert asked.starts_with("argon2id:") && !needs_rehash(asked) && asked.split(":").len() == 3
+        // The minimum is written without its cost.
+        assert asked.starts_with("argon2id:") && !needs_rehash(asked, low) && asked.split(":").len() == 3
         let costly = HashCost { mem_kib: 20000, rounds: 3 }
         let stronger = hash_password("secret", costly)?
         assert stronger.starts_with("argon2id:20000:3:")
         assert verify_password("secret", stronger)? && !needs_rehash(stronger, costly)
-        assert needs_rehash(asked, costly) && !needs_rehash(stronger, low)
+        assert needs_rehash(asked, costly) && needs_rehash(stronger, low)
+        assert needs_rehash(stronger, HashCost { mem_kib: 20000, rounds: 2 })
         assert !needs_rehash(absent_hash(costly), costly) && !verify_password("secret", absent_hash(costly))?
         assert shortfall(asked, costly) == 7_029 && shortfall(stronger, costly) == 0 && shortfall(asked, low) == 0
-        // More memory than asked stays when the passes are raised.
-        let wide = no_weaker(HashCost { rounds: 3 }, stronger)
-        assert wide.mem_kib == 20000 && wide.rounds == 3
         assert HashCost { mem_kib: 4000000000, rounds: 99 }.memory() == 1048576
         assert HashCost { rounds: 99 }.passes() == 16
+        assert asked_for("", 65536, MAX_MEM_KIB) == 65536 && asked_for("-1", 4, MAX_ROUNDS) == 4
+        assert asked_for("many", 4, MAX_ROUNDS) == 4 && asked_for("99", 4, MAX_ROUNDS) == 16
     }
 }
 
-test "a weaker hash still verifies and is due for a new one" {
+test "a new hash costs 64 MiB and 4 passes, and an older one is replaced" {
     provide { std.sys.Random.Fixed } {
-        let weak = hash_at("secret", 8192, 1)?
-        assert verify_password("secret", weak)? && !verify_password("other", weak)?
-        assert needs_rehash(weak)
+        // As stored before the cost was raised: "argon2id:salt:hash".
+        let old = hash_at("secret", 19456, 2)?
+        assert old.split(":").len() == 3
+        assert verify_password("secret", old)? && !verify_password("other", old)?
+        assert needs_rehash(old)
         let now = hash_password("secret")?
+        assert now.starts_with("argon2id:65536:4:")
         assert verify_password("secret", now)? && !needs_rehash(now)
-        assert !needs_rehash(hash_at("secret", 20000, 3)?)
-        assert !verify_password("secret", "argon2id:9999999999:2:00:00")?
+        assert absent_hash(HashCost {}).starts_with("argon2id:65536:4:")
+        // As much work again as the old hash lacks, at today's passes.
+        assert shortfall(old, HashCost {}) == 55_808
+        assert checkable(old, HashCost {}) == old && checkable("", HashCost {}) == absent_hash(HashCost {})
+        assert needs_rehash("not a hash") && !verify_password("secret", "argon2id:9999999999:2:00:00")?
     }
 }
 "## },
@@ -24524,11 +24538,12 @@ fn this_site(action: str) -> bool {
 // in the accept queue, a time limit for receiving a request, and a drain on
 // SIGINT and SIGTERM.
 //
-// A password hash takes 19 MiB and a whole CPU for milliseconds, so only a few
-// run at once: with a thread per hash, 60 threads held over 1 GiB. A request
-// that brings a password takes one of those places for as long as it is
-// handled. The gate is here, around the app, because Blood has no global state:
-// inside `verify_password` it would put a `needs` on every caller.
+// A password hash takes 64 MiB and a whole CPU for a tenth of a second or so,
+// so only a few run at once: with a thread per hash, 60 threads could hold
+// nearly 4 GiB. A request that brings a password takes one of those places for
+// as long as it is handled. The gate is here, around the app, because Blood has
+// no global state: inside `verify_password` it would put a `needs` on every
+// caller.
 
 /// The most serving threads, whatever `WEB_THREADS` says.
 const MAX_THREADS: u64 = 128
@@ -24579,17 +24594,32 @@ fn count_setting(name: str, fallback: u64) -> u64 needs { std.sys.Env, std.sys.F
 /// thread hashing a password serves nobody else, and an idle one costs little.
 pub fn default_threads(cpus: u64) -> u64 { std.num.clamp(std.num.min(cpus, MAX_THREADS) * 5, 16, 64) }
 
+/// What the password hashes running at once may use, in KiB, when
+/// `PASSWORD_HASHES` is unset.
+const HASH_MEMORY_KIB: u64 = 524288
+
+/// `PASSWORD_HASHES` when it is unset: a hash per CPU, or fewer where that many
+/// at `mem_kib` each would pass `HASH_MEMORY_KIB`.
+fn default_password_hashes(cpus: u64, mem_kib: u32) -> u64 { std.num.clamp(std.num.min(cpus, HASH_MEMORY_KIB / mem_kib.to_u64()), 1, MAX_THREADS) }
+
+/// Whether a request is an API one with a Basic header, whose password
+/// "auth.basic" hashes. The arguments are its path and `Authorization`.
+fn brings_basic(path: str, authorization: str) -> bool {
+    path.starts_with("/api/") && std.text.ascii_lower_str(authorization).starts_with("basic ")
+}
+
 /// Whether handling a request may hash a password: it brings a `password` or
-/// `current_password` field, as every form and API call that hashes does. The
+/// `current_password` field, as every form and API call that hashes does (an
+/// empty password is refused without hashing). The
 /// last three arguments are its method, `Content-Type` and body.
 pub fn brings_password(method: http.Method, kind: str, body: [u8]) -> bool {
     if method == .Get || method == .Head { return false }
-    let text = std.text.from_utf8_slice(body) ?? ""
-    // JSON may spell a key with `\u` escapes, and a form with `%` ones.
-    if kind.starts_with("application/json") { return text.contains("password") || text.contains("\\u") }
+    // A file in a multipart body need not be UTF-8, and its fields still count.
+    let text = std.text.from_utf8_slice(body) ?? std.text.from_utf8_lossy(body)
     if text.contains("password") { return true }
-    // Some routes read JSON whatever the request says it is.
-    if text.contains("\\u") && text.trim().starts_with("{") { return true }
+    // JSON may spell a key with `\u` escapes, and a form with `%` ones. Some
+    // routes read one of them whatever the request says it is.
+    if text.contains("\\u") && (kind.starts_with("application/json") || text.trim().starts_with("{")) { return true }
     if !text.contains("%") { return false }
     for pair in http.Form.parse(text) {
         if pair.0 == "password" || pair.0 == "current_password" { return true }
@@ -24604,7 +24634,7 @@ layer PasswordGate(permits: u64): http.App needs { http.App } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if !brings_password(req.method(), req.header("content-type") ?? "", req.body_bytes()) { return http.App.handle(mut req) }
+        if !brings_password(req.method(), req.header("content-type") ?? "", req.body_bytes()) && !brings_basic(std.text.from_utf8_slice(req.path()) ?? "", req.header("authorization") ?? "") { return http.App.handle(mut req) }
         slots.acquire(1)
         defer slots.release(1)
         http.App.handle(mut req)
@@ -24624,7 +24654,7 @@ pub fn server_options(port: u16) -> ServerOptions needs { std.sys.Env, std.sys.F
         // Queries are short, so more readers than CPUs only use memory.
         readers: std.num.min(count_setting("DB_READERS", std.num.min(cpus, threads))?, MAX_THREADS),
         // More hashes than CPUs finish no sooner and only hold memory.
-        password_hashes: std.num.clamp(count_setting("PASSWORD_HASHES", cpus)?, 1, MAX_THREADS),
+        password_hashes: std.num.clamp(count_setting("PASSWORD_HASHES", default_password_hashes(cpus, hash_cost().mem_kib))?, 1, MAX_THREADS),
         max_connections: std.num.max(count_setting("WEB_MAX_CONNECTIONS", 10000)?, 1),
         request_seconds: std.num.clamp(count_setting("WEB_REQUEST_SECONDS", 30)?, 1, 3600),
         stall_seconds: std.num.min(count_setting("WEB_STALL_SECONDS", 10)?, 3600),
@@ -34473,9 +34503,13 @@ pub fn assert_mail_not_sent(to: str = "", subject: str = "") needs { std.sys.Std
 "## },
         File { path: "vendor/marrow/testing/testing.blood", text: r##"namespace marrow
 
-/// A session configuration for tests.
+/// The least a password hash may cost, for tests: a test build takes about a
+/// second over a hash at the default cost. Never for a served app.
+pub fn testing_cost() -> HashCost { HashCost { mem_kib: 19456, rounds: 2 } }
+
+/// A session configuration for tests, hashing passwords at `testing_cost`.
 pub fn testing_config() -> SessionConfig {
-    SessionConfig { key: "0123456789abcdef0123456789abcdef", secure: false }
+    SessionConfig { key: "0123456789abcdef0123456789abcdef", secure: false, hashing: testing_cost() }
 }
 
 const TEST_EXPIRY: i64 = 4_000_000_000
