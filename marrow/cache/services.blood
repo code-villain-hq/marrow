@@ -18,29 +18,47 @@ pub fn service_migrations(first: i64) -> Vec<sql.Migration> {
 
 fn now_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
+/// The longest key kept as it is.
+const LONGEST_CACHE_KEY: u64 = 255
+
+/// The key as the cache table holds it. As Laravel does, a long one is replaced
+/// by its SHA-256, because PostgreSQL cannot index it. Its start stays, for
+/// what goes by prefix.
+fn storage_key(key: str) -> str {
+    if key.len() <= LONGEST_CACHE_KEY { return key.clone() }
+    let kept: view str = key[0..key.floor_char_boundary(LONGEST_CACHE_KEY - 72)]
+    let digest = std.crypto.sha256(std.bytes.of_str(key).view_of())
+    "${kept.to_owned()}#sha256:${std.enc.hex_32(digest)}"
+}
+
 /// Keeps `value` under `key` for `seconds`.
 pub fn cache_put(key: str, value: str, seconds: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = storage_key(key)
     let expires = now_seconds() + seconds
     let _ = sql"INSERT INTO cache(key, value, expires) VALUES($key, $value, $expires) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires".exec()?
 }
 
 /// The value under `key`, unless it has expired or was never put.
 pub fn cache_get(key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = storage_key(key)
     let now = now_seconds()
     sql"SELECT value FROM cache WHERE key = $key AND expires > $now".query_opt<CachedValue>()?.map({ move row => row.value.clone() })
 }
 
 pub fn cache_forget(key: str) needs { sql.Db } fails { sql.Error } {
+    let key = storage_key(key)
     let _ = sql"DELETE FROM cache WHERE key = $key".exec()?
 }
 
 /// Adds `by` to the number under `key` and returns it. A missing or expired
 /// key starts from zero and lasts `seconds`. A value that is not a whole number
-/// is left as it is, and the call fails.
+/// is left as it is, and the call fails; so is one that would pass the ends of
+/// an `i64`.
 pub fn cache_increment(key: str, seconds: i64, by: i64 = 1) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = storage_key(key)
     let now = now_seconds()
     let expires = now + seconds
-    let added = sql"INSERT INTO cache(key, value, expires) VALUES($key, $by, $expires) ON CONFLICT(key) DO UPDATE SET value = CASE WHEN cache.expires > $now THEN CAST(cache.value AS INTEGER) + $by ELSE $by END, expires = CASE WHEN cache.expires > $now THEN cache.expires ELSE $expires END WHERE CASE WHEN cache.expires <= $now THEN 1 WHEN CAST(CAST(cache.value AS INTEGER) AS TEXT) = cache.value THEN 1 ELSE 0 END = 1 RETURNING CAST(value AS INTEGER) AS number".returning_opt<CachedNumber>()?
+    let added = sql"INSERT INTO cache(key, value, expires) VALUES($key, $by, $expires) ON CONFLICT(key) DO UPDATE SET value = CASE WHEN cache.expires > $now THEN CAST(cache.value AS INTEGER) + $by ELSE $by END, expires = CASE WHEN cache.expires > $now THEN cache.expires ELSE $expires END WHERE CASE WHEN cache.expires <= $now THEN 1 WHEN CAST(CAST(cache.value AS INTEGER) AS TEXT) <> cache.value THEN 0 WHEN $by > 0 THEN CASE WHEN CAST(cache.value AS INTEGER) <= 9223372036854775807 - $by THEN 1 ELSE 0 END WHEN $by < 0 THEN CASE WHEN CAST(cache.value AS INTEGER) >= -9223372036854775807 - 1 - $by THEN 1 ELSE 0 END ELSE 1 END = 1 RETURNING CAST(value AS INTEGER) AS number".returning_opt<CachedNumber>()?
     let .Some(row) = added else { fail sql.Error.Decode }
     row.number
 }
@@ -64,7 +82,7 @@ pub fn cache_many(keys: [str]) -> Vec<Option<str>> needs { sql.Db, std.sys.Clock
     while at < keys.len() {
         let batch: Vec<str> = []
         while at < keys.len() && batch.len() < CACHE_BATCH {
-            batch.push(keys[at].clone())
+            batch.push(storage_key(keys[at]))
             at += 1
         }
         let wanted = sql.in_list(sql.ident("key"), batch.view_of())
@@ -72,7 +90,7 @@ pub fn cache_many(keys: [str]) -> Vec<Option<str>> needs { sql.Db, std.sys.Clock
         for row in rows { found.insert(row.key.clone(), row.value.clone()) }
     }
     let values: Vec<Option<str>> = []
-    for i in 0..keys.len() { values.push(found.get_cloned(keys[i].clone())) }
+    for i in 0..keys.len() { values.push(found.get_cloned(storage_key(keys[i]))) }
     values
 }
 
@@ -82,7 +100,7 @@ pub fn cache_put_many(values: Vec<(str, str)>, seconds: i64) needs { sql.Db, std
     let expires = now_seconds() + seconds
     // One statement cannot change a row twice.
     let last = Map<str, str>.new()
-    for pair in values { last.insert(pair.0.clone(), pair.1.clone()) }
+    for pair in values { last.insert(storage_key(pair.0), pair.1.clone()) }
     let keys: Vec<str> = last.keys()
     keys.sort()
     let rows: Vec<sql.Query> = []
@@ -144,8 +162,11 @@ pub fn block_lock(name: str, seconds: i64, wait: i64) -> Option<str> needs { sql
     }
 }
 
+/// The row of the lock `name`.
+fn lock_key(name: str) -> str { storage_key("marrow_lock:$name") }
+
 fn take_lock(name: str, owner: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let key = "marrow_lock:$name"
+    let key = lock_key(name)
     let now = now_seconds()
     let expires = if seconds > 0 { now + seconds } else { 9_000_000_000_000 }
     sql"INSERT INTO cache(key, value, expires) VALUES($key, $owner, $expires) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires WHERE cache.expires <= $now".exec()? == 1
@@ -153,7 +174,7 @@ fn take_lock(name: str, owner: str, seconds: i64) -> bool needs { sql.Db, std.sy
 
 /// Releases the lock if `owner` still holds it, and says whether it did.
 pub fn release_lock(name: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let key = "marrow_lock:$name"
+    let key = lock_key(name)
     sql"DELETE FROM cache WHERE key = $key AND value = $owner".exec()? == 1
 }
 
@@ -163,7 +184,7 @@ pub fn release_lock(name: str, owner: str) -> bool needs { sql.Db } fails { sql.
 /// job's payload, to refresh or release the lock there.
 pub fn refresh_lock(name: str, owner: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if seconds < 0 { return false }
-    let key = "marrow_lock:$name"
+    let key = lock_key(name)
     let now = now_seconds()
     let expires = if seconds > 0 { now + seconds } else { 9_000_000_000_000 }
     sql"UPDATE cache SET expires = $expires WHERE key = $key AND value = $owner AND expires > $now".exec()? == 1
@@ -171,12 +192,12 @@ pub fn refresh_lock(name: str, owner: str, seconds: i64) -> bool needs { sql.Db,
 
 /// The owner token of whoever holds the lock, or `.None` when it is free.
 pub fn lock_owner(name: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    cache_get("marrow_lock:$name")?
+    cache_get(lock_key(name))?
 }
 
 /// Releases the lock whoever holds it.
 pub fn force_release_lock(name: str) needs { sql.Db } fails { sql.Error } {
-    let key = "marrow_lock:$name"
+    let key = lock_key(name)
     let _ = sql"DELETE FROM cache WHERE key = $key".exec()?
 }
 
@@ -200,6 +221,7 @@ pub struct CachedEntry {
 /// did. Zero seconds or less stores nothing.
 pub fn cache_add(key: str, value: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if seconds <= 0 { return false }
+    let key = storage_key(key)
     let now = now_seconds()
     let expires = now + seconds
     sql"INSERT INTO cache(key, value, expires) VALUES($key, $value, $expires) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires WHERE cache.expires <= $now".exec()? == 1
@@ -211,12 +233,14 @@ pub fn cache_has(key: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.E
 
 /// Takes the value out of the cache: of two callers, one gets it.
 pub fn cache_pull(key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = storage_key(key)
     let now = now_seconds()
     sql"DELETE FROM cache WHERE key = $key AND expires > $now RETURNING value".returning_opt<CachedValue>()?.map({ move row => row.value.clone() })
 }
 
 /// Gives an existing key `seconds` from now, and says whether there was one.
 pub fn cache_touch(key: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = storage_key(key)
     let now = now_seconds()
     let expires = now + seconds
     sql"UPDATE cache SET expires = $expires WHERE key = $key AND expires > $now".exec()? == 1

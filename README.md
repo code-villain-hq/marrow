@@ -120,9 +120,11 @@ DB_URL=postgres://user:password@127.0.0.1:5432/shop
 Marrow rewrites the SQL on its way out: in `CREATE` and `ALTER`, `INTEGER` becomes `BIGINT` (the key an identity column), `REAL` `DOUBLE PRECISION` and `BLOB` `BYTEA`; `CURRENT_TIMESTAMP`, `CURRENT_DATE` and `CURRENT_TIME` give the same UTC text as on SQLite; `LIKE` becomes `ILIKE`; `instr` becomes `strpos`. Text in quotes and comments is left alone. Nothing else is translated, so in your own SQL:
 
 - **A write transaction does not lock the database.** `sql.tx_write` is `READ COMMITTED`, so a check followed by a write can be overtaken. Call `marrow.lock_for_transaction("name")?` first inside it: transactions that take the same name run one at a time (on SQLite it does nothing). Generated `store` and `update` do this.
-- **Ids you write yourself do not move the counter.** After inserting an explicit `id`, a later plain insert can collide with it.
-- Names without quotes are folded to lower case. `SUM` of an integer column is `numeric`: write `CAST(SUM(x) AS BIGINT)` to read it as a number (`Select.sum` does). Booleans are stored as 0 and 1, as on SQLite.
+- **Ids you write yourself do not move the counter.** After inserting an explicit `id`, a later plain insert can collide with it. After a seeder or an import that gives ids, call `marrow.sync_ids("notes")?` (it does nothing on SQLite).
+- Names without quotes are folded to lower case, and the query builder and models quote theirs, so a column named `firstName` has to be quoted where it is made, `.string("\"firstName\"")`, and in your own SQL. Lower-case names need none of this. `SUM` of an integer column is `numeric`: write `CAST(SUM(x) AS BIGINT)` to read it as a number (`Select.sum` does). Booleans are stored as 0 and 1, as on SQLite.
 - `OR IGNORE`, `OR REPLACE`, scalar `MAX(a, b)`, `sqlite_master` and `PRAGMA` are SQLite's only. `ON CONFLICT .. DO NOTHING` and `DO UPDATE` work on both.
+- `ILIKE` ignores the case of any letter, SQLite's `LIKE` only of ASCII ones: `%école%` finds `ÉCOLE` on PostgreSQL alone.
+- PostgreSQL text holds no NUL character. A sign-in email with one is no account, and the builder's conditions match no row, but writing one, also through `cache_put`, a cache or lock key, a rate limit key or a job's name or payload, fails with `sql.Error.Decode`; SQLite takes it. Refuse or encode such input first.
 - A table can only `REFERENCES` a table that already exists, and a backslash escapes in `LIKE` patterns.
 
 Other differences:
@@ -558,7 +560,7 @@ let greeting = marrow.cache_get("greeting")?
 let total = marrow.cache_remember("posts:total", 3600, || -> i64 { 42 })?
 ```
 
-Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `cache_forget`, `cache_flush`, `cache_increment`, `cache_decrement`, `cache_many` (values in the order of the keys), `cache_put_many` (`(key, value)` pairs, one lifetime; up to 1000 are written as one statement), and `cache_put_json`/`cache_get_json` for types with `@derive(std.Json)`. When making the value can fail, use `cache_try_remember` with `{ => try load() }`: it gives a `Result`, and a failure is not kept. `cache_increment` fails on a value that is not a whole number and leaves it as it is. A lock's owner token can be passed on, for example in a job's payload: `marrow.refresh_lock(name, owner, seconds)` extends it for whoever holds that token, `lock_owner(name)` says who does, and `release_lock` gives it up. As in Laravel Rust there is no forever and there are no tags.
+Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `cache_forget`, `cache_flush`, `cache_increment`, `cache_decrement`, `cache_many` (values in the order of the keys), `cache_put_many` (`(key, value)` pairs, one lifetime; up to 1000 are written as one statement), and `cache_put_json`/`cache_get_json` for types with `@derive(std.Json)`. When making the value can fail, use `cache_try_remember` with `{ => try load() }`: it gives a `Result`, and a failure is not kept. `cache_increment` fails on a value that is not a whole number, or a sum past the ends of an `i64`, and leaves it as it is. As in Laravel, a cache or lock key over 255 bytes is stored under its SHA-256 (after its first bytes, so prefixes still match). A lock's owner token can be passed on, for example in a job's payload: `marrow.refresh_lock(name, owner, seconds)` extends it for whoever holds that token, `lock_owner(name)` says who does, and `release_lock` gives it up. As in Laravel Rust there is no forever and there are no tags.
 
 **Prefixes.** `marrow.prefixed_cache("shop:")` has `put`, `get`, `many`, `decrement`, `remember`, `flush` and the rest, under that prefix; its `flush` removes only its own entries. There is no app-wide prefix setting: each app keeps its cache in its own database.
 
@@ -1648,7 +1650,7 @@ marrow.query("posts").select(["user_id"]).select_count("total").select_sum("view
     .group_by(["user_id"]).having(sql"COUNT(*) > $least").all<Totals>()?
 ```
 
-`left_join`, `right_join`, `cross_join`, the `_on` forms, `select_as` and `select_min`, `_max` and `_avg` are there too. Unlike Laravel, a join without a `select` returns only the query's own table. Read counts as `i64` and sums as `marrow.Decimal`. `count()` of a grouped query counts the groups. `right_join` has to be the first join (Blood's SQLite has none, so it runs as a left join from the other side). `cursor_page` and `cursor_page_by` take no joins or groups.
+`left_join`, `right_join`, `cross_join`, the `_on` forms, `select_as` and `select_min`, `_max` and `_avg` are there too. Unlike Laravel, a join without a `select` returns only the query's own table. Read counts as `i64` and sums as `marrow.Decimal`. SQLite adds decimals in binary floating point: `sum` rounds to the column's places, `select_sum` does not (0.10 and 0.20 read `0.30000000000000004`). `count()` of a grouped query counts the groups. `right_join` has to be the first join (Blood's SQLite has none, so it runs as a left join from the other side). `cursor_page` and `cursor_page_by` take no joins or groups.
 
 ## Migrations and failed jobs
 
