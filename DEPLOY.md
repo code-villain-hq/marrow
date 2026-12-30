@@ -26,7 +26,7 @@ Set these in the environment or in `.env` (never commit it):
 | Name | Value |
 |---|---|
 | `APP_ENV` | `production`, or leave it unset, which means the same. Do not copy your development `.env`, which says `local` |
-| `APP_KEY` | 32 or more random characters, kept the same across restarts: `openssl rand -hex 32`. It encrypts sessions, two-factor secrets and your encrypted values, and signs links. To replace it, put the old one in `APP_PREVIOUS_KEYS` |
+| `APP_KEY` | 32 or more random characters, kept the same across restarts: `openssl rand -hex 32`. `serve` does not start without it. It encrypts sessions, two-factor secrets and your encrypted values, and signs links. To replace it, put the old one in `APP_PREVIOUS_KEYS` |
 | `APP_HTTPS` | `true`, so the cookie is only sent over HTTPS |
 | `APP_TRUST_PROXY` | `true` once your proxy sets `X-Forwarded-For`, to limit sign-in, register and forgot-password by client address |
 | `APP_URL` | the address visitors use, for mailed links |
