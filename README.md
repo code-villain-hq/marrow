@@ -1332,7 +1332,7 @@ let _ = marrow.query("users").order_by("id").chunk<models.User>(500, { users => 
 let _ = marrow.query("posts").where_eq("draft", 1).chunk_by_id<models.Post>(100, { p => p.id }, { posts => publish(posts)? })?
 ```
 
-`each` and `each_by_id` are the same with one row at a time, read in parts underneath (Laravel's `lazy` and `lazy_by_id`): `marrow.query("posts").each_by_id<models.Post>(100, { p => p.id }, { post => publish(post)? })?`. There is no database cursor: Blood's `sql` package reads each query's result whole.
+`each` and `each_by_id` are the same with one row at a time, read in parts underneath (Laravel's `lazy` and `lazy_by_id`): `marrow.query("posts").each_by_id<models.Post>(100, { p => p.id }, { post => publish(post)? })?`. `cursor(size, each)` gives one row at a time too. On PostgreSQL it is one query read through a server cursor, `size` rows at a time, in a transaction that stays open until the end, so rows written meanwhile do not show: `marrow.query("posts").order_by("id").cursor<models.Post>(500, { post => publish(post)? })?`. SQLite has no such cursor here (Blood's `sql` package reads each query's result whole), so there it is `each`, with its limits.
 
 Use `chunk_by_id` when the function changes or deletes what the query reads: `chunk` counts its way along the sort, so rows that leave make it skip others. `chunk` needs an `order_by`; `chunk_by_id` sorts by `id` (pass `true` last for newest first) and takes no joins or groups. The function's failures come out of the call.
 
@@ -1446,7 +1446,7 @@ fn record_background(job: marrow.Job) needs { sql.Db, std.sys.Stdio, std.sys.Clo
 
 The jobs stay in the table until they run. A thread cannot share `std.sys.Env`, so a handler run here reads a copy of the settings taken when the server started; a job's `timeout` is not enforced. `marrow.refuse_background` fails a mail, notification or encrypted job on that queue at once, saying why, instead of letting it use up its tries.
 
-There is one database: no Redis or SQS driver, and no connection chosen by name.
+There is no Redis or SQS driver. A **queue connection** is another database that holds jobs, such as a second SQLite file: hold it as [below](#more-than-one-database) under a name, migrate it with the queue's migrations (and `service_migrations`, for locks and the cache), and dispatch with `marrow.dispatch_on("mail", name, payload)`, or put any dispatch inside `provide { marrow.On("mail") } { .. }`. A dispatch there is not part of a transaction of the default database. `queue:work` does not choose a connection; `marrow.work_connection("mail", { job => jobs.handle(job) })?`, from a command of your own, runs what is ready and returns. It applies no per-job timeout, and a handler that calls `release_job` or `fail_job_now` must do so inside `provide { marrow.On("mail") }`.
 
 ### Job control: release, middleware, limits, events, pruning
 
@@ -1539,6 +1539,22 @@ provide { sql.sqlite.Open(reports.target, .{}) } { monthly_report()? }
 ```
 
 Each block opens the database, so for a busy PostgreSQL one hold a pool in your app layer. Transactions do not span databases, `db:` commands work on the default one, and the page cache does not see writes to the others.
+
+That opens the database each time. To open it once and use it beside the default one, hold it where the program starts and pick it by name with `marrow.On`:
+
+```blood
+let reports = marrow.named_connection("reports")?
+provide { sql.sqlite.Open(reports.target, .{}), marrow.Connections.None } {
+    provide { marrow.Connections.Hold("reports") } {
+        provide { sql.sqlite.Open("app.db", .{}) } { serve()? }
+    }
+}
+
+// Anywhere below, with `marrow.Connections` in `needs`:
+provide { marrow.On("reports") } { let total = monthly_total()? }
+```
+
+For PostgreSQL, hold `sql.pg.Pooled(pool), marrow.Postgres`. A second name is held by providing its database and `Connections.Hold` again inside the first. A name that is not held fails with `sql.Error.Usage`, and each connection has its own transactions. Code that needs `marrow.Connections` passes it up to `app.blood` and `main.blood` like any service, so tests of those provide `marrow.Connections.None`.
 
 ## Account page and styles
 
@@ -1652,6 +1668,15 @@ let replies = models.Comment.replies_relation().load_below<models.Comment, model
 models.Post.tags_relation().order_by_pivot("position").of(post.id).all<models.Tag>()?
 ```
 
+**Pivot models.** To read the join table's rows with the related ones, give them a struct, with methods if you like. `of_with_pivot` and `load_with_pivot` return `marrow.Pivoted { row, pivot }`; the second closure says which parent and which related row a link joins. It costs one more query. Of a pair linked twice, the link first in `order_by_pivot` is given:
+
+```blood
+@derive(sql.Row)
+pub struct PostTag { post_id: i64, tag_id: i64, note: Option<str> }
+
+let tags = models.Post.tags_relation().of_with_pivot<models.Tag, PostTag>(post.id, { t => t.id }, { l => (l.post_id, l.tag_id) })?
+```
+
 **Touching parents.** `marrow make:resource comment post:references:touch body:text` moves the post's `updated_at` whenever a comment is created, updated, changed, deleted or restored, in the same transaction, and then whatever the post touches. The parent needs `timestamps`. A parent that its `query()` leaves out (soft-deleted or outside a global scope) stays as it was. It is one line in the child's `touch_parents`, so add more there; bulk writes, SQL of your own and pivot links touch nothing. Do not declare a circle.
 
 **Saving through a relationship.** A generated child model has `comment.save_reply(record)` and `comment.save_replies(records)`, which set the reference and create (id 0) or update through the model, hooks and all, the list in one transaction. `record.associate_comment(comment)` only sets the reference, and `dissociate_comment()` clears a nullable one. To touch a parent another way, call `.touch()` on its query from the child's hooks.
@@ -1758,6 +1783,8 @@ let page = marrow.query("posts").cursor_page_by(["-published_at"], marrow.query_
 ```
 
 The columns must not be null (a null fails the query). The cursor holds those values of a row, readable by the visitor, so do not order by what they may not see; a forged one only moves within the query's conditions. It outlives its row. A cursor made for another order reads as the first page.
+
+**Simple**, for numbered pages of a large table: `marrow.query("posts").latest().simple_page<models.Post>(marrow.query_value(req, "page"), 20)?` runs one query and counts nothing. It has `items`, `has_more`, `links(path)` for Previous and Next, `json(data, path)` in the shape of Laravel's simple paginator, and `exact` for `PublicPage.keep`. It replaces the query's `skip` and `take`; give it a sort. Generated resources do not use it.
 
 **APIs.** A generated API list takes `?per_page=` (20, at most 100) and answers in the shape of Laravel's paginator: `data`, `current_page`, `last_page`, `per_page`, `total`, `from`, `to`, `path`, the first, last, previous and next page URLs and `links`; a cursor list has `data`, `path`, `per_page`, `next_cursor`, `next_page_url`, `prev_cursor` and `prev_page_url`. In your own handlers use `marrow.per_page(req, 20, 100)`, `paging.json(data, path)` and `page.json(data, path, size)`.
 

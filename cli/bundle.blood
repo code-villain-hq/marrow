@@ -12513,6 +12513,41 @@ pub fn Select.each_by_id<T: sql.Row + Clone>(move q: Select, size: i64, id_of: (
     q.chunk_by_id<T>(size, id_of, { rows => give(rows, each)? }, newest_first)?
 }
 
+/// Calls `each` with one row at a time until none are left or `each` returns
+/// false; false when it did. It needs a sort.
+///
+/// On PostgreSQL the rows come from one query read through a server cursor,
+/// `size` at a time, in a transaction that stays open meanwhile: they are the
+/// rows as they were when it started. SQLite has no cursor to offer (Blood's
+/// `sql` returns a whole result), so there it is `each`, with its limits.
+///
+///     let _ = marrow.query("users").order_by("id").cursor<models.User>(500, { user => greet(user)? })?
+pub fn Select.cursor<T: sql.Row + Clone>(move q: Select, size: i64, each: (T) -> bool fails E) -> bool needs { sql.Db } fails { sql.Error, E } {
+    if size < 1 || q.orders.is_empty() { fail sql.Error.Usage }
+    if !on_postgres() { return q.each<T>(size, each)? }
+    let query = q.locked(q.rows(q.limit))
+    sql.tx(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } { read_cursor<T>(query.clone(), size, each)? }
+    })?
+}
+
+fn read_cursor<T: sql.Row + Clone>(query: sql.Query, size: i64, each: (T) -> bool fails E) -> bool needs { sql.Db } fails { sql.Error, E } {
+    // A cursor read inside another one needs a name of its own.
+    let open = sql"SELECT COUNT(*) FROM pg_cursors".scalar<i64>()?
+    let name = "marrow_cursor_$open"
+    let cursor = sql.frag(name)
+    let _ = sql"DECLARE $cursor NO SCROLL CURSOR FOR $query".exec()?
+    let finished = true
+    while finished {
+        // Not prepared: the same text names a different query every time.
+        let rows = sql.frag("FETCH FORWARD $size FROM $name").with_prepare(.Never).query_as<T>()?
+        if rows.is_empty() { break }
+        finished = give(rows, each)?
+    }
+    let _ = sql.frag("CLOSE $name").with_prepare(.Never).exec()?
+    finished
+}
+
 fn give<T: Clone>(rows: Vec<T>, each: (T) -> bool fails E) -> bool fails E {
     for row in rows {
         if !each(row.clone())? { return false }
@@ -13083,6 +13118,108 @@ fn connection_name(name: str) -> bool {
         if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
     }
     true
+}
+
+// Held connections: a named database that stays open and is used beside the
+// default one. Open each where the program starts, hold it, and provide the
+// default database inside:
+//
+//     let reports = marrow.named_connection("reports")?
+//     provide { sql.sqlite.Open(reports.target, .{}), marrow.Connections.None } {
+//         provide { marrow.Connections.Hold("reports") } {
+//             provide { sql.sqlite.Open("app.db", .{}) } { serve()? }
+//         }
+//     }
+//
+// Then `provide { marrow.On("reports") } { .. }` runs what is inside on it,
+// from the pool opened at the start. For PostgreSQL hold
+// `sql.pg.Pooled(pool), marrow.Postgres`. To hold another one, provide its
+// database and `Connections.Hold` again inside the block that holds the first.
+
+/// The named databases held open. `marrow.On` uses one.
+pub service Connections {
+    fn dialect(name: str) -> sql.Dialect;
+    fn run(name: str, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error };
+    fn run_batch(name: str, tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error };
+    fn exec_script(name: str, s: str) fails { sql.Error };
+    fn begin(name: str, mode: sql.TxMode) -> u64 fails { sql.Error };
+    fn commit(name: str, tx_id: u64) fails { sql.Error };
+    fn rollback(name: str, tx_id: u64) fails { sql.Error };
+    fn run_savepoint(name: str, tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error };
+}
+
+/// Holds nothing: every name fails with `sql.Error.Usage`. It goes under the
+/// first `Connections.Hold`.
+pub layer Connections.None: Connections {
+    fn dialect(name: str) -> sql.Dialect { .Sqlite }
+    fn run(name: str, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { fail sql.Error.Usage }
+    fn run_batch(name: str, tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { fail sql.Error.Usage }
+    fn exec_script(name: str, s: str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin(name: str, mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Usage }
+    fn commit(name: str, tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn rollback(name: str, tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn run_savepoint(name: str, tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { fail sql.Error.Usage }
+}
+
+/// Holds the database in use here under `held`, beside those held already.
+pub layer Connections.Hold(held: str): Connections needs { sql.Db, Connections } {
+    fn dialect(name: str) -> sql.Dialect {
+        if name == held { sql.Db.dialect() } else { Connections.dialect(name) }
+    }
+
+    fn run(name: str, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if name == held { sql.Db.run(tx, kind, s, params, stmt_id)? } else { Connections.run(name, tx, kind, s, params, stmt_id)? }
+    }
+
+    fn run_batch(name: str, tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        if name == held { sql.Db.run_batch(tx, ops)? } else { Connections.run_batch(name, tx, ops)? }
+    }
+
+    fn exec_script(name: str, s: str) fails { sql.Error } {
+        if name == held { sql.Db.exec_script(s)? } else { Connections.exec_script(name, s)? }
+    }
+
+    fn begin(name: str, mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if name == held { sql.Db.begin(mode)? } else { Connections.begin(name, mode)? }
+    }
+
+    fn commit(name: str, tx_id: u64) fails { sql.Error } {
+        if name == held { sql.Db.commit(tx_id)? } else { Connections.commit(name, tx_id)? }
+    }
+
+    fn rollback(name: str, tx_id: u64) fails { sql.Error } {
+        if name == held { sql.Db.rollback(tx_id)? } else { Connections.rollback(name, tx_id)? }
+    }
+
+    fn run_savepoint(name: str, tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        if name == held { sql.Db.run_savepoint(tx_id, op, seq)? } else { Connections.run_savepoint(name, tx_id, op, seq)? }
+    }
+}
+
+/// The held connection `name` as the database. A name that is not held fails
+/// with `sql.Error.Usage` at the first query. As with any second database, call
+/// a function inside the block: a closure written outside keeps the database it
+/// was written with.
+pub layer On(name: str): sql.Db needs { Connections } {
+    fn dialect() -> sql.Dialect { Connections.dialect(name) }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        Connections.run(name, tx, kind, s, params, stmt_id)?
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        Connections.run_batch(name, tx, ops)?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } { Connections.exec_script(name, s)? }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { Connections.begin(name, mode)? }
+
+    fn commit(tx_id: u64) fails { sql.Error } { Connections.commit(name, tx_id)? }
+
+    fn rollback(tx_id: u64) fails { sql.Error } { Connections.rollback(name, tx_id)? }
+
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { Connections.run_savepoint(name, tx_id, op, seq)? }
 }
 "## },
         File { path: "vendor/marrow/database/cursors.blood", text: r##"namespace marrow
@@ -16302,6 +16439,64 @@ pub fn Relation.load<T: sql.Row + Clone>(r: Relation, ids: [i64], key: (T) -> i6
             found
         }
     }
+}
+
+/// A row of a `belongs_to_many` relationship with the row of the join table
+/// that links it.
+pub struct Pivoted<T, P> {
+    pub row: T
+    pub pivot: P
+}
+
+/// As `load`, each row with its link, read into a struct of your own for the
+/// join table: the pivot model, which can have methods. It takes one more
+/// query. `link` gives the parent's id and the related row's id of a link. Of a
+/// pair linked twice, the link first in `order_by_pivot` is given. On another
+/// kind of relationship it fails with `sql.Error.Usage`.
+///
+///     @derive(sql.Row)
+///     struct Membership { user_id: i64, role_id: i64, note: str }
+///     let roles = marrow.belongs_to_many(models.Role.query(), "role_user", "user_id", "role_id")
+///         .load_with_pivot<models.Role, Membership>(ids, { r => r.id }, { m => (m.user_id, m.role_id) })?
+pub fn Relation.load_with_pivot<T: sql.Row + Clone, P: sql.Row + Clone>(r: Relation, ids: [i64], key: (T) -> i64, link: (P) -> (i64, i64)) -> Map<i64, Vec<Pivoted<T, P>>> needs { sql.Db } fails { sql.Error } {
+    let .Pivot { table, own_key, .. } = r.link else { fail sql.Error.Usage }
+    let found: Map<i64, Vec<Pivoted<T, P>>> = Map.new()
+    let rows = r.load<T>(ids, key)?
+    if ids.is_empty() { return found }
+    let links = r.links(table).where_in("$table.$own_key", ids)
+    for order in r.pivot_orders {
+        let by = column_ref("$table.${order.column}")
+        links.orders.push(if order.descending { sql.desc(by) } else { sql.asc(by) })
+    }
+    let held: Map<str, P> = Map.new()
+    for pivot in links.all<P>()? {
+        let (parent, related) = link(pivot.clone())
+        let pair = "$parent:$related"
+        if held.lookup(pair).is_none() { held.insert(pair, pivot.clone()) }
+    }
+    let done: Set<i64> = Set.new()
+    for parent in ids {
+        if !done.insert(parent) { continue }
+        let .Some(list) = rows.lookup(parent) else { continue }
+        let joined: Vec<Pivoted<T, P>> = []
+        for row in list {
+            let id = key(row.clone())
+            if held.lookup("$parent:$id") is .Some(pivot) { joined.push(Pivoted { row: row.clone(), pivot: pivot.clone() }) }
+        }
+        found.insert(parent, joined)
+    }
+    found
+}
+
+/// The rows linked to one parent, each with its link, as `load_with_pivot`.
+pub fn Relation.of_with_pivot<T: sql.Row + Clone, P: sql.Row + Clone>(r: Relation, parent: i64, key: (T) -> i64, link: (P) -> (i64, i64)) -> Vec<Pivoted<T, P>> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<i64> = [parent]
+    let found = r.load_with_pivot<T, P>(ids, key, link)?
+    let out: Vec<Pivoted<T, P>> = []
+    if found.lookup(parent) is .Some(list) {
+        for entry in list { out.push(Pivoted { row: entry.row.clone(), pivot: entry.pivot.clone() }) }
+    }
+    out
 }
 
 /// Loads the relationship of every row of a level loaded before, in the same
@@ -20095,6 +20290,110 @@ pub fn CursorPage.json<T, U>(page: CursorPage<T>, move data: Vec<U>, path: str, 
         prev_page_url = .Some(page_url(path, "cursor", page.previous))
     }
     JsonCursorPage { data, path: path_only(path), per_page, next_cursor, next_page_url, prev_cursor, prev_page_url }
+}
+
+/// A numbered page that counts nothing: it knows only whether another page
+/// follows. For large tables and "older" links.
+pub struct SimplePage<T> {
+    pub items: Vec<T>
+    pub number: i64
+    pub per_page: i64
+    pub has_more: bool
+    /// Whether the query value was absent, or names this page and the page has
+    /// rows or is the first. Set `PublicPage.keep` to this.
+    pub exact: bool
+}
+
+/// The page the query value `asked` names, read in one query of one row more
+/// than the page holds. It replaces the query's `skip` and `take`; give it a
+/// sort.
+///
+///     let page = marrow.query("posts").latest().simple_page<models.Post>(marrow.query_value(req, "page"), 20)?
+pub fn Select.simple_page<T: sql.Row + Clone>(move q: Select, asked: str, per_page: i64) -> SimplePage<T> needs { sql.Db } fails { sql.Error } {
+    // High enough for any list, low enough that the offset cannot overflow.
+    let number = std.num.min(std.num.max(std.num.parse_i64(asked) ?? 1, 1), 4_294_967_295)
+    let size = std.num.min(std.num.max(per_page, 1), 1_000_000)
+    let rows = q.skip((number - 1) * size).take(size + 1).all<T>()?
+    let items: Vec<T> = []
+    let has_more = false
+    for row in rows {
+        if items.len().to_i64() == size {
+            has_more = true
+        } else {
+            items.push(row.clone())
+        }
+    }
+    let exact = asked.is_empty() || (asked == "$number" && (number == 1 || !items.is_empty()))
+    SimplePage { items, number, per_page: size, has_more, exact }
+}
+
+/// Previous and next links for the list at `path`, which may carry a query.
+/// Nothing for a single page.
+pub fn SimplePage.links<T>(page: SimplePage<T>, path: str, name: str = "page") -> html.Html {
+    let parts: Vec<html.Html> = []
+    let joint = if path.contains("?") { "&" } else { "?" }
+    let start = "$path$joint$name="
+    let before = page.number - 1
+    let after = page.number + 1
+    if page.number > 1 {
+        parts.push(html"""
+            <a href="$start$before" rel="prev">Previous</a>
+            """)
+    }
+    if page.has_more {
+        parts.push(html"""
+            <a href="$start$after" rel="next">Next</a>
+            """)
+    }
+    if parts.is_empty() { return html.Html.empty() }
+    html"""
+        <nav>$parts</nav>
+        """
+}
+
+/// A simple page as an API sends it, in the shape of Laravel's paginator.
+@derive(std.Json)
+pub struct JsonSimplePage<T> {
+    pub current_page: i64
+    pub current_page_url: str
+    pub data: Vec<T>
+    pub first_page_url: str
+    /// The positions of the first and last item, or null on an empty page.
+    pub from: Option<i64>
+    pub next_page_url: Option<str>
+    pub path: str
+    pub per_page: i64
+    pub prev_page_url: Option<str>
+    pub to: Option<i64>
+}
+
+/// `data`, made from the items of `page`, as the JSON of that page of the list
+/// at `path`.
+pub fn SimplePage.json<T, U>(page: SimplePage<T>, move data: Vec<U>, path: str) -> JsonSimplePage<U> {
+    let count = data.len().to_i64()
+    let before = (page.number - 1) * page.per_page
+    let from: Option<i64> = .None
+    let to: Option<i64> = .None
+    if count > 0 {
+        from = .Some(before + 1)
+        to = .Some(before + count)
+    }
+    let previous: Option<str> = .None
+    let next: Option<str> = .None
+    if page.number > 1 { previous = .Some(page_url(path, "page", "${page.number - 1}")) }
+    if page.has_more { next = .Some(page_url(path, "page", "${page.number + 1}")) }
+    JsonSimplePage {
+        current_page: page.number,
+        current_page_url: page_url(path, "page", "${page.number}"),
+        data,
+        first_page_url: page_url(path, "page", "1"),
+        from,
+        next_page_url: next,
+        path: path_only(path),
+        per_page: page.per_page,
+        prev_page_url: previous,
+        to,
+    }
 }
 "## },
         File { path: "vendor/marrow/http/params.blood", text: r##"namespace marrow
@@ -27422,6 +27721,49 @@ pub fn failed_time_migrations(first: i64) -> Vec<sql.Migration> {
 pub fn dispatch(name: str, payload: str, delay: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let available = std.sys.Clock.wall().ns / 1_000_000_000 + delay
     let _ = sql"INSERT INTO jobs(name, payload, available, attempts, error) VALUES($name, $payload, $available, 0, '')".exec()?
+}
+
+// A queue connection is a database that holds jobs: a second SQLite file, say,
+// or another PostgreSQL, held open as `marrow.Connections` says and migrated
+// with the queue's tables. `provide { marrow.On("mail") } { .. }` puts any
+// `dispatch` inside it there, and `work_connection` works it.
+
+/// `dispatch` to a held connection. It is not part of a transaction of the
+/// database in use.
+pub fn dispatch_on(connection: str, name: str, payload: str, delay: i64 = 0) needs { Connections, std.sys.Clock } fails { sql.Error } {
+    provide { On(connection) } { dispatch(name, payload, delay)? }
+}
+
+/// Runs the ready jobs of a held connection until none are left, or `max_jobs`
+/// were run, and returns how many. `handle` runs on the database around the
+/// call and gives the error of a job that failed; retries, chains and batches
+/// stay on the connection. With `queues` it takes those, the first named first
+/// (`queue_name_migrations` and `job_timeout_migrations`); a job's own timeout
+/// is not applied. To release or fail a job from `handle`, call `release_job`
+/// or `fail_job_now` inside `provide { marrow.On(connection) }`.
+///
+///     let ran = marrow.work_connection("mail", { job => jobs.handle(job) })?
+pub fn work_connection(connection: str, handle: (Job) -> Option<str> fails E, queues: Vec<str> = [], max_jobs: i64 = 0) -> i64 needs { Connections, std.sys.Clock } fails { sql.Error, E } {
+    let ran: i64 = 0
+    while max_jobs < 1 || ran < max_jobs {
+        let .Some(job) = take_on(connection, queues)? else { break }
+        let outcome = handle(job)?
+        settle_on(connection, job, outcome)?
+        ran += 1
+    }
+    ran
+}
+
+fn take_on(connection: str, queues: Vec<str>) -> Option<Job> needs { Connections, std.sys.Clock } fails { sql.Error } {
+    provide { On(connection) } {
+        if queues.is_empty() { reserve_job()? } else { reserve_from(queues)? }
+    }
+}
+
+fn settle_on(connection: str, job: Job, error: Option<str>) needs { Connections, std.sys.Clock } fails { sql.Error } {
+    provide { On(connection) } {
+        let _ = settle_job(job, error)?
+    }
 }
 
 fn push_job(name: str, payload: str, options: JobOptions, unique_key: str, chain: str, batch: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
