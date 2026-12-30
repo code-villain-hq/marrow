@@ -112,7 +112,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Slack, SMS, AI SDK | No | skipped: need outside accounts |
 | Dates and time, Strings | Partial | `marrow.Str` (cases, slug, English plurals, cutting, masking, random, UUID, ULID) and `marrow.Moment` (UTC arithmetic, formatting, "3 days ago"); no named time zones, translated relative times or transliteration to ASCII |
 | Lottery | Done | `marrow.lottery(wins, out_of)` |
-| Testing | Partial | `client()` request builder (form, JSON, attachments, headers, cookies, session, following redirects); `take_job`/`record_job` for one job; command output, argument and prompt assertions; `tested(response)` with status, redirect, header, cookie, page, session, validation and JSON-path assertions; database, soft-delete and record assertions with counts in the failure; time travel and fake sleeps; `run_job`; process, HTTP and workflow fakes. No view-data assertions; a failure names the framework's line, not the test's |
+| Testing | Partial | `client()` request builder (form, JSON, attachments, headers, cookies, session, following redirects); `take_job`/`record_job` for one job; command output, argument and prompt assertions; `tested(response)` with status, redirect, header, cookie, page, session, validation and JSON-path assertions; database, soft-delete and record assertions with counts in the failure; time travel and fake sleeps; `run_job`; process, HTTP and workflow fakes. views are asserted by rendering them (`assert_view`, `assert_view_missing`), not by name or data key; a failure names the framework's line, not the test's |
 
 ## Before putting an app online
 
