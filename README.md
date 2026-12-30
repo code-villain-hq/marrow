@@ -2,113 +2,95 @@
 
 A small Rails/Laravel-style web framework written in Blood. It is not at parity with Laravel: [PARITY.md](PARITY.md) lists what Laravel Rust has and Marrow does not. To put an app online, see [DEPLOY.md](DEPLOY.md).
 
-- `marrow/`: the framework: routing, validation, views, sessions and CSRF, accounts, database, cache, queues, scheduling, mail and testing.
-- `cli/` and `starter/`: the `marrow new` command and the files it writes.
-- `blog/`: an example app: a `Post` model on SQLite, a controller, views, migrations and tests.
-
 ## Contents
 
-- **Start:** [New project](#new-project) · [Run the example](#run-the-example) · [In an app](#in-an-app) · [Layout](#layout) · [Adding a resource](#adding-a-resource) · [Generators](#generators) · [Command arguments and prompts](#command-arguments-and-prompts)
+- **Start:** [Install](#install) · [Your first app](#your-first-app) · [Commands](#commands) · [`marrow dev`](#developing-with-marrow-dev) · [In an app](#in-an-app) · [Layout](#layout) · [Adding a resource](#adding-a-resource) · [Generators](#generators) · [Command arguments and prompts](#command-arguments-and-prompts)
 - **Routes, requests and responses:** [Routing](#routing) · [Query strings and JSON bodies](#query-strings-and-json-bodies) · [Content negotiation](#content-negotiation) · [Redirects with data, old input and form helpers](#redirects-with-data-old-input-and-form-helpers) · [Cookies](#cookies) · [Content-Security-Policy](#content-security-policy) · [Shared view data and fragments](#shared-view-data-and-fragments) · [Downloads](#downloads) · [Cache headers](#cache-headers) · [CORS](#cors) · [Trusted hosts](#trusted-hosts) · [Body limits and proxies](#body-limits-and-proxies) · [Errors and validation](#errors-and-validation)
 - **Pages:** [Caching and public pages](#caching-and-public-pages) · [Prebuild and prefetch](#prebuild-and-prefetch) · [Islands](#islands) · [Your own markup for the built-in pages](#your-own-markup-for-the-built-in-pages) · [Account page and styles](#account-page-and-styles)
 - **Database:** [PostgreSQL](#postgresql) · [Generated resources](#generated-resources) · [Pagination](#pagination) · [Models written by hand](#models-written-by-hand) · [Queries and scopes](#queries-and-scopes) · [Transactions](#transactions) · [Writes that arrive at once](#writes-that-arrive-at-once) · [Migrations and failed jobs](#migrations-and-failed-jobs) · [Schema builder](#schema-builder) · [Factories and seeders](#factories-and-seeders)
 - **Accounts and security:** [Policies](#policies) · [API](#api) · [Accounts and API](#accounts-and-api) · [Authentication events](#authentication-events) · [Two-factor and notifications](#two-factor-and-notifications) · [Sessions and CSRF](#sessions-and-csrf) · [Encryption and key rotation](#encryption-and-key-rotation)
 - **Services:** [File storage](#file-storage) · [Sending mail](#sending-mail) · [Mail extras](#mail-extras) · [Application cache](#application-cache) · [Notifications](#notifications) · [Events](#events) · [Broadcasting](#broadcasting) · [Limits and schedules](#limits-and-schedules) · [Workflows](#workflows) · [Flags, commands, pages and languages](#flags-commands-pages-and-languages) · [Settings, packages, ticks and one binary](#settings-packages-ticks-and-one-binary)
 - **Running and testing:** [Logging](#logging) · [Serving](#serving) · [Helpers](#helpers) · [Testing requests, responses, jobs and mail](#testing-requests-responses-jobs-and-mail) · [Database assertions](#database-assertions)
+- **Framework:** [Contributing](#contributing)
 
-## New project
+## Install
 
-Marrow needs Blood 0.0.26 (`blood toolchain install 0.0.26`, then `blood toolchain default 0.0.26`).
+Marrow needs Blood 0.0.26:
 
-Build the `marrow` command once, from this folder:
+```bash
+blood toolchain install 0.0.26
+blood toolchain default 0.0.26
+```
+
+Then build the `marrow` command once, from this folder:
 
 ```bash
 blood build marrow_cli.main -o ~/.blood/bin/marrow
 export PATH="$HOME/.blood/bin:$PATH"   # add to your shell profile too
 ```
 
-Then, anywhere:
+After that, `marrow` is the one command an app needs.
+
+## Your first app
 
 ```bash
 marrow new shop
-```
-
-In the new folder, lock its packages once, then test and run it:
-
-```bash
 cd shop
-blood pkg lock
-blood test
-blood run
-```
-
-[UPGRADE.md](UPGRADE.md) takes an app made by an earlier Marrow to this one.
-
-It creates a standalone app with a home page, sign-in, a health check at `/up`, sessions, CSRF protection, tests, and its own copy of the framework in `vendor/marrow/`. Later framework changes do not reach existing apps.
-
-It also writes `.env` with the line `APP_ENV=local`. An unset `APP_ENV` counts as `production`, as in Laravel, and git ignores `.env`, so add that line again after cloning the app elsewhere.
-
-The command carries the files of `starter/` and `marrow/` in `cli/bundle.blood`. After changing either, rebuild that file, check it, and build the command again:
-
-```bash
-blood run marrow_cli.main -- bundle
-```
-
-```bash
-blood run marrow_cli.main -- bundle --check
-```
-
-## Develop an app
-
-In the app's folder, after `blood pkg lock`:
-
-```bash
 marrow dev
 ```
 
-It runs the server and `queue:work`, and watches the `.blood` files, `lang/*.json` and `package.lock` (not hidden folders, `public/`, `storage/`, `dist/` or `target/`). After a change it runs `blood check`, then `blood build --dev`, then `migrate` with the new build, and only then restarts both. If one of the three fails, its message is shown and the last good build keeps serving. An error in a test file fails the check too. Ctrl+C stops everything it started. A server or worker still running 10 seconds after being asked to stop is killed, with what it started, such as a job with its own timeout in its `queue:run` process.
+Open http://localhost:3000. `marrow new` also locks the app's packages, which downloads any that Blood does not have yet (`--no-lock` leaves that to the first `dev` or `test`). The first build takes a minute or so.
 
-Set `APP_KEY` to stay signed in across restarts, and restart `marrow dev` after changing `.env`. Files in `public/` are read as they are. Islands still need `blood run -- build`, the scheduler `blood run -- schedule:work`, and the browser a reload by hand.
+The app is standalone: a home page, sign-in, a health check at `/up`, sessions, CSRF protection, tests, and its own copy of the framework in `vendor/marrow/`. Later framework changes do not reach existing apps; [UPGRADE.md](UPGRADE.md) takes an app made by an earlier Marrow to this one.
 
-## Run the example
+`marrow new` also writes `.env` with the line `APP_ENV=local`. An unset `APP_ENV` counts as `production`, as in Laravel, and git ignores `.env`, so add that line again after cloning the app elsewhere.
 
-```bash
-blood test
-```
+## Commands
 
-```bash
-cd blog && blood run
-```
+Run these in the app's folder. `marrow help` lists them all, grouped.
 
-The blog listens on http://localhost:3000 and keeps its data in `blog.db` in the directory you run it from. Register at `/register` before writing posts. The blog comes without a `.env`, so it counts as production, where `serve` needs `APP_KEY`: to try it, run `APP_ENV=local blood run`.
+| Command | What it does |
+|---|---|
+| `marrow new <name>` | create an app (run it anywhere) |
+| `marrow dev` | run the app and queue worker, rebuilding as you edit |
+| `marrow test` | run the tests; `marrow test -k register` runs those whose name holds the word |
+| `marrow build` | release binary `./app`, islands and public pages; see [DEPLOY.md](DEPLOY.md) |
+| `marrow migrate` | apply new migrations; also `migrate:status`, `migrate:rollback [--step=N]` |
+| `marrow migrate:fresh --force` | delete every table and migrate again; `migrate:refresh --force` undoes each migration first |
+| `marrow db:seed [name]` | add the sample data (`--force` in production) |
+| `marrow make:resource comment author:string body:text` | add a model, pages, routes and tests; see [Generators](#generators) for the other `make:` commands |
+| `marrow list` | every command of this app, yours included |
+| `marrow <name> [args]` | run one of them, such as those below |
+| `marrow help <name>` | what a command takes |
+
+Some of the app's commands:
+
+| Command | What it does |
+|---|---|
+| `marrow serve` | the server alone |
+| `marrow queue:work` | work the queue (`queue:drain` until empty; `queue:pause mail`, `queue:continue`, `queue:restart`) |
+| `marrow schedule:work` | run scheduled tasks as they fall due (`schedule:run` once, `schedule:list`) |
+| `marrow route:list` | list the routes |
+| `marrow user:admin <email>` | make a user an admin |
+| `marrow key:generate` | print a new `APP_KEY`; no file is changed |
+
+On a server there is no `marrow`: the binary takes the same names, as `./app migrate`. `marrow <name>` builds the app as `marrow dev` does and runs it, so it needs no step before it. The `blood` commands keep working (`blood test`, `blood run -- migrate`).
+
+## Developing with `marrow dev`
+
+`marrow dev` runs the server and `queue:work`, and watches the `.blood` files, `lang/*.json` and `package.lock` (not hidden folders, `public/`, `storage/`, `dist/` or `target/`). After a change it runs `blood check`, then `blood build --dev`, then `migrate` with the new build, and only then restarts both. If one of the three fails, its message is shown and the last good build keeps serving. An error in a test file fails the check too. Ctrl+C stops everything it started. A server or worker still running 10 seconds after being asked to stop is killed, with what it started, such as a job with its own timeout in its `queue:run` process.
+
+Set `APP_KEY` to stay signed in across restarts, and restart `marrow dev` after changing `.env`. Files in `public/` are read as they are. Islands still need `marrow build --assets`, the scheduler `marrow schedule:work`, and the browser a reload by hand.
 
 ## In an app
 
-```bash
-blood test                       # every test; one of them: see Testing
-blood run                        # serve
-blood run -- migrate             # also: migrate:status, migrate:rollback [--step=N]
-blood run -- db:seed             # or db:seed posts, one seeder; --force in production
-blood run -- migrate:fresh --force   # delete every table and migrate again
-blood run -- migrate:refresh --force # undo every migration (or --step=N) and run them again
-blood run -- queue:work          # or queue:drain
-blood run -- queue:restart       # after a deploy: workers stop, to be started again
-blood run -- queue:pause mail    # or --all; queue:continue takes jobs again
-blood run -- schedule:run        # from cron, once a minute
-blood run -- schedule:work       # or this instead of cron
-blood run -- schedule:list       # the tasks and their next runs
-blood run -- list                # every command
-blood run -- key:generate        # print a new APP_KEY; no file is changed
-marrow make:resource comment author:string body:text rating:integer
-marrow make:command report:send  # console/report_send.blood
-marrow make:job send_report      # jobs/send_report.blood
-```
+Every command is in [Commands](#commands) and in `marrow help`.
 
 Settings come from the environment or `.env`: `APP_ENV` (unset is `production`; `local` on your machine), `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH` (or [PostgreSQL](#postgresql)'s `DB_CONNECTION` and `DB_URL`), `LOG_REQUESTS`, and the [server settings](#serving). `APP_HTTPS`, `APP_TRUST_PROXY`, `LOG_REQUESTS` and `LOG_QUERIES` take `true`/`false`, `1`/`0`, `yes`/`no` or `on`/`off`, and anything else stops the app.
 
 Form fields are trimmed of leading and trailing whitespace (Unicode spaces too) and NUL bytes, as Laravel's `TrimStrings` does, except `password`, `password_confirmation` and `current_password`, also in a group such as `user[password]`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
 
-Sign-in is at `/register` and `/login`. Guests can read a resource but must sign in to change it. Every record has an owner (`user_id`). The model's [policy](#policies) decides who may see, make, edit and delete it: by default anyone sees it, and the owner or an admin changes it. Make an admin with `blood run -- user:admin ada@example.com`; the `admin` middleware limits a route to admins.
+Sign-in is at `/register` and `/login`. Guests can read a resource but must sign in to change it. Every record has an owner (`user_id`). The model's [policy](#policies) decides who may see, make, edit and delete it: by default anyone sees it, and the owner or an admin changes it. Make an admin with `marrow user:admin ada@example.com`; the `admin` middleware limits a route to admins.
 
 A `references` column also lists the new records on the parent's page. Generated lists and child lists show 20 records a page ([pagination](#pagination)). Edit `http/errors.blood` to change the 403, 404 and 500 pages.
 
@@ -148,7 +130,7 @@ Other differences:
 - The page cache is emptied through triggers on your tables, as on SQLite, so the database user must own them.
 - A column may be added while the app serves. A statement that reads `*` is not kept prepared, because PostgreSQL would fail it once on each connection after the column. Changing the type of a column that a kept statement names still fails that statement once on each connection.
 
-**Tests.** `blood test` uses SQLite in memory. The framework's PostgreSQL tests are skipped unless `MARROW_TEST_PG` holds the URL of a database for tests; each makes and drops its own schema there.
+**Tests.** `marrow test` uses SQLite in memory. The framework's PostgreSQL tests are skipped unless `MARROW_TEST_PG` holds the URL of a database for tests; each makes and drops its own schema there.
 
 **Apps made earlier** first follow [UPGRADE.md](UPGRADE.md). To switch one to PostgreSQL, also add `Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }` to its `package.blood` and copy the `marrow.postgres_url()` branches from `starter/main.blood`. Handlers generated earlier lack the lock, so two identical requests can answer 500 to one of them on PostgreSQL: copy `lock_for_transaction` from a newly generated `insert_checked` and `change_checked`.
 
@@ -281,7 +263,7 @@ Apps made earlier keep their handlers as they are. `make:resource` needs the cur
 
 `marrow make:resource comment ..` adds `comments_index_url()`, `comments_show_url(id)`, and the same for `create`, `store`, `edit`, `update` and `destroy` to `routes/web.blood`. Call them as `routes.comments_show_url(comment.id)`: a misspelt name or a missing id does not compile. An action dropped with `only` or `except` still has its function, which then gives `/missing-route/..`. With `api` it also adds `comments_api_show_url(id)` and the other four. The generator does this only for resources it makes from now on.
 
-`blood run -- route:urls` writes `routes/urls.blood`, with a function for every other named route: `post.publish` with `{id}` becomes `post_publish_url(id)`, an `i64` when the part has `where_number` and a `str` otherwise. Run it again after changing the routes, and delete the file first if the app no longer compiles. An app made earlier needs the `route:urls` branch of `starter/main.blood`.
+`marrow route:urls` writes `routes/urls.blood`, with a function for every other named route: `post.publish` with `{id}` becomes `post_publish_url(id)`, an `i64` when the part has `where_number` and a `str` otherwise. Run it again after changing the routes, and delete the file first if the app no longer compiles. An app made earlier needs the `route:urls` branch of `starter/main.blood`.
 
 ### Partial and nested resources
 
@@ -331,7 +313,7 @@ r.without_middleware("admin.status", "auth")                         // after th
 
 ### Listing routes
 
-`blood run -- route:list` prints every route, the sign-in ones included. `-v` adds each route's middleware, `--json` prints JSON, and `--path=`, `--name=` and `--method=` filter. There are no handler names to show. The middleware listed is what the table declares; the sign-in routes check who is asking themselves.
+`marrow route:list` prints every route, the sign-in ones included. `-v` adds each route's middleware, `--json` prints JSON, and `--path=`, `--name=` and `--method=` filter. There are no handler names to show. The middleware listed is what the table declares; the sign-in routes check who is asking themselves.
 
 ### Absolute and signed URLs
 
@@ -563,7 +545,7 @@ Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `ca
 
 **Prefixes.** `marrow.prefixed_cache("shop:")` has `put`, `get`, `many`, `decrement`, `remember`, `flush` and the rest, under that prefix; its `flush` removes only its own entries. There is no app-wide prefix setting: each app keeps its cache in its own database.
 
-**Upkeep.** `blood run -- cache:clear [--prefix=P]` (or `cache_flush`) empties the cache. Held locks (`lock`, unique jobs, `without_overlapping`, scheduled tasks), what running jobs asked of the queue, a `queue:restart`, paused queues and a `schedule:interrupt` stay; rate limits are in another table and are not touched. Expired entries are never read but stay in the table until `cache:prune` (or `cache_prune`) deletes them: run it from cron, or call `marrow.cache_prune` in a scheduled task. **Apps made earlier** add the two commands by copying the `cache:clear` branch from `starter/main.blood`.
+**Upkeep.** `marrow cache:clear [--prefix=P]` (or `cache_flush`) empties the cache. Held locks (`lock`, unique jobs, `without_overlapping`, scheduled tasks), what running jobs asked of the queue, a `queue:restart`, paused queues and a `schedule:interrupt` stay; rate limits are in another table and are not touched. Expired entries are never read but stay in the table until `cache:prune` (or `cache_prune`) deletes them: run it from cron, or call `marrow.cache_prune` in a scheduled task. **Apps made earlier** add the two commands by copying the `cache:clear` branch from `starter/main.blood`.
 
 **Stale-while-revalidate.** `marrow.cache_flexible("stats", 60, 600, || -> i64 { count() })` keeps a value for ten minutes and calls it fresh for one. After that, one caller makes it again while the others still get the old one. Unlike Laravel, that caller waits for it: Blood cannot run work after a response.
 
@@ -767,7 +749,7 @@ let head = marrow.Head { og_type: "article", image: "https://example.com/cover.p
 
 ## Prebuild and prefetch
 
-`./app build` writes every `public_fixed` page without `{...}` in its path to `dist/`, as a signed-out visitor sees it, and fails if one holds anything personal. It also compiles `islands/`. The server does not read `dist/`; it is for a proxy or CDN (see [DEPLOY.md](DEPLOY.md)).
+`marrow build` (on a server, `./app build`; in development, `marrow build --assets`) writes every `public_fixed` page without `{...}` in its path to `dist/`, as a signed-out visitor sees it, and fails if one holds anything personal. It also compiles `islands/`. The server does not read `dist/`; it is for a proxy or CDN (see [DEPLOY.md](DEPLOY.md)).
 
 A page that links (`<a href="/about">`) to a public route with a fixed address gets `<link rel="prefetch">` for it, five at most. Sign-in pages, private routes and anything that changes data are never prefetched. Stylesheets are also named in a `Link: rel=preload` header.
 
@@ -784,7 +766,7 @@ marrow.island("counter", "5", html"<p>Count: 5</p>")   // name, props, server HT
 ```
 
 ```bash
-BLOOD_WASM_LD=/path/to/wasm-ld ./app build
+BLOOD_WASM_LD=/path/to/wasm-ld marrow build
 ```
 
 Only a page with an island loads `/islands.js`, preloads the module and allows `'wasm-unsafe-eval'`. The server HTML stays if JavaScript or the module fails. An app without `islands/` needs no `wasm-ld`. The island's `render` sets HTML: escape text of your own. `std.sys.Clock` and `std.sys.Random` do not link for wasm in Blood 0.0.26.
@@ -1077,7 +1059,7 @@ pub fn Post.can_view(post: Post, user: Option<marrow.User>) -> marrow.Access {
 
 In your own handler write `post.can_view(user).authorize()?`; `marrow.access_if(condition)` turns a `bool` into an `Access`, and `marrow.owner_access(user, owner)` is the owner-or-admin rule.
 
-**Roles and named abilities.** List your roles in `http/abilities.blood` (`["editor"]`), give one with `blood run -- user:role ada@example.com editor` (or `marrow.set_role(email, "editor", ["editor"])`), and ask with `user.has_role(["editor"])` or the `role:editor,writer` middleware. An account has one role, and `role:` names exactly who passes: admins too only if listed. An ability that belongs to no model can be named in the same file:
+**Roles and named abilities.** List your roles in `http/abilities.blood` (`["editor"]`), give one with `marrow user:role ada@example.com editor` (or `marrow.set_role(email, "editor", ["editor"])`), and ask with `user.has_role(["editor"])` or the `role:editor,writer` middleware. An account has one role, and `role:` names exactly who passes: admins too only if listed. An ability that belongs to no model can be named in the same file:
 
 ```blood
 fn reports_view(user: marrow.User) -> marrow.Access { marrow.access_if(user.has_role(["editor"])) }
@@ -1183,7 +1165,7 @@ A token is shown once, when it is made; only its digest is stored. There are thr
   ```
 
   The answer is 201 with `{"token": "mt_..", "scopes": [..]}`. `code` is an authenticator or recovery code and is needed only when two-factor sign-in is on; without `scopes` the token has full access, and without `expires_in_days` (1 to 3650) it does not expire. Wrong input is a 422 and too many tries a 429. It shares the sign-in page's limits, 5 tries a minute for an address (and by client address behind a trusted proxy), and the second step's 5 codes a minute.
-- On the server: `blood run -- token:create <email> <name> [days] [scopes]`. `days` is 0 to 3650; left out or 0 the token does not expire, and anything else is refused. `token:revoke <email>` removes all of an account's tokens.
+- On the server: `marrow token:create <email> <name> [days] [scopes]`. `days` is 0 to 3650; left out or 0 the token does not expire, and anything else is refused. `token:revoke <email>` removes all of an account's tokens.
 
 **Scopes** limit what a token may do. They are names of your choosing: declare them in the `SessionConfig` as `token_scopes: ["posts.read", "posts.write"]`, so `/tokens` can offer them and `/api/tokens` accept them, and ask for one with route middleware:
 
@@ -1197,7 +1179,7 @@ A token without it gets 403 with `WWW-Authenticate: Bearer error="insufficient_s
 
 No token can widen its own scopes: a token does not open `/tokens`, `/api/tokens` asks for the password, and nothing changes a token once made. If your own API handler calls `marrow.create_token`, you give that up.
 
-`/tokens` offers an expiry of 7, 30, 90 or 365 days; the default is none. Changing or resetting the password removes them all. `blood run -- token:prune`, or `marrow.prune_tokens()` on a schedule (new apps do it daily), deletes those that expired more than a day ago. An app signs out with `DELETE /api/tokens/current`, which answers 204 and removes only the token sent, whatever its scopes; the user can revoke any of theirs at `/tokens`.
+`/tokens` offers an expiry of 7, 30, 90 or 365 days; the default is none. Changing or resetting the password removes them all. `marrow token:prune`, or `marrow.prune_tokens()` on a schedule (new apps do it daily), deletes those that expired more than a day ago. An app signs out with `DELETE /api/tokens/current`, which answers 204 and removes only the token sent, whatever its scopes; the user can revoke any of theirs at `/tokens`.
 
 Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the same as `create_token`'s `prefix`) to use your own; tokens made before keep working.
 
@@ -1223,7 +1205,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - Registering and changing the email take one bare address only, not `Name <address>`. Verification, reset and change-notice mail is not sent to a stored address that is not bare, and no reset link is made for it. `Name <address>` is for mail your own code builds.
 - Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
-- **Mail is printed to the terminal** on your machine (`APP_ENV=local`) until `MAIL_PORT` names a mail server. Then it is queued, and `blood run -- queue:work` delivers it. See [Sending mail](#sending-mail).
+- **Mail is printed to the terminal** on your machine (`APP_ENV=local`) until `MAIL_PORT` names a mail server. Then it is queued, and `marrow queue:work` delivers it. See [Sending mail](#sending-mail).
 - For HTML mail set `html` on the `Mail`, usually `marrow.mail_layout(title, html"<p>$text</p>", footer)`; `body` stays the plain-text version. Attach files with `attachments: [marrow.attach("invoice.pdf", bytes, "application/pdf")]`, at most 25 MiB together. More is refused when the mail is sent, with `mail_fault` saying so. A file name may hold any text but quotes, slashes, backslashes and control characters; an inline image's name is plain ASCII without spaces.
 - In tests nothing is sent: with `queue_mail: true`, `marrow.queued_mail(config.key)?` reads back the messages waiting (they are encrypted; the `assert_mail_*` helpers take the key as their last argument), and `marrow.queued_jobs(name)?` the jobs.
 - [API](#api) requests sign in with a bearer token.
@@ -1275,17 +1257,17 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 
 **Ticks.** `bootstrap.ticks()` names work the server does every so often on a thread of its own, and the `bootstrap.Ticking` layer does it: `marrow.Tick { name: "flush", every_ms: 10_000, immediately: false, at_shutdown: true }`. Every server process runs its own; for once across servers use the scheduler. An app that serves with `serve_broadcasting` runs no ticks. There is no `defer()`: Blood cannot run code after a response is sent, so queue a job.
 
-**One binary.** Views are compiled in already. `blood run -- embed` writes the files of `public/` and `lang/` into `embedded/files.blood`, so the next `blood build app.main -o app` carries them; hidden files (but for `public/.well-known/`), env files (`.env`, `.env.*`, `*.env`) and links are never taken, and `embed` names what it skipped. The program writes them out where it starts, replacing files it wrote itself, removing those it no longer carries, and leaving ones changed since (recorded in `storage/embedded.txt`; a program that carries nothing removes nothing). A file it found already identical is not its own, so it is neither replaced nor removed later. A record written before this rule cannot tell the two apart: the files it lists are still replaced, but removed only after a newer program has written them. `embed --clear` empties it again; run `build` first if `public/islands/` should be included.
+**One binary.** Views are compiled in already. `marrow embed` writes the files of `public/` and `lang/` into `embedded/files.blood`, so the next `marrow build` carries them; hidden files (but for `public/.well-known/`), env files (`.env`, `.env.*`, `*.env`) and links are never taken, and `embed` names what it skipped. The program writes them out where it starts, replacing files it wrote itself, removing those it no longer carries, and leaving ones changed since (recorded in `storage/embedded.txt`; a program that carries nothing removes nothing). A file it found already identical is not its own, so it is neither replaced nor removed later. A record written before this rule cannot tell the two apart: the files it lists are still replaced, but removed only after a newer program has written them. `embed --clear` empties it again; run `build` first if `public/islands/` should be included.
 
 Apps made earlier: copy `bootstrap/`, `configuration/` and `embedded/`, and the lines that use them from `main.blood`, `routes/web.blood` and `console/commands.blood`.
 
 ## Flags, commands, pages and languages
 
-- `marrow.feature_enabled("name")`, switched with `blood run -- feature:on name`. Needs `marrow.feature_migrations(n)`.
+- `marrow.feature_enabled("name")`, switched with `marrow feature:on name`. Needs `marrow.feature_migrations(n)`.
 - Per user or other scope: `marrow.feature_value("button", marrow.user_scope(id), || -> str { "blue" })` asks the closure once and keeps the answer (`feature_active` for on/off; `"false"` is inactive). Change it with `activate_feature`, `deactivate_feature`, `forget_feature`, `set_feature_everyone` (stored scopes only) or `feature:purge name`. Needs `marrow.feature_scope_migrations(n)`.
 - Guard a route with flags: `feature:a,b` answers 400 unless all are on, `feature.any:a,b` unless one is, and `feature.redirect:/upgrade,a` sends the visitor to `/upgrade` instead. The signed-in user's stored value (the guests' for a visitor) wins over the global switch; the middleware asks no resolver, so call `feature_active` first where one should decide. Needs both feature migrations.
 - In a test, `marrow.fake_feature("name")`, `fake_feature("name", false)` or `fake_feature_value("button", "red")` pins what every scope gets, without asking resolvers. It writes to the test's database.
-- Add your own commands in `console/commands.blood`, or with `marrow make:command`; `list()` there names them for `blood run -- list`, and a name it lacks is refused with a failure before anything is migrated. An app made earlier needs that `list()`, and the `// marrow:commands`, `// marrow:run` and `// marrow:jobs` markers, before the generators work.
+- Add your own commands in `console/commands.blood`, or with `marrow make:command`; `list()` there names them for `marrow list`, and a name it lacks is refused with a failure before anything is migrated. An app made earlier needs that `list()`, and the `// marrow:commands`, `// marrow:run` and `// marrow:jobs` markers, before the generators work.
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`. `Meta` and `PublicPage` also take `head: marrow.Head { .. }` for Open Graph, Twitter cards, `robots` and JSON-LD; see [head metadata](#head-metadata).
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
 - Set `SessionConfig { .., languages: marrow.languages(["en", "pl"]) }` and rejected forms and flash messages follow the visitor's choice, else `Accept-Language`. In `lang/pl.txt`, a rule's line is `validation.min_length=:Attribute: co najmniej :min` (or `validation.field.rule`), an upload's rules are `file_type` (`:values`) and `file_size` (`:max`, in bytes), a name is `validation.attributes.email=adres`, and any other message is keyed by its English text (`Signed out.=Wylogowano.`). Start translated messages with a capital. `session.t(key, values)` and `session.t_choice(key, count)` (`plik|pliki|plików`, `{0}`, `[5,*]`) translate your own pages. The built-in pages' headings and labels are keyed by their English text too (`Sign in=Zaloguj się`), as are an `abort`'s message and status name on `marrow.abort_page`. The 403, 404 and 500 pages of `http/errors.blood` are keyed the same way (`Not found=Nie znaleziono`). The sign-in pages' emails are translated too, into the account's saved language (see [Mail extras](#mail-extras)); `marrow.account_links` and token scope names stay English.
@@ -1575,11 +1557,11 @@ marrow.query("posts").select(["user_id"]).select_count("total").select_sum("view
 
 ## Migrations and failed jobs
 
-- `blood run -- migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**. It can reverse creating a table or index, adding a column, a named constraint (`foreign`, `check`) and renaming; a migration that drops or changes anything else is left for you.
+- `marrow migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**. It can reverse creating a table or index, adding a column, a named constraint (`foreign`, `check`) and renaming; a migration that drops or changes anything else is left for you.
 - In production, which is `APP_ENV=production` or no `APP_ENV` at all, `migrate:rollback`, `db:seed` and `queue:flush` ask before they run, and are refused where there is no terminal to ask at; `--force` skips the question. `migrate:fresh`, `migrate:reset` and `migrate:refresh` need `--force` everywhere. Guard your own destructive commands with `marrow.confirm_to_proceed(std.os.args())`. Unlike Laravel, `migrate` never asks. Apps made earlier get the rollback and flush guards on upgrading, and copy the `db:seed` branch from `starter/main.blood`.
 - **Upgrading:** an unset `APP_ENV` used to count as local development. Add `APP_ENV=local` to `.env` on your own machine, and name other environments that are not production, such as staging or CI. Without it the `APP_DEBUG` page and mail previews stay off too.
 - `migrate:rollback --step=3` undoes the last three, `migrate:reset --force` all of them, and `migrate:refresh [--step=N] --force` undoes and runs them again. All of them **delete data**. Unless every migration in range can be reversed, nothing changes and the command fails. Apps made earlier copy this branch from `starter/main.blood`.
-- `blood run -- migrate:fresh --force` **drops every table and view, with all their data**, and runs every migration again. Without `--force` it refuses and exits with a failure. Apps made earlier copy that branch, and `Unconfirmed`, from `starter/main.blood`.
+- `marrow migrate:fresh --force` **drops every table and view, with all their data**, and runs every migration again. Without `--force` it refuses and exits with a failure. Apps made earlier copy that branch, and `Unconfirmed`, from `starter/main.blood`.
 - `marrow make:migration <name> [column...]` adds a numbered file to `database/migrations/` and lists it. `create_tags name:string:unique` makes a table; `add_slug_to_posts slug:string:nullable:unique` adds columns, each of which must be nullable or have a default. Without columns, any other name gives a blank file whose line in `database/migrations.blood` is commented out until you have written it. It does not change your models: add the fields yourself.
 - `queue:failed` lists jobs that used up their tries. `queue:retry` queues all of them again, `queue:retry 4 9` those two. `queue:forget 4` deletes one for good and `queue:flush` all of them; `queue:flush --hours=48` only those that failed at least 48 hours ago, and `queue:prune-failed` (for cron) those older than a day, or `--hours=N`. A job on its last try that a worker still has is left out of all of these. Going by age needs `all.append_move(marrow.failed_time_migrations(n))` (one version); jobs that failed before it count as old. Apps made earlier copy the failed-jobs branch of `starter/main.blood`.
 
@@ -2090,7 +2072,7 @@ let result = marrow.Process.new("git", ["log", "-1"]).in_dir(repo).timeout(30).r
 
 ## Testing requests, responses, jobs and mail
 
-**One test.** A failure ends with a `rerun:` line naming the test in full, quoted: `blood test 'app.a visitor can register, sign out and sign in again' --engine native`. Copy the whole name, namespace and all. `blood test -k 'register'` runs every test whose name contains the text.
+**One test.** A failure ends with a `rerun:` line naming the test in full, quoted: `blood test 'app.a visitor can register, sign out and sign in again' --engine native`, which `marrow test` takes too. Copy the whole name, namespace and all. `marrow test -k 'register'` runs every test whose name contains the text.
 
 `marrow.tested(response)` wraps what `http.call` returned. Its assertions chain, and a failure says what was expected and what the response held instead: the status, `Location`, session errors and the start of the body, and, from `marrow.client()`, the request (`request: POST /posts`). Blood gives a helper no way to learn its caller's line, so the file and line shown are the framework's; the test's name and that request line say where to look.
 
@@ -2281,7 +2263,7 @@ if !errors.is_empty() { .. }
 
 `marrow.text_table(headers, rows)` returns the rows boxed, to write with `std.sys.Stdio`.
 
-**Help.** `blood run -- help migrate:fresh`, or `--help` after a built-in command, says what it takes and runs nothing. `help` with one of your commands, or `--help` after it, prints its line from `commands.list()` and runs nothing. A command that writes its own help with `marrow.signature` is named in the third argument: `marrow.help_for(std.os.args(), commands.list(), ["report:send"])` in `main.blood`.
+**Help.** `marrow help migrate:fresh`, or `--help` after a built-in command, says what it takes and runs nothing. `help` with one of your commands, or `--help` after it, prints its line from `commands.list()` and runs nothing. A command that writes its own help with `marrow.signature` is named in the third argument: `marrow.help_for(std.os.args(), commands.list(), ["report:send"])` in `main.blood`.
 
 **Progress.** `let bar = marrow.progress_bar(total)`, then `bar.advance()` for each step and `bar.finish()`. It draws on stderr; outside a terminal only `finish` writes.
 
@@ -2302,3 +2284,33 @@ Run in the app's folder. None overwrites a file, and a name is lowercase letters
 | `marrow make:seeder demo_accounts` | `database/seeders/demo_accounts.blood`, listed for `db:seed` |
 
 Apps made earlier get `help` by copying the `marrow.help_for` lines from `starter/main.blood`.
+
+## Contributing
+
+This part is for working on Marrow itself, in this repository; an app needs none of it.
+
+- `marrow/`: the framework: routing, validation, views, sessions and CSRF, accounts, database, cache, queues, scheduling, mail and testing.
+- `cli/` and `starter/`: the `marrow` command and the files `marrow new` writes.
+- `blog/`: an example app: a `Post` model on SQLite, a controller, views, migrations and tests.
+
+```bash
+blood pkg lock
+blood check
+blood test
+```
+
+The command carries the files of `starter/` and `marrow/` in `cli/bundle.blood`. After changing either, rebuild that file, check it, and build the command again (`blood run marrow_cli.main` runs the command from source, so it is never stale):
+
+```bash
+blood run marrow_cli.main -- bundle
+blood run marrow_cli.main -- bundle --check
+blood build marrow_cli.main -o ~/.blood/bin/marrow
+```
+
+### The example blog
+
+```bash
+cd blog && APP_ENV=local marrow serve
+```
+
+It listens on http://localhost:3000 and keeps its data in `blog.db` in the folder you run it from. Register at `/register` before writing posts. The blog comes without a `.env`, so without `APP_ENV=local` it counts as production, where `serve` needs `APP_KEY`.

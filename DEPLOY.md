@@ -6,18 +6,18 @@ Blood is pre-alpha and its cryptography is unaudited. Read [PARITY.md](PARITY.md
 
 Build with Blood 0.0.26, on the same operating system and CPU type as the server (cross-building has not been tried).
 
+In the app's folder:
+
 ```bash
-blood pkg lock
-blood test
-blood build app.main --release --opt 3 --lto full -o app
-./app build
+marrow test
+marrow build
 ```
 
-The last two flags made requests about 15% faster than a plain `blood build`. `--lto full` is slow to rebuild: in a new app on a busy 12-CPU Mac, a rebuild after a one-line change took over 7 minutes with it and under 30 seconds with `--lto thin`, whose binary was 6% larger (times on an idle machine are much shorter). Use `thin` while you try things out on a release build. Request speed with `thin` has not been measured, so ship `full`.
+`marrow build` locks the packages if the app has no `package.lock`, runs `blood build --release --opt 3 --lto full -o app`, then `./app build`. `--opt 3 --lto full` made requests about 15% faster than a plain `blood build`. `--lto full` is slow to rebuild: in a new app on a busy 12-CPU Mac, a rebuild after a one-line change took over 7 minutes with it and under 30 seconds with `--lto thin`, whose binary was 6% larger (times on an idle machine are much shorter). Use `marrow build --thin` while you try things out on a release build. Request speed with `thin` has not been measured, so ship `full`.
 
 `./app build` needs no database. It writes fixed public pages to `dist/` and compiles `islands/` into `public/islands/`; for islands it needs `blood` on the `PATH` (or `BLOOD`) and `wasm-ld` (`BLOOD_WASM_LD`) on the build machine. It exits with an error if a page cannot be prebuilt.
 
-Copy `app` to the server together with `public/`, any file your code reads as it runs (such as `resources/terms.pdf` attached with `marrow.attach_path`) and, if you use them, `lang/`, `dist/` and `database/schema/` (the dump `schema:dump` writes: a new database is made from it, so ship it if you have one, above all if you have removed old migrations). Or run `blood run -- embed` after `./app build` and build once more: the binary then carries `public/` and `lang/` (nothing else) and writes them out where it starts (see [One binary](README.md#settings-packages-ticks-and-one-binary)). **Run it, and every command, from that folder**: paths are relative to where it starts. Started elsewhere, it silently reads no `.env`, creates an empty `app.db` there (unless `DB_PATH` is absolute) and serves a site with no users or data.
+Copy `app` to the server together with `public/`, any file your code reads as it runs (such as `resources/terms.pdf` attached with `marrow.attach_path`) and, if you use them, `lang/`, `dist/` and `database/schema/` (the dump `schema:dump` writes: a new database is made from it, so ship it if you have one, above all if you have removed old migrations). Or run `marrow embed` after `marrow build` and then `marrow build` once more: the binary then carries `public/` and `lang/` (nothing else) and writes them out where it starts (see [One binary](README.md#settings-packages-ticks-and-one-binary)). **Run it, and every command, from that folder**: paths are relative to where it starts. Started elsewhere, it silently reads no `.env`, creates an empty `app.db` there (unless `DB_PATH` is absolute) and serves a site with no users or data.
 
 ## Settings
 
@@ -135,7 +135,7 @@ location @app {
 }
 ```
 
-A prebuilt page with an island also needs `script-src 'self' 'wasm-unsafe-eval'` in that policy. Run `./app build` again on every deploy. This configuration has not been tried.
+A prebuilt page with an island also needs `script-src 'self' 'wasm-unsafe-eval'` in that policy. Run `marrow build` (or, on the server, `./app build`) again on every deploy. This configuration has not been tried.
 
 ## Keep safe
 
