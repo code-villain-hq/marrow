@@ -482,7 +482,8 @@ pub fn roles() -> Vec<str> { [] }
 /// `abilities.gate().check(user, name)`. Add them with
 /// `gate.define("reports.view", reports_view)`, where `reports_view` is a
 /// function from a `marrow.User` to a `marrow.Access`, and hooks that run first
-/// with `gate.before(..)`.
+/// with `gate.before(..)`. The policies of `make:resource` models ask this gate
+/// too, as "posts.view", "posts.create", "posts.change" and "posts.delete".
 pub fn gate() -> marrow.Gate {
     let gate = marrow.Gate.new()
     // marrow:abilities
@@ -1556,6 +1557,11 @@ pub fn Gate.define(mut g: Gate, name: str, decide: fn(User) -> Access) {
 /// Runs before every decision for a signed-in user, as Laravel's `before`:
 /// `.Some(true)` allows, `.Some(false)` denies and `.None` leaves the ability
 /// to decide. Hooks run in the order added, and the first to answer wins.
+///
+/// An allow wins over a `.NotFound` too, as in Laravel Rust, where the policy
+/// is then not asked: answer `.Some(true)` only for someone who may know that
+/// the record is there. A deny leaves a `.NotFound` a 404, so that it does not
+/// tell of the record.
 pub fn Gate.before(mut g: Gate, hook: fn(User, str) -> Option<bool>) {
     g.hooks.push(hook)
 }
@@ -1597,28 +1603,39 @@ pub fn Gate.has(g: Gate, name: str) -> bool {
     false
 }
 
+/// What a `before` hook's answer makes of `decided`: a refusal does not turn a
+/// hidden record into one that is known to be there.
+fn before_answer(allowed: bool, decided: Access) -> Access {
+    if !allowed && decided == .NotFound { return .NotFound }
+    access_if(allowed)
+}
+
 /// What the named ability says of `user`. A guest is denied, and so is
 /// everyone for a name nothing defines, whatever `before` says.
 pub fn Gate.check(g: Gate, user: Option<User>, name: str) -> Access {
     let .Some(found) = user else { return access_if(false) }
     for ability in g.abilities {
         if ability.name != name { continue }
-        if g.hooked(found, name) is .Some(allowed) { return access_if(allowed) }
         let decide = ability.decide
+        if g.hooked(found, name) is .Some(allowed) {
+            return if allowed { .Allow } else { before_answer(false, decide(found)) }
+        }
         return g.afterwards(found, name, decide(found))
     }
     access_if(false)
 }
 
 /// `before`, then `otherwise`, then `after`: for a policy of a model, or a
-/// decision that asked the database. A guest gets `otherwise`.
+/// decision that asked the database. A guest gets `otherwise`. The policies
+/// `make:resource` writes call it with "posts.view", "posts.create",
+/// "posts.change" and "posts.delete", by table.
 ///
 ///     pub fn Post.can_change(post: Post, user: Option<marrow.User>) -> marrow.Access {
 ///         abilities.gate().decide(user, "posts.change", marrow.owner_access(user, post.user_id))
 ///     }
 pub fn Gate.decide(g: Gate, user: Option<User>, name: str, otherwise: Access) -> Access {
     if user is .Some(found) {
-        if g.hooked(found, name) is .Some(allowed) { return access_if(allowed) }
+        if g.hooked(found, name) is .Some(allowed) { return before_answer(allowed, otherwise) }
         return g.afterwards(found, name, otherwise)
     }
     otherwise.clone()
@@ -28856,6 +28873,42 @@ pub fn next_background_job(stop: std.sync.Atomic<bool>, queue: str = BACKGROUND_
         std.sys.Clock.sleep(std.time.Duration { ns: BACKGROUND_IDLE_NS.to_i64() })
     }
     .None
+}
+"## },
+        File { path: "vendor/marrow/queue/connection.blood", text: r##"namespace marrow
+
+// The `sync` queue driver, chosen with `QUEUE_CONNECTION`.
+
+/// A job run at once on the `sync` connection did not work.
+pub struct SyncJobFailed {
+    pub name: str
+    pub reason: str
+}
+
+/// Whether `QUEUE_CONNECTION` is "sync". Anything else is the database queue.
+pub fn sync_queue() -> bool needs { std.sys.Env, std.sys.Fs } {
+    setting("QUEUE_CONNECTION", "database") == "sync"
+}
+
+/// `dispatch`, unless `QUEUE_CONNECTION=sync`: then `handle` runs the job here
+/// and now, as Laravel's `sync` connection does. The delay is ignored, it is
+/// tried once, nothing is recorded in `failed` jobs and no queue event is
+/// called; a job that fails is `SyncJobFailed`.
+///
+///     marrow.dispatch_or_run("report", "7", { job => jobs.handle(job) })?
+///
+/// A sync job never runs for writes that may yet be rolled back: inside a
+/// transaction this fails with `sql.Error.Transaction`. Name the work with
+/// `work.after_commit` in `marrow.transaction` and call this from its `run`.
+/// A plain `dispatch`, mail and notifications are queued whatever the setting.
+pub fn dispatch_or_run<E>(name: str, payload: str, handle: (Job) -> Option<str> fails E, delay: i64 = 0) needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, SyncJobFailed, E } {
+    if !sync_queue() {
+        dispatch(name, payload, delay)?
+        return
+    }
+    if in_transaction()? { fail sql.Error.Transaction }
+    let job = Job { id: 0, name: name.clone(), payload: payload.clone(), attempts: 1, max_tries: 1, backoff: "", unique_key: "", chain: "", batch: 0 }
+    if handle(job)? is .Some(reason) { fail SyncJobFailed { name: name.clone(), reason: reason.clone() } }
 }
 "## },
         File { path: "vendor/marrow/queue/control.blood", text: r##"namespace marrow
