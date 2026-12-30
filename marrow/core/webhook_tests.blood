@@ -1,0 +1,75 @@
+namespace marrow
+
+/// Answers one post on `listener` with `status`, and gives back what it was
+/// sent.
+fn fake_webhook(listener: std.os.Fd, status: str) -> str needs { std.sys.Net } {
+    try {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let heard = std.bytes.Bytes.new()
+        while std.sys.Net.recv(peer, mut heard)? > 0 {
+            if std.text.from_utf8_lossy(heard.view_of()).ends_with("\"}") { break }
+        }
+        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 $status\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").view_of())?
+        std.text.from_utf8_lossy(heard.view_of())
+    } catch {
+        std.sys.IoError { .. } => "nothing"
+    }
+}
+
+test "errors wait for the webhook, secrets blanked, and are posted until it takes them" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("marrow-webhook")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let key = "0123456789abcdef-the-app-key-value"
+        let log = LogOptions { stderr: false, webhook: true, webhook_url: "http://127.0.0.1:$port/hook/T0P", webhook_listed: true, path: std.test.TempDir.path(dir).clone(), secrets: [key.clone()], service: "shop" }
+        provide { Logger(log, LogContext {}) } {
+            std.Log.info("quiet")
+            std.Log.error("<!channel> boom with $key", [.Str("password", "swordfish")])
+            std.Log.error("second")
+        }
+        // Nothing is sent by logging itself.
+        assert std.sys.Fs.exists(log.webhook_spool())?
+
+        // A webhook that is busy gets the same lines again.
+        let first: str = scope {
+            let server = fork { fake_webhook(listener, "429 Too Many Requests") }
+            export_telemetry(log)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert first.starts_with("POST /hook/T0P ")
+        let second: str = scope {
+            let server = fork { fake_webhook(listener, "200 OK") }
+            export_telemetry(log)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert second.contains("{\"text\":\"[shop] ") && second.contains("&lt;!channel&gt; boom with [redacted]")
+        assert second.contains("second") && !second.contains("quiet")
+        assert !second.contains(key) && !second.contains("swordfish")
+        assert std.sys.Fs.list(std.test.TempDir.path(dir))?.len() == 0
+    }
+}
+
+/// Whether the log settings `vars` are taken.
+fn webhook_setting(vars: Vec<(str, str)>) -> Option<LogOptions> {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(vars) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }), std.sys.MemFs, std.sys.Stdio.Null } {
+        try { .Some(log_options()?) } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+    }
+}
+
+test "the webhook takes an https address, or one HTTP_ALLOW lists" {
+    let channel = ("LOG_CHANNEL", "stderr,webhook")
+    assert webhook_setting([channel.clone()]) is .None
+    assert webhook_setting([channel.clone(), ("LOG_WEBHOOK_URL", "http://hooks.test/a")]) is .None
+    assert webhook_setting([channel.clone(), ("LOG_WEBHOOK_URL", "not an address")]) is .None
+    assert webhook_setting([channel.clone(), ("LOG_WEBHOOK_URL", "https://hooks.test/a")]) is .Some(log) && log.webhook && !log.webhook_listed && log.webhook_min == .Error && log.wants(.Error) && log.secrets.contains("https://hooks.test/a")
+    assert webhook_setting([channel.clone(), ("LOG_WEBHOOK_URL", "http://127.0.0.1:4100/a"), ("HTTP_ALLOW", "http://127.0.0.1:4100"), ("LOG_WEBHOOK_LEVEL", "warn")]) is .Some(local) && local.webhook_listed && local.webhook_min == .Warn
+    // Without the channel the address is not read.
+    assert webhook_setting([("LOG_WEBHOOK_URL", "nonsense")]) is .Some(off) && !off.webhook
+}
