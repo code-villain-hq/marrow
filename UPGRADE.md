@@ -22,6 +22,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **Route table mistakes** need no edit. A table the server would refuse now also fails `./app build` and `marrow dev`, and `protect_reads` of a resource that is not mounted is refused where it was ignored: remove the line, or fix the name. `marrow dev` needs the rebuilt `marrow` command and the `route:list` branch in `main.blood` for this; without them the server still says why when it starts.
 
+**Catch a mistyped middleware name at start** (optional): add `pub fn names() -> Vec<str>` from `starter/http/middleware/app.blood` to `http/middleware/app.blood`, list in it every name of your own that `run` handles (`"tenant"` for `tenant:north`, those of packages included), and end `routes.table()` with `r.own_middleware(middleware.names())`. Without these an app works as before.
+
 **Faster, smaller starts:** in `serve` of `main.blood`, pass `build: marrow.serving_identity()` in place of `marrow.build_identity()` (`build` keeps the latter), and put the `start_again` loop inside `if marrow.needs_wal_switch(path) { ... }`, as in a new app. Without these edits an app works as before.
 
 **A faster start on SQLite:** copy the `serve` lines of `main.blood` from `let path` through the opening of the pool with `readers` from a new app: a database that is already there is then migrated on the serving pool, not on one of its own that is closed again. Without the edit an app works as before.
