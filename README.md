@@ -24,6 +24,7 @@ Build the `marrow` command once, from this folder:
 
 ```bash
 blood build marrow_cli.main -o ~/.blood/bin/marrow
+export PATH="$HOME/.blood/bin:$PATH"   # add to your shell profile too
 ```
 
 Then, anywhere:
@@ -67,7 +68,7 @@ marrow dev
 
 It runs the server and `queue:work`, and watches the `.blood` files, `lang/*.json` and `package.lock` (not hidden folders, `public/`, `storage/`, `dist/` or `target/`). After a change it runs `blood check`, then `blood build --dev`, then `migrate` with the new build, and only then restarts both. If one of the three fails, its message is shown and the last good build keeps serving. An error in a test file fails the check too. Ctrl+C stops everything it started.
 
-Set `APP_KEY` to stay signed in across restarts, and restart `marrow dev` after changing `.env`. Files in `public/` are read as they are. Islands still need `./app build`, the scheduler `blood run -- schedule:work`, and the browser a reload by hand.
+Set `APP_KEY` to stay signed in across restarts, and restart `marrow dev` after changing `.env`. Files in `public/` are read as they are. Islands still need `blood run -- build`, the scheduler `blood run -- schedule:work`, and the browser a reload by hand.
 
 ## Run the example
 
@@ -617,7 +618,7 @@ Code that dispatches lists `marrow.Events` in its `needs`, and so does everythin
 
 The server can push events to open pages on public, private and presence channels, over [server-sent events](https://developer.mozilla.org/docs/Web/API/EventSource) or WebSockets (presence needs WebSockets). It is off until three things are done.
 
-1. Add the table to `database/migrations.blood`, at a version higher than every one in your list, as the last line: `all.append_move(marrow.broadcast_migrations(33))` in a new app, whose list ends at 32; one that has resources is past 100.
+1. Add the table to `database/migrations.blood`, after the last `marrow.` line: `all.append_move(marrow.broadcast_migrations(36))`. A new app's list ends at 35. Marrow's numbers stay below 101, where your own start, and `migrate` runs this one even after yours have run.
 2. Say who may listen to private channels, and who may join presence channels. `channel` is the name without `private-` or `presence-`, and anything not allowed is refused:
 
 ```blood
@@ -995,8 +996,8 @@ An error nothing handled goes to the report hook, `errors.Reporter` in `http/err
 ```
 let reports: marrow.ReportThrottle = marrow.ReportThrottle.new(5)
 defer { marrow.ReportThrottle.close(move reports) }
-// in through_global(.., reports: marrow.ReportThrottle):
-.None => provide { marrow.ThrottledReports(reports) } { answer(mut req, config, pages) }
+// in through_global(.., table: marrow.Routes, reports: marrow.ReportThrottle):
+.None => provide { marrow.ThrottledReports(reports) } { answer(mut req, config, pages, table) }
 ```
 
 It is off unless you add this. It counts in this process only.
@@ -1569,7 +1570,7 @@ marrow.query("posts").select(["user_id"]).select_count("total").select_sum("view
 
 - `blood run -- migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**. It can reverse creating a table or index, adding a column, a named constraint (`foreign`, `check`) and renaming; a migration that drops or changes anything else is left for you.
 - In production, which is `APP_ENV=production` or no `APP_ENV` at all, `migrate:rollback`, `db:seed` and `queue:flush` ask before they run, and are refused where there is no terminal to ask at; `--force` skips the question. `migrate:fresh`, `migrate:reset` and `migrate:refresh` need `--force` everywhere. Guard your own destructive commands with `marrow.confirm_to_proceed(std.os.args())`. Unlike Laravel, `migrate` never asks. Apps made earlier get the rollback and flush guards on upgrading, and copy the `db:seed` branch from `starter/main.blood`.
-- **Upgrading: an unset `APP_ENV` is now production** (it used to count as local development). On your own machine add `APP_ENV=local` to `.env`; elsewhere that is not production, such as staging or CI, set `APP_ENV` to its name or pass `--force`. Without it, the commands above ask or refuse, and the `APP_DEBUG` page and mail previews stay off.
+- **Upgrading:** an unset `APP_ENV` used to count as local development. Add `APP_ENV=local` to `.env` on your own machine, and name other environments that are not production, such as staging or CI. Without it the `APP_DEBUG` page and mail previews stay off too.
 - `migrate:rollback --step=3` undoes the last three, `migrate:reset --force` all of them, and `migrate:refresh [--step=N] --force` undoes and runs them again. All of them **delete data**. Unless every migration in range can be reversed, nothing changes and the command fails. Apps made earlier copy this branch from `starter/main.blood`.
 - `blood run -- migrate:fresh --force` **drops every table and view, with all their data**, and runs every migration again. Without `--force` it refuses and exits with a failure. Apps made earlier copy that branch, and `Unconfirmed`, from `starter/main.blood`.
 - `marrow make:migration <name> [column...]` adds a numbered file to `database/migrations/` and lists it. `create_tags name:string:unique` makes a table; `add_slug_to_posts slug:string:nullable:unique` adds columns, each of which must be nullable or have a default. Without columns, any other name gives a blank file whose line in `database/migrations.blood` is commented out until you have written it. It does not change your models: add the fields yourself.
@@ -1617,36 +1618,7 @@ Needs `marrow.queue_migrations(n)` (two versions); apps made earlier must add it
 - **Debounced.** `marrow.dispatch_debounced("index", id, id, marrow.JobOptions { delay: 30 }, 300)` replaces a waiting job of the same name and id, so only the last of a burst runs; the last argument bounds how long a burst can put it off. Needs `queue_migrations`.
 - **At once.** `marrow.dispatch_sync("report", "7", { job => jobs.handle(job) })` runs the handler in the caller and records nothing.
 - **Batches.** `marrow.add_to_batch(id, jobs)` adds to a batch that has not ended or been cancelled; `batch.progress()`, `processed()`, `is_finished()`, `is_cancelled()`.
-- **Background (after the response).** Dispatch with `marrow.JobOptions { queue: marrow.BACKGROUND_QUEUE }` and `serve` works that queue on a thread of its own (new apps have this). Earlier apps add, in `main.blood` around `marrow.serve(options)?` in `serve_app`:
-
-```
-let stop = std.sync.Atomic.new<bool>(false)
-scope {
-    let worker = fork { work_background(stop) }
-    defer {
-        stop.store(true, std.sync.Ordering.SeqCst)
-        std.tasks.Task.join_ok(move worker)
-    }
-    marrow.serve(options)?
-}
-```
-
-with
-
-```
-fn work_background(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Stdio, std.sys.Clock } {
-    while marrow.next_background_job(stop) is .Some(job) {
-        let recorded: Option<()> = try record_background(job)
-        if recorded is .None { std.sys.Stdio.eprintln("background job ${job.id} could not be recorded") }
-    }
-}
-
-fn record_background(job: marrow.Job) needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
-    if marrow.refuse_background(job)? is .None {
-        let _ = marrow.settle_job(job, jobs.handle(job))?
-    }
-}
-```
+- **Background (after the response).** Dispatch with `marrow.JobOptions { queue: marrow.BACKGROUND_QUEUE }` and `serve` works that queue on a thread of its own (new apps have this). Earlier apps copy `work_with`, `work_background`, `record_background` and the thread around `marrow.serve` in `serve_app` from `starter/main.blood`.
 
 The jobs stay in the table until they run. A thread cannot share `std.sys.Env`, so a handler run here reads a copy of the settings taken when the server started; a job's `timeout` is not enforced. `marrow.refuse_background` fails a mail, notification or encrypted job on that queue at once, saying why, instead of letting it use up its tries.
 
@@ -1751,7 +1723,7 @@ pub fn order(mut flow: marrow.Flow) -> str needs { sql.Db, std.sys.Clock } {
 }
 ```
 
-- Opt in: add `all.append_move(marrow.workflow_run_migrations(n))` (two versions; also `workflow_migrations` and `queue_migrations`) and, in `jobs/handle.blood`, `if job.name == marrow.WORKFLOW_JOB { return marrow.run_workflow(job, { flow => if flow.name == "order" { workflows.order(mut flow) } else { flow.unknown() } }) }`, adding `sql.Db` and `std.sys.Clock` to `handle`'s `needs`. A queue worker moves runs along.
+- Opt in: add `all.append_move(marrow.workflow_run_migrations(n))` (two versions; also `workflow_migrations` and `queue_migrations`; a new app has those two, so `n` is 36, or 37 if the broadcast table holds 36) and, in `jobs/handle.blood`, `if job.name == marrow.WORKFLOW_JOB { return marrow.run_workflow(job, { flow => if flow.name == "order" { workflows.order(mut flow) } else { flow.unknown() } }) }`, adding `sql.Db` and `std.sys.Clock` to `handle`'s `needs`. A queue worker moves runs along.
 - `marrow.start_workflow("order", input, marrow.WorkflowOptions { tries: 3, lease: 300 })` returns the run's id. `find_workflow`, `list_workflows`, `cancel_workflow`, `signal_workflow(id, "approval", payload)`, `retry_workflow`, `recover_workflows` and `prune_workflows` manage runs. Once those migrations are added, new apps have the commands `workflow:list [status]`, `show`, `cancel`, `retry`, `signal <id> <name> [payload]`, `recover` and `prune [hours]`; an app made earlier calls `marrow.workflow_command(std.os.args())` for them from `main.blood`.
 - A step returns `.Ok(result)` or `.Err(reason)`. `.Err` is tried again after 10 seconds, then 20 and so on; after `tries` the run is `failed`, and `retry_workflow` carries on from that step.
 - What runs more than once: the code between steps runs on every pass, so keep effects inside steps. A `step` runs at least once: if its worker stops after it acted and before it was recorded, or it takes longer than `lease` seconds and another worker takes over, it runs again, so give outside services a key such as `"${flow.id}:charge"`. A `transaction` step's database writes are committed with its record, so they happen exactly once.
@@ -2222,7 +2194,7 @@ assert marrow.database_count("posts")? == 3
 - `login` and `logout` (also `invalidate`) change the CSRF token. `session.regenerate()` changes it and keeps everything. A copy of an earlier cookie keeps its old token until it expires; ending its sign-in at `/sessions` ends it. A handler that calls it needs `std.sys.Random` in its `needs` and in those of `dispatch`.
 - After a rejected form, `session.remember(..)` keeps the errors and input and `session.old(..)` brings them back.
 - Every write needs the session's token: add `marrow.csrf_field(session.token())` to each form, or send an `X-CSRF-Token` header.
-- The blog sends the cookie over plain HTTP for localhost. Set `secure: true` in `SessionConfig` behind HTTPS.
+- The blog sends the cookie over plain HTTP for localhost. A new app sends it over HTTPS only with `APP_HTTPS=true`; in the blog, set `secure: true` in `SessionConfig`.
 
 ## Encryption and key rotation
 
@@ -2234,7 +2206,7 @@ if secrets is .Some(e) {
 }
 ```
 
-Keep the result in a `TEXT` column; there is no encrypted column type, so encrypt before writing and decrypt after reading. The first argument names the place and is authenticated: a value copied to another row or column does not open there.
+Keep the result in a `TEXT` column; encrypt before writing and decrypt after reading, or make the model's field a [`marrow.Encrypted`](#hidden-columns-fill-hooks-and-casts). The first argument names the place and is authenticated: a value copied to another row or column does not open there.
 
 To replace `APP_KEY`, set the new one and list the old one in `APP_PREVIOUS_KEYS` (comma-separated, each at least 32 bytes). Sessions, signed URLs, verification links, two-factor secrets and encrypted values made with a previous key are still read; everything new is written with the current key. A two-factor secret moves to the current key when next used. Your own columns move only when you write them again, so keep the old key listed until then. Never list a key that leaked: whoever holds it could still make sessions and links.
 
