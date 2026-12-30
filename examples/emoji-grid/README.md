@@ -17,7 +17,7 @@ APP_ENV=local blood run emoji_grid.main    # http://localhost:3000
 
 Open the address in two browsers (or a window and a private window) and click.
 
-Settings, all optional: `APP_PORT` (3000), `DB_PATH` (`grid.db`, created and migrated at start). Outside `APP_ENV=local` set `APP_KEY` (32 characters or more), `APP_URL` to the address visitors use, and `APP_HTTPS=true` behind HTTPS.
+Settings, all optional: `APP_PORT` (3000), `DB_PATH` (`grid.db`, created and migrated at start). Outside `APP_ENV=local` set `APP_KEY` (32 characters or more), `APP_URL` to the address visitors use, and `APP_HTTPS=true` behind HTTPS. Behind your own reverse proxy, set `APP_TRUST_PROXY=true` so that each address has its own limit; the proxy must set `X-Forwarded-For`, or visitors could name any address they like.
 
 ## Test it
 
@@ -46,7 +46,8 @@ blood test --timeout 300 examples/emoji-grid
 ## Limits
 
 - Only the 16 emoji of the palette can be written, so the shared page cannot be used to publish text.
-- A visitor may change 20 cells in 10 seconds and all visitors together 300. Visitors are told apart by their session, so one who drops cookies is held only by the second limit and can use it up for everyone.
+- In 10 seconds one session may change 20 cells, one address 60 and all visitors together 300. An IPv6 /64 counts as one address.
+- Addresses are known only with `APP_TRUST_PROXY=true`. Without it, a host that drops its cookie for each new session is held only by the limit of 300, and can use it up so that nobody else can write. Put a public copy behind a proxy. Even then, five addresses together can use it up.
 - Guests may fill at most half of `BROADCAST_CONNECTIONS` streams (500 open pages by default). A browser refused a stream does not try again until reloaded.
 - Without JavaScript the grid can be read, not changed.
-- `marrow.auth_routes` is what declares `/broadcasting`, so the sign-in pages exist too, though nothing links to them.
+- There are no accounts: `marrow.broadcast_routes` declares `/broadcasting` without the sign-in pages.
