@@ -1700,7 +1700,18 @@ models.Post.query().cursor_page_text<models.Post>(asked, 20, { p => p.id.clone()
 
 Also `load_below_keys`, `load_linked` and `load_via` (two kinds of key), `load_with_pivot_linked`, `of_with_pivot_linked`, `Select.load_keys`, `count_keys`, `load_through_keys`, `chunk_by_key`, `cursor_window_text`, `sync_keys`, `sync_keys_with`, `toggle_keys`, `KeyTally`, `TextChoice` with `select_field_text`, `within_keys` and `next_number`. `Select.keyed_by("code")` names a key column other than `id`; put it in the model's `query()`, and `latest`, cursors and relationships use it. `cursor_page_by`, `update_or_create` and `next_id` still need a numbered `id`.
 
-**Generated resources** take `primary=uuid` (version 7) or `primary=ulid`: `marrow make:resource story title:string primary=uuid`. The `id` column is then text, made by the model when the record is saved, and both kinds sort by the time they were made. A later `story:references` or `make:pivot` sees the key in the model and uses text for that column, in routes, forms, the API, factories and tests; a pivot may link a text key to a numbered one, and its `sync` and `toggle` then return `marrow.KeyChanges`. Add `primary=` when the resource is made: an existing table is not converted. It cannot be combined with `route_key=`, and other names for the key, keys that are your own text and composite keys are not generated. The generated upload test is left out of a resource that points at a text key.
+**Generated resources** take `primary=uuid` (version 7) or `primary=ulid`: `marrow make:resource story title:string primary=uuid`. The `id` column is then text, made by the model when the record is saved, and both kinds sort by the time they were made. A later `story:references` or `make:pivot` sees the key in the model and uses text for that column, in routes, forms, the API, factories and tests; a pivot may link a text key to a numbered one, and its `sync` and `toggle` then return `marrow.KeyChanges`. Add `primary=` when the resource is made: an existing table is not converted. It cannot be combined with `route_key=`. The generated upload test is left out of a resource that points at a text key.
+
+**A named key** is `primary=column:kind`, where the kind is `text`, `uuid` or `ulid`:
+
+```
+marrow make:resource plan title:string primary=code:text
+marrow make:resource doc title:string primary=uid:uuid
+```
+
+The column is the table's primary key. Beside it the table has `id`, a column the database computes from it, and `record.id` reads the same value: routes, references (`plan_id`), pivots and relationships use `id`, so they work as with any text key. With `text` the key is yours: a required, unique field of the create form (letters, digits, `-` and `_`), which `primary=` adds itself. It never changes afterwards: a form or API request that sends another value is refused, and `update` and `change` keep the old one. With `uuid` or `ulid` the model makes it, as `primary=uuid` does. Lists order by the key, so a `text` key sorts them alphabetically rather than by age. A renamed integer key is not generated.
+
+A model has one key, as in Laravel Rust, so composite model keys are not generated; a composite primary key belongs to a table (`where_key`, above) and to the join table `make:pivot` writes.
 
 ### Relationships
 
