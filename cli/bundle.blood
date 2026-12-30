@@ -68,7 +68,7 @@ Other commands: `marrow migrate:status`, `migrate:rollback [--step=N]`, `migrate
 
 Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource, add `cursor` to page its list by cursor and `soft_deletes` to keep deleted rows. Models have `factory(count, user_id)` for tests and seeders.
 
-Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS` (unset, on when `APP_URL` starts with `https://`), `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `DB_PATH`. SQLite is used unless `DB_CONNECTION=pgsql` and `DB_URL=postgres://user:password@host:5432/database` are set. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`marrow user:admin <email>`). Each generated model has a policy (`can_view`, `can_create`, `can_change`, `can_delete`); before `can_view` refuses anyone, make the model's `open()` return false so its pages are no longer shared.
+Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS` (unset, on when `APP_URL` starts with `https://`), `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `DB_PATH`, `HTTP_ALLOW` (your own services that handlers may call, such as `http://127.0.0.1:4100`; other outgoing requests go to public HTTPS only). SQLite is used unless `DB_CONNECTION=pgsql` and `DB_URL=postgres://user:password@host:5432/database` are set. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`marrow user:admin <email>`). Each generated model has a policy (`can_view`, `can_create`, `can_change`, `can_delete`); before `can_view` refuses anyone, make the model's `open()` return false so its pages are no longer shared.
 "## },
         File { path: "app.blood", text: r##"namespace app
 
@@ -87,7 +87,7 @@ layer App.Pages: marrow.Pages needs { sql.Db } {
 
 /// The application: sessions, CSRF protection and security headers around
 /// sign-in and the web routes.
-pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     // With the pages `./app build` rendered, those still current.
     let pages: marrow.PageCache = marrow.PageCache.for_server(config)
     defer { marrow.PageCache.close(move pages) }
@@ -133,11 +133,12 @@ fn environment(config: marrow.SessionConfig) -> std.sys.EnvMap {
 fn without_environment(config: marrow.SessionConfig) -> marrow.SessionConfig {
     let bare = config.clone()
     bare.environment = []
-    bare
+    // The account menu links to API tokens only if a route takes one.
+    bare.for_routes(routes.table())
 }
 
 /// `answer` inside the global middleware of http/middleware.
-fn through_global(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache, table: marrow.Routes) -> http.Response needs { sql.Db, std.Log, marrow.Context, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } {
+fn through_global(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache, table: marrow.Routes) -> http.Response needs { sql.Db, http.Client, std.Log, marrow.Context, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } {
     let names = middleware.global()
     let passed: u64 = 0
     let refused: Option<http.Response> = .None
@@ -148,7 +149,11 @@ fn through_global(mut req: http.Request, config: marrow.SessionConfig, pages: ma
     }
     let response = match refused {
         .Some(refusal) => marrow.secure(refusal)
-        .None => answer(mut req, config, pages, table)
+        // `r.require_sign_in()` in routes/web.blood closes the app to guests.
+        .None => match marrow.sign_in_wall(req, config, table) {
+            .Some(guest) => marrow.secure(errors.respond(req, config, guest))
+            .None => marrow.behind_wall(table, answer(mut req, config, pages, table))
+        }
     }
     let public = marrow.is_public(response)
     while passed > 0 {
@@ -158,7 +163,7 @@ fn through_global(mut req: http.Request, config: marrow.SessionConfig, pages: ma
     marrow.after_global(public, response)
 }
 
-fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache, table: marrow.Routes) -> http.Response needs { sql.Db, std.Log, marrow.Context, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } {
+fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache, table: marrow.Routes) -> http.Response needs { sql.Db, http.Client, std.Log, marrow.Context, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } {
     // The API has no session or cookie: it signs in by token alone.
     let requested = std.text.from_utf8_slice(req.path()) ?? "/"
     if requested.starts_with("/api/") {
@@ -255,6 +260,18 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
             std.os.Errno { .. } => {
                 marrow.report_error(config, "no random bytes")
                 marrow.failed(req, config, "no random bytes")
+            }
+            // An outgoing request a handler did not catch. The address is
+            // logged without its query, where keys tend to be.
+            http.ClientError.Request { url, kind, .. } => {
+                let why = "request to ${marrow.without_query(url)} failed: $kind"
+                marrow.report_error(config, why)
+                marrow.failed(req, config, why)
+            }
+            http.ClientError.Response { url, status, .. } => {
+                let why = "request to ${marrow.without_query(url)} failed: status $status"
+                marrow.report_error(config, why)
+                marrow.failed(req, config, why)
             }
             e => {
                 marrow.report_error(config, "$e")
@@ -901,11 +918,11 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         if marrow.postgres_url()? is .Some(url) {
             let pool = open_pool(url, marrow.lanes_asked(std.os.args()))?
             defer sql.pg.Pool.close(move pool)
-            provide { sql.pg.Pooled(pool), marrow.Postgres } { run_console(command)? }
+            provide { sql.pg.Pooled(pool), marrow.Postgres, marrow.AllowHosts(marrow.allowed_hosts()?) } { run_console(command)? }
             return
         }
         marrow.note_new_database(marrow.setting("DB_PATH", "app.db"))
-        provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{ busy_ms: busy_wait(command) }) } { run_console(command)? }
+        provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{ busy_ms: busy_wait(command) }), marrow.AllowHosts(marrow.allowed_hosts()?) } { run_console(command)? }
     }
 }
 
@@ -958,16 +975,19 @@ fn build_data() -> str needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, s
 }
 
 /// Serves the web application on the database already provided.
-fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs { sql.Db, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError, http.RouteConflict, sql.Error, marrow.BuildRefused } {
+fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs { sql.Db, http.Client, http.HostLookup, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError, http.RouteConflict, sql.Error, marrow.BuildRefused, marrow.BadSetting } {
     bootstrap.boot()?
     // A page that names a table that is not there would never be kept right:
     // refuse to start.
     marrow.check_page_reads(routes.table())?
+    // Outgoing requests go to public HTTPS addresses, and to the origins
+    // `HTTP_ALLOW` lists. Read before the signal watcher: it can fail.
+    let allowed = marrow.allowed_hosts()?
     // Watched before "warmed" is said and before any thread starts, so that a
     // SIGTERM from then on lets the server drain.
     let signals = marrow.stop_signals()?
     let log = config.log.clone()
-    provide { App.Web(config) } {
+    provide { marrow.AllowHosts(allowed), App.Web(config) } {
         // Which other sites' scripts may call `/api/`: see README, "CORS".
         provide { marrow.CrossOrigin(marrow.Cors {}) } {
             // Build the public pages now, so nobody waits for it.
@@ -1735,10 +1755,18 @@ pub fn index() -> html.Html {
 /// token. A route asks for a signed-in user with the "token" middleware, which
 /// reads `Authorization: Bearer <token>`; see routes/web.blood. Add
 /// "scope:<name>" after it for a route that only some tokens may use.
-pub fn handle(mut req: http.Request, config: marrow.SessionConfig, built: marrow.Routes) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } {
+pub fn handle(mut req: http.Request, config: marrow.SessionConfig, built: marrow.Routes) -> http.Response needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } {
     if http.unmatched_response(req) is .Some(answer) { return marrow.api_error(answer.status, "not found") }
     try { dispatch(mut req, config, built)? } catch {
         marrow.Abort { status, message, errors, failure } => marrow.failed_response(req, config, status, message, errors, failure)
+        http.ClientError.Request { url, kind, .. } => {
+            marrow.report_error(config, "request to ${marrow.without_query(url)} failed: $kind")
+            marrow.api_error(500, "server error")
+        }
+        http.ClientError.Response { url, status, .. } => {
+            marrow.report_error(config, "request to ${marrow.without_query(url)} failed: status $status")
+            marrow.api_error(500, "server error")
+        }
         e => {
             marrow.report_error(config, "database error: $e")
             marrow.api_error(500, "server error")
@@ -1746,7 +1774,7 @@ pub fn handle(mut req: http.Request, config: marrow.SessionConfig, built: marrow
     }
 }
 
-fn dispatch(mut req: http.Request, config: marrow.SessionConfig, built: marrow.Routes) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort } {
+fn dispatch(mut req: http.Request, config: marrow.SessionConfig, built: marrow.Routes) -> http.Response needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort, http.ClientError } {
     // Nobody is signed in until a middleware of the route says so.
     let session = marrow.api_session(config)
     // What middleware changes is taken back once the response is made.
@@ -1778,7 +1806,7 @@ fn dispatch(mut req: http.Request, config: marrow.SessionConfig, built: marrow.R
     marrow.no_wider_cache(public, response)
 }
 
-fn answer(req: http.Request, session: marrow.Session, built: marrow.Routes) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort } {
+fn answer(req: http.Request, session: marrow.Session, built: marrow.Routes) -> http.Response needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort, http.ClientError } {
     if built.redirected(req) is .Some(moved) { return moved }
     if req.route_id() == routes.API_ME {
         let user = marrow.signed_in(session)?
@@ -1811,6 +1839,9 @@ pub fn table() -> marrow.Routes {
     let r = marrow.Routes.new()
     r.get("home", "/", HOME)
     r.get("health", "/up", HEALTH)
+    // Sign-in for the whole app. Guests then get only sign-up, sign-in,
+    // password reset, two-factor, what those pages load and the paths named:
+    // r.require_sign_in(["/up"])
     // The JSON API (routes/api.blood). "token" asks for a bearer token; a
     // route left out of this group is open to anyone.
     let api = marrow.Routes.new()
@@ -1851,7 +1882,7 @@ pub fn web(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 /// through. They also see an error status from a refusal or an `abort`, but not
 /// a failed database query. What a middleware changes (`marrow.set_input`,
 /// `marrow.set_header`) is what the rest of the request reads.
-pub fn dispatch(mut req: http.Request, mut session: marrow.Session, built: marrow.Routes) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort, std.sys.IoError, std.os.Errno } {
+pub fn dispatch(mut req: http.Request, mut session: marrow.Session, built: marrow.Routes) -> http.Response needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort, std.sys.IoError, std.os.Errno, http.ClientError } {
     // What middleware changes is taken back once the response is made.
     let received = marrow.received(req)
     defer marrow.restore(mut req, received)
@@ -1880,7 +1911,7 @@ pub fn dispatch(mut req: http.Request, mut session: marrow.Session, built: marro
 
 /// The handler of the request's route. A handler may use what `needs` and
 /// `fails` name here, such as `marrow.upload` with `marrow.store_upload`.
-fn answer(req: http.Request, mut session: marrow.Session, built: marrow.Routes) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort, std.sys.IoError, std.os.Errno } {
+fn answer(req: http.Request, mut session: marrow.Session, built: marrow.Routes) -> http.Response needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort, std.sys.IoError, std.os.Errno, http.ClientError } {
     if built.redirected(req) is .Some(moved) { return moved }
     if req.route_id() == HEALTH { return home.up()? }
     // marrow:dispatch
@@ -1927,21 +1958,73 @@ pub fn page_paths(route: u32) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Erro
     []
 }
 "## },
+        File { path: "tests/access_tests.blood", text: r##"namespace app
+
+/// With `r.require_sign_in()` in routes/web.blood, asks for every route as a
+/// guest. Passes without asking while the app is open.
+test "a guest of a closed app gets only what is open" {
+    let .Some(open) = routes.table().wall else { return }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        // Written out again, so that opening more of the framework fails here.
+        let meant: Vec<str> = ["/login", "/register", "/forgot", "/reset", "/two-factor/challenge"]
+        for path in open { meant.push(path.clone()) }
+        let listed = marrow.route_list(routes.table(), ["route:list", "--json"])
+        let all = std.json.decode<Vec<marrow.RouteInfo>>(listed.trim())?
+        for route in all {
+            // Every `{part}` of a path as 1.
+            let parts: Vec<str> = []
+            for part in route.uri.split("/") { parts.push(if part.starts_with("{") { "1" } else { part.clone() }) }
+            let path = std.text.join(parts, "/")
+            let allowed = false
+            for entry in meant {
+                if entry == path || (entry.ends_with("*") && path.starts_with(entry.replace("*", ""))) { allowed = true }
+            }
+            if allowed { continue }
+            for method in route.methods {
+                let verb = if method == "GET" { http.Method.Get }
+                    else if method == "HEAD" { http.Method.Head }
+                    else if method == "POST" { http.Method.Post }
+                    else if method == "PUT" { http.Method.Put }
+                    else if method == "PATCH" { http.Method.Patch }
+                    else { http.Method.Delete }
+                // `POST /api/tokens` signs in.
+                if path == "/api/tokens" && method == "POST" { continue }
+                let response = marrow.call(verb, path, marrow.guest_headers(), "_token=t")
+                let refused = if path.starts_with("/api/") { response.status == 401 } else {
+                    response.header("Location") is .Some(at) && at == "/login"
+                }
+                if !refused { dbg("$method $path answered ${response.status} to a guest") }
+                assert refused
+            }
+        }
+        if !meant.contains("/nope") {
+            assert marrow.call(.Get, "/nope").header("Location") is .Some(at) && at == "/login"
+        }
+    }
+}
+"## },
         File { path: "tests/assets_tests.blood", text: r##"namespace app
 
 test "assets are fingerprinted, kept for a year by that address, and revalidated otherwise" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         std.sys.Fs.make_dir_all("public")?
         std.sys.write_text("public/app.css", "body { color: black }")?
         let version = marrow.asset_version("app.css")
-        assert marrow.body_text(marrow.call(.Get, "/")).contains("href=\"/app.css?v=$version\"")
+        // With `r.require_sign_in()` pages need a user, and nothing may be
+        // kept by a cache that others share.
+        let closed = routes.table().wall is .Some(_)
+        let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', '')".exec()?
+        let visitor = if closed { marrow.acting_as(1) } else { "" }
+        let shared = if closed { "private" } else { "public" }
+        assert marrow.body_text(marrow.call(.Get, "/", visitor)).contains("href=\"/app.css?v=$version\"")
 
         let fresh = marrow.call(.Get, "/app.css?v=$version")
         assert fresh.status == 200
-        assert fresh.header("Cache-Control") is .Some(forever) && forever == "public, max-age=31536000, immutable"
+        assert fresh.header("Cache-Control") is .Some(forever) && forever == "$shared, max-age=31536000, immutable"
         let stale = marrow.call(.Get, "/app.css?v=0000000000000000")
-        assert stale.header("Cache-Control") is .Some(check) && check == "public, max-age=0, must-revalidate"
+        assert stale.header("Cache-Control") is .Some(check) && check == "$shared, max-age=0, must-revalidate"
         let tag = stale.header("ETag") ?? ""
         assert !tag.is_empty()
         let again = marrow.call(.Get, "/app.css", "if-none-match: $tag\r\n")
@@ -1949,14 +2032,14 @@ test "assets are fingerprinted, kept for a year by that address, and revalidated
 
         // A page made for one visitor is not to be kept.
         assert marrow.call(.Get, "/login").header("Cache-Control") is .Some(p) && p == "private, no-store"
-        assert marrow.call(.Get, "/nope").header("Cache-Control") is .Some(m) && m == "private, no-store"
+        assert marrow.call(.Get, "/nope", visitor).header("Cache-Control") is .Some(m) && m == "private, no-store"
     }
 }
 "## },
         File { path: "tests/client_tests.blood", text: r##"namespace app
 
 test "a visitor registers, and follows the redirect home signed in" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         let home = marrow.client()
             .field("name", "Ada")
@@ -2022,17 +2105,24 @@ test "a dispatched event can be faked" {
 "## },
         File { path: "tests/home_tests.blood", text: r##"namespace app
 
+/// With `r.require_sign_in()` in routes/web.blood a guest is sent to /login,
+/// so these tests then look around as a signed-in user. tests/access_tests.blood
+/// checks what a guest gets.
+fn closed() -> bool { routes.table().wall is .Some(_) }
+
 test "the home page answers" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
-        assert marrow.call(.Get, "/").status == 200
-        assert marrow.call(.Get, "/up").status == 200
-        assert marrow.call(.Get, "/nope").status == 404
+        let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', '')".exec()?
+        let visitor = if closed() { marrow.acting_as(1) } else { "" }
+        assert marrow.call(.Get, "/", visitor).status == 200
+        assert marrow.call(.Get, "/up", visitor).status == 200
+        assert marrow.call(.Get, "/nope", visitor).status == 404
     }
 }
 
 test "a visitor can register, sign out and sign in again" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
 
         let form = "_token=t&name=Ada&email=ada%40example.com&password=correct+horse&password_confirmation=correct+horse"
@@ -2050,7 +2140,7 @@ test "a visitor can register, sign out and sign in again" {
 }
 
 test "repeated wrong passwords are throttled" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         let form = "_token=t&email=ada%40example.com&password=nope"
         for i in 0..5u64 {
@@ -2061,12 +2151,14 @@ test "repeated wrong passwords are throttled" {
 }
 
 test "API clients get errors as JSON" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
-        let missing = marrow.call(.Get, "/nope", "accept: application/json\r\n")
+        let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Bob', 'bob@example.com', '')".exec()?
+        let visitor = if closed() { marrow.acting_as(1) } else { "" }
+        let missing = marrow.call(.Get, "/nope", "${visitor}accept: application/json\r\n")
         assert missing.status == 404
         assert marrow.body_text(missing) == "{\"message\":\"Not Found\"}"
-        assert marrow.body_text(marrow.call(.Get, "/nope")).contains("There is nothing at this address.")
+        assert marrow.body_text(marrow.call(.Get, "/nope", visitor)).contains("There is nothing at this address.")
 
         let form = "_token=t&name=&email=nope&password=short&password_confirmation=short"
         let rejected = marrow.call(.Post, "/register", "${marrow.guest_headers()}accept: application/json\r\n", form)
@@ -2077,18 +2169,23 @@ test "API clients get errors as JSON" {
 }
 
 test "error pages follow the visitor's language" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
         std.sys.Fs.make_dir_all("lang")?
         std.sys.write_text("lang/pl.txt", "Not found=Nie znaleziono\nNot allowed=Brak dostępu")?
         let config = marrow.testing_config()
         config.languages = marrow.languages(["en", "pl"])
         let _ = marrow.migrate(database.migrations())?
+        let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', '')".exec()?
         provide { App.Web(config) } {
-            let missing = marrow.client().header("accept-language", "pl").get("/nope")
+            let visitor = marrow.client().header("accept-language", "pl")
+            if closed() { visitor = visitor.acting_as(1) }
+            let missing = visitor.get("/nope")
             let _ = missing.assert_not_found().assert_see("lang=\"pl\"").assert_see("Nie znaleziono")
             let refused = marrow.client().header("accept-language", "pl").without_csrf_token().post("/register")
             let _ = refused.assert_forbidden().assert_see("Brak dostępu")
-            let _ = marrow.client().get("/nope").assert_see("There is nothing at this address.")
+            let english = marrow.client()
+            if closed() { english = english.acting_as(1) }
+            let _ = english.get("/nope").assert_see("There is nothing at this address.")
         }
     }
 }
@@ -2096,7 +2193,9 @@ test "error pages follow the visitor's language" {
         File { path: "tests/pages_tests.blood", text: r##"namespace app
 
 test "reading pages sets no cookie; only public ones may be kept" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+    // Nothing is public with `r.require_sign_in()`: see tests/access_tests.blood.
+    if routes.table().wall is .Some(_) { return }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         let home = marrow.call(.Get, "/")
         assert home.header("Set-Cookie") is .None
@@ -2133,22 +2232,26 @@ test "reading pages sets no cookie; only public ones may be kept" {
 }
 
 test "the home page is served from memory, with each visitor's own menu and message" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', ''), (2, 'Bob', 'bob@example.com', '')".exec()?
         // The home and about pages, and the list of each resource.
-        assert marrow.warm(routes.table()) >= 2
+        // With `r.require_sign_in()` a guest gets no page, warm or not.
+        let closed = routes.table().wall is .Some(_)
+        if !closed { assert marrow.warm(routes.table()) >= 2 }
 
         let ada = marrow.call(.Get, "/", marrow.acting_as(1))
         assert marrow.body_text(ada).contains("Signed in as Ada.")
         assert ada.header("Cache-Control") is .Some(a) && a == "private, no-store"
         let bob = marrow.body_text(marrow.call(.Get, "/", marrow.acting_as(2)))
         assert bob.contains("Signed in as Bob.") && !bob.contains("Ada")
-        let guest = marrow.call(.Get, "/")
-        assert guest.header("Set-Cookie") is .None
-        // Whatever the home view says by now, and nothing of anyone's own.
-        assert !marrow.body_text(guest).contains("Signed in") && !marrow.body_text(guest).contains("_token")
-        let _ = marrow.tested(guest).assert_view(views.home.index())
+        if !closed {
+            let guest = marrow.call(.Get, "/")
+            assert guest.header("Set-Cookie") is .None
+            // Whatever the home view says by now, and nothing of anyone's own.
+            assert !marrow.body_text(guest).contains("Signed in") && !marrow.body_text(guest).contains("_token")
+            let _ = marrow.tested(guest).assert_view(views.home.index())
+        }
     }
 }
 "## },
@@ -3153,7 +3256,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
 
 /// Sends a guest to sign in, and back here afterwards.
 fn to_login(req: http.Request, mut session: Session) -> http.Response {
-    if req.method() == .Get { session.intend(current_path(req)) }
+    session.remember_page(req)
     redirect("/login")
 }
 
@@ -3766,12 +3869,14 @@ fn reset(req: http.Request, mut session: Session, config: SessionConfig) -> http
 }
 
 /// Who is signed in with a sign-out button, or links to sign in and register.
-pub fn account_links(user: Option<User>, token: str) -> html.Html {
+/// `api_tokens` puts the link to `/tokens` among them.
+pub fn account_links(user: Option<User>, token: str, api_tokens: bool = true) -> html.Html {
     match user {
         .Some(found) => {
             let csrf = csrf_field(token)
+            let tokens = if api_tokens { html" | <a href=\"/tokens\">API tokens</a>" } else { html"" }
             html"""
-                <p>Signed in as ${found.name}. <a href="/account">Account</a> | <a href="/notifications">Notifications</a> | <a href="/two-factor">Security</a> | <a href="/sessions">Sign-ins</a> | <a href="/tokens">API tokens</a></p>
+                <p>Signed in as ${found.name}. <a href="/account">Account</a> | <a href="/notifications">Notifications</a> | <a href="/two-factor">Security</a> | <a href="/sessions">Sign-ins</a>$tokens</p>
                 <form method="post" action="/logout">$csrf<button>Sign out</button></form>
                 """
         }
@@ -3840,8 +3945,11 @@ fn confirm_middleware(req: http.Request, name: str, mut session: Session) -> Opt
     if session.password_confirmed(std.sys.Clock.wall().ns / 1_000_000_000, within) { return .None }
     if wants_json(req) { return .Some(api_error(423, "password confirmation required")) }
     // A form's submission cannot be replayed, so it goes back to the form.
-    let back_to = if req.method() == .Get { current_path(req) } else { referer_path(req, session.forwarded()) ?? "" }
-    session.intend(back_to)
+    if req.method() == .Get {
+        session.remember_page(req)
+    } else {
+        session.intend(referer_path(req, session.forwarded()) ?? "")
+    }
     .Some(redirect("/confirm-password"))
 }
 
@@ -9568,6 +9676,9 @@ fn refuse_build(reason: str) needs { std.sys.Stdio } fails { BuildRefused } {
 /// `pages` is a plain function: it has no effects, so it can be run before the
 /// database exists.
 pub fn prebuild(r: Routes, pages: fn(Visit) -> Option<PublicPage>, build: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, BuildRefused } {
+    // The server would not start: say so while building, not while deploying.
+    let why = route_problem(r)
+    if !why.is_empty() { refuse_build("$REFUSED$why")? }
     if std.sys.Fs.exists(MANIFEST)? {
         let listed: Option<str> = try std.sys.Fs.read_text(MANIFEST)
         let old = listed ?? ""
@@ -10429,7 +10540,7 @@ fn built_in() -> Vec<Signature> {
         signature("queue:retry", "Queue failed jobs again", [("ids", "The jobs, or all (the default)")], [("connection=", "The connection whose queue it is")]),
         signature("queue:retry-batch", "Queue a batch's failed jobs again", [("ids", "The batches")], [("connection=", "The connection whose queue it is")]),
         signature("queue:work", "Work the queue", [], [("queue=", "Queues to take from, first first, as high,default"), ("sleep=", "Seconds to wait when there is no job"), ("max-jobs=", "Stop after so many jobs"), ("max-time=", "Stop after so many seconds"), ("timeout=", "Seconds a job may run"), ("concurrency=", "Jobs to run at the same time"), ("connection=", "Held connection to take jobs from"), ("stop-when-empty", "Stop when no job is waiting")]),
-        signature("route:list", "List the routes", [], [("path=", "Only paths containing this"), ("name=", "Only names containing this"), ("method=", "Only this HTTP method"), ("middleware", "Show middleware, also -v"), ("json", "Print as JSON")]),
+        signature("route:list", "List the routes", [], [("path=", "Only paths containing this"), ("name=", "Only names containing this"), ("method=", "Only this HTTP method"), ("middleware", "Show middleware, also -v"), ("json", "Print as JSON"), ("check", "Only say why the table is refused, if it is")]),
         signature("route:urls", "Write routes/urls.blood: a typed function for each named route"),
         signature("schedule:clear-cache", "Release the overlap locks of scheduled tasks"),
         signature("schedule:interrupt", "End the sub-minute repeats of runs in progress"),
@@ -12891,8 +13002,9 @@ test "a new hash costs 64 MiB and 4 passes, and an older one is replaced" {
 //     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } { .. }
 //
 // `http.Client.Live` refuses plain `http://` and private addresses, which keeps
-// a URL a user typed from reaching your own network. Keep it that way for such
-// URLs.
+// a URL a user typed from reaching your own network. To call a service of your
+// own, list its origin in `HTTP_ALLOW` (`marrow.AllowHosts`): only that one is
+// let through.
 
 const DEFAULT_TIMEOUT: i64 = 30
 const MAX_REMOTE_REDIRECTS: u8 = 10
@@ -13188,6 +13300,177 @@ pub fn Http.send(h: Http, method: http.Method, path: str) -> http.ClientResponse
         if followed == MAX_REMOTE_REDIRECTS { fail http.ClientError.Request { method: verb, url: next, kind: .TooManyRedirects { max: MAX_REMOTE_REDIRECTS } } }
         followed += 1
         url = next
+    }
+}
+"## },
+        File { path: "vendor/marrow/core/http_hosts.blood", text: r##"namespace marrow
+
+// Outgoing requests to your own network, for the hosts you name and no others.
+//
+// `http.Client.Live` sends HTTPS to public addresses only. `marrow.AllowHosts`
+// wraps it and also lets through the origins listed in `HTTP_ALLOW`:
+//
+//     HTTP_ALLOW=http://127.0.0.1:4100,http://search.internal:8080
+//
+// An origin is a scheme, a host and a port (the scheme's own when left out),
+// and all three must match what a request asks for. Such a request may use
+// plain HTTP and reach a private address, whatever its host resolves to.
+// Every other request goes on to the client below unchanged, so its rules
+// still hold for it, for each redirect (each is a request of its own, checked
+// again) and for what a name resolves to.
+//
+// List only hosts you run, and never one a visitor can choose.
+//
+// The answer of a listed host is read whole before `http.Client.open` returns:
+// it cannot be streamed.
+
+/// One listed origin.
+pub struct AllowedHost {
+    pub https: bool
+    pub host: str
+    pub port: u16
+}
+
+/// Parses a comma-separated list of origins, such as `HTTP_ALLOW`. An entry
+/// that says more than scheme, host and port, or less than scheme and host, is
+/// refused rather than guessed at.
+pub fn allowed_hosts_from(list: str) -> Vec<AllowedHost> fails { BadSetting } {
+    let allowed: Vec<AllowedHost> = []
+    for part in list.split(",") {
+        let entry = part.trim().clone()
+        if entry.is_empty() { continue }
+        let parsed: Option<http.Url> = try http.parse_url(entry)
+        let .Some(url) = parsed else { fail BadSetting { name: "HTTP_ALLOW", reason: "`$entry` is not an address such as http://127.0.0.1:4100" } }
+        if url.target != "/" || entry.contains("#") || url.host.contains("*") {
+            fail BadSetting { name: "HTTP_ALLOW", reason: "`$entry` may name a scheme, a host and a port only, without a path or a wildcard" }
+        }
+        allowed.push(AllowedHost { https: url.scheme is .Https, host: url.host.clone(), port: url.port })
+    }
+    allowed
+}
+
+/// `HTTP_ALLOW`, from the environment or `.env`. An entry that cannot be read
+/// is said, and nothing is allowed by guessing.
+pub fn allowed_hosts() -> Vec<AllowedHost> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BadSetting } {
+    try { allowed_hosts_from(setting("HTTP_ALLOW", ""))? } catch {
+        BadSetting { name, reason } => {
+            std.sys.Stdio.eprintln("$name $reason")
+            fail BadSetting { name, reason }
+        }
+    }
+}
+
+/// `url` up to its query string, for a log line.
+pub fn without_query(url: str) -> str {
+    let end: u64 = url.len()
+    for i in 0..url.len() {
+        if url.byte(i) == '?' && i < end { end = i }
+    }
+    let kept: view str = url[0..end]
+    kept.to_owned()
+}
+
+/// Whether `url` names a listed origin, and then whether that one is HTTPS. It
+/// is read by the parser the client itself connects by.
+fn listed_origin(allowed: [AllowedHost], url: str) -> Option<bool> {
+    if allowed.is_empty() { return .None }
+    let parsed: Option<http.Url> = try http.parse_url(url)
+    let .Some(to) = parsed else { return .None }
+    let https = to.scheme is .Https
+    for origin in allowed {
+        if origin.https == https && origin.port == to.port && std.text.eq_ignore_ascii_case(origin.host, to.host) { return .Some(https) }
+    }
+    .None
+}
+
+/// One exchange with a listed origin, on a transport of its own that follows no
+/// redirect.
+fn send_listed(reqs: [http.ClientRequest], https: bool) -> Vec<std.Result<http.ClientResponse, http.ClientError>> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: !https, allow_private_ips: true }) } {
+        http.Client.execute_all(reqs, 1)
+    }
+}
+
+/// The bodies of listed origins that `open` has read and nobody has closed.
+struct OpenBodies {
+    next: u32 = 0
+    held: Map<u32, (Vec<u8>, u64)> = Map.new()
+}
+
+/// Sends `req` to its listed origin and keeps the answer for `read_body`.
+fn keep(bodies: std.sync.Mutex<OpenBodies>, cap: http.BodyMintCap, req: http.ClientRequest, https: bool) -> http.OpenedResponse needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { http.ClientError } {
+    let sent = send_listed([req.clone()], https)
+    let .Some(answer) = sent.get_cloned(0) else { fail http.invalid_body_handle_error(req.method, req.url, "the request was not sent") }
+    let response = answer?
+    let slot: u32 = 0
+    std.sync.Mutex.with(bodies, |mut open: OpenBodies| {
+        slot = open.next
+        open.next = if slot == std.u32.MAX { 0u32 } else { slot + 1u32 }
+        open.held.insert(slot, (response.body.clone(), 0u64))
+    })
+    http.OpenedResponse.new(response.status, response.headers.clone(), http.BodyHandle.mint(cap, slot, 0u32))
+}
+
+fn read_kept(bodies: std.sync.Mutex<OpenBodies>, slot: u32, max_bytes: u64) -> http.ClientBodyChunk {
+    let data: Vec<u8> = []
+    let done = true
+    std.sync.Mutex.with(bodies, |mut open: OpenBodies| {
+        if open.held.lookup(slot) is .Some(entry) {
+            let total = entry.0.len()
+            let at = entry.1
+            let take = if total - at < max_bytes { total - at } else { max_bytes }
+            data = entry.0.slice(at, at + take)
+            done = at + take >= total
+            open.held.insert(slot, (entry.0.clone(), at + take))
+        }
+    })
+    http.ClientBodyChunk { data, done }
+}
+
+fn drop_kept(bodies: std.sync.Mutex<OpenBodies>, slot: u32) {
+    std.sync.Mutex.with(bodies, |mut open: OpenBodies| {
+        let _ = open.held.remove(slot)
+    })
+}
+
+/// `http.Client`, plus the origins `allowed`, above the client it wraps:
+///
+///     provide { marrow.AllowHosts(marrow.allowed_hosts()?), App.Web(config) } { .. }
+pub layer marrow.AllowHosts(move allowed: Vec<AllowedHost>): http.Client needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let bodies: std.sync.Mutex<OpenBodies> = std.sync.Mutex.new(OpenBodies {})
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let .Some(https) = listed_origin(allowed.view_of(), req.url) else { return http.Client.open(req)? }
+        keep(bodies, cap, req, https)?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        if http.BodyHandle.parts(cap, handle) is .Some(at) { return read_kept(bodies, at.0, max_bytes) }
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        if http.BodyHandle.parts(cap, handle) is .Some(at) {
+            let _ = http.BodyHandle.unpack(cap, move handle)
+            drop_kept(bodies, at.0)
+            return
+        }
+        http.Client.close_body(move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<std.Result<http.ClientResponse, http.ClientError>> {
+        let results: Vec<std.Result<http.ClientResponse, http.ClientError>> = []
+        let from: u64 = 0
+        // Runs of other requests go to the client below together.
+        for i in 0..reqs.len() {
+            let .Some(https) = listed_origin(allowed.view_of(), reqs[i].url) else { continue }
+            if from < i { results.append_move(http.Client.execute_all(reqs[from..i], max_in_flight)) }
+            results.append_move(send_listed(reqs[i..i + 1], https))
+            from = i + 1
+        }
+        if from < reqs.len() { results.append_move(http.Client.execute_all(reqs[from..reqs.len()], max_in_flight)) }
+        results
     }
 }
 "## },
@@ -23283,7 +23566,7 @@ fn refusal(req: http.Request, mut session: Session, move answer: http.Response) 
     let location = answer.header("Location") ?? ""
     if !wants_json(req) {
         // Only a page can be returned to: a form's submission cannot be replayed.
-        if (location == "/login" || location == "/verify") && req.method() == .Get { session.intend(current_path(req)) }
+        if location == "/login" || location == "/verify" { session.remember_page(req) }
         return answer
     }
     if location == "/login" { return api_error(401, "unauthenticated") }
@@ -26021,8 +26304,20 @@ pub fn Paging.links(p: Paging, path: str, name: str = "page") -> html.Html {
             <a href="$start$after" rel="next">Next</a>
             """)
     }
+    page_nav(parts)
+}
+
+/// The links of a list's pages, a space between them: without any styles they
+/// still read apart, not as "12Next".
+fn page_nav(parts: Vec<html.Html>) -> html.Html {
+    let spaced: Vec<html.Html> = []
+    for part in parts {
+        if !spaced.is_empty() { spaced.push(html.Html.raw_trusted(" ")) }
+        spaced.push(part.clone())
+    }
+    let all = html.Html.concat(spaced.view_of())
     html"""
-        <nav>$parts</nav>
+        <nav class="pages">$all</nav>
         """
 }
 
@@ -26105,9 +26400,7 @@ pub fn CursorPage.links<T>(page: CursorPage<T>, path: str, name: str = "cursor")
             """)
     }
     if parts.is_empty() { return html.Html.empty() }
-    html"""
-        <nav>$parts</nav>
-        """
+    page_nav(parts)
 }
 
 /// A cursor page of a list already in memory, newest (highest id) first, such
@@ -26433,9 +26726,7 @@ pub fn SimplePage.links<T>(page: SimplePage<T>, path: str, name: str = "page") -
             """)
     }
     if parts.is_empty() { return html.Html.empty() }
-    html"""
-        <nav>$parts</nav>
-        """
+    page_nav(parts)
 }
 
 /// A simple page as an API sends it, in the shape of Laravel's paginator.
@@ -26881,9 +27172,9 @@ fn shared_menu(menu: AccountMenu) -> html.Html {
 }
 
 /// The menu of a response made for one visitor.
-fn private_menu(menu: AccountMenu, user: Option<User>, token: str) -> html.Html {
+fn private_menu(menu: AccountMenu, user: Option<User>, session: Session) -> html.Html {
     if menu is .Hidden { return html.Html.empty() }
-    let out = account_links(user, token)
+    let out = account_links(user, session.token(), session.api_tokens)
     html"<div data-account>$out</div>"
 }
 
@@ -27104,7 +27395,7 @@ pub fn page_for_parts(mut session: Session, page: Option<PublicPage>) -> http.Re
 
 fn private_page(mut session: Session, page: PublicPage, body: html.Html) -> http.Response needs { sql.Db } fails { sql.Error } {
     let user = current_user(session)?
-    public_document(page, body, private_menu(page.account, user, session.token()), notice(session.take_notice()))
+    public_document(page, body, private_menu(page.account, user, session), notice(session.take_notice()))
 }
 
 /// The shared pieces of `page` joined, each part from the cache or made now.
@@ -27170,7 +27461,7 @@ fn personal_response(req: http.Request, table: Routes, visit: Visit, cache: Page
     } else {
         let page = PublicPage { title: "", head: Head { robots: "noindex" }, body: [] }
         let flash = if ahead { html.Html.empty() } else { notice(session.take_notice()) }
-        public_document(page, shown, private_menu(.Inline, user, session.token()), flash)
+        public_document(page, shown, private_menu(.Inline, user, session), flash)
     }
     let response = cache.stamped(response).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie, Marrow-Part").with_header("X-Robots-Tag", "noindex")
     if ahead { response } else { session.save(response, config) }
@@ -27270,7 +27561,7 @@ fn shared_document(req: http.Request, table: Routes, visit: Visit, cache: PageCa
         .Some(shared) => shared
         .None => cache.compose_personal(table, page, mut session, user, ahead)?
     }
-    let response = cache.stamped(public_document(page, shown, private_menu(page.account, user, session.token()), flash)).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie")
+    let response = cache.stamped(public_document(page, shown, private_menu(page.account, user, session), flash)).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie")
     if ahead { response } else { session.save(response, config) }
 }
 
@@ -27278,7 +27569,7 @@ fn shared_document(req: http.Request, table: Routes, visit: Visit, cache: PageCa
 /// Never stored.
 pub fn account_fragment(req: http.Request, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let session = Session.open(req, config)?
-    let menu = account_links(current_user(session)?, session.token())
+    let menu = account_links(current_user(session)?, session.token(), session.api_tokens)
     let response = http.Response.html(200, menu).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie").with_header("X-Robots-Tag", "noindex")
     // Reading a page keeps a session alive.
     session.save(response, config)
@@ -28443,6 +28734,14 @@ pub fn Routes.describe(r: Routes) -> Vec<RouteInfo> {
     rows
 }
 
+/// What app.blood answers by its path, without a route: listed, never registered.
+fn built_in_table() -> Routes {
+    let r = Routes.new()
+    r.get("token", "/_token", 0)
+    r.get("account.menu", "/_account", 1)
+    r
+}
+
 fn same(a: Vec<str>, b: Vec<str>) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
@@ -28452,17 +28751,21 @@ fn same(a: Vec<str>, b: Vec<str>) -> bool {
 }
 
 /// What the `route:list` command prints: the table's routes, then the sign-in
-/// ones. `args` may hold `--path=text`, `--name=text` and `--method=verb` to
+/// ones, then `/_token` and `/_account`. `args` may hold `--path=text`, `--name=text` and `--method=verb` to
 /// show only those, `-v` or `--middleware` for each route's middleware, and
 /// `--json`. The middleware is what the table declares; the sign-in routes check
 /// who is asking themselves.
 pub fn route_list(table: Routes, args: Vec<str>) -> str {
+    let why = route_problem(table)
+    let refused = if why.is_empty() { "" } else { "$REFUSED$why\n" }
+    // `--check` only says whether the table would be served.
+    if args.contains("--check") { return refused }
     let path = option(args, "--path=")
     let name = option(args, "--name=")
     let method = std.text.lower(option(args, "--method="))
     let verbose = args.contains("-v") || args.contains("--middleware")
     let found: Vec<RouteInfo> = []
-    for source in [table.describe(), auth_table().describe()] {
+    for source in [table.describe(), auth_table().describe(), built_in_table().describe()] {
         for row in source {
             if !path.is_empty() && !row.uri.contains(path) { continue }
             if !name.is_empty() && !row.name.contains(name) { continue }
@@ -28477,7 +28780,7 @@ pub fn route_list(table: Routes, args: Vec<str>) -> str {
         }
     }
     if args.contains("--json") { return "${std.json.encode(found)}\n" }
-    if found.is_empty() { return "No routes found.\n" }
+    if found.is_empty() { return "No routes found.\n$refused" }
     let wide_methods: u64 = 6
     let wide_uri: u64 = 3
     for row in found {
@@ -28491,6 +28794,7 @@ pub fn route_list(table: Routes, args: Vec<str>) -> str {
         if !verbose { continue }
         for m in row.middleware { out.push("${padded("", wide_methods)}  ${padded("", wide_uri)}    with $m\n") }
     }
+    out.push(refused)
     out
 }
 
@@ -28575,7 +28879,12 @@ pub fn Routes.without_middleware(mut r: Routes, name: str, middleware: str) {
         }
         r.list[i].middleware = kept
     }
-    if !found { r.refused.push("`without_middleware` found no \"$middleware\" on a route named $name") }
+    if found { return }
+    if !r.routed(name) {
+        r.misnamed.push(("without_middleware", name.clone(), ""))
+        return
+    }
+    r.refused.push("`without_middleware` found no \"$middleware\" on a route named $name")
 }
 
 /// What a route parameter may hold.
@@ -28620,7 +28929,12 @@ fn Routes.constrained(mut r: Routes, name: str, constraint: Constraint) {
         found = true
         r.list[i].constraints.push(constraint.duplicate())
     }
-    if !found { r.refused.push("no route named $name has a parameter {${constraint.param}} to constrain") }
+    if found { return }
+    if !r.routed(name) {
+        r.misnamed.push(("constrain", name.clone(), ""))
+        return
+    }
+    r.refused.push("no route named $name has a parameter {${constraint.param}} to constrain")
 }
 
 /// Makes the route `name` a 404 unless its `{param}` matches `pattern` as a
@@ -28806,12 +29120,131 @@ pub fn route_conflict_message(conflict: http.RouteConflict) -> str {
     }
 }
 
+/// Why `register` or the router would refuse this table, or "" when they take
+/// it. `marrow dev` and `./app build` ask before anything serves it.
+pub fn route_problem(table: Routes) -> str {
+    let b = http.RouterBuilder.new()
+    try {
+        table.register(mut b)?
+        let _ = b.compile()?
+        ""
+    } catch {
+        e => route_conflict_message(e)
+    }
+}
+
+/// How `route_problem` is said on a terminal. `marrow dev` looks for it.
+const REFUSED: str = "the routes are refused: "
+
+/// What to say about `option` having been given `name`, which no route had, in
+/// the group with the name prefix `prefix`.
+fn Routes.misnamed_message(r: Routes, option: str, name: str, prefix: str) -> str {
+    let group = if prefix.is_empty() { "" } else { " in the group `$prefix`" }
+    if option == "protect_reads" {
+        return "`protect_reads` found no resource named $name$group${r.resource_hint(name)}"
+    }
+    "`$option` found no route named $name$group${r.route_hint(option, name, prefix)}"
+}
+
+/// What was likely meant by `name`, to follow a message about it, or nothing.
+fn Routes.route_hint(r: Routes, option: str, name: str, prefix: str) -> str {
+    let full = "$prefix$name"
+    // A resource's name, or the start of its routes' names.
+    let members: Vec<str> = []
+    for route in r.list {
+        if route.resource.is_empty() { continue }
+        if route.resource == full || route.resource == name { add_name(mut members, short_name(route.name, prefix)) }
+    }
+    if !members.is_empty() { return ": `$name` is a resource, so name its routes: ${name_list(members)}" }
+    if r.routed(full) { return ": the route is added after this call, so call `$option` below the line that adds it" }
+    if !prefix.is_empty() && r.routed(name) && name.starts_with(prefix) {
+        return ": inside a group, names go without its prefix: `${short_name(name, prefix)}`"
+    }
+    let names: Vec<str> = []
+    for route in r.list {
+        if route.name.is_empty() { continue }
+        add_name(mut names, route.name.clone())
+    }
+    let ending = ".$name"
+    let under: Vec<str> = []
+    for one in names {
+        if one.ends_with(ending) && under.len() < 3 { under.push(short_name(one, prefix)) }
+    }
+    if !under.is_empty() { return ": did you mean ${name_list(under)}?" }
+    if nearest_name(full, names) is .Some(near) { return ": did you mean `${short_name(near, prefix)}`?" }
+    let resource = r.resource_hint(full)
+    if !resource.is_empty() { return resource }
+    " (`route:list` lists the names)"
+}
+
+/// What was likely meant by `name` where a resource's name belongs.
+fn Routes.resource_hint(r: Routes, name: str) -> str {
+    let resources: Vec<str> = []
+    for route in r.list {
+        if route.resource.is_empty() { continue }
+        if route.name == name { return ": `$name` is a route, so name the resource, `${route.resource}`" }
+        add_name(mut resources, route.resource.clone())
+    }
+    if nearest_name(name, resources) is .Some(near) { return ": did you mean `$near`?" }
+    ""
+}
+
+/// `name` as written inside the group with this prefix.
+fn short_name(name: str, prefix: str) -> str {
+    if !name.starts_with(prefix) { return name.clone() }
+    let rest: view str = name[prefix.len()..]
+    rest.to_owned()
+}
+
+fn add_name(mut names: Vec<str>, move name: str) {
+    if !names.contains(name) { names.push(name) }
+}
+
+fn name_list(names: Vec<str>) -> str {
+    let out = ""
+    for one in names {
+        if !out.is_empty() { out.push(", ") }
+        out.push("`$one`")
+    }
+    out
+}
+
+/// The name in `names` nearest `name`, if one is a slip or two away.
+fn nearest_name(name: str, names: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    let fewest: u64 = 3
+    for one in names {
+        let apart = name_distance(name, one)
+        if apart < fewest && apart < name.len() {
+            fewest = apart
+            best = .Some(one.clone())
+        }
+    }
+    best
+}
+
+/// How many bytes must be added, dropped or changed to make `a` into `b`.
+fn name_distance(a: str, b: str) -> u64 {
+    let row: Vec<u64> = []
+    for j in 0..b.len() + 1 { row.push(j) }
+    for i in 0..a.len() {
+        let before = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let changed = before + if a.byte(i) == b.byte(j) { 0u64 } else { 1u64 }
+            before = row[j + 1]
+            row[j + 1] = std.num.min(changed, std.num.min(row[j], before) + 1)
+        }
+    }
+    row[b.len()]
+}
+
 /// Compiles the routes of the `http.App` in scope, saying on stderr why when
 /// they are refused.
 pub fn check_app_routes() needs { http.App, std.sys.Stdio } fails { http.RouteConflict } {
     try { let _ = http.compile_app()? } catch {
         e => {
-            std.sys.Stdio.eprintln("the routes are refused: ${route_conflict_message(e)}")
+            std.sys.Stdio.eprintln("$REFUSED${route_conflict_message(e)}")
             fail e
         }
     }
@@ -28958,8 +29391,14 @@ pub struct Routes {
     pub unknown: Vec<str> = []
     /// Other mistakes in the table, which `register` refuses it for.
     pub refused: Vec<str> = []
+    /// Calls that named a route or resource the table did not have: the call,
+    /// the name and the prefix of the group it was made in. `register` refuses
+    /// the table for them, saying which name was likely meant.
+    pub misnamed: Vec<(str, str, str)> = []
     /// Lists of middleware under one name, from `middleware_group`.
     pub groups: Vec<(str, Vec<str>)> = []
+    /// Set by `require_sign_in`: the paths a guest may open besides sign-in's.
+    pub wall: Option<Vec<str>> = .None
 }
 
 pub fn Routes.new() -> Routes { Routes { list: [] } }
@@ -29246,7 +29685,7 @@ fn Routes.named(mut r: Routes, name: str, option: str) -> Vec<u64> {
     for i in 0..r.list.len() {
         if r.list[i].name == name { found.push(i) }
     }
-    if found.is_empty() { r.refused.push("`$option` found no route named $name") }
+    if found.is_empty() { r.misnamed.push((option.clone(), name.clone(), "")) }
     found
 }
 
@@ -29266,19 +29705,34 @@ pub fn Routes.routed(r: Routes, name: str) -> bool {
     false
 }
 
+/// Whether any route asks for an API token: with "token", "stateful" or
+/// "scope:<name>".
+pub fn Routes.takes_tokens(r: Routes) -> bool {
+    for route in r.list {
+        for name in route.middleware {
+            if name == "token" || name == "stateful" || name.starts_with("scope:") { return true }
+        }
+    }
+    false
+}
+
 /// Adds middleware to the list and record pages of the resource `resource`,
 /// however it is mounted: under a parent (`users.photos`), shallow or in a
 /// named group. Routes that take a token are left alone. Mount first. Finding
 /// no route is not an error, since either page may be left out.
 pub fn Routes.protect_reads(mut r: Routes, resource: str, middleware: str) {
     let nested = ".$resource"
+    let found = false
     for i in 0..r.list.len() {
         if r.list[i].resource != resource && !r.list[i].resource.ends_with(nested) { continue }
+        found = true
         let action = last_part(r.list[i].name, '.')
         if action != "index" && action != "show" { continue }
         if r.list[i].middleware.contains("token") { continue }
         r.list[i].middleware.push(middleware.clone())
     }
+    // A mistyped resource would leave its pages open.
+    if !found { r.misnamed.push(("protect_reads", resource.clone(), "")) }
 }
 
 /// Sets the largest request body, in bytes, of every route with this name,
@@ -29313,7 +29767,9 @@ pub fn Routes.csrf_exempt(r: Routes, id: u32) -> bool {
 pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inner: Routes) {
     for missing in inner.unknown { r.unknown.push(missing.clone()) }
     for why in inner.refused { r.refused.push(why.clone()) }
+    for one in inner.misnamed { r.misnamed.push((one.0.clone(), one.1.clone(), "$name${one.2}")) }
     for one in inner.groups { r.middleware_group(one.0, one.1.view_of()) }
+    if inner.wall is .Some(_) { r.refused.push("require_sign_in belongs on the table itself, not on a group of it") }
     // `/` and a closing `/` add nothing, and would double the pattern's own.
     let base = trim_slashes(path)
     let prefix = encode_literal(base)
@@ -29362,7 +29818,10 @@ pub fn Routes.register(r: Routes, mut b: http.RouterBuilder) fails { http.RouteC
 
 fn Routes.check_table(r: Routes) fails { http.RouteConflict } {
     if r.unknown.get_cloned(0) is .Some(name) {
-        fail http.RouteConflict.InvalidPattern { index: 0, path: name, reason: "`only` or `except` names no resource" }
+        fail http.RouteConflict.InvalidPattern { index: 0, path: name.clone(), reason: "`only` or `except` names no resource${r.resource_hint(name)}" }
+    }
+    if r.misnamed.get_cloned(0) is .Some(wrong) {
+        fail http.RouteConflict.InvalidPattern { index: 0, path: r.misnamed_message(wrong.0, wrong.1, wrong.2), reason: TABLE_MISTAKE }
     }
     if r.refused.get_cloned(0) is .Some(why) {
         fail http.RouteConflict.InvalidPattern { index: 0, path: why, reason: TABLE_MISTAKE }
@@ -30780,6 +31239,9 @@ pub struct SessionConfig {
     /// The scopes an API token can be limited to. With none, every token has
     /// full access.
     pub token_scopes: Vec<str> = []
+    /// Whether the account menu links to `/tokens`. `for_routes` turns it off
+    /// for an app with no route that takes a token.
+    pub api_tokens: bool = true
     /// What the register, reset and account pages ask of a new password.
     pub passwords: PasswordRule = PasswordRule {}
     /// What new password hashes cost: see `marrow.hash_cost`. Raise it, never
@@ -30812,6 +31274,14 @@ pub struct SessionConfig {
     pub languages: Languages = Languages.none()
     /// Where the app's log lines go, from `log_options`.
     pub log: LogOptions = LogOptions {}
+}
+
+/// This config for an app that answers `r`: the account menu links to
+/// `/tokens` only when a route takes a token, or the app declares scopes.
+pub fn SessionConfig.for_routes(c: SessionConfig, r: Routes) -> SessionConfig {
+    let out = c.clone()
+    out.api_tokens = c.api_tokens && (!c.token_scopes.is_empty() || r.takes_tokens())
+    out
 }
 
 /// One submitted field, kept so a form can be filled in again.
@@ -30860,6 +31330,8 @@ pub struct Session {
     priv signed_out: bool = false
     /// `SessionConfig.forwarded.host`. Never saved.
     priv forwarded_host: bool = false
+    /// `SessionConfig.api_tokens`. Never saved.
+    priv api_tokens: bool = true
     /// The time the session was made or read, which a sign-in's age is judged
     /// against. 0 for a guest's or a token's. Never saved.
     priv seen: i64 = 0
@@ -31024,6 +31496,7 @@ pub fn Session.open(req: http.Request, config: SessionConfig) -> Session needs {
         .None => Session.new(random_hex(32)?, now)
     }
     session.forwarded_host = config.forwarded.host
+    session.api_tokens = config.api_tokens
     session.known = config.languages.names()
     session.phrases = config.languages.pick(req, session.data.locale)
     session.local_debug = may_debug(req, config)
@@ -31321,6 +31794,24 @@ pub fn Session.intend(mut s: Session, path: str) {
     if !s.fits() { s.data.intended = "" }
 }
 
+/// `intend` for the request's own address, when it is a page a browser went to.
+/// What a page loads (an icon, a script, an image), a script's request and a
+/// fetch ahead leave the remembered page as it is.
+pub fn Session.remember_page(mut s: Session, req: http.Request) {
+    if is_page_visit(req) { s.intend(current_path(req)) }
+}
+
+fn is_page_visit(req: http.Request) -> bool {
+    if req.method() != .Get || wants_json(req) || is_prefetch(req) { return false }
+    if (req.header("x-requested-with") ?? "") == "XMLHttpRequest" { return false }
+    // Browsers say what a request is for, over HTTPS and on localhost.
+    let dest = req.header("sec-fetch-dest") ?? ""
+    if !dest.is_empty() { return dest == "document" || dest == "iframe" || dest == "frame" }
+    // Elsewhere, an image or a stylesheet names no `text/html`.
+    let accept = req.header("accept") ?? ""
+    accept.is_empty() || accept == "*/*" || accept.contains("text/html")
+}
+
 /// The remembered page, which is then forgotten, or `fallback`.
 pub fn Session.take_intended(mut s: Session, fallback: str) -> str {
     let path = std.mem.replace(mut s.data.intended, "")
@@ -31435,6 +31926,116 @@ pub fn notice(message: str) -> html.Html {
     html"""
         <p class="notice">$message</p>
         """
+}
+"## },
+        File { path: "vendor/marrow/http/sign_in_wall.blood", text: r##"namespace marrow
+
+// Sign-in for a whole app: deny by default.
+
+/// The pages of signing up, signing in, a forgotten password and the second
+/// factor.
+/// Where Vite puts what `vite_tags` links to.
+const GUEST_BUILT: str = "/build/assets/"
+
+/// Requires sign-in for the whole app. Open to a guest are only signing up,
+/// signing in, password reset, the second factor, the files of those pages,
+/// `POST /api/tokens` and the paths in `open`: each an exact path, or a prefix
+/// ending in `*`, as "/docs/*". Call it on the table app.blood uses, which
+/// asks `sign_in_wall` before anything answers.
+pub fn Routes.require_sign_in(mut r: Routes, open: [str] = []) {
+    let kept: Vec<str> = []
+    for path in open { kept.push(path.clone()) }
+    r.wall = .Some(kept)
+}
+
+/// The refusal of a guest, when the table has `require_sign_in` and the request
+/// is for something not open: a redirect to `/login`, or a 401 as JSON for a
+/// client that asked for it and under `/api/`. `.None` lets the request on.
+/// app.blood calls it before anything answers, the 404 page and files too.
+///
+/// Under `/api/` a route with "token", "stateful", "auth.basic", "auth" or
+/// "scope:" judges for itself. Anything else there needs a bearer token.
+pub fn sign_in_wall(req: http.Request, config: SessionConfig, table: Routes) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, ErrorReporter } {
+    let .Some(open) = table.wall else { return .None }
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    if open_to_guests(req, path, open) { return .None }
+    // What cannot be decided is refused.
+    try { refuse_guest(req, path, config, table)? } catch {
+        std.os.Errno { code } => {
+            report_error(config, "no random bytes for a session: system error $code")
+            .Some(server_error())
+        }
+        e => {
+            report_error(config, "$e")
+            .Some(if path.starts_with("/api/") { api_error(500, "Server Error") } else { server_error() })
+        }
+    }
+}
+
+/// `response` as it may leave an app that requires sign-in: no cache that
+/// others share may keep it, or it would answer guests with it.
+pub fn behind_wall(table: Routes, move response: http.Response) -> http.Response {
+    if table.wall is .None { return response }
+    let held = response.header("Cache-Control") ?? ""
+    if !held.contains("public") && !held.contains("s-maxage") { return response }
+    let kept: Vec<str> = []
+    kept.push("private")
+    for part in held.split(",") {
+        let one = part.trim_view().to_owned()
+        if one != "public" && one != "private" && !one.starts_with("s-maxage") { kept.push(one) }
+    }
+    response.with_header("Cache-Control", std.text.join(kept, ", "))
+}
+
+fn open_to_guests(req: http.Request, path: str, open: Vec<str>) -> bool needs { std.sys.Fs } {
+    let pages: Vec<str> = ["/login", "/register", "/forgot", "/reset", "/two-factor/challenge"]
+    if pages.contains(path) { return true }
+    if path == "/api/tokens" && req.method() == .Post { return true }
+    // Only a file that is there: a missing one would reach a fallback route.
+    let files: Vec<str> = ["/app.css", "/marrow.js", "/robots.txt", "/favicon.ico"]
+    if (files.contains(path) || path.starts_with(GUEST_BUILT)) && (req.method() == .Get || req.method() == .Head) && public_file(req).status != 404 { return true }
+    for entry in open {
+        if entry.ends_with("*") {
+            let prefix: view str = entry[..entry.len() - 1]
+            // An encoded or plain `..` must not lead out of the prefix.
+            if path.starts_with(prefix.to_owned()) && !path.contains("..") && !path.contains("%2e") && !path.contains("%2E") { return true }
+        } else if path == entry {
+            return true
+        }
+    }
+    false
+}
+
+fn refuse_guest(req: http.Request, path: str, config: SessionConfig, table: Routes) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let routed = http.unmatched_response(req) is .None
+    if path.starts_with("/api/") {
+        if routed && judges_guests(table.middleware(req.route_id())) { return .None }
+        if bearer(req)? is .Some(_) { return .None }
+        return .Some(unauthenticated())
+    }
+    let session = Session.open(req, config)?
+    if current_user(session)? is .Some(_) { return .None }
+    if wants_json(req) { return .Some(api_error(401, "unauthenticated")) }
+    // Only a page that is there is worth returning to.
+    if routed || table.has_fallback(path) { session.remember_page(req) }
+    .Some(session.save(redirect("/login"), config))
+}
+
+/// Whether one of the route's middleware refuses a guest of the API itself.
+fn judges_guests(names: Vec<str>) -> bool {
+    for name in names {
+        if name == "token" || name == "stateful" || name == "auth.basic" || name == "auth" || name.starts_with("scope:") { return true }
+    }
+    false
+}
+
+fn Routes.has_fallback(r: Routes, path: str) -> bool {
+    for route in r.list {
+        if !route.fallback { continue }
+        let prefix = route.pattern.clone()
+        if prefix.is_empty() || path == prefix || path.starts_with("$prefix/") { return true }
+    }
+    false
 }
 "## },
         File { path: "vendor/marrow/http/throttle.blood", text: r##"namespace marrow
@@ -33174,6 +33775,9 @@ const STYLE: str = """
     .errors { color: #a4161a; }
     .notice { color: #1b6b32; }
     img { max-width: 100%; height: auto; }
+    table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+    th, td { text-align: left; padding: .4rem .6rem; border-bottom: 1px solid #ddd; vertical-align: top; }
+    nav.pages { display: flex; flex-wrap: wrap; gap: .25rem .75rem; margin: 1rem 0; }
     </style>
     """
 
@@ -34960,6 +35564,8 @@ fn notification_list(found: Vec<Notification>, session: Session, number: i64 = 1
     }
     if !older.is_empty() {
         let text = session.t("Older")
+        // Apart even without styles.
+        if !pages.is_empty() { pages.push(html.Html.raw_trusted(" ")) }
         pages.push(html"""
             <a href="$older" rel="next">$text</a>
             """)
@@ -34968,7 +35574,7 @@ fn notification_list(found: Vec<Notification>, session: Session, number: i64 = 1
     let title = session.t("Notifications")
     let mark = session.t("Mark all read")
     let body = html"""
-        <h1>$title</h1><ul>$items</ul><nav>$pages</nav><form method="post" action="/notifications">$csrf<button>$mark</button></form>
+        <h1>$title</h1><ul>$items</ul><nav class="pages">$pages</nav><form method="post" action="/notifications">$csrf<button>$mark</button></form>
         """
     session.screen(200, "Notifications", ScreenData.Notifications { list }, body, Errors.new(), "", newer, older)
 }
@@ -40579,13 +41185,17 @@ fn client_response(move response: http.Response, move config: SessionConfig, met
     made
 }
 
+/// Fails the test, saying why, when a 500 is only the route table's refusal.
+fn check_table_taken(response: http.Response) needs { http.App, std.test.Asserts } {
+    if response.status < 500 { return }
+    try { let _ = http.compile_app()? } catch {
+        e => std.test.fail_msg("$REFUSED${route_conflict_message(e)}")
+    }
+}
+
 /// Fails the test on what would otherwise pass in silence or without a reason.
 fn check_links(response: http.Response, at: str) needs { http.App, std.test.Asserts } {
-    if response.status >= 500 {
-        try { let _ = http.compile_app()? } catch {
-            e => std.test.fail_msg("the routes are refused: ${route_conflict_message(e)}")
-        }
-    }
+    check_table_taken(response)
     let asked: [u8] = at
     let location = response.header("Location") ?? ""
     let header: [u8] = location
@@ -40678,14 +41288,16 @@ pub fn call(method: http.Method, target: str, headers: str = "", body: str = "")
         request = request.header(name.to_owned(), value.to_owned().trim())
     }
     if !body.is_empty() { request = request.body_text(body) }
-    served(http.call_req(request))
+    let response = served(http.call_req(request))
+    check_table_taken(response)
+    response
 }
 
 /// Why `call_req` did not get the app's answer, if it did not.
 fn unsent_problem(error: Option<http.TestCallError>) -> Option<str> {
     match error {
         .None => .None
-        // Every request is then a 500, which `check_links` explains.
+        // Every request is then a 500, which `check_table_taken` explains.
         .Some(.RouteConflict(_)) => .None
         .Some(e) => .Some("the request was not sent, or no whole answer came back: $e")
     }

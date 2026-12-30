@@ -82,19 +82,24 @@ pub fn Search.can_view(record: Search, user: Option<marrow.User>) -> marrow.Acce
     .NotFound
 }
 
-/// The saved searches of one account, newest first.
-pub fn Search.of(user_id: i64) -> marrow.Select { Search.query().where_eq("searches.user_id", user_id).latest() }
-
 /// Who may make one: anyone signed in.
 pub fn Search.can_create(user: Option<marrow.User>) -> marrow.Access {
     abilities.gate().decide(user, "searches.create", marrow.access_if(user is .Some(_)))
 }
 
-/// Who may edit one: whoever may see it.
-pub fn Search.can_change(record: Search, user: Option<marrow.User>) -> marrow.Access { record.can_view(user) }
+/// Who may edit one: its owner or an admin, among those who may see it.
+pub fn Search.can_change(record: Search, user: Option<marrow.User>) -> marrow.Access {
+    let seen = record.can_view(user)
+    if !seen.allowed() { return seen }
+    abilities.gate().decide(user, "searches.change", marrow.owner_access(user, record.user_id))
+}
 
-/// Who may delete one: whoever may see it.
-pub fn Search.can_delete(record: Search, user: Option<marrow.User>) -> marrow.Access { record.can_view(user) }
+/// Who may delete one: whoever may edit it.
+pub fn Search.can_delete(record: Search, user: Option<marrow.User>) -> marrow.Access {
+    let seen = record.can_view(user)
+    if !seen.allowed() { return seen }
+    abilities.gate().decide(user, "searches.delete", record.can_change(user))
+}
 
 // Route model binding: the record a route's `{id}` names, or a 404, and the
 // policy's answer for someone who may not. Handlers start with one of these.
@@ -144,6 +149,15 @@ pub fn Search.placed(id: i64, parents: [marrow.Parent]) needs { sql.Db } fails {
     marrow.within(parents, [("user", .Some(record.user_id))])?
 }
 
+/// The part of a list that `user` may see: their own records, an admin no more
+/// than anyone. `listed` asks the database with it, so change it with `can_view`.
+pub fn Search.readable_by(move q: marrow.Select, user: Option<marrow.User>) -> marrow.Select {
+    match user {
+        .Some(found) => q.where_eq("searches.user_id", found.id)
+        .None => q.filter(sql"1 = 0")
+    }
+}
+
 /// The page of the list that `user` sees, newest first.
 pub fn Search.listed(q: str, number: str, user: Option<marrow.User>, per_page: i64 = 20) -> (Vec<Search>, marrow.Paging) needs { sql.Db } fails { sql.Error } {
     if Search.sees_none(user) { return marrow.paged([], number, per_page) }
@@ -151,11 +165,11 @@ pub fn Search.listed(q: str, number: str, user: Option<marrow.User>, per_page: i
         let paging = marrow.paging_for(number, Search.count(q)?, per_page)
         return (Search.visible(Search.page(q, paging)?, user), paging)
     }
-    // Filtered before paging, so that neither a page nor the number of pages
-    // tells of a hidden record. With many records, put the rule into `count`
-    // and `page` instead.
-    let every = marrow.Paging { number: 1, per_page: 1_000_000_000, total: 0 }
-    marrow.paged(Search.visible(Search.page(q, every)?, user), number, per_page)
+    // Counted and paged among their own, so that nothing tells of another's.
+    let total = Search.readable_by(Search.query().filter(sql"($q = '' OR instr(lower(origin), lower($q)) > 0 OR instr(lower(destination), lower($q)) > 0)"), user).count()?
+    let paging = marrow.paging_for(number, total, per_page)
+    let found = Search.readable_by(Search.query().filter(sql"($q = '' OR instr(lower(origin), lower($q)) > 0 OR instr(lower(destination), lower($q)) > 0)"), user).latest().take(paging.per_page).skip(paging.offset()).all<Search>()?
+    (Search.visible(Search.retrieved_all(found)?, user), paging)
 }
 
 /// Inserts a record and returns it with the id the database chose.
@@ -175,7 +189,7 @@ pub fn Search.create_many(records: Vec<Search>) -> Vec<Search> needs { sql.Db } 
 
 fn Search.inserted_all(records: Vec<Search>) -> Vec<Search> needs { sql.Db } fails { sql.Error } {
     let made: Vec<Search> = []
-    for record in records { made.push(Search.inserted(record.clone())?) }
+    for record in records { made.push(Search.inserted(record)?) }
     made
 }
 
@@ -366,7 +380,7 @@ fn Search.patched(id: i64, edit: (move Search) -> Search) -> Option<Search> need
     let next = Search.saving(edit(old.clone()))?
     next.id = id
     if !Search.dirty(old, next).is_empty() {
-        next = Search.updating(old.clone(), next.clone())?
+        next = Search.updating(old, next)?
         next.id = id
     }
     let changed = Search.dirty(old, next)
@@ -428,12 +442,12 @@ pub fn Search.prune() -> i64 needs { sql.Db } fails { sql.Error } {
     let .Some(q) = Search.prunable() else { return 0 }
     let gone: i64 = 0
     for id in q.pluck<i64>("searches.id")? {
-        try {
-            gone += sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        gone += try {
+            sql.tx_write(|mut tx: sql.Tx| -> i64 {
                 provide { sql.InTx(tx.id()) } { Search.pruned(id)? }
             })?
         } catch {
-            marrow.Abort { .. } => {}
+            marrow.Abort { .. } => 0
             _ => ?
         }
     }
