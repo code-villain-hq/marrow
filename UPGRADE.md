@@ -275,5 +275,6 @@ New passwords are hashed with Argon2id at 64 MiB and 4 passes (before: 19 MiB an
 - A value of your own in `ARGON_MEMORY` or `ARGON_TIME` is still used, even where it is now below the default. Remove it unless you mean it.
 - An empty password is now refused by `once`, `auth.basic`, sign-in and password confirmation without being checked, even against a hash of an empty password.
 - `marrow.needs_rehash` is now true for any cost other than the one asked for, not only a lower one, and for a string that is not a hash it can read.
+- **A JSON body nested more than 64 levels deep is a 422**, and **password requests beyond a few waiting ones are a 503** with `Retry-After`; a client that signs in many times at once should retry.
 - To keep the old cost, set `ARGON_MEMORY=19456` and `ARGON_TIME=2`. Going back to the old `vendor/marrow/` also works: it reads the new hashes.
 - A test build is slow at hashing: about a second a hash at the new cost, against a 30 second limit per test. `marrow.testing_config()` now hashes at the old cost; in tests, also pass `marrow.testing_cost()` to `marrow.hash_password`.

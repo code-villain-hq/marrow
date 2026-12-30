@@ -396,7 +396,7 @@ let filters = marrow.query_params(req)
 let page = filters.number("page") ?? 1
 ```
 
-`marrow.json_body<NewNote>(req)?` decodes a JSON body into a `@derive(std.Json)` struct. A body that is not JSON answers 400, and one that does not fit the struct 422, naming the field. It trims nothing. As Laravel does, an empty string is read as `null`, so an `Option` field is `.None`; a field that is not optional keeps the empty text.
+`marrow.json_body<NewNote>(req)?` decodes a JSON body into a `@derive(std.Json)` struct. A body that is not JSON answers 400, and one that does not fit the struct 422, naming the field. It trims nothing. As Laravel does, an empty string is read as `null`, so an `Option` field is `.None`; a field that is not optional keeps the empty text. A body with more than 64 objects and lists inside one another is a 422, for `json_body`, `json_params` and form requests alike.
 
 ## Content negotiation
 
@@ -1041,7 +1041,7 @@ One process serves on several threads (on 12 CPUs, 60), so one slow request does
 | Setting | Default | |
 |---|---|---|
 | `WEB_THREADS` | 5 per CPU, from 16 to 64 | threads serving requests, up to 128 |
-| `PASSWORD_HASHES` | the CPUs, at most 512 MiB of hashing (8 at 64 MiB) | requests carrying a password handled at once, so also the most Argon2id hashes running (64 MiB each); the rest wait |
+| `PASSWORD_HASHES` | the CPUs, at most 512 MiB of hashing (8 at 64 MiB) | requests carrying a password handled at once, so also the most Argon2id hashes running (64 MiB each); a few more wait and the rest get a 503 |
 | `DB_READERS` | one per CPU | read-only connections shared by the threads; writes queue on one more |
 | `WEB_MAX_CONNECTIONS` | 10000 | shared out between the threads; more wait to be accepted |
 | `WEB_REQUEST_SECONDS` | 30 | time for a request to arrive, and for an idle connection to live |
@@ -1054,7 +1054,7 @@ Every response of the served app has an `X-Request-Id` header, and the request's
 
 A handler runs on the thread that read its request and keeps it until it answers. Password hashing and slow queries therefore occupy threads; hand longer work to the queue with `marrow.dispatch`. A connection already held by a busy thread waits for it.
 
-Only `PASSWORD_HASHES` requests with a `password` or `current_password` field, or a Basic header under `/api/`, are handled at once, so a flood of sign-ins uses that many times 64 MiB rather than one per thread. A place is held until the request is answered, so it also limits how many `auth.basic` requests run at once; clients that call often should use API tokens. A waiting one still holds its thread, so as many sign-ins at once as there are threads delay every other request. Hashing cannot be moved to `http.WorkerPool`: Blood 0.0.26 does not let a worker use the app or its database. Marrow's sign-ins refuse an empty password without hashing. Hashing your own code does with a password from elsewhere (the query string, another field or header, or outside a request) is not counted.
+Only `PASSWORD_HASHES` requests with a `password` or `current_password` field, or a Basic header under `/api/`, are handled at once, so a flood of sign-ins uses that many times 64 MiB rather than one per thread. A place is held until the request is answered, so it also limits how many `auth.basic` requests run at once; clients that call often should use API tokens. A waiting one still holds its thread, so only a quarter of the threads beyond `PASSWORD_HASHES` may wait, and never the last thread (with 60 threads and 8 hashes, 23 requests in all). Beyond that a password request is answered at once with 503 and `Retry-After: 1`, real sign-ins included for as long as a flood lasts, while other requests are still served. Hashing cannot be moved to `http.WorkerPool`: Blood 0.0.26 does not let a worker use the app or its database. Marrow's sign-ins refuse an empty password without hashing. Hashing your own code does with a password from elsewhere (the query string, another field or header, or outside a request) is not counted.
 
 On macOS every serving thread wakes for each new connection, so connections that are not kept alive cost more CPU the more threads there are. Keep-alive, or a proxy that keeps its connections to the app open, avoids it; `WEB_THREADS` lowers it.
 
