@@ -1418,6 +1418,8 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - `overlap: 3600` skips the task while its last run still holds its lock, for an hour at most. `one_server: true` runs it (with its repeats) on one of the servers sharing the database.
 - `before(name)` runs ahead of a task and can stop it with `.Some(reason)`. `after(result)` sees `result.failed()`, `result.error` and `result.output`: report failures or successes there. A task that fails, a database error in `wanted` or around the run included, does not stop the others, and `schedule:run` then exits with a failure.
 - `output: "storage/report.log"` (with `append: true` to add to it) keeps what the task writes to stdout and stderr. The task then runs in its own process, so a crash in it counts as its failure; without `output`, a crash ends the whole `schedule:run`. The folder must exist. `run_task` there sees a new process.
+- `email_output_to: ["ops@example.com"]` mails what the task wrote after each run, `email_written_output_to` only when it wrote something, `email_output_on_failure` only when it failed. The mail is sent at once, not queued; without an `output` the text is kept in `storage/logs/`. A `job` only queues, so it writes nothing there.
+- `schedule:test` (or `schedule:test --name=report`) runs one task now, due or not and whether or not `wanted`, in any environment; its overlap lock still counts.
 - `schedule:work` starts `schedule:run` every minute without waiting for the one before. Ctrl+C lets the runs in hand finish.
 - An app made earlier keeps working with its old loop, which leaves out tasks with `zone` or `environments` and ignores `every_seconds`, `wanted`, pings and the declared actions: copy `console/schedule.blood` and `run_schedule` of `main.blood` from a new app to get them. `marrow.due(n)`, `daily_at`, `cron` and the other questions still answer for the current minute.
 - Apps made earlier need `marrow.limit_migrations(n)`.
@@ -1761,6 +1763,8 @@ Call `marrow.dispatch("report", payload, delay)?` from a handler, after the writ
 `queue:work --connection=mail` (or `queue:work mail`) takes its jobs from [another database](#several-databases), named by `DB_MAIL_PATH`, or `DB_MAIL_CONNECTION=pgsql` with `DB_MAIL_URL`. Handlers still run on the app's own database; the reservation, retries, chains, batches, failed jobs and what `release_job`, `delete_job` and `fail_job_now` ask go to the connection, and a `dispatch` from a handler goes to the default queue. Migrate that database first: `DB_PATH=mail.db ./app migrate`. The worker reads `queue:restart` from the default database. The other `queue:` commands work on the default one; to look after a SQLite connection's, run them with `DB_PATH=mail.db`.
 
 **After a deploy**, `queue:restart` tells every worker on the database to stop once its job is done, so that the supervisor starts it on the new code. It does not start anything itself. A worker started after the command is not affected.
+
+**Another connection's queue.** `queue:failed`, `retry`, `forget`, `flush`, `prune-failed`, `prune-batches`, `retry-batch`, `clear`, `pause` and `continue` take `--connection=mail`; `queue:clear mail` and `queue:pause mail:default` work too. `queue:restart` already reaches every worker.
 
 **Pause, clear, retry a batch.**
 
@@ -2136,7 +2140,7 @@ let saved = post.change({ move next =>
 })?
 ```
 
-**Pruning.** Return a query from `Post.prunable()` and call `models.Post.prune()?` from `console/schedule.blood`. Each record it names is removed for good, soft-deleting models included, in its own transaction with the `deleting` and `deleted` hooks. One that `deleting` refuses is left. There is no `model:prune` command: without reflection the app has to name its models.
+**Pruning.** Return a query from `Post.prunable()` and call `models.Post.prune()?` from `console/schedule.blood`. Each record it names is removed for good, soft-deleting models included, in its own transaction with the `deleting` and `deleted` hooks. One that `deleting` refuses is left. Without reflection the app names its models in `console/pruning.blood` for `model:prune` (`--model=Post`, `--except=Post`, `--pretend`, which counts).
 
 ```blood
 pub fn Post.prunable() -> Option<marrow.Select> { .Some(Post.query().where_eq("done", true)) }
@@ -2283,12 +2287,12 @@ let _ = marrow.tested(marrow.call(.Get, "/api/posts"))
     .assert_json_structure("""{"data": {"*": ["id", "title"]}}""")
 ```
 
-- Status and headers: `assert_status`, `assert_ok`, `assert_created`, `assert_no_content`, `assert_successful`, `assert_unauthorized`, `assert_forbidden`, `assert_not_found`, `assert_unprocessable`, `assert_header`, `assert_header_missing`, `assert_download`, `assert_cookie`, `assert_cookie_missing`, `assert_redirect`, `assert_redirect_to`.
+- Status and headers: `assert_status`, `assert_ok`, `assert_created`, `assert_no_content`, `assert_successful`, `assert_unauthorized`, `assert_forbidden`, `assert_not_found`, `assert_unprocessable` and the other named statuses (`assert_accepted`, `assert_conflict`, `assert_too_many_requests` and so on), `assert_client_error`, `assert_server_error`, `assert_header`, `assert_header_missing`, `assert_download`, `assert_cookie`, `assert_cookie_missing`, `assert_redirect`, `assert_redirect_to`.
 - Page: `assert_see`, `assert_dont_see`, `assert_see_in_order` (plain or HTML-escaped), `assert_see_text`, `assert_dont_see_text` (without tags). `assert_see(text, false)` and `assert_dont_see(text, false)` match the body only as written, to check escaping: `.assert_dont_see("<script>", false)`.
 - Views: a view is a function, so call it with the data you expect, as in `.assert_view(views.posts.show(record))`; `assert_view_missing` is the opposite. The body must hold that markup exactly. There is no `assertViewHas` by name.
 - Session, read from the response's cookie: `assert_session_has`, `assert_session_missing`, `assert_flashed`, `assert_old_input`, `assert_authenticated`, `assert_guest`. Pass the app's configuration as `tested`'s second argument when it is not `testing_config()`.
 - Validation, from the session or a JSON 422: `assert_invalid`, `assert_invalid_message`, `assert_valid`. A 422 HTML page has no list to read: use `assert_see`.
-- JSON: `assert_json_path`, `assert_json_missing_path`, `assert_json_count`, `assert_json`, `assert_exact_json`, `assert_json_fragment`, `assert_json_missing`, `assert_json_structure`. Documents are JSON text; a number given to `assert_json_path` needs its type (`1i64`).
+- JSON: `assert_json_path`, `assert_json_missing_path`, `assert_json_count`, `assert_json`, `assert_exact_json`, `assert_json_fragment`, `assert_json_missing`, `assert_json_structure`, `assert_exact_json_structure`, `assert_similar_json` (list items in any order), `assert_json_path_where`. Documents are JSON text; a number given to `assert_json_path` needs its type (`1i64`).
 
 Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed: provide `std.sys.Stdio.Capture` and use `assert_mail_sent(to, subject, containing)`, `assert_mail_sent_times(times, to, subject)` or `assert_mail_not_sent(to, subject)`, which see the printed text (not the HTML); `marrow.sent_mail()` lists it. Account mail is printed only with `print_mail: true` in the session configuration. For queued mail set `queue_mail: true`, and give each `assert_mail_*` the key the mail was queued with as its last argument (arguments are positional, so pass `""` for a filter you skip).
 
