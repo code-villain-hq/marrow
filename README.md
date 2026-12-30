@@ -15,14 +15,13 @@ A small Rails/Laravel-style web framework written in Blood. It is not at parity 
 
 ## Install
 
-Marrow needs Blood 0.0.28:
+Marrow needs Blood 0.0.28. Get `blood` from [its repository](https://github.com/anomalyco/blood), then:
 
 ```bash
 blood toolchain install 0.0.28
-blood toolchain default 0.0.28
 ```
 
-Then build the `marrow` command once, from this folder:
+Then build the `marrow` command once, from a clone of this repository (its `workspace.blood` selects 0.0.28):
 
 ```bash
 blood build marrow_cli.main -o ~/.blood/bin/marrow
@@ -39,11 +38,18 @@ cd shop
 marrow dev
 ```
 
-Open http://localhost:3000. `marrow new` also locks the app's packages, which downloads any that Blood does not have yet (`--no-lock` leaves that to the first `dev` or `test`). The first build takes a minute or so.
+Open http://localhost:3000. `marrow new` also locks the app's packages, which downloads any that Blood does not have yet (`--no-lock` leaves that to the first `dev` or `test`). The first build takes a few minutes; later ones are quicker.
 
 The app is standalone: a home page, sign-in, a health check at `/up`, sessions, CSRF protection, tests, and its own copy of the framework in `vendor/marrow/`. Later framework changes do not reach existing apps; [UPGRADE.md](UPGRADE.md) takes an app made by an earlier Marrow to this one.
 
 `marrow new` also writes `.env` with the line `APP_ENV=local`. An unset `APP_ENV` counts as `production`, as in Laravel, and git ignores `.env`, so add that line again after cloning the app elsewhere.
+
+Then, in the order most apps need them:
+
+1. A resource, with pages and tests: `marrow make:resource comment body:text` ([Generated resources](#generated-resources)). Sign up at `/register` to add records.
+2. Work outside the request: `marrow make:job welcome_email` and `marrow make:mail welcome`, then queue the job from a handler ([Using more in a handler](#using-more-in-a-handler)).
+3. A scheduled task: add it in `console/schedule.blood`, and run `marrow schedule:work` beside `dev` ([Limits and schedules](#limits-and-schedules)).
+4. `marrow test`, then deploy with [DEPLOY.md](DEPLOY.md).
 
 ## Commands
 
@@ -54,7 +60,7 @@ Run these in the app's folder. `marrow help` lists them all, grouped.
 | `marrow new <name>` | create an app (run it anywhere) |
 | `marrow dev` | run the app and queue worker, rebuilding as you edit |
 | `marrow test` | run the tests; `marrow test -k register` runs those whose name holds the word |
-| `marrow build` | release binary `./app`, islands and public pages; see [DEPLOY.md](DEPLOY.md) |
+| `marrow build` | release binary `./app`, islands and public pages; takes several minutes (`--thin` is quicker); see [DEPLOY.md](DEPLOY.md) |
 | `marrow migrate` | apply new migrations; also `migrate:status`, `migrate:rollback [--step=N]` |
 | `marrow migrate:fresh --force` | delete every table and migrate again; `migrate:refresh --force` undoes each migration first |
 | `marrow db:seed [name]` | add the sample data (`--force` in production) |
@@ -103,8 +109,6 @@ Resource names are singular, and their plurals are English ones (`person` has th
 `marrow make:resource reply comment:references body:text` adds a `comment_id` column that must point at an existing comment, and is deleted with it. Its forms offer a drop-down of comments, named by their first column that is not a reference; `?comment_id=3` on the create page selects one.
 
 For a generated upload, use a [`file` or `image` column](#file-and-image-columns). By hand, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. A route that takes files says so to accept larger requests: `r.resource("posts", "/posts", POSTS, true)`.
-
-**What a handler may do** is what `needs` and `fails` say on it and on `answer` and `dispatch` in `routes/web.blood`: a new app's allow the database, the clock, files and randomness (`store_upload`). `marrow.send_mail` also needs `std.sys.Env`, so send mail from a [job](#generators) (`marrow.dispatch`) or add it up to the `App.Web` layer and the tests that provide it. Apps made earlier copy the two signatures from `starter/routes/web.blood` and the `IoError` and `Errno` arms from `starter/app.blood`.
 
 ## PostgreSQL
 
@@ -501,6 +505,38 @@ return session.receive_upload(req, marrow.public_disk())
 
 `marrow.temporary_download_url(config, "/files", path, expires)` signs a link to a route such as `/files/*path` with the `signed` middleware, whose handler answers `disk.download(req, path)`.
 
+### Using more in a handler
+
+What a handler may do is what `needs` and `fails` say on it and on each function that calls it: a new app's allow the database, the clock, files, randomness (`store_upload`) and printing. The compiler reports one missing name at a time, going up the callers. Apps made earlier copy the two signatures from `starter/routes/web.blood` and the `IoError` and `Errno` arms from `starter/app.blood`.
+
+**Send mail from a job** and nothing else changes: a job from `make:job` may already read the database, the settings and files. With `marrow make:job welcome_email` and `marrow make:mail welcome`:
+
+```blood
+// jobs/welcome_email.blood, inside the generated function
+let _ = marrow.send_mail(mail.welcome(job.payload), false)?
+.None
+
+// the handler
+pub fn handle() -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = marrow.dispatch("welcome_email", "ada@example.com", 0)?
+    http.Response.text(200, "Sent")
+}
+```
+
+A handler that now fails is called with `?` in `routes/web.blood`: `return reports.handle()?`.
+
+**To send from the handler itself** (`marrow.send_mail` needs `std.sys.Env`), change all of these:
+
+1. The handler: `needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error }`.
+2. `routes/web.blood`: add `std.sys.Env` to the `needs` of `dispatch` and `answer`.
+3. `app.blood`: add it to `App.Web`, `through_global` and `answer`.
+4. `tests/`: add `std.sys.Env.Test` to each `provide` that has `App.Web`.
+5. `main.blood`: the server's threads cannot share `std.sys.Env`, so give them a copy. In `serve_app`, above `bootstrap.boot()?`, add the first line below, and put `provide { std.sys.Env.Fixed(web) } { ... }` around the whole `provide { App.Web(config) } { ... }` block.
+
+```blood
+let web = std.sys.EnvMap.from(std.sys.Env.vars()) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+```
+
 ## Sending mail
 
 | Setting | Meaning |
@@ -835,6 +871,8 @@ marrow make:island counter
 let state = ui.Counter { count: 5 }
 marrow.island_with("counter", state, ui.counter(state), .{ load: .Visible })   // in a view or page
 ```
+
+While developing, compile the islands with `marrow build --assets`, and again after changing one or `ui/`: `marrow dev` does not, and until then the page shows the island's HTML but it does not respond. On a server the binary does it:
 
 ```bash
 ./app build            # optimised for size
@@ -2384,7 +2422,7 @@ if !errors.is_empty() { .. }
 
 ## Generators
 
-Run in the app's folder. None overwrites a file, and a name is lowercase letters, digits and `_`. A Blood keyword, or a name the calling file already uses, is refused.
+Run in the app's folder. None overwrites a file, and a name is lowercase letters, digits and `_`. A Blood keyword, or a name the calling file already uses, is refused. Resource names are singular: one that reads as a plural is refused unless you add `--singular`.
 
 | Command | Makes |
 |---|---|

@@ -8,7 +8,7 @@ Run these in this folder:
 marrow dev
 ```
 
-Then open http://localhost:3000. `marrow dev` runs the server and queue worker, and rebuilds and restarts them when you change the source. The first build takes a minute or so.
+Then open http://localhost:3000. `marrow dev` runs the server and queue worker, and rebuilds and restarts them when you change the source. The first build takes a few minutes; later ones are quicker.
 
 | Command | What it does |
 |---|---|
@@ -16,7 +16,7 @@ Then open http://localhost:3000. `marrow dev` runs the server and queue worker, 
 | `marrow test` | run the tests (`marrow test -k register` for those whose name holds the word) |
 | `marrow migrate` | apply new migrations (`dev` does this itself) |
 | `marrow make:resource comment author:string body:text` | add a model, pages, routes and tests |
-| `marrow build` | release binary `./app` with its islands and public pages |
+| `marrow build` | release binary `./app` with its islands and public pages (several minutes) |
 | `marrow <name>` | any command of this app: `marrow list` names them |
 | `marrow help` | every command, grouped |
 
@@ -31,7 +31,7 @@ Until `MAIL_PORT` is set, mail is not sent but printed in the terminal: look the
 - `http/middleware/app.blood`: checks that run before a route
 - `http/errors.blood`: error pages
 - `http/abilities.blood`: named abilities for `can:` middleware
-- `http/handlers/`: one module per resource
+- `http/handlers/`: one module per resource. To send mail from a handler, queue a job: see "Using more in a handler" in Marrow's README
 - `models/`: table structs, queries, validation
 - `database/migrations.blood`: the list of migrations
 - `database/seeders.blood`: what `db:seed` runs
