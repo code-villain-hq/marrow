@@ -1,0 +1,190 @@
+namespace marrow
+
+// Reads and writes for a model written by hand, as Laravel Rust derives them on
+// the model's struct. Generated apps write their own, with hooks and policies.
+
+/// `@derive(sql.Row, marrow.Model)` on a struct with an `id: i64` writes its
+/// `table`, `query`, `find`, `all`, `create`, `update` and `delete`:
+///
+///     @derive(sql.Row, marrow.Model)
+///     pub struct Post {
+///         pub id: i64
+///         pub title: str
+///     }
+///
+///     let post = models.Post.create(models.Post { id: 0, title: "Hello" })?
+///     let found = models.Post.find(post.id)?
+///
+/// `query()` is where every read starts, `find(id)` gives an `Option`, `all()`
+/// every row by id, `create(record)` ignores `record.id` and returns the row
+/// made, and `update(record)` and `delete(id)` return how many rows they wrote.
+///
+/// The table is the struct's name in snake case and plural (`posts`), or what
+/// `@marrow.Model(table: "..")` on the struct says. Fields are columns of the
+/// same name. `id`, `created_at`, `updated_at` and `deleted_at` are never
+/// written from the record: the database fills them, and `update` sets
+/// `updated_at`. A field `deleted_at` makes the model soft-deleting: `delete`
+/// marks the row and `query`, `find`, `all` and `update` leave it out.
+///
+/// No hooks, policies or fillable lists run. A struct that has its own function
+/// of one of these names cannot derive this.
+@deriver(derive_model, uses: [model_table, model_query, model_find, model_all, model_create, model_update, model_delete, model_value, Select, sql.Db, std.Option, std.Vec], outputs: ["fn {T}.table", "fn {T}.query", "fn {T}.find", "fn {T}.all", "fn {T}.create", "fn {T}.update", "fn {T}.delete"], attrs: ModelOptions)
+pub trait Model {}
+
+/// The keys of `@marrow.Model(..)`.
+pub struct ModelOptions {
+    pub table: str = ""
+}
+
+/// The table of a derived `Model` named `name`, unless `given` names one.
+pub fn model_table(name: str, given: str) -> str {
+    if !given.is_empty() { return given.clone() }
+    Str.plural(Str.snake(name))
+}
+
+pub fn model_query(table: str, soft: bool) -> Select {
+    let q = query(table)
+    if soft { q.soft_deleting() } else { q }
+}
+
+pub fn model_find<T: sql.Row>(table: str, soft: bool, id: i64) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    model_query(table, soft).where_eq("id", id).first<T>()?
+}
+
+pub fn model_all<T: sql.Row>(table: str, soft: bool) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    model_query(table, soft).order_by("id").all<T>()?
+}
+
+/// One column of a record that is being written.
+pub fn model_value<T: sql.ToVal>(column: str, value: T) -> (str, sql.Val) fails { sql.Error } {
+    (column.clone(), value.to_val()?)
+}
+
+pub fn model_create<T: sql.Row>(table: str, values: [(str, sql.Val)]) -> T needs { sql.Db } fails { sql.Error } {
+    let into = sql.ident(table)
+    let names: Vec<sql.Query> = []
+    let bound: Vec<sql.Query> = []
+    for pair in values {
+        let (column, value) = pair
+        names.push(sql.ident(column))
+        bound.push(sql.bind(value.clone()))
+    }
+    let insert = if values.is_empty() {
+        sql"INSERT INTO $into DEFAULT VALUES RETURNING *"
+    } else {
+        let columns = sql.join_queries(names, ", ")
+        let listed = sql.join_queries(bound, ", ")
+        sql"INSERT INTO $into($columns) VALUES($listed) RETURNING *"
+    }
+    insert.returning_one<T>()?
+}
+
+/// `stamped` also sets `updated_at`.
+pub fn model_update(table: str, soft: bool, stamped: bool, id: i64, values: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let changes: Vec<sql.Query> = []
+    for pair in values {
+        let (column, value) = pair
+        let name = sql.ident(column)
+        let bound = sql.bind(value.clone())
+        changes.push(sql"$name = $bound")
+    }
+    if stamped {
+        let name = sql.ident("updated_at")
+        let now = sql.frag("CURRENT_TIMESTAMP")
+        changes.push(sql"$name = $now")
+    }
+    model_query(table, soft).where_eq("id", id).write(changes)?
+}
+
+pub fn model_delete(table: str, soft: bool, id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    model_query(table, soft).where_eq("id", id).delete()?
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    let fields: std.Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields
+        _ => return std.meta.DerivePlan.Refuse { field: "", reason: "Model expects a struct" }
+    }
+    let attrs = std.meta.def_attrs(s, s.target)
+    let given = try { std.meta.attr_str(attrs, "table", "")? } catch { std.meta.Refused { field, reason } => return std.meta.DerivePlan.Refuse { field, reason } }
+    let has_id = false
+    let soft = false
+    let stamped = false
+    for i in 0..fields.len() {
+        if fields[i].name == "id" { has_id = std.meta.ty_node(s, fields[i].ty) is std.meta.TyNode.Scalar { kind: .I64 } }
+        if fields[i].name == "deleted_at" { soft = true }
+        if fields[i].name == "updated_at" { stamped = true }
+    }
+    if !has_id { return std.meta.DerivePlan.Refuse { field: "id", reason: "Model needs a field `id: i64`" } }
+
+    let b = std.meta.builder(s)
+    let option: std.meta.Def = try { std.meta.declared_use(s, "std.Option")? } catch { std.meta.Refused { field, reason } => return std.meta.DerivePlan.Refuse { field, reason } }
+    let vec: std.meta.Def = try { std.meta.declared_use(s, "std.Vec")? } catch { std.meta.Refused { field, reason } => return std.meta.DerivePlan.Refuse { field, reason } }
+    let select: std.meta.Def = try { std.meta.declared_use(s, "marrow.Select")? } catch { std.meta.Refused { field, reason } => return std.meta.DerivePlan.Refuse { field, reason } }
+    let db: std.meta.Def = try { std.meta.declared_use(s, "sql.Db")? } catch { std.meta.Refused { field, reason } => return std.meta.DerivePlan.Refuse { field, reason } }
+    let items: std.Vec<std.meta.Item> = std.Vec.new()
+    for method in ["table", "query", "find", "all", "create", "update", "delete"] {
+        let name = std.meta.str_lit(mut b, info.name)
+        let other = std.meta.str_lit(mut b, given)
+        let table = quote { marrow.model_table($name, $other) }
+        let trashes = std.meta.bool_lit(mut b, soft)
+        let arg = std.meta.param(mut b, 0)
+        let me = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+        let i64_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: .I64 })
+        let params: std.Vec<std.meta.ParamSig> = std.Vec.new()
+        if method == "find" || method == "delete" {
+            params.push(std.meta.ParamSig { name: "id", ty: i64_ty, convention: .Read, attrs: [], refined: .None })
+        }
+        if method == "create" || method == "update" {
+            params.push(std.meta.ParamSig { name: "record", ty: me, convention: .Read, attrs: [], refined: .None })
+        }
+        let needs: std.Vec<std.meta.Ty> = std.Vec.new()
+        if method != "table" && method != "query" {
+            needs.push(std.meta.push_ty(mut b, std.meta.TyNode.Named { def: db, args: [] }))
+        }
+        let return_type = i64_ty
+        let body: std.meta.Expr = if method == "table" {
+            return_type = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+            table
+        } else if method == "query" {
+            return_type = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: select, args: [] })
+            quote { marrow.model_query($table, $trashes) }
+        } else if method == "find" {
+            return_type = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: option, args: [me] })
+            quote { marrow.model_find($table, $trashes, $arg)? }
+        } else if method == "all" {
+            return_type = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec, args: [me] })
+            quote { marrow.model_all($table, $trashes)? }
+        } else if method == "delete" {
+            quote { marrow.model_delete($table, $trashes, $arg)? }
+        } else {
+            let values = model_columns(mut b, fields)
+            if method == "create" {
+                return_type = me
+                quote { marrow.model_create($table, $values)? }
+            } else {
+                let stamps = std.meta.bool_lit(mut b, stamped)
+                let record = std.meta.param(mut b, 0)
+                let id = std.meta.field_expr(mut b, record, "id")
+                quote { marrow.model_update($table, $trashes, $stamps, $id, $values)? }
+            }
+        }
+        items.push(std.meta.Item.Fn { name: "${info.name}.$method", params, return_type, needs, overflow: .Default, body })
+    }
+    std.meta.items(b, items)
+}
+
+/// The columns and values `create` and `update` write, read from the record.
+fn model_columns(mut b: std.meta.Builder, fields: std.Vec<std.meta.Field>) -> std.meta.Expr {
+    let values: std.Vec<std.meta.ListItem> = std.Vec.new()
+    for i in 0..fields.len() {
+        if fields[i].name == "id" || fields[i].name == "created_at" || fields[i].name == "updated_at" || fields[i].name == "deleted_at" { continue }
+        let key = std.meta.str_lit(mut b, fields[i].name)
+        let record = std.meta.param(mut b, 0)
+        let field = std.meta.field_expr(mut b, record, fields[i].name)
+        values.push(std.meta.ListItem.Value { expr: quote { marrow.model_value($key, $field)? } })
+    }
+    std.meta.push_expr(mut b, std.meta.ExprNode.List { items: values, clause: .None })
+}
