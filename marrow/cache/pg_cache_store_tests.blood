@@ -211,3 +211,48 @@ test "PostgreSQL: a prefix keeps entries apart and clears only its own" {
         drop_schema("marrow_t_pgflow_cache")?
     } } } }
 }
+
+test "PostgreSQL: long rate keys and NUL in cache, queue and rate-limit calls work" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_t_leftovers_nul")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed } {
+        let _ = sql.migrate(service_migrations(1))?
+        let _ = sql.migrate(queue_migrations(3))?
+        let _ = sql.migrate([sql.Migration { version: 5, name: "hits", up: "CREATE TABLE rate_hits(key TEXT NOT NULL, at INTEGER NOT NULL); CREATE INDEX rate_hits_key_at ON rate_hits(key, at)" }])?
+
+        // Too long for the index, as random text does not compress.
+        let long = "long"
+        for i in 0..200 { long.push(std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$i").view_of()))) }
+        for key in [long, "a\0b"] {
+            assert !too_many(key, 1, 60)? && too_many(key, 1, 60)?
+            assert limit_remaining(key, 1, 60)? == 0
+            clear_limit(key)?
+            assert limit_remaining(key, 1, 60)? == 1
+        }
+
+        cache_put("k\0ey", "va\0lue", 60)?
+        assert cache_get("k\0ey")? is .Some(v) && v == "va\0lue"
+        assert cache_get("k")? is .None
+        cache_put_many([("m\0", "n\0")], 60)?
+        assert cache_many(["m\0"])?[0] is .Some(v) && v == "n\0"
+        assert cache_pull("m\0")? is .Some(v) && v == "n\0"
+        assert cache_add("marrow:nul:", "marrow:nul:x", 60)?
+        assert cache_get("marrow:nul:")? is .Some(v) && v == "marrow:nul:x"
+
+        assert dispatch_unique("send", "pay\0load", "id\0")?
+        assert !dispatch_unique("send", "other", "id\0")?
+        let .Some(job) = reserve_job()? else { fail sql.Error.Decode }
+        assert job.payload == "pay\0load"
+        fail_job(job, "bro\0ken")?
+        dispatch("send", "p\0", 0)?
+        let .Some(second) = reserve_job()? else { fail sql.Error.Decode }
+        assert second.payload == "p\0"
+        finish_job(second)?
+        drop_schema("marrow_t_leftovers_nul")?
+    } } } }
+}

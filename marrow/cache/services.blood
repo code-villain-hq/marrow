@@ -21,19 +21,45 @@ fn now_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_00
 /// The longest key kept as it is.
 const LONGEST_CACHE_KEY: u64 = 255
 
-/// The key as the cache table holds it. As Laravel does, a long one is replaced
-/// by its SHA-256, because PostgreSQL cannot index it. Its start stays, for
-/// what goes by prefix.
+/// The key as the cache and rate limit tables hold it. As Laravel does, a long
+/// one is replaced by its SHA-256, because PostgreSQL cannot index it; so is one
+/// with a NUL, which PostgreSQL takes in no text. Its start stays, for what
+/// goes by prefix. A key this gave is given back as it is.
 fn storage_key(key: str) -> str {
-    if key.len() <= LONGEST_CACHE_KEY { return key.clone() }
-    let kept: view str = key[0..key.floor_char_boundary(LONGEST_CACHE_KEY - 72)]
+    let nul = key.contains("\0")
+    if !nul && key.len() <= LONGEST_CACHE_KEY { return key.clone() }
+    let shown = if nul { key.replace("\0", "\u{fffd}") } else { key.clone() }
+    let most = std.num.min(shown.len(), LONGEST_CACHE_KEY - 72)
+    let kept: view str = shown[0..shown.floor_char_boundary(most)]
     let digest = std.crypto.sha256(std.bytes.of_str(key).view_of())
     "${kept.to_owned()}#sha256:${std.enc.hex_32(digest)}"
+}
+
+/// Marks a stored value or job payload written as base64.
+const ENCODED_TEXT: str = "marrow:base64:"
+
+/// A value or job payload as its table holds it: as Laravel does, one with a NUL
+/// is written as base64. So is one that starts like that, to be read back as is.
+fn stored_text(text: str) -> str {
+    if !text.contains("\0") && !text.starts_with(ENCODED_TEXT) { return text.clone() }
+    "$ENCODED_TEXT${std.enc.base64_str(std.bytes.of_str(text).view_of(), .Standard)}"
+}
+
+/// What `stored_text` was given.
+fn read_text(held: str) -> str {
+    if !held.starts_with(ENCODED_TEXT) { return held.clone() }
+    let rest: view str = held[ENCODED_TEXT.len()..]
+    let encoded = rest.to_owned()
+    try {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)?
+        std.text.from_utf8(bytes)?
+    } catch { _ => held.clone() }
 }
 
 /// Keeps `value` under `key` for `seconds`.
 pub fn cache_put(key: str, value: str, seconds: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let key = storage_key(key)
+    let value = stored_text(value)
     let expires = now_seconds() + seconds
     let _ = sql"INSERT INTO cache(key, value, expires) VALUES($key, $value, $expires) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires".exec()?
 }
@@ -42,7 +68,7 @@ pub fn cache_put(key: str, value: str, seconds: i64) needs { sql.Db, std.sys.Clo
 pub fn cache_get(key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let key = storage_key(key)
     let now = now_seconds()
-    sql"SELECT value FROM cache WHERE key = $key AND expires > $now".query_opt<CachedValue>()?.map({ move row => row.value.clone() })
+    sql"SELECT value FROM cache WHERE key = $key AND expires > $now".query_opt<CachedValue>()?.map({ move row => read_text(row.value) })
 }
 
 pub fn cache_forget(key: str) needs { sql.Db } fails { sql.Error } {
@@ -87,7 +113,7 @@ pub fn cache_many(keys: [str]) -> Vec<Option<str>> needs { sql.Db, std.sys.Clock
         }
         let wanted = sql.in_list(sql.ident("key"), batch.view_of())
         let rows: Vec<CachedEntry> = sql"SELECT key, value FROM cache WHERE expires > $now AND $wanted".query_as<CachedEntry>()?
-        for row in rows { found.insert(row.key.clone(), row.value.clone()) }
+        for row in rows { found.insert(row.key.clone(), read_text(row.value)) }
     }
     let values: Vec<Option<str>> = []
     for i in 0..keys.len() { values.push(found.get_cloned(storage_key(keys[i]))) }
@@ -100,7 +126,7 @@ pub fn cache_put_many(values: Vec<(str, str)>, seconds: i64) needs { sql.Db, std
     let expires = now_seconds() + seconds
     // One statement cannot change a row twice.
     let last = Map<str, str>.new()
-    for pair in values { last.insert(storage_key(pair.0), pair.1.clone()) }
+    for pair in values { last.insert(storage_key(pair.0), stored_text(pair.1)) }
     let keys: Vec<str> = last.keys()
     keys.sort()
     let rows: Vec<sql.Query> = []
@@ -126,6 +152,8 @@ pub fn cache_flush() needs { sql.Db } fails { sql.Error } {
 /// `cache_flush` for the keys starting with `prefix`, saying how many went.
 fn flush_entries(prefix: str) -> i64 needs { sql.Db } fails { sql.Error } {
     let restart = RESTART_KEY
+    // As `storage_key` writes the start of a key with a NUL.
+    let prefix = prefix.replace("\0", "\u{fffd}")
     sql"DELETE FROM cache WHERE substr(key, 1, 12) <> 'marrow_lock:' AND substr(key, 1, 11) <> 'marrow_job:' AND key <> $restart AND substr(key, 1, length($prefix)) = $prefix".exec()?
 }
 
@@ -222,6 +250,7 @@ pub struct CachedEntry {
 pub fn cache_add(key: str, value: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if seconds <= 0 { return false }
     let key = storage_key(key)
+    let value = stored_text(value)
     let now = now_seconds()
     let expires = now + seconds
     sql"INSERT INTO cache(key, value, expires) VALUES($key, $value, $expires) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires WHERE cache.expires <= $now".exec()? == 1
@@ -235,7 +264,7 @@ pub fn cache_has(key: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.E
 pub fn cache_pull(key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let key = storage_key(key)
     let now = now_seconds()
-    sql"DELETE FROM cache WHERE key = $key AND expires > $now RETURNING value".returning_opt<CachedValue>()?.map({ move row => row.value.clone() })
+    sql"DELETE FROM cache WHERE key = $key AND expires > $now RETURNING value".returning_opt<CachedValue>()?.map({ move row => read_text(row.value) })
 }
 
 /// Gives an existing key `seconds` from now, and says whether there was one.

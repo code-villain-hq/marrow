@@ -7436,6 +7436,7 @@ const MAX_ADDRESS_BYTES: u64 = 64
 /// on SQLite, as it runs one at a time. On PostgreSQL uses of one key also take
 /// turns on a lock.
 pub fn too_many(key: str, max: i64, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = storage_key(key)
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } {
             lock_for_transaction("rate:$key")?
@@ -7453,6 +7454,7 @@ fn count_use(key: str, max: i64, seconds: i64) -> bool needs { sql.Db, std.sys.C
 
 /// How many more uses `too_many` would allow now, without counting one.
 pub fn limit_remaining(key: str, max: i64, seconds: i64) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = storage_key(key)
     let since = std.sys.Clock.wall().ns / 1_000_000_000 - seconds
     let used = sql"SELECT COUNT(*) FROM rate_hits WHERE key = $key AND at > $since".scalar<i64>()?
     if used < max { max - used } else { 0 }
@@ -7462,11 +7464,13 @@ pub fn limit_remaining(key: str, max: i64, seconds: i64) -> i64 needs { sql.Db, 
 /// Never build `key` from a visitor's input alone: that would let them reset
 /// any limit.
 pub fn clear_limit(key: str) needs { sql.Db } fails { sql.Error } {
+    let key = storage_key(key)
     let _ = sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE key = $key".exec()?
 }
 
 /// Removes the newest use of `key`, and only that one: earlier ones stay.
 fn take_back(key: str) needs { sql.Db } fails { sql.Error } {
+    let key = storage_key(key)
     if !on_postgres() {
         let _ = sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE key = $key AND rowid = (SELECT rowid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)".exec()?
         return
@@ -8442,19 +8446,45 @@ fn now_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_00
 /// The longest key kept as it is.
 const LONGEST_CACHE_KEY: u64 = 255
 
-/// The key as the cache table holds it. As Laravel does, a long one is replaced
-/// by its SHA-256, because PostgreSQL cannot index it. Its start stays, for
-/// what goes by prefix.
+/// The key as the cache and rate limit tables hold it. As Laravel does, a long
+/// one is replaced by its SHA-256, because PostgreSQL cannot index it; so is one
+/// with a NUL, which PostgreSQL takes in no text. Its start stays, for what
+/// goes by prefix. A key this gave is given back as it is.
 fn storage_key(key: str) -> str {
-    if key.len() <= LONGEST_CACHE_KEY { return key.clone() }
-    let kept: view str = key[0..key.floor_char_boundary(LONGEST_CACHE_KEY - 72)]
+    let nul = key.contains("\0")
+    if !nul && key.len() <= LONGEST_CACHE_KEY { return key.clone() }
+    let shown = if nul { key.replace("\0", "\u{fffd}") } else { key.clone() }
+    let most = std.num.min(shown.len(), LONGEST_CACHE_KEY - 72)
+    let kept: view str = shown[0..shown.floor_char_boundary(most)]
     let digest = std.crypto.sha256(std.bytes.of_str(key).view_of())
     "${kept.to_owned()}#sha256:${std.enc.hex_32(digest)}"
+}
+
+/// Marks a stored value or job payload written as base64.
+const ENCODED_TEXT: str = "marrow:base64:"
+
+/// A value or job payload as its table holds it: as Laravel does, one with a NUL
+/// is written as base64. So is one that starts like that, to be read back as is.
+fn stored_text(text: str) -> str {
+    if !text.contains("\0") && !text.starts_with(ENCODED_TEXT) { return text.clone() }
+    "$ENCODED_TEXT${std.enc.base64_str(std.bytes.of_str(text).view_of(), .Standard)}"
+}
+
+/// What `stored_text` was given.
+fn read_text(held: str) -> str {
+    if !held.starts_with(ENCODED_TEXT) { return held.clone() }
+    let rest: view str = held[ENCODED_TEXT.len()..]
+    let encoded = rest.to_owned()
+    try {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)?
+        std.text.from_utf8(bytes)?
+    } catch { _ => held.clone() }
 }
 
 /// Keeps `value` under `key` for `seconds`.
 pub fn cache_put(key: str, value: str, seconds: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let key = storage_key(key)
+    let value = stored_text(value)
     let expires = now_seconds() + seconds
     let _ = sql"INSERT INTO cache(key, value, expires) VALUES($key, $value, $expires) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires".exec()?
 }
@@ -8463,7 +8493,7 @@ pub fn cache_put(key: str, value: str, seconds: i64) needs { sql.Db, std.sys.Clo
 pub fn cache_get(key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let key = storage_key(key)
     let now = now_seconds()
-    sql"SELECT value FROM cache WHERE key = $key AND expires > $now".query_opt<CachedValue>()?.map({ move row => row.value.clone() })
+    sql"SELECT value FROM cache WHERE key = $key AND expires > $now".query_opt<CachedValue>()?.map({ move row => read_text(row.value) })
 }
 
 pub fn cache_forget(key: str) needs { sql.Db } fails { sql.Error } {
@@ -8508,7 +8538,7 @@ pub fn cache_many(keys: [str]) -> Vec<Option<str>> needs { sql.Db, std.sys.Clock
         }
         let wanted = sql.in_list(sql.ident("key"), batch.view_of())
         let rows: Vec<CachedEntry> = sql"SELECT key, value FROM cache WHERE expires > $now AND $wanted".query_as<CachedEntry>()?
-        for row in rows { found.insert(row.key.clone(), row.value.clone()) }
+        for row in rows { found.insert(row.key.clone(), read_text(row.value)) }
     }
     let values: Vec<Option<str>> = []
     for i in 0..keys.len() { values.push(found.get_cloned(storage_key(keys[i]))) }
@@ -8521,7 +8551,7 @@ pub fn cache_put_many(values: Vec<(str, str)>, seconds: i64) needs { sql.Db, std
     let expires = now_seconds() + seconds
     // One statement cannot change a row twice.
     let last = Map<str, str>.new()
-    for pair in values { last.insert(storage_key(pair.0), pair.1.clone()) }
+    for pair in values { last.insert(storage_key(pair.0), stored_text(pair.1)) }
     let keys: Vec<str> = last.keys()
     keys.sort()
     let rows: Vec<sql.Query> = []
@@ -8547,6 +8577,8 @@ pub fn cache_flush() needs { sql.Db } fails { sql.Error } {
 /// `cache_flush` for the keys starting with `prefix`, saying how many went.
 fn flush_entries(prefix: str) -> i64 needs { sql.Db } fails { sql.Error } {
     let restart = RESTART_KEY
+    // As `storage_key` writes the start of a key with a NUL.
+    let prefix = prefix.replace("\0", "\u{fffd}")
     sql"DELETE FROM cache WHERE substr(key, 1, 12) <> 'marrow_lock:' AND substr(key, 1, 11) <> 'marrow_job:' AND key <> $restart AND substr(key, 1, length($prefix)) = $prefix".exec()?
 }
 
@@ -8643,6 +8675,7 @@ pub struct CachedEntry {
 pub fn cache_add(key: str, value: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if seconds <= 0 { return false }
     let key = storage_key(key)
+    let value = stored_text(value)
     let now = now_seconds()
     let expires = now + seconds
     sql"INSERT INTO cache(key, value, expires) VALUES($key, $value, $expires) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires WHERE cache.expires <= $now".exec()? == 1
@@ -8656,7 +8689,7 @@ pub fn cache_has(key: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.E
 pub fn cache_pull(key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let key = storage_key(key)
     let now = now_seconds()
-    sql"DELETE FROM cache WHERE key = $key AND expires > $now RETURNING value".returning_opt<CachedValue>()?.map({ move row => row.value.clone() })
+    sql"DELETE FROM cache WHERE key = $key AND expires > $now RETURNING value".returning_opt<CachedValue>()?.map({ move row => read_text(row.value) })
 }
 
 /// Gives an existing key `seconds` from now, and says whether there was one.
@@ -9415,9 +9448,44 @@ pub fn prebuild_data(r: Routes) -> Vec<str> needs { Pages, sql.Db, std.sys.Clock
     written
 }
 
+/// The `wasm-ld` rustup ships, when `BLOOD_WASM_LD` is unset and none is on the
+/// `PATH`; a stable toolchain's first.
+fn rustup_wasm_ld() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("BLOOD_WASM_LD") is .Some(_) { return .None }
+    for folder in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if !folder.is_empty() && present("$folder/wasm-ld") { return .None }
+    }
+    let home = std.sys.Env.var_non_empty("RUSTUP_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.rustup"
+    let toolchains = folders("$home/toolchains")
+    toolchains.sort()
+    for stable in [true, false] {
+        for toolchain in toolchains {
+            if toolchain.starts_with("stable") != stable { continue }
+            let libraries = "$home/toolchains/$toolchain/lib/rustlib"
+            for target in folders(libraries) {
+                let found = "$libraries/$target/bin/gcc-ld/wasm-ld"
+                if present(found) { return .Some(found) }
+            }
+        }
+    }
+    .None
+}
+
+fn present(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// The names in `path`, none when it cannot be listed.
+fn folders(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(path)
+    if listed is .Some(entries) { for entry in entries { names.push(entry.name.clone()) } }
+    names
+}
+
 /// Compiles each folder of `islands/` to `public/islands/<name>.wasm` with the
-/// `blood` on your PATH (or `BLOOD`). Needs `wasm-ld`; set `BLOOD_WASM_LD` to
-/// it when it is not found. An app without `islands/` needs neither. `fast`
+/// `blood` on your PATH (or `BLOOD`). Needs `wasm-ld`: one on your PATH, else
+/// rustup's; or set `BLOOD_WASM_LD` to it. An app without `islands/` needs neither. `fast`
 /// leaves out the size optimisation.
 pub fn build_islands(fast: bool = false) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, BuildRefused } {
     let built: Vec<str> = []
@@ -9435,6 +9503,13 @@ pub fn build_islands(fast: bool = false) -> Vec<str> needs { std.sys.Env, std.sy
             for part in ["--opt", "z", "--lto", "full"] { std.sys.arg(mut command, part) }
         }
         std.sys.in_dir(mut command, "islands/$name")
+        if rustup_wasm_ld() is .Some(linker) {
+            let env: Vec<str> = ["BLOOD_WASM_LD=$linker"]
+            for (name, value) in std.sys.Env.vars() {
+                if name != "BLOOD_WASM_LD" { env.push("$name=$value") }
+            }
+            command.env = .Some(env)
+        }
         try { let _ = std.sys.Process.run(command)? } catch {
             std.sys.Nonzero { output } => refuse_build("island $name did not build:\n${output.stderr}${output.stdout}")?
             _ => ?
@@ -10076,7 +10151,7 @@ pub fn lang_publish(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { 
 /// The commands a new app's `main.blood` handles, and what each takes.
 fn built_in() -> Vec<Signature> {
     [
-        signature("serve", "Serve the application (the default)"),
+        signature("serve", "Run the server alone; the app's binary does this when given no command"),
         signature("build", "Build the islands and the public pages (--fast, --require-database)"),
         signature("list", "List the commands"),
         signature("help", "Say what a command takes", [("command", "The command to describe")]),
@@ -29907,7 +29982,12 @@ fn open_server(port: u16, move signals: Option<std.sys.SignalWatcher>) -> (std.o
 
 fn listen_checked(port: u16) -> std.os.Fd needs { http.App, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
     check_app_routes()?
-    http.listen(port)?
+    try { return http.listen(port)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("cannot listen on port $port (is another server still running on it?): $e")
+            fail e
+        }
+    }
 }
 
 /// Serves the `http.App` in scope on `127.0.0.1` with `options.threads`
@@ -30811,6 +30891,7 @@ struct RateQuota {
 
 /// `too_many` that also says how many uses are left, or how long to wait.
 fn take_use(key: str, max: i64, seconds: i64) -> RateQuota needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = storage_key(key)
     let refused = too_many(key, max, seconds)?
     if !refused {
         let used = sql"SELECT COUNT(*) FROM rate_hits WHERE key = $key".scalar<i64>()?
@@ -35599,7 +35680,7 @@ pub fn through(job: Job, middleware: Vec<JobMiddleware>, run: () -> Option<str>)
     for one in middleware {
         match one {
             .RateLimited { key, max, seconds } => {
-                let bucket = "job:$key"
+                let bucket = storage_key("job:$key")
                 if too_many(bucket, max, seconds)? {
                     let now = std.sys.Clock.wall().ns / 1_000_000_000
                     let oldest = sql"SELECT COALESCE(MIN(at), $now) FROM rate_hits WHERE key = $bucket".scalar<i64>()?
@@ -35618,7 +35699,7 @@ pub fn through(job: Job, middleware: Vec<JobMiddleware>, run: () -> Option<str>)
                 }
             }
             .ThrottlesExceptions { key, max, seconds } => {
-                let bucket = "job-failures:$key"
+                let bucket = storage_key("job-failures:$key")
                 let now = std.sys.Clock.wall().ns / 1_000_000_000
                 let since = now - seconds
                 if sql"SELECT COUNT(*) FROM rate_hits WHERE key = $bucket AND at > $since".scalar<i64>()? >= max {
@@ -36220,10 +36301,18 @@ pub fn failed_time_migrations(first: i64) -> Vec<sql.Migration> {
     }]
 }
 
+/// A job as read from its table, with its payload as it was queued.
+fn Job.read(move job: Job) -> Job {
+    let payload = read_text(job.payload)
+    job.payload = payload
+    job
+}
+
 /// Queues a job to run after `delay` seconds. Inside a transaction the job is
 /// seen by workers only once it commits, and is dropped if it rolls back.
 pub fn dispatch(name: str, payload: str, delay: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let available = std.sys.Clock.wall().ns / 1_000_000_000 + delay
+    let payload = stored_text(payload)
     let _ = sql"INSERT INTO jobs(name, payload, available, attempts, error) VALUES($name, $payload, $available, 0, '')".exec()?
 }
 
@@ -36278,6 +36367,7 @@ fn push_job(name: str, payload: str, options: JobOptions, unique_key: str, chain
     let backoff = std.text.join(waits, ",")
     let queue = options.queue.clone()
     let context = options.context.clone()
+    let payload = stored_text(payload)
     // A default is left to the column's own, so that it needs no column.
     let timeout = options.timeout
     let retry_for = options.retry_for
@@ -36320,7 +36410,8 @@ pub fn dispatch_in_context(name: str, payload: str, delay: i64 = 0, queue: str =
 pub fn dispatch_unique(name: str, payload: str, id: str, unique_for: i64 = 0, delay: i64 = 0, queue: str = "default") -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } {
-            let key = "unique:$name:$id"
+            // Safe for the column and the lock table alike, whatever `id` holds.
+            let key = storage_key("unique:$name:$id")
             if !take_lock(key, "", unique_for)? { false } else {
                 push_job(name, payload, JobOptions { delay, queue: queue.clone() }, key, "", 0)?
                 // The claim is this job's: only it gives it up.
@@ -36342,7 +36433,7 @@ pub fn dispatch_unique(name: str, payload: str, id: str, unique_for: i64 = 0, de
 pub fn dispatch_debounced(name: str, payload: str, id: str, move options: JobOptions, max_wait: i64 = 0) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         provide { sql.InTx(tx.id()) } {
-            let key = "debounce:$name:$id"
+            let key = storage_key("debounce:$name:$id")
             // Or two at once would each find nothing to replace.
             if on_postgres() { lock_for_transaction(key)? }
             // A job being run has no error and has been counted.
@@ -36490,6 +36581,7 @@ fn kept_queue(id: i64) -> str needs { sql.Db } fails { sql.Error } {
 /// `begin_job` for a job just reserved. If the database fails it, the job is
 /// given back with its try, as it has not run.
 fn begin_or_give_back(move job: Job) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let job = job.read()
     let id = job.id
     let attempts = job.attempts
     try { return begin_job(move job)? } catch {
@@ -36670,6 +36762,7 @@ fn record_failure(job: Job, reason: str, context: str) -> bool needs { sql.Db, s
     // since been finished, or taken again and counted one attempt more.
     let attempts = job.attempts
     // Nor is a job failed for good a second time.
+    let reason = stored_text(reason)
     if sql"UPDATE jobs SET error = $reason, available = $available WHERE id = $id AND attempts = $attempts AND (attempts < max_tries OR available <> 0)".exec()? == 0 { return false }
     if job.attempts < job.max_tries { return true }
     if !job.unique_key.is_empty() { release_claim(job)? }
@@ -36690,7 +36783,7 @@ pub fn failed_jobs() -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Err
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let lines: Vec<str> = []
     for job in sql"SELECT id, name, error AS payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout, '' AS connection FROM jobs WHERE attempts >= max_tries AND available <= $now ORDER BY id".query_as<Job>()? {
-        lines.push("${job.id}  ${job.name}  ${job.payload}")
+        lines.push("${job.id}  ${job.name}  ${read_text(job.payload)}")
     }
     lines
 }
@@ -37128,7 +37221,7 @@ fn renew_reservation(id: i64, attempts: i64) needs { sql.Db, std.sys.Clock } fai
 /// The job `queue:run` was started for, if a worker has it reserved.
 pub fn reserved_job(id: i64) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_seconds()
-    sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout, '' AS connection FROM jobs WHERE id = $id AND attempts > 0 AND available > $now".query_opt<Job>()?
+    sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout, '' AS connection FROM jobs WHERE id = $id AND attempts > 0 AND available > $now".query_opt<Job>()?.map({ move job => job.read() })
 }
 
 /// How long an idle worker waits before it looks again, in nanoseconds. At
@@ -40289,11 +40382,14 @@ pub fn Faker.future_date(mut f: Faker, days: u32 = 365) -> str needs { std.sys.C
 /// The jobs waiting under `name`, oldest first; every job when it is empty.
 pub fn queued_jobs(name: str = "") -> Vec<Job> needs { sql.Db } fails { sql.Error } {
     let wanted = name.clone()
-    try {
+    let held: Vec<Job> = try {
         sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout, '' AS connection FROM jobs WHERE $wanted = '' OR name = $wanted ORDER BY id".query_as<Job>()?
     } catch {
         _ => jobs_without_timeout(wanted)?
     }
+    let jobs: Vec<Job> = []
+    for job in held { jobs.push(job.clone().read()) }
+    jobs
 }
 
 /// The jobs of an app without `job_timeout_migrations`, and then without
