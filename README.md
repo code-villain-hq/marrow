@@ -1482,7 +1482,7 @@ let _ = marrow.insert_or_ignore("tags", [[("name", sql.text("news"))], [("name",
 - `update` and `delete` keep to the query's conditions and global scopes, and refuse what `increment` refuses, as well as `select`, `distinct`, locks and unions: they never change more rows than the query reads. To narrow by another table, a sort or a limit, give `where_in_query` a second query. **A query with no conditions changes every row.**
 - `delete` sets `deleted_at` when the query knows the table is soft-deleting: it came from `soft_deleting` (a soft-deleting model's `query()`), or used `without_trashed`, `with_trashed` or `only_trashed`. A bare `marrow.query("posts")` removes the rows.
 - `force_delete` removes them either way. Unlike Laravel it keeps to every global scope, so trashed rows go only with `with_trashed()` or `only_trashed()`.
-- No hooks run. `updated_at` is set on a model's query, and by `marrow.upsert` on a row it changes, unless you give a value.
+- No hooks run. `updated_at` is set on a model's query, and by `marrow.upsert` on a row it changes where the column holds text, unless you give a value.
 
 **One value, one row.** `value<T>(column)` is the first row's value, `.None` without a row or for a null; `pluck<T>(column)` is that column of every row, read as `Option<T>` if it can be null. Both replace what the query selects. `sole<T>()` is the only matching row, and fails with `marrow.Abort`: 404 for none, 500 for more than one.
 
@@ -1852,7 +1852,7 @@ For a `reply` made with `post:references`:
 - With `post:references:unique` it is one to one: `post.reply()` returns an `Option`, and the post's page shows that one or a link to make it.
 - `Reply.find_or_fail(id)` ends the request with 404 when there is no record. It needs `marrow.Abort` in the `fails` row of each function on the way to `routes.dispatch`, which a new app already has.
 
-**Eager loading** is one query per relationship, however many records there are. `load_by` reads a has-many of a whole list, and the query before it constrains and sorts; `take` applies to each parent on its own. A `group_by` is grouped within each parent (select the parent's column); a `having` without one is refused. To nest, give `marrow.loaded` of one load to the next:
+**Eager loading** is one query per relationship, however many records there are. `load_by` reads a has-many of a whole list, and the query before it constrains and sorts; `take` applies to each parent on its own, also when sorted by a name the query gave, such as `order_by_desc("total")` after `select_count("total")`. A `group_by` is grouped within each parent (select the parent's column); a `having` without one is refused. To nest, give `marrow.loaded` of one load to the next:
 
 ```
 let comments = marrow.query("comments").where_eq("rating", 5).order_by_desc("id").take(3).load_by<models.Comment>("story_id", ids, { c => c.story_id })?
