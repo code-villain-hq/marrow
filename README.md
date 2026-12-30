@@ -94,7 +94,7 @@ Run `marrow key:generate` once to stay signed in across restarts, and restart `m
 
 Every command is in [Commands](#commands) and in `marrow help`.
 
-Settings come from the environment or `.env`: `APP_ENV` (unset is `production`; `local` on your machine), `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH` (or [PostgreSQL](#postgresql)'s `DB_CONNECTION` and `DB_URL`), `LOG_REQUESTS`, and the [server settings](#serving). `APP_HTTPS`, `APP_TRUST_PROXY`, `LOG_REQUESTS` and `LOG_QUERIES` take `true`/`false`, `1`/`0`, `yes`/`no` or `on`/`off`, and anything else stops the app. Unset, `APP_HTTPS` is on when `APP_URL` starts with `https://`, as Laravel decides for its session cookie.
+Settings come from the environment or `.env`: `APP_ENV` (unset is `production`; `local` on your machine), `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH` (or [PostgreSQL](#postgresql)'s `DB_CONNECTION` and `DB_URL`), `LOG_REQUESTS`, and the [server settings](#serving). `APP_HTTPS`, `APP_TRUST_PROXY`, `LOG_REQUESTS` and `LOG_QUERIES` take `true`/`false`, `1`/`0`, `yes`/`no` or `on`/`off`, and anything else stops the app. Unset, `APP_HTTPS` is on when `APP_URL` starts with `https://`, as Laravel decides for its session cookie. A process variable that is not empty wins over `.env`. A new app reads `.env` once at start (`provide { marrow.DotEnv }` in `main.blood`), so restart it, and its `queue:work` workers, after an edit (`marrow dev` does so itself).
 
 Form fields are trimmed of leading and trailing whitespace (Unicode spaces too) and NUL bytes, as Laravel's `TrimStrings` does, except `password`, `password_confirmation` and `current_password`, also in a group such as `user[password]`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
 

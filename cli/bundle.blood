@@ -737,7 +737,7 @@ fn token_days(given: Option<str>) -> Option<i64> {
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BuildRefused, marrow.BadSetting, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument, marrow.CommandFailed } {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited, http.Client.Live, marrow.Events.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited, http.Client.Live, marrow.Events.Live, marrow.DotEnv } {
         let command = std.os.args().get_cloned(0) ?? "serve"
         // `help <command>`, and `--help` after a built-in: nothing is run.
         if marrow.help_for(std.os.args(), commands.list()) is .Some(text) {
@@ -945,14 +945,17 @@ fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>, log: marrow.Log
 /// notification and encrypted jobs are refused here, and a job's `timeout` is
 /// not enforced.
 fn work_background(stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
-    while marrow.next_background_job(stop) is .Some(job) {
-        // A run a panic cut short, which ends the server: reported once.
-        let told: Option<()> = try report_lost(log)
-        if told is .None { std.sys.Stdio.eprintln("lost background jobs could not be read") }
-        let recorded: Option<()> = try record_background(job, log)
-        if recorded is .None {
-            provide { marrow.Logger(log, marrow.LogContext {}), errors.Reporter } {
-                marrow.report_error(report_keys(), "background job ${job.id} could not be recorded")
+    // The thread's own reading of `.env`, taken as it starts.
+    provide { marrow.DotEnv } {
+        while marrow.next_background_job(stop) is .Some(job) {
+            // A run a panic cut short, which ends the server: reported once.
+            let told: Option<()> = try report_lost(log)
+            if told is .None { std.sys.Stdio.eprintln("lost background jobs could not be read") }
+            let recorded: Option<()> = try record_background(job, log)
+            if recorded is .None {
+                provide { marrow.Logger(log, marrow.LogContext {}), errors.Reporter } {
+                    marrow.report_error(report_keys(), "background job ${job.id} could not be recorded")
+                }
             }
         }
     }
@@ -10917,6 +10920,68 @@ pub fn check_env_file() needs { std.sys.Fs } fails { BadSetting } {
     }
 }
 
+// Names `DotEnv` answers itself. They are not variables of the process, so
+// `std.sys.Env.vars()` never holds them, nor anything read from `.env`.
+const DOTENV_READ: str = "marrow:dotenv"
+const DOTENV_TEXT: str = "marrow:dotenv-text"
+const DOTENV_VALUE: str = "marrow:dotenv:"
+
+/// What `DotEnv` read: the whole text, for what has to look at the lines, and
+/// each name's value as `dotenv_value` gives it.
+struct DotEnvFile {
+    text: Option<str>
+    values: Map<str, str>
+}
+
+/// The `.env` in the working directory, or `.None` where an outer `DotEnv`
+/// already holds it.
+fn read_dotenv() -> Option<DotEnvFile> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(DOTENV_READ) is .Some(_) { return .None }
+    let text = try { std.sys.Fs.read_text(".env")? } catch {
+        std.sys.IoError { .. } => return .Some(DotEnvFile { text: .None, values: Map.new() })
+        std.Malformed { .. } => return .Some(DotEnvFile { text: .None, values: Map.new() })
+    }
+    let values: Map<str, str> = Map.new()
+    for line in env_lines(text) {
+        if env_line(line) is .Assigns { name, value } && !values.contains_str(name) { values.insert(name.clone(), value.clone()) }
+    }
+    .Some(DotEnvFile { text: .Some(text), values })
+}
+
+/// Reads `.env` once, for `setting` to answer from within the block: without
+/// it every lookup reads the file again. What the file held when the block was
+/// entered is what it reads, and process variables still win.
+///
+///     provide { marrow.DotEnv } { .. }
+///
+/// A thread does not share it: give the thread one of its own.
+pub layer DotEnv: std.sys.Env needs { std.sys.Env, std.sys.Fs } {
+    let file: Option<DotEnvFile> = read_dotenv()
+
+    fn var(name: str) -> std.Option<str> {
+        if file is .Some(held) {
+            if name == DOTENV_READ { return .Some("read") }
+            if name == DOTENV_TEXT { return held.text.clone() }
+            if name.starts_with(DOTENV_VALUE) {
+                let key: view str = name[DOTENV_VALUE.len()..]
+                return held.values.get_cloned(key.to_owned())
+            }
+        }
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
+/// The text of `.env`, as `DotEnv` holds it where there is one. `.None` when
+/// the file cannot be read.
+fn env_text() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(DOTENV_READ) is .Some(_) { return std.sys.Env.var(DOTENV_TEXT) }
+    try { .Some(std.sys.Fs.read_text(".env")?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
 /// A setting from the environment, else from `.env` in the working directory,
 /// else `fallback`.
 ///
@@ -10928,10 +10993,11 @@ pub fn setting(name: str, fallback: str) -> str needs { std.sys.Env, std.sys.Fs 
     let given = std.sys.Env.var_non_empty(name)
     let listing = name == "APP_PREVIOUS_KEYS"
     if !listing && given is .Some(value) { return value.clone() }
-    let text = try { std.sys.Fs.read_text(".env")? } catch {
-        std.sys.IoError { .. } => return given ?? fallback.clone()
-        std.Malformed { .. } => return given ?? fallback.clone()
+    // Held by name, but for the two keys, which are also read the old way.
+    if !listing && name != "APP_KEY" && std.sys.Env.var(DOTENV_READ) is .Some(_) {
+        return std.sys.Env.var("$DOTENV_VALUE$name") ?? fallback.clone()
     }
+    let .Some(text) = env_text() else { return given ?? fallback.clone() }
     if listing {
         let own_list = given is .None
         let listed = given ?? dotenv_value(text, name) ?? fallback.clone()
@@ -11022,10 +11088,7 @@ pub fn developing() -> bool needs { std.sys.Env, std.sys.Fs } {
 fn short_key() -> str needs { std.sys.Env, std.sys.Fs } {
     let short = "is unset or shorter than 32 bytes"
     if std.sys.Env.var_non_empty("APP_KEY") is .Some(_) { return short }
-    let text = try { std.sys.Fs.read_text(".env")? } catch {
-        std.sys.IoError { .. } => return short
-        std.Malformed { .. } => return short
-    }
+    let .Some(text) = env_text() else { return short }
     let now = dotenv_value(text, "APP_KEY") ?? ""
     let old = first_reading(text, "APP_KEY") ?? ""
     if now.is_empty() || old.len() < 32 || old == now { return short }
@@ -13543,6 +13606,10 @@ fn channel_level(name: str) -> Option<std.log.Level> fails { std.Malformed } {
 /// `OTEL_EXPORTER_OTLP_HEADERS` with `OTEL_EXPORTER_OTLP_TRACES_HEADERS`. A
 /// setting that cannot be read is named on stderr.
 pub fn log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.Overflow } {
+    provide { DotEnv } { read_log_options()? }
+}
+
+fn read_log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.Overflow } {
     let level = setting("LOG_LEVEL", "")
     if !level.is_empty() && log_level(level) is .None { fail bad_log_setting("LOG_LEVEL") }
     let channels = setting("LOG_CHANNEL", "")
@@ -29539,6 +29606,10 @@ fn device_keys() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
 /// `LOG_REQUESTS`, `APP_TRUST_PROXY`, `APP_KEY`, `APP_PREVIOUS_KEYS` and those
 /// `log_options` reads.
 pub fn server_options(port: u16) -> ServerOptions needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed, std.Overflow } {
+    provide { DotEnv } { read_server_options(port)? }
+}
+
+fn read_server_options(port: u16) -> ServerOptions needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed, std.Overflow } {
     let cpus = std.tasks.Tasks.width()
     let threads = std.num.clamp(count_setting("WEB_THREADS", default_threads(cpus))?, 1, MAX_THREADS)
     ServerOptions {
@@ -34036,6 +34107,10 @@ pub fn this_machine(host: str) -> bool {
 /// `MAIL_ENCRYPTION` is `starttls`, `tls` or `none`; left empty it is `tls`
 /// for port 465, `none` for a server on this machine and `starttls` otherwise.
 pub fn mail_config() -> MailConfig needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, std.Overflow } {
+    provide { DotEnv } { read_mail_config()? }
+}
+
+fn read_mail_config() -> MailConfig needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, std.Overflow } {
     let port = std.num.parse_u64(setting("MAIL_PORT", "0"))?
     if port > 65535 { fail std.Malformed { at: 0 } }
     let host = setting("MAIL_HOST", "127.0.0.1")
