@@ -1,0 +1,185 @@
+namespace marrow
+
+// Removing stored uploads without losing one a record still names.
+
+/// Removes the uploads of records just deleted. Inside a transaction, as in
+/// `sql.tx_write` around `Photo.delete`, what was done can still roll back and
+/// bring the records back, so the files are kept for `uploads:prune`.
+pub fn remove_uploads(names: Vec<str>) needs { sql.Db, std.sys.Fs, std.sys.Stdio } {
+    if names.is_empty() { return }
+    // When it cannot be told, the files are kept.
+    let held = in_transaction() ?? true
+    if held { return }
+    for name in names { remove_upload(name) }
+}
+
+/// Why `prune_uploads` removed nothing.
+@derive(Copy)
+pub enum PruneRefused {
+    /// An open transaction could roll back what left a file without a record.
+    InTransaction,
+    /// The database has no tables, or names none of the uploads: probably not
+    /// the one the files belong to.
+    WrongDatabase,
+}
+
+@derive(sql.Row)
+struct StoredText {
+    value: str
+}
+
+/// Deletes the files in `storage/uploads` that `store_upload` named, are older
+/// than `age` seconds and that no column of any table holds: what a rollback,
+/// a delete inside a transaction or an `ON DELETE CASCADE` left behind. Returns
+/// their names. With `pretend`, nothing is deleted.
+///
+/// A file is in use when its name is found anywhere in a row, soft-deleted ones
+/// and JSON and blobs included. It reads the tables of this connection only, on
+/// PostgreSQL those of the current schema, and cannot see a name that is stored
+/// encrypted or packed, or one kept outside the database.
+///
+/// `age` protects an upload whose record is not saved yet. `force` allows
+/// deleting when the database names no upload at all.
+pub fn prune_uploads(age: i64 = 86400, pretend: bool = false, force: bool = false) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error, PruneRefused, std.sys.IoError } {
+    if in_transaction()? { fail PruneRefused.InTransaction }
+    let uploads = disk("storage/uploads")
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    // Listed before the database is read, so that a later upload is not one.
+    let held: Vec<str> = []
+    let old: Vec<str> = []
+    let listed = try { uploads.list()? } catch {
+        BadPath {} => []
+        e => fail e
+    }
+    for name in listed {
+        if !stored_name(name) { continue }
+        let written = try { uploads.last_modified(name)?.ns / 1_000_000_000 } catch {
+            BadPath {} => now
+            e => fail e
+        }
+        held.push(name.clone())
+        if now - written >= age { old.push(name.clone()) }
+    }
+    if old.is_empty() { return old }
+    let used = used_uploads(held)?
+    let unused: Vec<str> = []
+    for name in old {
+        if !used.contains(name) { unused.push(name.clone()) }
+    }
+    if !force && used.len() == 0 && !unused.is_empty() { fail PruneRefused.WrongDatabase }
+    if !pretend {
+        for name in unused { remove_upload(name) }
+    }
+    unused
+}
+
+/// Those of `names` that some row holds, read as of one moment.
+fn used_uploads(names: Vec<str>) -> Set<str> needs { sql.Db } fails { sql.Error, PruneRefused } {
+    sql.tx_write(|mut tx: sql.Tx| -> Set<str> {
+        provide { sql.InTx(tx.id()) } { read_uses(names)? }
+    })?
+}
+
+fn read_uses(names: Vec<str>) -> Set<str> needs { sql.Db } fails { sql.Error, PruneRefused } {
+    let postgres = on_postgres()
+    // Or a row moved between tables while they are read could be missed.
+    if postgres {
+        let _ = sql"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ".exec()?
+    }
+    let found = tables()?
+    if found.is_empty() { fail PruneRefused.WrongDatabase }
+    // By the name without its extension, which is its random part.
+    let stems: Set<str> = Set.new()
+    for name in names { let _ = stems.insert(name[0..32].clone()) }
+    let seen: Set<str> = Set.new()
+    for table in found {
+        let from = quoted_id(table)
+        // PostgreSQL reads the name as SQL does, so capitals and spaces need
+        // the quotes.
+        for column in columns(if postgres { from.clone() } else { table.clone() })? {
+            let c = quoted_id(column.name)
+            let kind = std.text.ascii_lower_str(column.type_name)
+            let binary = if postgres {
+                kind == "bytea"
+            } else {
+                sql.frag("SELECT COUNT(*) FROM (SELECT 1 FROM $from WHERE typeof($c) = 'blob' LIMIT 1) AS b").scalar<i64>()? > 0
+            }
+            if binary {
+                // Bytes need not be text: look for each name in them.
+                for name in names {
+                    // `stored_name` has let only hex digits and an extension in.
+                    let look = if postgres {
+                        "position(convert_to('$name', 'UTF8') in $c) > 0"
+                    } else {
+                        "typeof($c) = 'blob' AND instr($c, CAST('$name' AS BLOB)) > 0"
+                    }
+                    if sql.frag("SELECT COUNT(*) FROM $from WHERE $look").scalar<i64>()? > 0 {
+                        let _ = seen.insert(name[0..32].clone())
+                    }
+                }
+                if postgres { continue }
+            }
+            let text = if postgres { "" } else { " AND typeof($c) != 'blob'" }
+            for row in sql.frag("SELECT CAST($c AS TEXT) AS value FROM $from WHERE CAST($c AS TEXT) LIKE '%.%'$text").query_as<StoredText>()? {
+                note_stems(row.value, stems, mut seen)
+            }
+        }
+    }
+    let used: Set<str> = Set.new()
+    for name in names {
+        if seen.contains(name[0..32].clone()) { let _ = used.insert(name.clone()) }
+    }
+    used
+}
+
+/// Adds to `seen` each of `stems` that stands before a `.` in `text`.
+fn note_stems(text: str, stems: Set<str>, mut seen: Set<str>) {
+    let run: u64 = 0
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+            run += 1
+            continue
+        }
+        if c == '.' && run >= 32 {
+            let stem = text[i - 32..i].clone()
+            if stems.contains(stem) { let _ = seen.insert(stem) }
+        }
+        run = 0
+    }
+}
+
+/// `uploads:prune [--hours=N] [--pretend] [--force]`: `prune_uploads` for files
+/// older than a day, or `N` hours, at least one.
+pub fn uploads_command(args: Vec<str>) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.Malformed, std.sys.IoError } {
+    let hours: i64 = 24
+    let pretend = false
+    let force = false
+    for i in 1..args.len() {
+        let flag = args[i].clone()
+        if flag == "--pretend" {
+            pretend = true
+        } else if flag == "--force" {
+            force = true
+        } else if flag.starts_with("--hours=") {
+            hours = try { std.num.parse_i64(flag.replace("--hours=", ""))? } catch {
+                std.Malformed { .. } => fail std.Malformed { at: i }
+                std.Overflow { .. } => fail std.Malformed { at: i }
+            }
+            if hours < 1 || hours > 1_000_000 { fail std.Malformed { at: i } }
+        } else {
+            fail std.Malformed { at: i }
+        }
+    }
+    try {
+        let unused = prune_uploads(hours * 3600, pretend, force)?
+        for name in unused {
+            std.sys.Stdio.eprintln(if pretend { "would delete storage/uploads/$name" } else { "deleted storage/uploads/$name" })
+        }
+        std.sys.Stdio.eprintln("${unused.len()} unused upload(s) ${if pretend { "found" } else { "deleted" }}")
+    } catch {
+        PruneRefused.InTransaction => std.sys.Stdio.eprintln("nothing deleted: a transaction is open")
+        PruneRefused.WrongDatabase => std.sys.Stdio.eprintln("nothing deleted: no record in this database names any of the uploads. Check DATABASE_URL, or pass --force")
+        e => fail e
+    }
+}
