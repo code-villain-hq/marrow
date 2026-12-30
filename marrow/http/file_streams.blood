@@ -1,0 +1,222 @@
+namespace marrow
+
+// A file too large to send whole is sent a piece at a time, so it is never
+// whole in memory. The app answers with the file's status and headers, no body,
+// and a signed mark naming the file; `serve` and `serve_broadcasting` put the
+// file in its place. The status is the file's own, so error handling leaves the
+// answer alone. Another server cannot send a body it was not given, and answers
+// 500.
+
+/// The largest file, or part of one, that is sent from memory.
+const WHOLE_FILE_BYTES: u64 = 16_777_216
+/// `<signature> <root> <path>`: the file, both escaped.
+const FILE_MARK: str = "x-marrow-file"
+const UNSTREAMED: str = "This file is over 16 MiB, and it cannot be sent: there is no /dev/urandom to sign it with."
+const NEEDS_CHUNKS: str = "This file is over 16 MiB and is sent only over HTTP/1.1 or newer. Behind nginx, set proxy_http_version 1.1."
+
+/// `http.serve_file`, but a file too large to send whole is marked. `path` is
+/// percent-encoded and starts with `/`, and the caller has checked it.
+fn stored_file(req: http.Request, root: str, path: str, options: http.FileOptions = http.FileOptions {}) -> http.Response needs { std.sys.Fs } {
+    match http.open_static_file(std.path.OsPath.from_str(root), path, req, options) {
+        .Reply(answer) => answer
+        .File { head, file, offset, len } => {
+            if len <= WHOLE_FILE_BYTES {
+                return http.StaticReply.into_response(http.StaticReply.File { head, file, offset, len }, WHOLE_FILE_BYTES)
+            }
+            std.sys.Fs.close_quiet(move file)
+            // HTTP/1.0 has no chunks, so a download cut short would look whole.
+            if req.head.minor == 0 { return http.Response.text(505, NEEDS_CHUNKS.clone()) }
+            let answer = headers_only(head, offset, len)
+            // A HEAD sends no body, so it needs no streaming.
+            if head.is_head { return answer }
+            let .Some(key) = mark_key() else { return http.Response.text(501, UNSTREAMED.clone()) }
+            let folder = escape_rest(root)
+            answer.with_header(FILE_MARK, "${mark_signature(key, folder, path)} $folder $path")
+        }
+    }
+}
+
+/// The answer for a file too large to read, without its body.
+fn headers_only(file: http.FileHead, offset: u64, len: u64) -> http.Response {
+    let empty = http.Response { status: file.status, content_type: file.content_type.clone(), headers: "", body: http.Body.SizedEmpty(len) }
+    let answer = empty.with_header("Accept-Ranges", "bytes").with_header("ETag", file.etag).with_header("Last-Modified", file.last_modified)
+    let typed = if file.nosniff { answer.with_header("X-Content-Type-Options", "nosniff") } else { answer }
+    if file.status != 206 { return typed }
+    typed.with_header("Content-Range", "bytes $offset-${offset + len - 1}/${file.total_len}")
+}
+
+/// The key that signs marks, one for the process: a header that did not come from
+/// `stored_file`, such as one relayed from another server, names no file.
+/// `.None` without a source of randomness.
+fn mark_key() -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let random = std.bytes.Bytes.new()
+    try {
+        let file = std.sys.Fs.open("/dev/urandom", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let _ = std.sys.Fs.read_at(file, 0, 8, mut random)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if random.len() < 8 { return .None }
+    let candidate: u64 = 0
+    for i in 0..8 { candidate = (candidate << 8) | random.view_of()[i].to_u64() }
+    // The first caller's value is kept until the process ends.
+    let kept = std.sync.latch_process_seed(candidate)
+    let key: Vec<u8> = []
+    for i in 0..8 { key.push(((kept >> (8 * i)) & 255).to_u8()) }
+    .Some(key)
+}
+
+fn mark_signature(key: Vec<u8>, folder: str, path: str) -> str {
+    let named = "$folder $path"
+    std.enc.hex_32(std.crypto.hmac_sha256(key.view_of(), named))
+}
+
+/// The folder and path, still escaped, of the file `response` stands for. Only a
+/// mark this process signed, on an answer still without a body, names one.
+fn marked_file(response: http.Response) -> Option<(str, str)> needs { std.sys.Fs } {
+    if !(response.body is .SizedEmpty(_)) { return .None }
+    let .Some(mark) = response.header(FILE_MARK) else { return .None }
+    let parts = mark.split(" ")
+    if parts.len() != 3 { return .None }
+    let .Some(key) = mark_key() else { return .None }
+    let folder: str = parts[1].clone()
+    let path: str = parts[2].clone()
+    let expected = mark_signature(key, folder, path)
+    let given: str = parts[0].clone()
+    if !std.crypto.ct_eq(expected, given) { return .None }
+    .Some((folder, path))
+}
+
+/// Whether `response` stands for a file the server is to stream.
+fn is_file_mark(response: http.Response) -> bool needs { std.sys.Fs } { marked_file(response) is .Some(_) }
+
+/// Whether a part of `path`, decoded, is hidden or goes up: `.well-known` apart.
+fn hidden_part(path: str) -> bool {
+    let .Some(found) = decode_path(path) else { return true }
+    let parts = found.split("/")
+    for i in 0..parts.len() {
+        if parts[i].starts_with(".") && !(i == 1 && parts[i] == ".well-known") { return true }
+    }
+    false
+}
+
+/// What tells that a file is still the one first opened.
+@derive(std.Eq)
+struct FileVersion {
+    len: u64
+    modified: i64
+    inode: u64
+    inode_hi: u64
+    dev: u64
+}
+
+fn version_of(found: std.sys.Stat) -> FileVersion {
+    FileVersion { len: found.len, modified: found.modified.ns, inode: found.inode, inode_hi: found.inode_hi, dev: found.dev }
+}
+
+/// A file being sent on one connection: what is left of it.
+struct FileFlight {
+    conn: http.ConnId
+    name: str
+    at: u64
+    end: u64
+    version: FileVersion
+}
+
+/// The files being sent, by connection slot.
+struct FileFlights {
+    open: std.sync.Mutex<Map<u32, FileFlight>>
+}
+
+fn FileFlights.new() -> FileFlights { FileFlights { open: std.sync.Mutex.new(Map.new<u32, FileFlight>()) } }
+
+/// The answer that streams the file `answer` marks, holding what `pull` needs.
+fn FileFlights.start(flights: FileFlights, conn: http.ConnId, req: http.Request, move answer: http.Response) -> http.Outcome needs { std.sys.Fs } {
+    let .Some((folder, path)) = marked_file(answer) else { return http.Outcome.Reply(answer) }
+    if req.head.minor == 0 { return http.Outcome.Reply(http.Response.text(505, NEEDS_CHUNKS.clone())) }
+    if hidden_part(path) { return http.Outcome.Reply(not_found()) }
+    let root = unescaped(folder)
+    let options = http.FileOptions {}
+    match http.open_static_file(std.path.OsPath.from_str(root), path, req, options) {
+        // Gone or changed since the app looked at it.
+        .Reply(other) => http.Outcome.Reply(other)
+        .File { head, file, offset, len } => {
+            let found: Option<FileVersion> = try { .Some(version_of(std.sys.Fs.stat_fd(file)?)) } catch {
+                std.sys.IoError { .. } => .None
+            }
+            std.sys.Fs.close_quiet(move file)
+            let .Some(version) = found else { return http.Outcome.Reply(not_found()) }
+            let relative: view str = path[1..]
+            let index = if path.ends_with("/") { options.index ?? "" } else { "" }
+            let name = "$root/${unescaped(relative.to_owned())}$index"
+            let sent = try { streamed_head(answer, head, offset, len)? } catch {
+                http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return http.Outcome.Reply(http.Response.status(500))
+            }
+            let flight = FileFlight { conn, name, at: offset, end: offset + len, version }
+            flights.open.with { mut held => held.insert(conn.slot, flight.clone()) }
+            http.Outcome.Pull { head: sent }
+        }
+    }
+}
+
+fn unescaped(text: str) -> str {
+    let bytes = try { std.enc.percent_decode_bytes(text)? } catch {
+        std.Malformed { .. } => return ""
+    }
+    let found = try { std.text.from_utf8_slice(bytes.view_of())? } catch {
+        std.Malformed { .. } => return ""
+    }
+    found.clone()
+}
+
+/// The headers of the marked answer, with those of the file as it is now.
+fn streamed_head(answer: http.Response, file: http.FileHead, offset: u64, len: u64) -> http.ResponseHead fails { http.InvalidHeader } {
+    let head = http.ResponseHead.new(file.status).with_header("Content-Type", answer.content_type)?
+    for line in answer.headers.split("\n") {
+        let field = line.trim()
+        if field.is_empty() { continue }
+        let at = try { field.find(":")? } catch { std.NotFound { .. } => continue }
+        let name: view str = field[0..at]
+        let value: view str = field[at + 1..field.len()]
+        if std.text.ascii_lower_str(name.to_owned()) == FILE_MARK { continue }
+        head = head.with_added_header(name.to_owned(), value.to_owned().trim().clone())?
+    }
+    head = head.with_header("Accept-Ranges", "bytes")?
+    if !file.etag.is_empty() { head = head.with_header("ETag", file.etag)? }
+    if !file.last_modified.is_empty() { head = head.with_header("Last-Modified", file.last_modified)? }
+    if file.status == 206 { head = head.with_header("Content-Range", "bytes $offset-${offset + len - 1}/${file.total_len}")? }
+    head
+}
+
+/// The next piece of the file on `conn`. A file replaced or cut meanwhile ends
+/// the connection, so the browser sees the download is not whole.
+fn FileFlights.pull(flights: FileFlights, conn: http.ConnId, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Fs } {
+    let found: Option<FileFlight> = flights.open.with { mut held => held.remove(conn.slot) }
+    let .Some(flight) = found else { return http.PullStep.Abort }
+    if flight.conn != conn { return http.PullStep.Abort }
+    if flight.at >= flight.end { return http.PullStep.Done }
+    let got: u64 = 0
+    try {
+        let file = std.sys.Fs.open(flight.name, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        if version_of(std.sys.Fs.stat_fd(file)?) == flight.version {
+            got = std.sys.Fs.read_at(file, flight.at, std.num.min(flight.end - flight.at, STREAM_CHUNK), mut out)?
+        }
+    } catch {
+        std.sys.IoError { .. } => return http.PullStep.Abort
+    }
+    if got == 0 { return http.PullStep.Abort }
+    let next = FileFlight { conn, name: flight.name.clone(), at: flight.at + got, end: flight.end, version: flight.version.clone() }
+    flights.open.with { mut held => held.insert(conn.slot, next.clone()) }
+    http.PullStep.More
+}
+
+fn FileFlights.drop_conn(flights: FileFlights, conn: http.ConnId) {
+    let _: Option<FileFlight> = flights.open.with { mut held => held.remove(conn.slot) }
+}
+
+fn FileFlights.close(move flights: FileFlights) {
+    let FileFlights { open } = move flights
+    let _ = std.sync.Mutex.into_inner(move open)
+}

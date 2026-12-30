@@ -1,0 +1,219 @@
+namespace marrow
+
+// Writes that must not lose data, and reads that must not miss it: column
+// changes, grouped eager loads, soft-deleted rows, `updated_at` and row locks.
+
+@derive(sql.Row)
+struct DbfxTitled {
+    id: i64
+    title: str
+}
+
+@derive(sql.Row)
+struct DbfxTotal {
+    post_id: i64
+    total: i64
+}
+
+@derive(sql.Row)
+struct DbfxLabel {
+    id: i64
+    name: str
+    deleted_at: Option<str>
+}
+
+@derive(sql.Row, marrow.Model)
+@marrow.Model(table: "drafts")
+struct DbfxPaper {
+    id: i64
+    title: str
+    updated_at: str
+}
+
+fn noted(up: str) -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "notes", up: "CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT); CREATE TABLE codes(id INTEGER PRIMARY KEY, code TEXT)" },
+        sql.Migration { version: 2, name: "change", up: up.clone() },
+    ]
+}
+
+/// A change that names the column in another case keeps its values.
+fn check_other_case() needs { sql.Db } fails { sql.Error } {
+    let steps = noted(alter_table("notes").string("Title").nullable().change().build())
+    let _ = migrate([steps[0].clone()])?
+    let _ = sql"INSERT INTO notes(id, title) VALUES(1, 'kept')".exec()?
+    let _ = migrate(steps)?
+    assert query("notes").value<str>("title")? == .Some("kept")
+}
+
+fn check_grouped_load() needs { sql.Db } fails { sql.Error } {
+    sql.Db.exec_script("CREATE TABLE remarks(id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL, kind TEXT NOT NULL); INSERT INTO remarks(id, post_id, kind) VALUES(1, 1, 'a'), (2, 1, 'a'), (3, 1, 'b'), (4, 2, 'a')")?
+    let grouped = query("remarks").select(["post_id"]).select_count("total").group_by(["post_id"])
+    let by = grouped.load_by<DbfxTotal>("post_id", [1, 2], { t => t.post_id })?
+    let one = by.lookup(1) ?? []
+    let two = by.lookup(2) ?? []
+    assert one.len() == 1 && one[0].total == 3
+    assert two.len() == 1 && two[0].total == 1
+
+    // The parent's column need not be among the groups.
+    let kinds = query("remarks").select(["post_id"]).select_count("total").group_by(["kind"]).order_by("kind")
+    let split = kinds.load_by<DbfxTotal>("post_id", [1, 2], { t => t.post_id })?
+    let first = split.lookup(1) ?? []
+    assert first.len() == 2 && first[0].total == 2 && first[1].total == 1
+
+    let big = query("remarks").select(["post_id"]).select_count("total").group_by(["post_id"]).having(sql"COUNT(*) > 1")
+    let some = big.load_by<DbfxTotal>("post_id", [1, 2], { t => t.post_id })?
+    assert some.lookup(1) is .Some(_) && some.lookup(2) is .None
+
+    // `take` is still per parent, over its groups.
+    let top = query("remarks").select(["post_id"]).select_count("total").group_by(["kind"]).order_by_desc("kind").take(1)
+    let taken = top.load_by<DbfxTotal>("post_id", [1, 2], { t => t.post_id })?
+    let last = taken.lookup(1) ?? []
+    assert last.len() == 1 && last[0].total == 1 && (taken.lookup(2) ?? []).len() == 1
+
+    // A `having` with no groups has nothing to be about.
+    let loose = query("remarks").having(sql"COUNT(*) > 1")
+    assert (try loose.load_by<DbfxTotal>("post_id", [1, 2], { t => t.post_id })).is_err()
+}
+
+fn check_trashed_rows() needs { sql.Db } fails { sql.Error } {
+    sql.Db.exec_script("CREATE TABLE labels(id INTEGER PRIMARY KEY, name TEXT NOT NULL, deleted_at TEXT); CREATE TABLE slugs(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, deleted_at TEXT); INSERT INTO labels(id, name, deleted_at) VALUES(100, 'old', 'gone'); INSERT INTO slugs(id, name, deleted_at) VALUES(100, 'old', 'gone'); INSERT INTO labels(id, name, deleted_at) VALUES(101, 'other', 'gone')")?
+    let made = first_or_create<DbfxLabel>("labels", [("name", sql.text("old"))])?
+    assert made.created && made.record.id != 100 && made.record.deleted_at is .None
+    let again = first_or_create<DbfxLabel>("labels", [("name", sql.text("old"))])?
+    assert !again.created && again.record.id == made.record.id
+    let other = update_or_create<DbfxLabel>("labels", [("name", sql.text("other"))])?
+    assert other.created && other.record.id != 101
+
+    // A unique index held by a deleted row is a clash, as in Laravel.
+    let clash = try { let _ = first_or_create<DbfxLabel>("slugs", [("name", sql.text("old"))])?; false } catch {
+        e => is_unique_violation(e)
+    }
+    assert clash
+    assert query("slugs").count()? == 1
+    // Asking for the deleted row by name still finds it.
+    assert !first_or_create<DbfxLabel>("slugs", [("name", sql.text("old")), ("deleted_at", sql.text("gone"))])?.created
+}
+
+fn dbfx_stamps(table: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    query(table).order_by("id").pluck<str>("updated_at")?
+}
+
+fn check_updated_at() needs { sql.Db } fails { sql.Error } {
+    sql.Db.exec_script("CREATE TABLE drafts(id INTEGER PRIMARY KEY, title TEXT NOT NULL, views INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT 'then', deleted_at TEXT)")?
+    let reset = "UPDATE drafts SET updated_at = 'then'"
+    sql.Db.exec_script("INSERT INTO drafts(id, title) VALUES(1, 'a'), (2, 'b')")?
+
+    // A model's query stamps what it writes, as Laravel's model queries do.
+    assert DbfxPaper.query().where_eq("id", 1i64).update([("title", sql.text("new"))])? == 1
+    assert dbfx_stamps("drafts")?[0] != "then" && dbfx_stamps("drafts")?[1] == "then"
+    sql.Db.exec_script(reset)?
+    assert DbfxPaper.query().where_eq("id", 1i64).increment("views")? == 1
+    assert dbfx_stamps("drafts")?[0] != "then"
+    sql.Db.exec_script(reset)?
+    assert DbfxPaper.query().where_eq("id", 1i64).decrement("views")? == 1
+    assert dbfx_stamps("drafts")?[0] != "then"
+
+    // A value given for it wins.
+    assert DbfxPaper.query().where_eq("id", 1i64).update([("updated_at", sql.text("mine"))])? == 1
+    assert dbfx_stamps("drafts")?[0] == "mine"
+    // No columns change nothing.
+    assert DbfxPaper.query().update([])? == 0
+
+    sql.Db.exec_script(reset)?
+    assert query("drafts").where_eq("id", 1i64).stamped().soft_deleting().delete()? == 1
+    assert dbfx_stamps("drafts")?[0] != "then"
+
+    // A plain query is a plain table, as Laravel's `DB::table`.
+    sql.Db.exec_script(reset)?
+    assert query("drafts").where_eq("id", 2i64).update([("title", sql.text("raw"))])? == 1
+    assert dbfx_stamps("drafts")?[1] == "then"
+
+    // `upsert` and `update_or_create` stamp a row they change.
+    assert upsert("drafts", ["id"], [("id", sql.int(2)), ("title", sql.text("up"))])? == 1
+    assert dbfx_stamps("drafts")?[1] != "then"
+    sql.Db.exec_script(reset)?
+    let _ = update_or_create<DbfxTitled>("drafts", [("id", sql.int(2))], [("title", sql.text("again"))])?
+    assert dbfx_stamps("drafts")?[1] != "then"
+}
+
+fn check_locked_row() needs { sql.Db } fails { sql.Error } {
+    sql.Db.exec_script("CREATE TABLE seats(id INTEGER PRIMARY KEY, taken INTEGER NOT NULL); INSERT INTO seats VALUES(1, 0)")?
+    let free = sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        provide { sql.InTx(tx.id()) } { lock_row("seats", 1i64)? }
+        // Another connection, which leaves out what this one holds.
+        query("seats").skip_locked().all<DbfxSeat>()?.len()
+    })?
+    assert free == (if on_postgres() { 0 } else { 1 })
+}
+
+@derive(sql.Row)
+struct DbfxSeat {
+    id: i64
+    taken: i64
+}
+
+test "a column changed under a name of another case keeps its values" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } { check_other_case()? }
+}
+
+test "a grouped query loads each parent's own groups" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } { check_grouped_load()? }
+}
+
+test "find-or-create does not hand back a soft-deleted row" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } { check_trashed_rows()? }
+}
+
+test "model queries and upserts move updated_at" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } { check_updated_at()? }
+}
+
+test "exists asks for one row, not a count of them all" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        sql.Db.exec_script("CREATE TABLE hits(id INTEGER PRIMARY KEY, page TEXT); INSERT INTO hits(page) VALUES('a'), ('a'), ('b')")?
+        let log = LogOptions { stderr: false, single: true, path: "logs", queries: true }
+        provide { Logger(log, LogContext {}), QueryLog(log, LogContext {}) } {
+            assert query("hits").exists()?
+            assert query("hits").where_eq("page", "b").exists()?
+            assert !query("hits").where_eq("page", "c").exists()?
+            assert query("hits").group_by(["page"]).having(sql"COUNT(*) > 1").exists()?
+            assert !query("hits").group_by(["page"]).having(sql"COUNT(*) > 2").exists()?
+            assert query("hits").select(["page"]).distinct().exists()?
+        }
+        let lines = std.sys.Fs.read_text("logs/app.log")?
+        assert lines.contains("EXISTS(") && !lines.contains("COUNT(*) FROM")
+    }
+}
+
+test "PostgreSQL: changes keep values, loads group, rows stay deleted and locked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_db_fixes_writes")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres, std.sys.Clock.Fixed } {
+            check_other_case()?
+            // A value too long for the new length is refused, not cut.
+            let _ = sql"INSERT INTO codes(id, code) VALUES(1, 'ABCDE')".exec()?
+            let steps = noted(alter_table("notes").string("Title").nullable().change().build())
+            for length in [2u16, 3] {
+                let shorter = steps.clone()
+                shorter.push(sql.Migration { version: 3, name: "shorter", up: alter_table("codes").char("code", length).nullable().change().build() })
+                assert (try migrate(shorter)).is_err()
+                assert query("codes").value<str>("code")? == .Some("ABCDE")
+            }
+            let fits = steps.clone()
+            fits.push(sql.Migration { version: 3, name: "fits", up: alter_table("codes").char("code", 5).nullable().change().build() })
+            assert migrate(fits)? == 1
+            assert query("codes").value<str>("code")? == .Some("ABCDE")
+            check_grouped_load()?
+            check_trashed_rows()?
+            check_updated_at()?
+            check_locked_row()?
+            drop_schema("marrow_db_fixes_writes")?
+        }
+    } }
+}

@@ -5,6 +5,10 @@ namespace marrow
 // and the insert are one transaction, which SQLite runs one at a time and
 // which takes a lock on the table's name on PostgreSQL. A unique index on the
 // columns searched also holds against writes that do not come through here.
+//
+// In a table with `deleted_at` a soft-deleted row is not found, as in Laravel:
+// a new row is made, unless a unique index still holds the deleted one, which
+// is a `sql.Error.UniqueViolation`.
 
 /// The row, and whether this call inserted it.
 pub struct Found<T> {
@@ -23,12 +27,13 @@ pub struct Found<T> {
 /// `values` names one of its columns.
 pub fn first_or_create<T: sql.Row>(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)] = []) -> Found<T> needs { sql.Db } fails { sql.Error } {
     searchable(matching, values)?
+    let live = hides_deleted(table, matching, values)?
     // Most calls find the row, and need no write transaction for that.
-    if matching_row<T>(table, matching)? is .Some(record) { return Found { record, created: false } }
+    if matching_row<T>(table, matching, live)? is .Some(record) { return Found { record, created: false } }
     let created = sql.tx_write(|mut tx: sql.Tx| -> bool {
-        provide { sql.InTx(tx.id()) } { insert_unless_found(table, matching, values)? }
+        provide { sql.InTx(tx.id()) } { insert_unless_found(table, matching, values, live)? }
     })?
-    let .Some(record) = matching_row<T>(table, matching)? else { fail sql.Error.NotFound }
+    let .Some(record) = matching_row<T>(table, matching, live)? else { fail sql.Error.NotFound }
     Found { record, created }
 }
 
@@ -36,9 +41,10 @@ pub fn first_or_create<T: sql.Row>(table: str, matching: [(str, sql.Val)], value
 /// needs an `id`: of several rows that match, the lowest is changed.
 pub fn update_or_create<T: sql.Row>(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)] = []) -> Found<T> needs { sql.Db } fails { sql.Error } {
     searchable(matching, values)?
+    let live = hides_deleted(table, matching, values)?
     // Above 0 the id of the row changed, below it that of the row inserted.
     let marked = sql.tx_write(|mut tx: sql.Tx| -> i64 {
-        provide { sql.InTx(tx.id()) } { update_or_insert(table, matching, values)? }
+        provide { sql.InTx(tx.id()) } { update_or_insert(table, matching, values, live)? }
     })?
     let created = marked < 0
     let id = if created { -marked } else { marked }
@@ -60,23 +66,23 @@ fn searchable(matching: [(str, sql.Val)], values: [(str, sql.Val)]) fails { sql.
 }
 
 /// Whether a row was inserted.
-fn insert_unless_found(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)]) -> bool needs { sql.Db } fails { sql.Error } {
+fn insert_unless_found(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)], live: bool) -> bool needs { sql.Db } fails { sql.Error } {
     lock_for_transaction("first_or_create:$table")?
-    if rows_holding(table, matching)? > 0 { return false }
+    if rows_holding(table, matching, live)? > 0 { return false }
     if insert_row(table, matching, values)? { return true }
     // Another writer got there between the two, without the lock.
-    if rows_holding(table, matching)? > 0 { return false }
+    if rows_holding(table, matching, live)? > 0 { return false }
     fail sql.Error.UniqueViolation
 }
 
-fn update_or_insert(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
+fn update_or_insert(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)], live: bool) -> i64 needs { sql.Db } fails { sql.Error } {
     lock_for_transaction("first_or_create:$table")?
-    let held = lowest_id(table, matching)?
+    let held = lowest_id(table, matching, live)?
     if held is .None && insert_row(table, matching, values)? {
-        let .Some(made) = lowest_id(table, matching)? else { fail sql.Error.NotFound }
+        let .Some(made) = lowest_id(table, matching, live)? else { fail sql.Error.NotFound }
         return -made
     }
-    let .Some(id) = lowest_id(table, matching)? else { fail sql.Error.UniqueViolation }
+    let .Some(id) = lowest_id(table, matching, live)? else { fail sql.Error.UniqueViolation }
     if !values.is_empty() {
         let target = sql.ident(table)
         let changes: Vec<sql.Query> = []
@@ -86,25 +92,45 @@ fn update_or_insert(table: str, matching: [(str, sql.Val)], values: [(str, sql.V
             let bound = sql.bind(value.clone())
             changes.push(sql"$name = $bound")
         }
+        let given: Vec<str> = []
+        for list in [matching, values] {
+            for pair in list {
+                let (column, _) = pair
+                given.push(column.clone())
+            }
+        }
+        if stamps(table, given)? { changes.push(sql.frag("updated_at = CURRENT_TIMESTAMP")) }
         let assigned = sql.join_queries(changes, ", ")
         let _ = sql"UPDATE $target SET $assigned WHERE id = $id".exec()?
     }
     id
 }
 
-fn rows_holding(table: str, matching: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
+fn rows_holding(table: str, matching: [(str, sql.Val)], live: bool) -> i64 needs { sql.Db } fails { sql.Error } {
     let from = sql.ident(table)
-    let filter = holding(matching)
+    let filter = holding(matching, live)
     sql"SELECT COUNT(*) FROM $from $filter".scalar<i64>()?
 }
 
-fn lowest_id(table: str, matching: [(str, sql.Val)]) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+fn lowest_id(table: str, matching: [(str, sql.Val)], live: bool) -> Option<i64> needs { sql.Db } fails { sql.Error } {
     let from = sql.ident(table)
-    let filter = holding(matching)
+    let filter = holding(matching, live)
     sql"SELECT MIN(id) FROM $from $filter".scalar_opt<i64>()?
 }
 
-fn holding(matching: [(str, sql.Val)]) -> sql.Query {
+/// Whether the search leaves out soft-deleted rows: the table has
+/// `deleted_at`, and the caller does not speak of it.
+fn hides_deleted(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)]) -> bool needs { sql.Db } fails { sql.Error } {
+    for list in [matching, values] {
+        for pair in list {
+            let (column, _) = pair
+            if std.text.ascii_lower_str(column) == "deleted_at" { return false }
+        }
+    }
+    has_column(table, "deleted_at")?
+}
+
+fn holding(matching: [(str, sql.Val)], live: bool) -> sql.Query {
     let conditions: Vec<sql.Query> = []
     for pair in matching {
         let (column, value) = pair
@@ -116,12 +142,13 @@ fn holding(matching: [(str, sql.Val)]) -> sql.Query {
             conditions.push(sql"$name = $bound")
         }
     }
+    if live { conditions.push(sql.frag("deleted_at IS NULL")) }
     sql.where_all(conditions)
 }
 
-fn matching_row<T: sql.Row>(table: str, matching: [(str, sql.Val)]) -> Option<T> needs { sql.Db } fails { sql.Error } {
+fn matching_row<T: sql.Row>(table: str, matching: [(str, sql.Val)], live: bool) -> Option<T> needs { sql.Db } fails { sql.Error } {
     let from = sql.ident(table)
-    let filter = holding(matching)
+    let filter = holding(matching, live)
     sql"SELECT * FROM $from $filter LIMIT 1".query_opt<T>()?
 }
 

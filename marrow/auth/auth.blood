@@ -140,16 +140,51 @@ pub fn auth_table() -> Routes {
 }
 
 /// Answers a sign-in route, or `.None` when the request is for something else.
-/// A failure is logged and answered with a 500. `config` supplies what mailed links need.
+/// A failure is logged with its cause and answered with a 500. `config` supplies what mailed links need.
+/// `auth_reported` also passes it to the app's `ErrorReporter`.
 pub fn auth(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    // Every web request passes here before its route's middleware runs.
-    session.trust_links(config)
-    try { auth_route(req, mut session, config)? } catch {
-        e => {
-            std.sys.Stdio.eprintln("sign-in failed")
+    match auth_outcome(req, mut session, config) {
+        .Ok(answer) => answer
+        .Err(why) => {
+            log_failure(config, why)
             .Some(server_error())
         }
     }
+}
+
+/// `auth`, with a failure's cause going to the `ErrorReporter`, redacted, as
+/// an app's own errors do.
+pub fn auth_reported(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, ErrorReporter } {
+    match auth_outcome(req, mut session, config) {
+        .Ok(answer) => answer
+        .Err(why) => {
+            report_error(config, why)
+            .Some(server_error())
+        }
+    }
+}
+
+/// What `auth_route` answered, or why it could not.
+fn auth_outcome(req: http.Request, mut session: Session, config: SessionConfig) -> Result<Option<http.Response>, str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    // Every web request passes here before its route's middleware runs.
+    session.trust_links(config)
+    let at = failed_path(req)
+    try { .Ok(auth_route(req, mut session, config)?) } catch {
+        std.os.Errno { code } => .Err("$at failed: system error $code")
+        std.Malformed { .. } => .Err("$at failed: stored data could not be read")
+        std.crypto.Argon2Error.InvalidParallelism | std.crypto.Argon2Error.InvalidIterations | std.crypto.Argon2Error.MemoryTooSmall | std.crypto.Argon2Error.PasswordTooLong | std.crypto.Argon2Error.SaltTooShort | std.crypto.Argon2Error.SaltTooLong | std.crypto.Argon2Error.SecretTooLong | std.crypto.Argon2Error.AssociatedDataTooLong | std.crypto.Argon2Error.TagTooShort | std.crypto.Argon2Error.TagTooLong => .Err("$at failed: the password could not be hashed (check the Argon2 settings)")
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => .Err("$at failed: encryption failed")
+        e => .Err("$at failed: $e")
+    }
+}
+
+/// The path a failure is about: never its query or body, which may hold a
+/// password, a token or a code.
+fn failed_path(req: http.Request) -> str { std.text.from_utf8_slice(req.path()) ?? "a sign-in route" }
+
+/// One line on stderr, with what looks like a secret blanked.
+fn log_failure(config: SessionConfig, why: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(safe_error(single_line(why), config.key, config.previous_keys))
 }
 
 fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError, std.Malformed } {
@@ -231,7 +266,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         }
         if confirm_middleware(req, CONFIRM, mut session) is .Some(asked) { return .Some(asked) }
         if route == AUTH + 29 { return .Some(delete_account_page(session)) }
-        delete_account(user.id)?
+        if !delete_account_while(user.id, session.version())? { return .Some(to_login(req, mut session)) }
         session.logout()?
         session.events.push(AuthEvent.LoggedOut { user: user.id })
         session.flash("Your account has been deleted.")
@@ -277,7 +312,7 @@ fn too_many_attempts(session: Session) -> http.Response {
 pub fn current_user(session: Session) -> Option<User> needs { sql.Db } fails { sql.Error } {
     let id = session.user_id()
     if id == 0 || !sign_in_stands(session)? { return .None }
-    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE id = $id AND session_version >= 0".query_opt<Account>()? {
+    match sql"/* marrow:once user */ SELECT id, name, email, password, role, session_version FROM users WHERE id = $id AND session_version >= 0".query_opt<Account>()? {
         // A password reset raises the counter, which ends older sessions.
         .Some(a) => if a.session_version == session.version() { .Some(a.user()) } else { .None }
         .None => .None
@@ -600,7 +635,7 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
     let enabled = two_factor_enabled(user.id)?
     if route != AUTH + 13 {
         let id = user.id
-        if codes_limited(mut session.events, id)? { return too_many_attempts(session) }
+        let version = session.version()
         let form = params(req)
         let right = match guess_password(id, form.text("password"))? {
             .Some(answer) => answer
@@ -611,15 +646,15 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
             return redirect("/two-factor")
         }
         if route == AUTH + 15 {
-            disable_two_factor(id)?
-            sign_out_others(req, mut session, id)?
+            if !disable_two_factor_while(id, version)? { return to_login(req, mut session) }
+            sign_in(req, mut session, id, version + 1, session.remembered())?
             session.events.push(AuthEvent.TwoFactorDisabled { user: id })
             session.events.push(AuthEvent.OtherDevicesLoggedOut { user: id })
             session.flash("Two-factor sign-in is off. Other devices are signed out.")
             return redirect("/two-factor")
         }
         if route == AUTH + 31 {
-            return match regenerate_recovery_codes(id)? {
+            return match regenerate_codes_while(id, version)? {
                 .Some(codes) => {
                     session.events.push(AuthEvent.RecoveryCodesGenerated { user: id })
                     recovery_codes_page(session, "New recovery codes", codes)
@@ -628,11 +663,14 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
             }
         }
         if enabled || !verified(id)? { return redirect("/two-factor") }
+        // Only a try at a code counts against the sign-in step's limit: a
+        // cookie alone must not be able to use up the owner's tries.
+        if codes_limited(mut session.events, id)? { return too_many_attempts(session) }
         if !check_totp(id, form.text("code"), config)? {
             session.flash("That code is not right. Check your device's clock.")
             return redirect("/two-factor")
         }
-        let .Some(codes) = enable_while_verified(id)? else { return redirect("/two-factor") }
+        let .Some(codes) = enable_while_verified(id, version)? else { return redirect("/two-factor") }
         session.events.push(AuthEvent.TwoFactorEnabled { user: id })
         session.events.push(AuthEvent.RecoveryCodesGenerated { user: id })
         return recovery_codes_page(session, "Two-factor sign-in is on", codes)
@@ -664,7 +702,7 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
             """
         return session.screen(200, "Two-factor sign-in", ScreenData.VerifyEmail, body, Errors.new(), why)
     }
-    let secret = base32(std.enc.hex_decode_vec(totp_secret(user.id, config)?)?.view_of())
+    let secret = base32(std.enc.hex_decode_vec(totp_secret(user.id, config, session.version())?)?.view_of())
     let uri = "otpauth://totp/Marrow:${escape_segment(user.email)}?secret=$secret&issuer=Marrow"
     let code = text_field("code", session.t("Code from the app"), "")
     // Drawn here, so the secret is never sent to a QR service.
@@ -698,6 +736,8 @@ fn challenge_route(req: http.Request, mut session: Session, config: SessionConfi
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let id = session.pending(now)
     if id == 0 { return redirect("/login") }
+    // Reset, changed or disabled since the password was given.
+    if !version_stands(id, session.version())? { return redirect("/login") }
     if req.route_id() == AUTH + 16 {
         let said = session.take_notice()
         let flash = notice(said)
@@ -710,8 +750,6 @@ fn challenge_route(req: http.Request, mut session: Session, config: SessionConfi
             """
         return session.screen(200, "Second step", ScreenData.TwoFactorChallenge, body, Errors.new(), said)
     }
-    // Disabled since the password was given.
-    if account_disabled(id)? { return redirect("/login") }
     if codes_limited(mut session.events, id)? { return too_many_attempts(session) }
     if !answer_challenge(id, params(req).text("code"), config, mut session.events)? {
         session.flash("That code is not right.")
@@ -790,7 +828,7 @@ fn forgot(req: http.Request, mut session: Session, config: SessionConfig) -> htt
             }
             if !chosen.is_empty() { locale = chosen }
         }
-        send_account_mail(Mail { to: email.clone(), subject: config.languages.t(locale, "Reset your password"), body: config.languages.t(locale, "Open this link within an hour: :link", [("link", link)]) }, config.queue_mail, config.key)?
+        send_account_mail(Mail { to: email.clone(), subject: config.languages.t(locale, "Reset your password"), body: config.languages.t(locale, "Open this link within an hour: :link", [("link", link)]) }, config.queue_mail, config.key, config.print_mail)?
         if account is .Some(user) { session.events.push(AuthEvent.PasswordResetLinkSent { user: user.id }) }
     }
     // The same answer either way, so it does not tell who has an account.

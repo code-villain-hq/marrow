@@ -117,8 +117,12 @@ fn settle(job: Job, error: Option<str>) -> Settled needs { sql.Db, std.sys.Clock
         let delay: view str = asked[8..]
         release_reserved(job, std.num.parse_i64(delay.to_owned()) ?? 0)?
         .Released
+    } else if unreadable_chain(job) {
+        why = "the job ran, but the jobs chained after it cannot be read, so none was queued"
+        fresh = fail_for_good(job, why)?
+        .Failed
     } else {
-        let context = followed_context(job)
+        let context = followed_context(job)?
         // Before the batch counts the job, which may be its last.
         if asked == "skip" && batch != 0 { cache_put(skipped_key(batch), "1", 2_592_000)? }
         sql.tx_write(|mut tx: sql.Tx| -> () {
@@ -155,7 +159,7 @@ fn note_failure(event: JobEvent) needs { sql.Db, std.sys.Clock } fails { sql.Err
 }
 
 /// The runs that failed without answering, since the last call: the job's
-/// worker died on its last try, it ran past its `retry_for`, or it was killed
+/// worker died (a panic ends it), it ran past its `retry_for`, or it was killed
 /// for its timeout. Each is returned once, to whichever worker asks first, for
 /// the hook that `settle_job`'s event goes to. One not asked for is forgotten
 /// after a day. Needs `service_migrations`.
@@ -174,6 +178,27 @@ pub fn unrun_failures() -> Vec<JobEvent> needs { sql.Db } fails { sql.Error } {
 
 fn read_unrun_note(text: str) -> Option<UnrunNote> {
     try { .Some(std.json.decode<UnrunNote>(text.clone())?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// A run whose worker stopped, as a panic stops it, with tries left: noted
+/// once for `unrun_failures`, as nothing else would report it. The job stays
+/// ready to be taken again.
+fn note_lost_runs(named: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let lost = if named {
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout FROM jobs WHERE error = '' AND attempts > 0 AND attempts < max_tries AND available <= $now AND available <> 0"
+    } else {
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout FROM jobs WHERE error = '' AND attempts > 0 AND attempts < max_tries AND available <= $now AND available <> 0"
+    }
+    for job in lost.query_as<Job>()? {
+        let id = job.id
+        let attempt = job.attempts
+        let why = "its worker stopped before it finished"
+        if sql"UPDATE jobs SET error = $why WHERE id = $id AND attempts = $attempt AND error = '' AND available <= $now".exec()? == 1 {
+            let queue = if named { job.queue.clone() } else { kept_queue(id)? }
+            note_failure(JobEvent { id, name: job.name.clone(), queue, attempt, outcome: .Retrying, error: why })?
+        }
+    }
 }
 
 /// Only the run that has the job may give it back.
@@ -211,7 +236,7 @@ fn record_error(job: Job, reason: str) -> Recorded needs { sql.Db, std.sys.Clock
     let expired = limits.retry_until > 0 && now + retry_delay(job) >= limits.retry_until
     // An empty reason would look like a run that never ended.
     let why = if reason.is_empty() { "failed" } else { reason }
-    let context = followed_context(job)
+    let context = followed_context(job)?
     let fresh = false
     let last = sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } {
@@ -243,7 +268,7 @@ struct Recorded {
 
 fn fail_for_good(job: Job, reason: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let id = job.id
-    let context = followed_context(job)
+    let context = followed_context(job)?
     let fresh = sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } { force_failure(job, reason, context)? }
     })?

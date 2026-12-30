@@ -31,6 +31,8 @@ struct Script {
     injects: bool = false
     plain_auth: bool = true
     refuses_sign_in: bool = false
+    /// How long it thinks over a message before accepting it.
+    slow_ms: u64 = 0
 }
 
 /// The next line from the client, `.None` when it has gone.
@@ -91,6 +93,7 @@ fn fake_server(listener: std.os.Fd, certs: TestCerts, script: Script) -> str nee
             let answer = if data {
                 if said != ".\r\n" { continue() }
                 data = false
+                std.sys.Clock.sleep(std.time.nanos(script.slow_ms * 1_000_000))
                 "250 queued\r\n"
             } else if said.starts_with("EHLO") {
                 let tls_offer = if script.offers_starttls && !secured { "250-STARTTLS\r\n" } else { "" }
@@ -274,5 +277,77 @@ test "a server that never answers is given up on" {
             let config = MailConfig { port, host: "localhost", security, timeout_ms: 200 }
             assert (smtp_send(hello(), config) ?? "") == "the mail server took too long"
         }
+    }
+}
+
+test "a date or Message-ID cannot carry a header or a command" {
+    let mail = Mail { to: "a@b.c", subject: "s", body: "b" }
+    assert smtp_message(mail, "app@localhost", "", "today\r\nBcc: e@x.y") is .None
+    for bad in ["x@y>\r\nBcc: e@x.y", "a b", "<x"] {
+        assert smtp_message(mail, "app@localhost", "", "", bad.clone()) is .None
+    }
+    assert smtp_message(mail, "app@localhost", "", "Thu, 1 Jan 1970 00:00:00 +0000", "1a2b@localhost") is .Some(_)
+}
+
+test "a server's answer that is not ASCII does not trap" {
+    assert offered("250-é\r\n250éA\r\n250 SIZE 10", "SIZE") is .Some(_)
+    assert smtp_code("25é x\r\n") is .None
+}
+
+test "the answer to the message is waited for longer than a command's" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // A server that scans what it was given. Giving up here would send the
+        // same mail again on the next try.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let certs = test_certs()?
+        let config = MailConfig { port, host: "localhost", security: .Plain, timeout_ms: 600 }
+        let result: (Option<str>, str) = scope {
+            let server = fork { fake_server(listener, certs, Script { slow_ms: 1200 }) }
+            let failed = smtp_send(hello(), config)
+            (failed, std.tasks.Task.join_ok(move server))
+        }
+        assert result.0 is .None
+        assert result.1.contains("C:QUIT")
+    }
+}
+
+test "a long ASCII subject is folded onto lines a server takes" {
+    let words = "${"word ".repeat(300)}end"
+    let text = smtp_message(Mail { to: "a@b.c", subject: words.clone(), body: "b" }, "app@localhost") ?? ""
+    for line in text.split("\r\n") { assert line.len() <= 76 }
+    // Unfolding, which takes the line ends out, gives the subject back.
+    assert text.replace("\r\n ", " ").contains("Subject: $words\r\n")
+    let spaced = "a    b ".repeat(40)
+    let kept = smtp_message(Mail { to: "a@b.c", subject: spaced.clone(), body: "b" }, "app@localhost") ?? ""
+    assert kept.replace("\r\n ", " ").contains("Subject: $spaced\r\n")
+    for line in kept.split("\r\n") { assert line.is_empty() || !line.trim().is_empty() }
+    // One word too long to fold is sent as encoded words.
+    let solid = smtp_message(Mail { to: "a@b.c", subject: "x".repeat(2000), body: "b" }, "app@localhost") ?? ""
+    assert solid.contains("Subject: =?utf-8?B?")
+    for line in solid.split("\r\n") { assert line.len() <= 998 }
+}
+
+test "plain text with a line too long for SMTP is sent in base64" {
+    let fits = smtp_message(Mail { to: "a@b.c", subject: "s", body: "${"x".repeat(998)}\nshort" }, "app@localhost") ?? ""
+    assert fits.contains("Content-Transfer-Encoding: 8bit")
+    let body = "first\n.${"é".repeat(600)}\nlast"
+    let long = smtp_message(Mail { to: "a@b.c", subject: "s", body }, "app@localhost") ?? ""
+    assert long.contains("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n")
+    for line in long.split("\r\n") { assert line.len() <= 998 }
+    let encoded = std.enc.base64_str(std.bytes.of_str("first\r\n.${"é".repeat(600)}\r\nlast"), .Standard)
+    assert long.replace("\r\n", "").contains(encoded)
+    assert long.ends_with("\r\n.\r\n")
+}
+
+test "sending gets longer by size and never outlasts the delivery" {
+    assert sending_millis(30000, 0) == 30000
+    // 25 MiB of attachments is about 36 million bytes on the wire.
+    assert sending_millis(30000, 36_000_000) > 370_000
+    provide { std.sys.Clock.Fixed } {
+        let now = std.sys.Clock.now()
+        assert until(1000, now + 10_000_000_000) == now + 1_000_000_000
+        assert until(30000, now + 5) == now + 5
     }
 }

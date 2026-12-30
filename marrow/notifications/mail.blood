@@ -95,21 +95,26 @@ fn queued_plain(name: str, payload: str, key: str, previous: Vec<str>) -> Option
 
 /// Sends mail as the web application sees it: queued for `queue:work` when
 /// `queued`, its payload encrypted with `APP_KEY`, otherwise printed to stderr
-/// so a developer can follow its links. Mail that `mail_fault` faults is
+/// so a developer can follow its links; on a server only the recipient and
+/// subject are. Mail that `mail_fault` faults is
 /// neither, and the fault is printed.
 pub fn send_mail(mail: Mail, queued: bool) needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
     let key = if queued { setting("APP_KEY", "") } else { "" }
-    send_mail_with(mail, queued, key)?
+    send_mail_with(mail, queued, key, developing())?
 }
 
 /// `send_mail` for a caller that holds the app key.
-fn send_mail_with(mail: Mail, queued: bool, key: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+fn send_mail_with(mail: Mail, queued: bool, key: str, print_text: bool) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if mail_fault(mail) is .Some(why) {
         std.sys.Stdio.eprintln("mail not sent: $why")
         return
     }
     if queued {
         dispatch_sealed(key, MAIL_JOB, std.json.encode(mail), 0)?
+    } else if !print_text {
+        // A body holds reset and verification links, and headers may too: a
+        // server's log must not.
+        std.sys.Stdio.eprintln("mail to ${mail.to}: ${mail.subject}\n(not sent, and its text not logged: no mail server is set)")
     } else {
         std.sys.Stdio.eprintln("mail to ${mail.to}: ${mail.subject}\n${printed_body(mail.body)}")
         for other in mail.and_to { std.sys.Stdio.eprintln("also to: $other") }
@@ -137,12 +142,12 @@ fn printed_body(body: str) -> str {
 
 /// Mail about an account goes to one bare address only: a stored address such as
 /// `a<b@c.d>` would otherwise be delivered to the one in the brackets.
-fn send_account_mail(mail: Mail, queued: bool, key: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+fn send_account_mail(mail: Mail, queued: bool, key: str, print_text: bool) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if !email_address(mail.to) {
         std.sys.Stdio.eprintln("account mail not sent: the stored address is not a bare email address")
         return
     }
-    send_mail_with(mail, queued, key)?
+    send_mail_with(mail, queued, key, print_text)?
 }
 
 /// Delivers a queued message. `.None` means it was accepted. A permanent
@@ -154,6 +159,8 @@ pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { sql.Db, 
     let mail = try { std.json.decode<Mail>(plain)? } catch {
         std.json.Bad { .. } => return .Some("the queued mail cannot be read")
     }
+    // The downloads and the delivery share the job's reservation.
+    let ends = std.sys.Clock.now() + std.num.max(DELIVERY_MILLIS, config.timeout_ms) * 1_000_000
     // Downloaded here, so a URL that will never do fails the job at once.
     let downloaded = try { fetch_attachments(mut mail, http.ClientFetchConfig {})? }
     if downloaded is .Err(failure) {
@@ -165,7 +172,7 @@ pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { sql.Db, 
     }
     // The same for every try of this job.
     let digest = std.crypto.hkdf_sha256_extract("marrow/message-id", "${job.id}\n${job.payload}")
-    let failed = smtp_send(mail, config, std.enc.hex_str(digest[0..16]))
+    let failed = smtp_send_by(mail, config, std.enc.hex_str(digest[0..16]), ends)
     if failed is .Some(why) && refused_for_good(why) {
         // If this cannot be recorded the job is retried, as for any failure.
         try { give_up(job, why)? } catch { _ => {} }
@@ -305,6 +312,38 @@ fn encoded_words(text: str) -> str {
     if !part.is_empty() {
         if !out.is_empty() { out.push("\r\n ") }
         out.push("=?utf-8?B?${std.enc.base64_str(std.bytes.of_str(part), .Standard)}?=")
+    }
+    out
+}
+
+/// The subject as its header carries it: folded at spaces onto lines of 76
+/// characters, or in encoded words when it is not ASCII or holds a word no line
+/// could take.
+fn subject_header(subject: str) -> str {
+    if !ascii(subject) { return encoded_words(subject) }
+    let out = ""
+    // The width of the line so far, which `Subject: ` begins.
+    let line: u64 = 9
+    let start: u64 = 0
+    let text = false
+    for i in 0..subject.len() + 1 {
+        // A line may break before a space that a word follows, after another word.
+        let at_end = i == subject.len()
+        let breaks = !at_end && text && subject.byte(i) == ' ' && i + 1 < subject.len() && subject.byte(i + 1) != ' '
+        if !at_end && !breaks {
+            if subject.byte(i) != ' ' { text = true }
+            continue
+        }
+        let piece: view str = subject[start..i]
+        if piece.len() > 900 { return encoded_words(subject) }
+        if start > 0 && line + piece.len() > 76 {
+            out.push("\r\n")
+            line = 0
+        }
+        out.push(piece.to_owned())
+        line += piece.len()
+        start = i
+        text = false
     }
     out
 }
@@ -487,10 +526,12 @@ fn mail_date(seconds: i64) -> str {
 }
 
 /// The message as SMTP carries it, or `.None` when an address, a name, the
-/// subject or a file's name, type or data could smuggle in a command, the files
+/// subject, the date, the Message-ID or a file's name, type or data could
+/// smuggle in a command, the files
 /// are too large, or there are inline images without HTML.
 pub fn smtp_message(mail: Mail, from: str, from_name: str = "", date: str = "", message_id: str = "") -> Option<str> {
     if !email_address(from) || !shown_name(from_name) || !subject_text(mail.subject) { return .None }
+    if !subject_text(date) || (!message_id.is_empty() && !address(message_id)) { return .None }
     // A file still to be downloaded would be sent empty.
     if extras_fault(mail) is .Some(_) || has_urls(mail) { return .None }
     for one in recipients(mail) {
@@ -503,7 +544,7 @@ pub fn smtp_message(mail: Mail, from: str, from_name: str = "", date: str = "", 
     let .Some(cc) = listed("Cc", mail.cc.view_of()) else { return .None }
     let replies: Vec<str> = if mail.reply_to.is_empty() { [] } else { [mail.reply_to.clone()] }
     let .Some(reply) = listed("Reply-To", replies.view_of()) else { return .None }
-    let subject = if ascii(mail.subject) { mail.subject.clone() } else { encoded_words(mail.subject) }
+    let subject = subject_header(mail.subject)
     let stamp = if date.is_empty() { "" } else { "Date: $date\r\n" }
     let name = if message_id.is_empty() { "" } else { "Message-ID: <$message_id>\r\n" }
     let head = "${stamp}From: $sender\r\n$to$cc${reply}Subject: $subject\r\n${name}${extra_headers(mail)}MIME-Version: 1.0\r\n"
@@ -512,6 +553,10 @@ pub fn smtp_message(mail: Mail, from: str, from_name: str = "", date: str = "", 
         return .Some("$head$parts.\r\n")
     }
     let body = mail.body.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    // SMTP takes no line over 998 bytes, so such a body is encoded.
+    for line in body.clone().split("\r\n") {
+        if line.len() > 998 { return .Some("$head${text_part("text/plain", body)}.\r\n") }
+    }
     // A line starting with a dot gets a second one, so it cannot end the message.
     let stuffed = "\r\n$body".replace("\r\n.", "\r\n..")
     .Some("${head}Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n$stuffed\r\n.\r\n")
@@ -527,7 +572,7 @@ pub fn smtp_code(reply: str) -> Option<u64> {
         i += 1
     }
     let line: view str = reply[at..]
-    if line.len() < 5 { return .None }
+    if line.len() < 5 || !line.is_char_boundary(3) { return .None }
     let code: view str = line[0..3]
     // "250-..." is followed by more lines; "250 ..." is the last.
     if line.byte(3) == '-' { return .None }

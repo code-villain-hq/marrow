@@ -44,6 +44,11 @@ pub struct Select {
     priv soft: bool
     /// The column that names a row: `id`, or what `keyed_by` said.
     priv key: str
+    /// The column that marks a row deleted: `deleted_at`, unless a derived
+    /// model names another.
+    priv gone: str = "deleted_at"
+    /// The column that bulk writes set to now: empty for none.
+    priv stamp: str = ""
 }
 
 struct Scoped {
@@ -272,6 +277,15 @@ pub fn Select.skip_locked(move q: Select) -> Select {
     next
 }
 
+/// Holds the row of `table` with this `id` until the transaction ends, so that
+/// what is read of it next is still so when it is written. SQLite runs write
+/// transactions one at a time and needs no such thing.
+pub fn lock_row<K: sql.Param>(table: str, id: K) needs { sql.Db } fails { sql.Error } {
+    if !on_postgres() { return }
+    let from = sql.ident(table)
+    let _ = sql"SELECT COUNT(*) FROM (SELECT 1 FROM $from WHERE id = $id FOR UPDATE) AS held".scalar<i64>()?
+}
+
 /// The query with its lock, where the database has one.
 fn Select.locked(q: Select, move rows: sql.Query) -> sql.Query needs { sql.Db } {
     if q.lock is .Open || !on_postgres() { return rows }
@@ -438,7 +452,7 @@ fn Select.inner(q: Select) -> sql.Query {
 pub fn Select.without_trashed(move q: Select) -> Select {
     let next = q
     next.soft = true
-    let deleted = column_ref("${next.table}.deleted_at")
+    let deleted = column_ref("${next.table}.${next.gone}")
     next.fixed.push(sql"$deleted IS NULL")
     next
 }
@@ -473,10 +487,25 @@ pub fn Select.without_global_scopes(move q: Select) -> Select {
 /// Leaves out soft-deleted rows as a global scope, so that `with_trashed` or
 /// `only_trashed` can bring them back.
 pub fn Select.soft_deleting(move q: Select) -> Select {
-    let deleted = column_ref("${q.table}.deleted_at")
+    let deleted = column_ref("${q.table}.${q.gone}")
     let next = q
     next.soft = true
     next.global_scope(SOFT_DELETES, sql"$deleted IS NULL")
+}
+
+fn Select.gone_in(move q: Select, column: str) -> Select {
+    let next = q
+    next.gone = column.clone()
+    next
+}
+
+/// Makes `update`, `increment`, `decrement` and a soft `delete` set `column` to
+/// now, as Laravel does for a model's query. The query of a model with
+/// `updated_at` has it already; `marrow.query` alone writes what it is told.
+pub fn Select.stamped(move q: Select, column: str = "updated_at") -> Select {
+    let next = q
+    next.stamp = column.clone()
+    next
 }
 
 /// Soft-deleted rows too, of a query made with `soft_deleting`.
@@ -488,7 +517,7 @@ pub fn Select.with_trashed(move q: Select) -> Select {
 
 /// Only the soft-deleted rows.
 pub fn Select.only_trashed(move q: Select) -> Select {
-    let deleted = column_ref("${q.table}.deleted_at")
+    let deleted = column_ref("${q.table}.${q.gone}")
     let next = q.with_trashed()
     next.fixed.push(sql"$deleted IS NOT NULL")
     next
@@ -567,10 +596,23 @@ pub fn Select.order_by_desc(move q: Select, column: str) -> Select {
     next
 }
 
-/// Newest first, by `id`.
-pub fn Select.latest(move q: Select) -> Select {
-    let id = "${q.table}.${q.key}"
-    q.order_by_desc(id)
+/// Newest first: by `column`, or by the key (`id`) when none is named. It sorts
+/// after any sort already given.
+///
+///     q.latest("created_at")
+pub fn Select.latest(move q: Select, column: str = "") -> Select {
+    let by = q.sort_column(column)
+    q.order_by_desc(by)
+}
+
+/// Oldest first, as `latest`.
+pub fn Select.oldest(move q: Select, column: str = "") -> Select {
+    let by = q.sort_column(column)
+    q.order_by(by)
+}
+
+fn Select.sort_column(q: Select, column: str) -> str {
+    if column.is_empty() { "${q.table}.${q.key}" } else { column.clone() }
 }
 
 /// At most `count` rows. Aggregates ignore it.
@@ -657,6 +699,11 @@ pub fn Select.first<T: sql.Row>(move q: Select) -> Option<T> needs { sql.Db } fa
 }
 
 pub fn Select.count(move q: Select) -> i64 needs { sql.Db } fails { sql.Error } {
+    q.counted()?
+}
+
+/// `count`, keeping the query for more.
+fn Select.counted(q: Select) -> i64 needs { sql.Db } fails { sql.Error } {
     let source = q.source()
     if q.groups.is_empty() && q.havings.is_empty() && !q.distinct { return sql"SELECT COUNT(*) $source".scalar<i64>()? }
     // The number of groups, or of distinct rows.
@@ -666,7 +713,16 @@ pub fn Select.count(move q: Select) -> i64 needs { sql.Db } fails { sql.Error } 
 }
 
 pub fn Select.exists(move q: Select) -> bool needs { sql.Db } fails { sql.Error } {
-    q.count()? > 0
+    let source = q.source()
+    let found = if q.groups.is_empty() && q.havings.is_empty() && !q.distinct {
+        sql"SELECT 1 $source"
+    } else {
+        let head = q.head()
+        let grouping = q.grouping()
+        sql"$head $source $grouping"
+    }
+    // The database stops at the first row.
+    sql"SELECT CASE WHEN EXISTS($found) THEN 1 ELSE 0 END".scalar<i64>()? != 0
 }
 
 /// `.None` when no row has a value in the column; the same for `min`, `max`
@@ -754,7 +810,8 @@ pub fn Select.sole<T: sql.Row + Clone>(move q: Select) -> T needs { sql.Db } fai
 
 /// Sets these columns in every matching row, in one statement, and returns how
 /// many rows matched. No columns change nothing. Like `increment`, it runs no
-/// hooks and leaves `updated_at` alone, and a query with anything but
+/// hooks; a `stamped` query also sets `updated_at`, unless `values` does. A
+/// query with anything but
 /// conditions fails, so that it never changes more rows than the query selects.
 /// Narrow by another table, a sort or a limit with `where_in_query`.
 ///
@@ -767,7 +824,24 @@ pub fn Select.update(move q: Select, values: [(str, sql.Val)]) -> i64 needs { sq
         let bound = sql.bind(value.clone())
         changes.push(sql"$name = $bound")
     }
+    let named = false
+    for pair in values {
+        let (column, _) = pair
+        if q.is_stamp(column) { named = true }
+    }
+    if !named && !changes.is_empty() { q.stamp_into(mut changes) }
     q.write(changes)?
+}
+
+fn Select.is_stamp(q: Select, column: str) -> bool {
+    !q.stamp.is_empty() && std.text.ascii_lower_str(q.stamp) == std.text.ascii_lower_str(column)
+}
+
+fn Select.stamp_into(q: Select, mut changes: Vec<sql.Query>) {
+    if q.stamp.is_empty() { return }
+    let name = sql.ident(q.stamp)
+    let now = sql.frag("CURRENT_TIMESTAMP")
+    changes.push(sql"$name = $now")
 }
 
 /// Deletes every matching row and returns how many, with no hooks. A query
@@ -779,8 +853,10 @@ pub fn Select.update(move q: Select, values: [(str, sql.Val)]) -> i64 needs { sq
 pub fn Select.delete(move q: Select) -> i64 needs { sql.Db } fails { sql.Error } {
     if !q.soft { return q.force_delete()? }
     let now = sql.frag("CURRENT_TIMESTAMP")
-    let name = sql.ident("deleted_at")
-    q.write([sql"$name = $now"])?
+    let name = sql.ident(q.gone)
+    let changes: Vec<sql.Query> = [sql"$name = $now"]
+    q.stamp_into(mut changes)
+    q.write(changes)?
 }
 
 /// Removes the matching rows from the table, soft deletes or not. Global scopes
@@ -803,8 +879,8 @@ fn Select.write(move q: Select, changes: Vec<sql.Query>) -> i64 needs { sql.Db }
 }
 
 /// Adds `by` to `column` in every matching row, in one statement, so two at once
-/// both count. Returns how many rows matched. A null stays null, and no hook
-/// runs or `updated_at` changes. A query with anything but conditions fails.
+/// both count. Returns how many rows matched. A null stays null and no hook
+/// runs; a `stamped` query also sets `updated_at`. A query with anything but conditions fails.
 ///
 ///     marrow.query("posts").where_eq("id", id).increment("views")?
 pub fn Select.increment(move q: Select, column: str, by: i64 = 1) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -820,7 +896,9 @@ pub fn Select.decrement(move q: Select, column: str, by: i64 = 1) -> i64 needs {
 
 fn Select.change(move q: Select, column: str, value: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {
     let name = sql.ident(column)
-    q.write([sql"$name = $value"])?
+    let changes: Vec<sql.Query> = [sql"$name = $value"]
+    if !q.is_stamp(column) { q.stamp_into(mut changes) }
+    q.write(changes)?
 }
 
 /// Sets `updated_at` to now in every matching row and returns how many, as
@@ -952,7 +1030,8 @@ pub fn next_id(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
 /// Inserts a row, or updates the one that already has the same values in
 /// `unique_by`, which needs a unique index or primary key. With no other
 /// column to change, the existing row is left alone. Returns how many rows
-/// were written.
+/// were written. A row that is changed in a table with `updated_at` gets the
+/// time, unless `row` gives one.
 ///
 ///     marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabled", sql.int(1))])?
 pub fn upsert(table: str, unique_by: [str], row: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -974,6 +1053,14 @@ pub fn upsert(table: str, unique_by: [str], row: [(str, sql.Val)]) -> i64 needs 
             changes.push(sql"$name = excluded.$name")
         }
     }
+    if !changes.is_empty() {
+        let given: Vec<str> = []
+        for pair in row {
+            let (column, _) = pair
+            given.push(column.clone())
+        }
+        if stamps(table, given)? { changes.push(sql.frag("updated_at = CURRENT_TIMESTAMP")) }
+    }
     let target = sql.ident(table)
     let columns = sql.join_queries(names, ", ")
     let bound = sql.join_queries(values, ", ")
@@ -985,6 +1072,14 @@ pub fn upsert(table: str, unique_by: [str], row: [(str, sql.Val)]) -> i64 needs 
         sql"DO UPDATE SET $assigned"
     }
     sql"INSERT INTO $target($columns) VALUES($bound) ON CONFLICT($conflict) $action".exec()?
+}
+
+/// Whether a write of the columns `given` should set `updated_at` as well.
+fn stamps(table: str, given: [str]) -> bool needs { sql.Db } fails { sql.Error } {
+    for column in given {
+        if std.text.ascii_lower_str(column) == "updated_at" { return false }
+    }
+    has_column(table, "updated_at")?
 }
 
 /// Inserts the rows that no unique index or primary key stands in the way of,
@@ -1058,7 +1153,8 @@ pub fn tally_text(tallies: [Tally], id: i64) -> str {
 /// The rows that belong to each of `ids` by `column`, in one query: the eager
 /// load of a has-many. `key` gives the id a row holds. An id with no row is
 /// left out. Narrow or sort the query first; `take` and `skip` apply to each id
-/// on its own, and rows need an `id`:
+/// on its own, and rows need an `id`. A query with `group_by` is grouped within
+/// each id, and must select `column`; a `having` without groups is refused:
 ///
 ///     let comments = marrow.query("comments").order_by_desc("id").take(3).load_by<models.Comment>("post_id", ids, { c => c.post_id })?
 ///

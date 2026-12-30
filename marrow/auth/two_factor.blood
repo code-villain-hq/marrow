@@ -63,24 +63,42 @@ fn seal_secret(user: i64, secret: str, config: SessionConfig) -> str needs { std
     seal_value(TOTP_LABEL, config.key, "totp:$user", secret)?
 }
 
+/// What marks a secret still being set up: the account's session counter when
+/// it was made. A password reset or change raises the counter, so one that was
+/// shown before it is not turned on after it.
+fn setup_mark(version: i64) -> str { "at$version:" }
+
+/// `stored` without its setup mark.
+fn unmarked(stored: str) -> str {
+    if !stored.starts_with("at") { return stored.clone() }
+    let colon = match try { Option.Some(stored.find(":")?) } catch { NotFound => .None } {
+        .Some(found) => found
+        .None => return stored.clone()
+    }
+    let rest: view str = stored[colon + 1..stored.len()]
+    rest.to_owned()
+}
+
 /// The secret inside `stored`, or `.None` when it was altered, belongs to
 /// another account or was encrypted under a key that is no longer listed.
 fn open_secret(user: i64, stored: str, config: SessionConfig) -> Option<str> {
-    open_with_keys(TOTP_LABEL, config.key, config.previous_keys, "totp:$user", stored)
+    open_with_keys(TOTP_LABEL, config.key, config.previous_keys, "totp:$user", unmarked(stored))
 }
 
 /// The account's stored secret in the clear. One saved unencrypted, or under a
 /// previous key, is encrypted with the current key as it is read.
 fn read_secret(user: i64, stored: str, config: SessionConfig) -> Option<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
-    let plain = stored.len() == 40 && std.enc.is_lower_hex(stored)
-    if !plain && open_value(TOTP_LABEL, config.key, "totp:$user", stored) is .Some(current) { return .Some(current) }
-    let secret = if plain { stored.clone() } else {
+    let body = unmarked(stored)
+    let plain = body.len() == 40 && std.enc.is_lower_hex(body)
+    if !plain && open_value(TOTP_LABEL, config.key, "totp:$user", body) is .Some(current) { return .Some(current) }
+    let secret = if plain { body.clone() } else {
         match open_secret(user, stored, config) {
             .Some(found) => found
             .None => return .None
         }
     }
-    let sealed = seal_secret(user, secret, config)?
+    let mark: view str = stored[0..stored.len() - body.len()]
+    let sealed = "${mark.to_owned()}${seal_secret(user, secret, config)?}"
     let _ = sql"UPDATE users SET totp_secret = $sealed WHERE id = $user AND totp_secret = $stored".exec()?
     .Some(secret)
 }
@@ -103,27 +121,34 @@ pub fn two_factor_enabled(user: i64) -> bool needs { sql.Db } fails { sql.Error 
     }
 }
 
-/// The secret to set up with, made on first use. One that no longer opens is
-/// replaced, but only while two-factor sign-in is off.
-fn totp_secret(user: i64, config: SessionConfig) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
+/// The secret to set up with, made on first use, for a request signed in under
+/// the session counter `version`. One that no longer opens, or was made under
+/// another counter, is replaced, but only while two-factor sign-in is off.
+fn totp_secret(user: i64, config: SessionConfig, version: i64 = 0) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
     let stored = match totp_row(user)? {
         .Some(row) => row.totp_secret.clone()
         .None => ""
     }
-    if read_secret(user, stored, config)? is .Some(found) { return found }
+    let mark = setup_mark(version)
+    if stored.starts_with(mark) && read_secret(user, stored, config)? is .Some(found) { return found }
     let secret = random_hex(20)?
-    let sealed = seal_secret(user, secret, config)?
+    let sealed = "$mark${seal_secret(user, secret, config)?}"
     let _ = sql"UPDATE users SET totp_secret = $sealed WHERE id = $user AND totp_enabled = 0 AND totp_secret = $stored".exec()?
     secret
 }
 
 /// Whether `code` is the current one, allowing a step either side for clock
 /// drift. Each step is accepted once, so a code cannot be replayed. A secret
-/// that cannot be read accepts no code.
+/// that cannot be read accepts no code, nor does one still being set up that was
+/// made before the account's session counter last rose.
 pub fn check_totp(user: i64, code: str, config: SessionConfig) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
     let row = match totp_row(user)? {
         .Some(found) => found
         .None => return false
+    }
+    if row.totp_enabled == 0 {
+        let version = sql"SELECT session_version FROM users WHERE id = $user".scalar<i64>()?
+        if !row.totp_secret.starts_with(setup_mark(version)) { return false }
     }
     let secret = match read_secret(user, row.totp_secret, config)? {
         .Some(found) => found
@@ -147,13 +172,14 @@ pub fn enable_two_factor(user: i64) -> Vec<str> needs { sql.Db, std.sys.Random }
 }
 
 /// `enable_two_factor`, but `.None`, changing nothing, when the address is not
-/// verified. One statement checks and writes, so an address changed at the same
-/// time cannot end up behind the second step.
-fn enable_while_verified(user: i64) -> Option<Vec<str>> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+/// verified or the account's session counter is no longer `version`. One
+/// statement checks and writes, so neither an address changed nor a password
+/// reset made at the same time can end up behind the second step.
+fn enable_while_verified(user: i64, version: i64) -> Option<Vec<str>> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     sql.tx_write(|mut tx: sql.Tx| -> Option<Vec<str>> {
         provide { sql.InTx(tx.id()) } {
             lock_for_transaction("recovery:$user")?
-            if sql"UPDATE users SET totp_enabled = 1 WHERE id = $user AND verified_at > 0".exec()? == 0 { .None } else { .Some(replace_recovery_codes(user)?) }
+            if sql"UPDATE users SET totp_enabled = 1 WHERE id = $user AND verified_at > 0 AND session_version = $version".exec()? == 0 { .None } else { .Some(replace_recovery_codes(user)?) }
         }
     })?
 }
@@ -177,6 +203,18 @@ pub fn regenerate_recovery_codes(user: i64) -> Option<Vec<str>> needs { sql.Db, 
     })?
 }
 
+/// `regenerate_recovery_codes` for a signed-in request: also `.None` when the
+/// account's session counter is no longer `version`.
+fn regenerate_codes_while(user: i64, version: i64) -> Option<Vec<str>> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    sql.tx_write(|mut tx: sql.Tx| -> Option<Vec<str>> {
+        provide { sql.InTx(tx.id()) } {
+            lock_for_transaction("recovery:$user")?
+            // Written rather than read, so that on PostgreSQL a reset waits.
+            if sql"UPDATE users SET totp_enabled = 1 WHERE id = $user AND totp_enabled = 1 AND session_version = $version".exec()? == 0 { .None } else { .Some(replace_recovery_codes(user)?) }
+        }
+    })?
+}
+
 fn replace_recovery_codes(user: i64) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let _ = sql"DELETE FROM recovery_codes WHERE user_id = $user".exec()?
     let codes: Vec<str> = []
@@ -192,6 +230,20 @@ fn replace_recovery_codes(user: i64) -> Vec<str> needs { sql.Db, std.sys.Random 
 pub fn disable_two_factor(user: i64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         provide { sql.InTx(tx.id()) } { clear_two_factor(user)? }
+    })?
+}
+
+/// Turns two-factor sign-in off and ends every sign-in, for a signed-in request.
+/// False, changing nothing, when the account's session counter is no longer
+/// `version`.
+fn disable_two_factor_while(user: i64, version: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            if !end_every_sign_in(user, version)? { false } else {
+                clear_two_factor(user)?
+                true
+            }
+        }
     })?
 }
 

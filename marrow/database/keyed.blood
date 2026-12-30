@@ -74,26 +74,40 @@ fn Select.load_filed<K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone,
     let narrowed = q.where_in(column, values)
     // Numbering the rows of each id would make every one distinct.
     if narrowed.distinct && (narrowed.limit is .Some(_) || narrowed.offset != 0) { fail sql.Error.Usage }
-    let tiebreak = column_ref("${narrowed.table}.${narrowed.key}")
-    narrowed.orders.push(sql.asc(tiebreak))
+    // A grouped query is grouped for each id on its own, so it needs groups
+    // for a `having` to be about.
+    let grouped_rows = !narrowed.groups.is_empty()
+    if !grouped_rows && !narrowed.havings.is_empty() { fail sql.Error.Usage }
+    // Read before the id joins the groups, which is not to be selected twice.
+    let columns = narrowed.selection()
+    let head = narrowed.head()
+    if grouped_rows {
+        // Rows are groups here, and have no key of their own to be sorted by.
+        for group in narrowed.groups { narrowed.orders.push(group.clone()) }
+        let groups: Vec<sql.Query> = [column_ref(column)]
+        for group in narrowed.groups { groups.push(group.clone()) }
+        narrowed.groups = groups
+    } else {
+        let tiebreak = column_ref("${narrowed.table}.${narrowed.key}")
+        narrowed.orders.push(sql.asc(tiebreak))
+    }
     // PostgreSQL cannot lock rows it has numbered.
     if !(narrowed.lock is .Open) && (narrowed.limit is .Some(_) || narrowed.offset != 0) { fail sql.Error.Usage }
-    let columns = narrowed.selection()
     let source = narrowed.source()
+    let grouping = narrowed.grouping()
     let parent = column_ref(column)
     let order = sql.order_by(narrowed.orders)
     let grouped: Vec<sql.Query> = [sql.asc(column_ref(column))]
     for part in narrowed.orders { grouped.push(part.clone()) }
     let rows = if narrowed.limit is .None && narrowed.offset == 0 {
         let sorted = sql.order_by(grouped)
-        let head = narrowed.head()
-        narrowed.locked(sql"$head $source $sorted").query_as<T>()?
+        narrowed.locked(sql"$head $source $grouping $sorted").query_as<T>()?
     } else {
         let past = narrowed.offset
         let take = narrowed.limit ?? (std.i64.MAX - past)
         let last = if take > std.i64.MAX - past { std.i64.MAX } else { past + take }
         let partition = column_ref(column)
-        sql"SELECT * FROM (SELECT $columns, $parent AS marrow_parent, ROW_NUMBER() OVER (PARTITION BY $partition $order) AS marrow_row $source) AS ranked WHERE marrow_row > $past AND marrow_row <= $last ORDER BY marrow_parent, marrow_row".query_as<T>()?
+        sql"SELECT * FROM (SELECT $columns, $parent AS marrow_parent, ROW_NUMBER() OVER (PARTITION BY $partition $order) AS marrow_row $source $grouping) AS ranked WHERE marrow_row > $past AND marrow_row <= $last ORDER BY marrow_parent, marrow_row".query_as<T>()?
     }
     filed<K, T>(rows, values, key)?
 }
@@ -455,6 +469,8 @@ fn set_links(table: str, own: str, id: sql.Val, other: str, links: Vec<(sql.Val,
     sql.tx_write(|mut tx: sql.Tx| -> KeyChanges<sql.Val> {
         provide { sql.InTx(tx.id()) } {
             let changes = apply_keys(table, own, id.clone(), other, wanted, false)?
+            // Those attached or already listed as updated.
+            let noted = keys_of(changes.attached.view_of())
             for link in links {
                 let (key, values) = link
                 if values.is_empty() { continue }
@@ -473,20 +489,18 @@ fn set_links(table: str, own: str, id: sql.Val, other: str, links: Vec<(sql.Val,
                 let record = sql.bind(id.clone())
                 let linked = sql.bind(key.clone())
                 let _ = sql"UPDATE $from SET $assigned WHERE $mine = $record AND $theirs = $linked".exec()?
-                if !key_held(changes.attached, key) && !key_held(changes.updated, key) { changes.updated.push(key.clone()) }
+                if noted.insert(key_text(key)) { changes.updated.push(key.clone()) }
             }
             changes
         }
     })?
 }
 
-/// Whether the list has the key: a whole number or text.
-fn key_held(list: [sql.Val], key: sql.Val) -> bool {
-    let wanted = key_text(key)
-    for value in list {
-        if key_text(value) == wanted { return true }
-    }
-    false
+/// The keys of the list, each a whole number or text, to look up in.
+fn keys_of(list: [sql.Val]) -> Set<str> {
+    let keys: Set<str> = Set.new()
+    for value in list { let _ = keys.insert(key_text(value)) }
+    keys
 }
 
 fn key_text(value: sql.Val) -> str {
@@ -510,11 +524,13 @@ fn apply_keys(table: str, own: str, id: sql.Val, other: str, ids: Vec<sql.Val>, 
     }
     let attached: Vec<sql.Val> = []
     let detached: Vec<sql.Val> = []
-    let given: Vec<sql.Val> = []
+    let held = keys_of(linked.view_of())
+    let given: Set<str> = Set.new()
     for wanted in ids {
-        given.push(wanted.clone())
-        if key_held(attached, wanted) || key_held(detached, wanted) { continue }
-        if !key_held(linked, wanted) {
+        // A key given twice counts once.
+        let text = key_text(wanted)
+        if !given.insert(text.clone()) { continue }
+        if !held.contains(text) {
             attached.push(wanted.clone())
         } else if toggle {
             detached.push(wanted.clone())
@@ -522,7 +538,7 @@ fn apply_keys(table: str, own: str, id: sql.Val, other: str, ids: Vec<sql.Val>, 
     }
     if !toggle {
         for have in linked {
-            if !key_held(given, have) { detached.push(have.clone()) }
+            if !given.contains(key_text(have)) { detached.push(have.clone()) }
         }
     }
     for gone in detached {

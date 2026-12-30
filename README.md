@@ -2,116 +2,101 @@
 
 A small Rails/Laravel-style web framework written in Blood. It is not at parity with Laravel: [PARITY.md](PARITY.md) lists what Laravel Rust has and Marrow does not. To put an app online, see [DEPLOY.md](DEPLOY.md).
 
-- `marrow/`: the framework: routing, validation, views, sessions and CSRF, accounts, database, cache, queues, scheduling, mail and testing.
-- `cli/` and `starter/`: the `marrow new` command and the files it writes.
-- `blog/`: an example app: a `Post` model on SQLite, a controller, views, migrations and tests.
-
 ## Contents
 
-- **Start:** [New project](#new-project) · [Run the example](#run-the-example) · [In an app](#in-an-app) · [Layout](#layout) · [Adding a resource](#adding-a-resource) · [Generators](#generators) · [Command arguments and prompts](#command-arguments-and-prompts)
+- **Start:** [Install](#install) · [Your first app](#your-first-app) · [Commands](#commands) · [`marrow dev`](#developing-with-marrow-dev) · [In an app](#in-an-app) · [Layout](#layout) · [Adding a resource](#adding-a-resource) · [Generators](#generators) · [Command arguments and prompts](#command-arguments-and-prompts)
 - **Routes, requests and responses:** [Routing](#routing) · [Query strings and JSON bodies](#query-strings-and-json-bodies) · [Content negotiation](#content-negotiation) · [Redirects with data, old input and form helpers](#redirects-with-data-old-input-and-form-helpers) · [Cookies](#cookies) · [Content-Security-Policy](#content-security-policy) · [Shared view data and fragments](#shared-view-data-and-fragments) · [Downloads](#downloads) · [Cache headers](#cache-headers) · [CORS](#cors) · [Trusted hosts](#trusted-hosts) · [Body limits and proxies](#body-limits-and-proxies) · [Errors and validation](#errors-and-validation)
 - **Pages:** [Caching and public pages](#caching-and-public-pages) · [Prebuild and prefetch](#prebuild-and-prefetch) · [Islands](#islands) · [Your own markup for the built-in pages](#your-own-markup-for-the-built-in-pages) · [Account page and styles](#account-page-and-styles)
-- **Database:** [PostgreSQL](#postgresql) · [Generated resources](#generated-resources) · [Pagination](#pagination) · [Queries and scopes](#queries-and-scopes) · [Transactions](#transactions) · [Writes that arrive at once](#writes-that-arrive-at-once) · [Migrations and failed jobs](#migrations-and-failed-jobs) · [Schema builder](#schema-builder) · [Factories and seeders](#factories-and-seeders)
+- **Database:** [PostgreSQL](#postgresql) · [Generated resources](#generated-resources) · [Pagination](#pagination) · [Models written by hand](#models-written-by-hand) · [Queries and scopes](#queries-and-scopes) · [Transactions](#transactions) · [Writes that arrive at once](#writes-that-arrive-at-once) · [Migrations and failed jobs](#migrations-and-failed-jobs) · [Schema builder](#schema-builder) · [Factories and seeders](#factories-and-seeders)
 - **Accounts and security:** [Policies](#policies) · [API](#api) · [Accounts and API](#accounts-and-api) · [Authentication events](#authentication-events) · [Two-factor and notifications](#two-factor-and-notifications) · [Sessions and CSRF](#sessions-and-csrf) · [Encryption and key rotation](#encryption-and-key-rotation)
 - **Services:** [File storage](#file-storage) · [Sending mail](#sending-mail) · [Mail extras](#mail-extras) · [Application cache](#application-cache) · [Notifications](#notifications) · [Events](#events) · [Broadcasting](#broadcasting) · [Limits and schedules](#limits-and-schedules) · [Workflows](#workflows) · [Flags, commands, pages and languages](#flags-commands-pages-and-languages) · [Settings, packages, ticks and one binary](#settings-packages-ticks-and-one-binary)
 - **Running and testing:** [Logging](#logging) · [Serving](#serving) · [Helpers](#helpers) · [Testing requests, responses, jobs and mail](#testing-requests-responses-jobs-and-mail) · [Database assertions](#database-assertions)
+- **Framework:** [Contributing](#contributing)
 
-## New project
+## Install
 
-Marrow needs Blood 0.0.26 (`blood toolchain install 0.0.26`, then `blood toolchain default 0.0.26`).
+Marrow needs Blood 0.0.26:
 
-Build the `marrow` command once, from this folder:
+```bash
+blood toolchain install 0.0.26
+blood toolchain default 0.0.26
+```
+
+Then build the `marrow` command once, from this folder:
 
 ```bash
 blood build marrow_cli.main -o ~/.blood/bin/marrow
+export PATH="$HOME/.blood/bin:$PATH"   # add to your shell profile too
 ```
 
-Then, anywhere:
+After that, `marrow` is the one command an app needs.
+
+## Your first app
 
 ```bash
 marrow new shop
-```
-
-In the new folder, lock its packages once, then test and run it:
-
-```bash
 cd shop
-blood pkg lock
-blood test
-blood run
-```
-
-[UPGRADE.md](UPGRADE.md) takes an app made by an earlier Marrow to this one.
-
-It creates a standalone app with a home page, sign-in, a health check at `/up`, sessions, CSRF protection, tests, and its own copy of the framework in `vendor/marrow/`. Later framework changes do not reach existing apps.
-
-It also writes `.env` with the line `APP_ENV=local`. An unset `APP_ENV` counts as `production`, as in Laravel, and git ignores `.env`, so add that line again after cloning the app elsewhere.
-
-The command carries the files of `starter/` and `marrow/` in `cli/bundle.blood`. After changing either, rebuild that file, check it, and build the command again:
-
-```bash
-blood run marrow_cli.main -- bundle
-```
-
-```bash
-blood run marrow_cli.main -- bundle --check
-```
-
-## Develop an app
-
-In the app's folder, after `blood pkg lock`:
-
-```bash
 marrow dev
 ```
 
-It runs the server and `queue:work`, and watches the `.blood` files, `lang/*.json` and `package.lock` (not hidden folders, `public/`, `storage/`, `dist/` or `target/`). After a change it runs `blood check`, then `blood build --dev`, then `migrate` with the new build, and only then restarts both. If one of the three fails, its message is shown and the last good build keeps serving. An error in a test file fails the check too. Ctrl+C stops everything it started.
+Open http://localhost:3000. `marrow new` also locks the app's packages, which downloads any that Blood does not have yet (`--no-lock` leaves that to the first `dev` or `test`). The first build takes a minute or so.
 
-Set `APP_KEY` to stay signed in across restarts, and restart `marrow dev` after changing `.env`. Files in `public/` are read as they are. Islands still need `./app build`, the scheduler `blood run -- schedule:work`, and the browser a reload by hand.
+The app is standalone: a home page, sign-in, a health check at `/up`, sessions, CSRF protection, tests, and its own copy of the framework in `vendor/marrow/`. Later framework changes do not reach existing apps; [UPGRADE.md](UPGRADE.md) takes an app made by an earlier Marrow to this one.
 
-## Run the example
+`marrow new` also writes `.env` with the line `APP_ENV=local`. An unset `APP_ENV` counts as `production`, as in Laravel, and git ignores `.env`, so add that line again after cloning the app elsewhere.
 
-```bash
-blood test
-```
+## Commands
 
-```bash
-cd blog && blood run
-```
+Run these in the app's folder. `marrow help` lists them all, grouped.
 
-The blog listens on http://localhost:3000 and keeps its data in `blog.db` in the directory you run it from. Register at `/register` before writing posts. The blog comes without a `.env`, so it counts as production: to run `db:seed` or `migrate:rollback` there, set `APP_ENV=local`.
+| Command | What it does |
+|---|---|
+| `marrow new <name>` | create an app (run it anywhere) |
+| `marrow dev` | run the app and queue worker, rebuilding as you edit |
+| `marrow test` | run the tests; `marrow test -k register` runs those whose name holds the word |
+| `marrow build` | release binary `./app`, islands and public pages; see [DEPLOY.md](DEPLOY.md) |
+| `marrow migrate` | apply new migrations; also `migrate:status`, `migrate:rollback [--step=N]` |
+| `marrow migrate:fresh --force` | delete every table and migrate again; `migrate:refresh --force` undoes each migration first |
+| `marrow db:seed [name]` | add the sample data (`--force` in production) |
+| `marrow make:resource comment author:string body:text` | add a model, pages, routes and tests; see [Generators](#generators) for the other `make:` commands |
+| `marrow list` | every command of this app, yours included |
+| `marrow <name> [args]` | run one of them, such as those below |
+| `marrow help <name>` | what a command takes |
+
+Some of the app's commands:
+
+| Command | What it does |
+|---|---|
+| `marrow serve` | the server alone |
+| `marrow queue:work` | work the queue (`queue:drain` until empty; `queue:pause mail`, `queue:continue`, `queue:restart`) |
+| `marrow schedule:work` | run scheduled tasks as they fall due (`schedule:run` once, `schedule:list`) |
+| `marrow route:list` | list the routes |
+| `marrow user:admin <email>` | make a user an admin |
+| `marrow key:generate` | print a new `APP_KEY`; no file is changed |
+
+On a server there is no `marrow`: the binary takes the same names, as `./app migrate`. `marrow <name>` builds the app as `marrow dev` does and runs it, so it needs no step before it. The `blood` commands keep working (`blood test`, `blood run -- migrate`).
+
+## Developing with `marrow dev`
+
+`marrow dev` runs the server and `queue:work`, and watches the `.blood` files, `lang/*.json` and `package.lock` (not hidden folders, `public/`, `storage/`, `dist/` or `target/`). After a change it runs `blood check`, then `blood build --dev`, then `migrate` with the new build, and only then restarts both. If one of the three fails, its message is shown and the last good build keeps serving. An error in a test file fails the check too. Ctrl+C stops everything it started. A server or worker still running 10 seconds after being asked to stop is killed, with what it started, such as a job with its own timeout in its `queue:run` process.
+
+Set `APP_KEY` to stay signed in across restarts, and restart `marrow dev` after changing `.env`. Files in `public/` are read as they are. Islands still need `marrow build --assets`, the scheduler `marrow schedule:work`, and the browser a reload by hand.
 
 ## In an app
 
-```bash
-blood test                       # every test; one of them: see Testing
-blood run                        # serve
-blood run -- migrate             # also: migrate:status, migrate:rollback [--step=N]
-blood run -- db:seed             # or db:seed posts, one seeder; --force in production
-blood run -- migrate:fresh --force   # delete every table and migrate again
-blood run -- migrate:refresh --force # undo every migration (or --step=N) and run them again
-blood run -- queue:work          # or queue:drain
-blood run -- queue:restart       # after a deploy: workers stop, to be started again
-blood run -- queue:pause mail    # or --all; queue:continue takes jobs again
-blood run -- schedule:run        # from cron, once a minute
-blood run -- schedule:work       # or this instead of cron
-blood run -- schedule:list       # the tasks and their next runs
-blood run -- list                # every command
-blood run -- key:generate        # print a new APP_KEY; no file is changed
-marrow make:resource comment author:string body:text rating:integer
-marrow make:command report:send  # console/report_send.blood
-marrow make:job send_report      # jobs/send_report.blood
-```
+Every command is in [Commands](#commands) and in `marrow help`.
 
-Settings come from the environment or `.env`: `APP_ENV` (unset is `production`; `local` on your machine), `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH` (or [PostgreSQL](#postgresql)'s `DB_CONNECTION` and `DB_URL`), `LOG_REQUESTS`, and the [server settings](#serving).
+Settings come from the environment or `.env`: `APP_ENV` (unset is `production`; `local` on your machine), `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH` (or [PostgreSQL](#postgresql)'s `DB_CONNECTION` and `DB_URL`), `LOG_REQUESTS`, and the [server settings](#serving). `APP_HTTPS`, `APP_TRUST_PROXY`, `LOG_REQUESTS` and `LOG_QUERIES` take `true`/`false`, `1`/`0`, `yes`/`no` or `on`/`off`, and anything else stops the app.
 
 Form fields are trimmed of leading and trailing whitespace (Unicode spaces too) and NUL bytes, as Laravel's `TrimStrings` does, except `password`, `password_confirmation` and `current_password`, also in a group such as `user[password]`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
 
-Sign-in is at `/register` and `/login`. **A resource is private unless you make it public**: `make:resource contact name:string` shows its records to signed-in visitors only and stores none of its pages, and `make:resource post title:string public` lets guests read it and builds its pages once for everyone. Every record has an owner (`user_id`). The model's [policy](#policies) decides who may see, make, edit and delete it: the owner or an admin changes it. Make an admin with `blood run -- user:admin ada@example.com`; the `admin` middleware limits a route to admins.
+Sign-in is at `/register` and `/login`. **A resource is private unless you make it public**: `make:resource contact name:string` shows its records to signed-in visitors only and stores none of its pages, and `make:resource post title:string public` lets guests read it and builds its pages once for everyone. Every record has an owner (`user_id`). The model's [policy](#policies) decides who may see, make, edit and delete it: the owner or an admin changes it. Make an admin with `marrow user:admin ada@example.com`; the `admin` middleware limits a route to admins.
 
 A `references` column also lists the new records on the parent's page. Generated lists and child lists show 20 records a page ([pagination](#pagination)). Edit `http/errors.blood` to change the 403, 404 and 500 pages.
 
 Apps made before roles existed need `marrow.role_migrations(n)` in their migration list.
+
+`make:resource` and `make:pivot` write over nothing: they stop before writing anything when a model, view, handler or migration of that name is there. A test file that is there is kept, and the resource's tests go in `tests/<names>_resource_tests.blood`. A resource may not take the name of one of Marrow's own routes or tables, such as `notification`, `session` or `api_token`.
 
 `marrow make:resource reply comment:references body:text` adds a `comment_id` column that must point at an existing comment, and is deleted with it. Its forms offer a drop-down of comments, named by their first column that is not a reference; `?comment_id=3` on the create page selects one.
 
@@ -145,7 +130,7 @@ Other differences:
 - The page cache is emptied through triggers on your tables, as on SQLite, so the database user must own them.
 - A column may be added while the app serves. A statement that reads `*` is not kept prepared, because PostgreSQL would fail it once on each connection after the column. Changing the type of a column that a kept statement names still fails that statement once on each connection.
 
-**Tests.** `blood test` uses SQLite in memory. The framework's PostgreSQL tests are skipped unless `MARROW_TEST_PG` holds the URL of a database for tests; each makes and drops its own schema there.
+**Tests.** `marrow test` uses SQLite in memory. The framework's PostgreSQL tests are skipped unless `MARROW_TEST_PG` holds the URL of a database for tests; each makes and drops its own schema there. They fail when the server it names does not answer.
 
 **Apps made earlier** first follow [UPGRADE.md](UPGRADE.md). To switch one to PostgreSQL, also add `Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }` to its `package.blood` and copy the `marrow.postgres_url()` branches from `starter/main.blood`. Handlers generated earlier lack the lock, so two identical requests can answer 500 to one of them on PostgreSQL: copy `lock_for_transaction` from a newly generated `insert_checked` and `change_checked`.
 
@@ -222,6 +207,28 @@ r.get("archive", "/archive/{year?}/{month?}", ARCHIVE)
 
 `/archive`, `/archive/2026` and `/archive/2026/10` all reach `ARCHIVE`; `req.param(0)` is `.None` when that part is missing. `routes.url("archive", [])`, `["2026"]` and `["2026", "10"]` build each form. The id must be below 1,000,000. Blood's router gives each pattern its own id, so the shorter ones get an internal id, which `marrow.spoof_method` (web) and `table.fall_back` (`/api/`) turn back before anything reads it; `starter/app.blood` calls both.
 
+### Path parameters and routes by hand
+
+`marrow make:route` adds one route and its handler:
+
+```
+marrow make:route posts.archive '/posts/{year:integer}/{slug}'
+marrow make:route keys.drop '/keys/{id:uuid}' delete
+```
+
+It writes the id and the route in `routes/web.blood`, `http/handlers/posts_archive.blood`, and this line in the dispatch, which reads each part by name:
+
+```blood
+if req.route_id() == POSTS_ARCHIVE { return posts_archive.handle(built.integer(req, "year")?, built.text(req, "slug")?) }
+```
+
+- A type is `integer` (an `i64`), `uuid` (lowercase) or `text`, which is the default. A method other than `get` also gets the `auth` middleware. `integer` and `uuid` parts get `where_number` and `where_uuid`, so `route:urls` types them; `where_number` refuses negative numbers, so remove that line if the route takes them.
+- A path that is taken is refused before anything is written: the same method and path as any route of the app (the sign-in ones, resources and packages included), or the same path for another method with other parameter names. To see them it builds the app and asks its `route:list`, so the app must build. A clash you write by hand stops the server at start-up, and `marrow.test_client` fails on it.
+- A parameter cannot be named `http`, `html`, `marrow`, `sql` or `std`, which would hide that namespace in the handler.
+- `routes.text`, `integer` and `uuid` work on any route you write yourself. A value that does not parse is a 404. A name the route does not have, or a `{name?}` part left out of the path, is a 500 that the report names. Read an optional part with `optional_text`, `optional_integer` or `optional_uuid`.
+- Text is percent-decoded once (`req.param` gives it as sent). Do not use it as a file name without checking it. The server itself refuses an encoded `/` (400).
+- The handler has no `needs`. Add to it, and to the dispatch line, what yours uses, such as `session` or a model's `viewable`.
+
 ### Route model binding
 
 The handlers `make:resource` writes for one record are given it, for web and API routes: `show(record: models.Comment, ..)`, `edit`, `update`, `destroy` and their `api_` forms. The dispatch in `routes/web.blood` and `api.blood` loads it by id, answers 404 when there is none, asks the policy (403 or 404, as above) and only then calls the handler. So a handler you add beside them that takes a record must be given one the same way.
@@ -258,7 +265,7 @@ Apps made earlier keep their handlers as they are. `make:resource` needs the cur
 
 `marrow make:resource comment ..` adds `comments_index_url()`, `comments_show_url(id)`, and the same for `create`, `store`, `edit`, `update` and `destroy` to `routes/web.blood`. Call them as `routes.comments_show_url(comment.id)`: a misspelt name or a missing id does not compile. An action dropped with `only` or `except` still has its function, which then gives `/missing-route/..`. With `api` it also adds `comments_api_show_url(id)` and the other four. The generator does this only for resources it makes from now on.
 
-`blood run -- route:urls` writes `routes/urls.blood`, with a function for every other named route: `post.publish` with `{id}` becomes `post_publish_url(id)`, an `i64` when the part has `where_number` and a `str` otherwise. Run it again after changing the routes, and delete the file first if the app no longer compiles. An app made earlier needs the `route:urls` branch of `starter/main.blood`.
+`marrow route:urls` writes `routes/urls.blood`, with a function for every other named route: `post.publish` with `{id}` becomes `post_publish_url(id)`, an `i64` when the part has `where_number` and a `str` otherwise. Run it again after changing the routes, and delete the file first if the app no longer compiles. An app made earlier needs the `route:urls` branch of `starter/main.blood`.
 
 ### Partial and nested resources
 
@@ -308,7 +315,7 @@ r.without_middleware("admin.status", "auth")                         // after th
 
 ### Listing routes
 
-`blood run -- route:list` prints every route, the sign-in ones included. `-v` adds each route's middleware, `--json` prints JSON, and `--path=`, `--name=` and `--method=` filter. There are no handler names to show. The middleware listed is what the table declares; the sign-in routes check who is asking themselves.
+`marrow route:list` prints every route, the sign-in ones included. `-v` adds each route's middleware, `--json` prints JSON, and `--path=`, `--name=` and `--method=` filter. There are no handler names to show. The middleware listed is what the table declares; the sign-in routes check who is asking themselves.
 
 ### Absolute and signed URLs
 
@@ -373,7 +380,7 @@ let filters = marrow.query_params(req)
 let page = filters.number("page") ?? 1
 ```
 
-`marrow.json_body<NewNote>(req)?` decodes a JSON body into a `@derive(std.Json)` struct. A body that is not JSON answers 400, and one that does not fit the struct 422, naming the field. It trims nothing. As Laravel does, an empty string is read as `null`, so an `Option` field is `.None`; a field that is not optional keeps the empty text.
+`marrow.json_body<NewNote>(req)?` decodes a JSON body into a `@derive(std.Json)` struct. A body that is not JSON answers 400, and one that does not fit the struct 422, naming the field. It trims nothing. As Laravel does, an empty string is read as `null`, so an `Option` field is `.None`; a field that is not optional keeps the empty text. A body with more than 64 objects and lists inside one another is a 422, for `json_body`, `json_params` and form requests alike.
 
 ## Content negotiation
 
@@ -422,6 +429,8 @@ marrow.download_file(req, "storage/reports", name, "Report.pdf")  // a file on d
 ```
 
 Check first that the visitor may have the file. `download_file`'s path may come from a visitor: `..`, a leading `/`, a backslash, control characters, names starting with a dot and symbolic links all answer 404. The download name is safe in the header whatever it holds. Downloads are `private, no-store`.
+
+A file, or a range of one, over 16 MiB is streamed 64 KiB at a time by `marrow.serve` and `marrow.serve_broadcasting`, without `Content-Length`; this also holds for `response` and `public/`. A file replaced or removed during its download ends the connection, so the browser sees it failed. HTTP/1.0 has no way to show that, so there such a file is a 505 (behind nginx set `proxy_http_version 1.1`, as DEPLOY.md does). The app's answer for such a file has its status (200 or 206) and headers but no body, and a signed `x-marrow-file` mark, so your error handling leaves it alone; under any other server it is an empty 500, and `http.call` in a test shows the unsent answer.
 
 ## File storage
 
@@ -483,7 +492,7 @@ return session.receive_upload(req, marrow.public_disk())
 | Setting | Meaning |
 |---|---|
 | `MAIL_HOST` | the server, `127.0.0.1` unless set |
-| `MAIL_PORT` | 0 (the default) prints mail |
+| `MAIL_PORT` | 0 (the default) prints mail: in full where `APP_ENV` is `local`, `development` or `testing`, otherwise only the recipient and subject, and `serve` refuses a `MAIL_HOST`, `MAIL_USERNAME` or `MAIL_PASSWORD` without a port |
 | `MAIL_ENCRYPTION` | `starttls`, `tls` or `none`. Unset: `tls` for port 465, `none` for this machine, else `starttls` |
 | `MAIL_USERNAME`, `MAIL_PASSWORD` | sign in with `AUTH PLAIN` or `AUTH LOGIN` |
 | `MAIL_FROM_ADDRESS` | the sender's address; `MAIL_FROM` is read when it is unset |
@@ -502,7 +511,7 @@ Apps made before this need `marrow.require_mail_settings()?` at the start of `se
 
 ## Mail extras
 
-`marrow.Mail` also takes `cc`, `bcc`, `reply_to` and `inline`: `inline: [marrow.attach("logo.png", bytes, "image/png")]` shows as `<img src="cid:logo.png">`. For display names write `Name <address>`, which `marrow.mail_to(name, address)` does, and `and_to: [..]` adds recipients to the `To` header. An address holding spaces, line breaks, commas or angle brackets, or a name holding line breaks or angle brackets, stops the message.
+`marrow.Mail` also takes `cc`, `bcc`, `reply_to` and `inline`: `inline: [marrow.attach("logo.png", bytes, "image/png")]` shows as `<img src="cid:logo.png">`. For display names write `Name <address>`, which `marrow.mail_to(name, address)` does, and `and_to: [..]` adds recipients to the `To` header. An address holding spaces, line breaks, commas or angle brackets, or a name holding line breaks or angle brackets, stops the message. So does a line break in the date, or a space, line break or angle bracket in the Message-ID, given to `smtp_message`. A long subject is folded, and plain text with a line over 998 bytes is sent in base64. Connecting, signing in and the commands may take 30 seconds together; the message then gets a second more for each 100 KiB and the server's answer two minutes, within 270 seconds for the whole delivery, attachment downloads included.
 
 **Your own templates.** A template is a function in your app that returns `html.Html`, so every value in it is escaped. `marrow.mail_button(url, label)` (links only `http`, `https` and `mailto`), `marrow.mail_panel(content)` and `marrow.mail_table(headings, rows)` are ready-made pieces.
 
@@ -540,7 +549,7 @@ Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `ca
 
 **Prefixes.** `marrow.prefixed_cache("shop:")` has `put`, `get`, `many`, `decrement`, `remember`, `flush` and the rest, under that prefix; its `flush` removes only its own entries. There is no app-wide prefix setting: each app keeps its cache in its own database.
 
-**Upkeep.** `blood run -- cache:clear [--prefix=P]` (or `cache_flush`) empties the cache. Held locks (`lock`, unique jobs, `without_overlapping`, scheduled tasks), what running jobs asked of the queue, a `queue:restart`, paused queues and a `schedule:interrupt` stay; rate limits are in another table and are not touched. Expired entries are never read but stay in the table until `cache:prune` (or `cache_prune`) deletes them: run it from cron, or call `marrow.cache_prune` in a scheduled task. **Apps made earlier** add the two commands by copying the `cache:clear` branch from `starter/main.blood`.
+**Upkeep.** `marrow cache:clear [--prefix=P]` (or `cache_flush`) empties the cache. Held locks (`lock`, unique jobs, `without_overlapping`, scheduled tasks), what running jobs asked of the queue, a `queue:restart`, paused queues and a `schedule:interrupt` stay; rate limits are in another table and are not touched. Expired entries are never read but stay in the table until `cache:prune` (or `cache_prune`) deletes them: run it from cron, or call `marrow.cache_prune` in a scheduled task. **Apps made earlier** add the two commands by copying the `cache:clear` branch from `starter/main.blood`.
 
 **Stale-while-revalidate.** `marrow.cache_flexible("stats", 60, 600, || -> i64 { count() })` keeps a value for ten minutes and calls it fresh for one. After that, one caller makes it again while the others still get the old one. Unlike Laravel, that caller waits for it: Blood cannot run work after a response.
 
@@ -550,7 +559,7 @@ Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `ca
 
 ## Notifications
 
-`marrow.notify(user_id, message, url)` stores one for the `/notifications` page; `unread_count`, `mark_read` and `mark_all_read` go with it. To queue it, with mail alongside (needs `queue:work`):
+`marrow.notify(user_id, message, url)` stores one for the `/notifications` page, which links `url` only when it is a path of this site (one leading `/`, no backslash or control character); `unread_count`, `mark_read` and `mark_all_read` go with it. To queue it, with mail alongside (needs `queue:work`):
 
 ```blood
 marrow.queue_notification(user.id, marrow.Notice {
@@ -597,7 +606,7 @@ Code that dispatches lists `marrow.Events` in its `needs`, and so does everythin
 
 The server can push events to open pages on public, private and presence channels, over [server-sent events](https://developer.mozilla.org/docs/Web/API/EventSource) or WebSockets (presence needs WebSockets). It is off until three things are done.
 
-1. Add the table to `database/migrations.blood`, at a version higher than every one in your list, as the last line: `all.append_move(marrow.broadcast_migrations(33))` in a new app, whose list ends at 32; one that has resources is past 100.
+1. Add the table to `database/migrations.blood`, after the last `marrow.` line: `all.append_move(marrow.broadcast_migrations(36))`. A new app's list ends at 37 and leaves 36 for this one. Marrow's numbers stay below 101, where your own start, and `migrate` runs this one even after yours have run.
 2. Say who may listen to private channels, and who may join presence channels. `channel` is the name without `private-` or `presence-`, and anything not allowed is refused:
 
 ```blood
@@ -609,7 +618,7 @@ pub layer App.Channels: marrow.Channels needs { sql.Db } {
 }
 ```
 
-3. In `serve_app` in `main.blood`, call `provide { App.Channels } { marrow.serve_broadcasting(options, config)? }` instead of the `marrow.serve_ticking` line (`bootstrap.ticks()` then never runs). An app with public channels only provides `marrow.Channels.Refuse`.
+3. In `serve_app` in `main.blood`, call `provide { App.Channels } { marrow.serve_broadcasting(options, config, .Some(signals))? }` instead of the `marrow.serve_ticking` line (`bootstrap.ticks()` then never runs). An app with public channels only provides `marrow.Channels.Refuse`.
 
 Send with `marrow.broadcast("news", "posted", json)?` or `marrow.broadcast_private("orders.7", "shipped", json)?`, from a handler or a queued job. Inside a transaction it is sent only if the transaction commits. Listen in the page:
 
@@ -697,6 +706,8 @@ Nothing is cached unless you say so. Every response is `Cache-Control: private, 
 
 The home page of a new app and the list and record pages of generated resources are public pages.
 
+**Hidden files.** `marrow.public_file(req)` serves `public/` and answers 404 for any file or folder whose name starts with a dot, such as `.git` or a stray env file; `public/.well-known/` is served. Apps made earlier replace the `http.serve_file(..."public"...)` call in `app.blood` with it.
+
 **Assets.** `href="/file"` and `src="/file"` links to files in `public/` get `?v=<content hash>`. The server remembers each hash and reads a file again only when its size, times or inode change. That address is kept for a year (`immutable`); any other address is revalidated with its `ETag` (`304`).
 
 **Vite.** `marrow.vite_tags(["resources/js/app.js"])` anywhere in a page, public ones too, puts the entry's tags in the head: from `public/build/manifest.json` (its stylesheets, module script and preloads of its imports), or, while `public/hot` names a dev server on this machine, from that server, with hot reload. Configure Vite with `build: { outDir: "public/build", manifest: "manifest.json" }` and have the dev server write its address to `public/hot`, as `laravel-vite-plugin` does. The content security policy allows the dev server only when `APP_DEBUG` is on and `APP_HTTPS` is off (the `marrow.allow_vite` line in `app.blood`; apps made earlier copy it). Inline scripts, such as React's refresh preamble, stay blocked. Files under `public/build/assets/` are named after their content, so they get no `?v=`; they are revalidated, and `ASSET_URL` moves them too. Marrow does not install Node or Vite.
@@ -783,7 +794,7 @@ let head = marrow.Head { og_type: "article", image: "https://example.com/cover.p
 
 ## Prebuild and prefetch
 
-`./app build` renders ahead of time, so that no visitor waits for a first render:
+`marrow build` (on a server, `./app build`; in development, `marrow build --assets`) renders ahead of time, so that no visitor waits for a first render:
 
 - every `fixed_page`, before any database exists, failing if one holds something personal;
 - every data page without `{...}`, and the addresses `page_paths` in `routes/web.blood` lists for one with, when the database is there and migrated. Without one it says what it put off, and `serve` builds those at startup; `build --require-database` fails instead.
@@ -880,7 +891,7 @@ The field types are:
 | `str`, `i64` | `unique: "table.column"`, or `"table"` for the column of the field's name |
 | `str`, `i64`, `Vec<str>` | `exists: "table.column"`, or `"table"` by its `id`; on a list, of every item |
 
-`unique` and `exists` need the database, which `from_params` does not use: it notes what to look up, and `validated`, `validated_with` or `errors.check_database()?` does the looking. Until then `errors.is_empty()` is false. A blank value, or one already wrong, is not looked up. To let an edited record keep its value, call `errors.ignore("email", user.id)` in the closure of `validated_with`, with the id of a record you loaded. A condition (`unique_where`) is written there as a call. As with the calls, two requests can both pass before either writes: keep the unique index. Each item of a list with `exists` is one query, so give the list a `max`.
+`unique` and `exists` need the database, which `from_params` does not use: it notes what to look up, and `validated`, `validated_with` or `errors.check_database()?` does the looking. Until then `errors.is_empty()` is false, so after `from_params` of your own call `check_database` before any check that waits for `is_empty`. In a form request's `rules` and in the closure of `validated_with`, which run before the lookups, `is_empty` speaks of the other rules' errors only, and the input is still refused if a lookup then fails. A blank value, or one already wrong, is not looked up. To let an edited record keep its value, call `errors.ignore("email", user.id)` in the closure of `validated_with`, with the id of a record you loaded (`errors.ignore_key(..)` for a text id such as a UUID, and `errors.unique_except(..)` where you call `unique` yourself). A condition (`unique_where`) is written there as a call. As with the calls, two requests can both pass before either writes: keep the unique index. Each item of a list with `exists` is one query, so give the list a `max`.
 
 Other rules are written as calls on `errors`: the `required_*`, `prohibited*`, `present` and `missing` families, the rules against today, `timezone`, `password`, `current_password`, `date_format`, `decimal` and rules of your own.
 
@@ -954,7 +965,7 @@ errors.starts_with("phone", phone, ["+47"])             // `ends_with`, `not_one
 errors.digits("pin", pin, 4)                            // `digits_between`
 errors.between("rating", rating, 0.0, 5.0)
 errors.gt("max", max, ("min", min))                     // `gte`, `lt`, `lte`
-errors.after("ends_on", ends_on, ("starts_on", starts)) // `before`, `after_or_equal`, `before_or_equal`
+errors.after("ends_on", ends_on, ("starts_on", starts)) // `before`, `after_or_equal`, `before_or_equal`; dates, or RFC 3339 on both sides
 errors.required_unless("reason", reason, approved)      // `required_without`
 errors.prohibited_if("coupon", coupon, trial)           // `prohibited`
 errors.ip("address", address)                           // `json`
@@ -1032,9 +1043,9 @@ Set `APP_DEBUG=true` and `APP_ENV=local` in `.env` and a failed page request on 
 
 Give a function `needs { std.Log }`, add it to the `needs` of its callers, and write `std.Log.info("order placed", [.Int("order", id)])`; `trace`, `debug`, `warn` and `error` work the same. The app provides the logger while it handles a request (and `queue:work` while it runs a job), so each line names the request's `X-Request-Id`, method and path, or the job. In a test, `provide { std.Log.Null }`.
 
-`LOG_LEVEL` (default `info`) drops lower lines. `LOG_CHANNEL` is one or a list of `stderr` (default), `daily`, `single` and `syslog`; `single` appends to `app.log` in `LOG_PATH` and never rotates it, and `syslog` writes to stderr with the `<severity>` prefix that systemd's journal reads. With `LOG_SYSLOG_ADDR=ip:port` (an address, not a host name) it sends each line to that server instead, as an RFC 5424 datagram over UDP, with the app's keys, tokens and whatever reads as a secret blanked. Lines wait in `syslog.spool` in `LOG_PATH` until `marrow.ship_telemetry` (the server) or `marrow.export_telemetry` (workers and commands) sends them, about two seconds later; UDP loses what the server does not take. `LOG_STDERR_LEVEL`, `LOG_DAILY_LEVEL`, `LOG_SINGLE_LEVEL` and `LOG_SYSLOG_LEVEL` give one channel a level of its own. `daily` writes `app.YYYY-MM-DD.log` (UTC, readable by its owner only) in `LOG_PATH` (default `storage/logs`) and keeps `LOG_DAILY_DAYS` files (default 14, `0` for all). `LOG_FORMAT=json` writes one JSON object a line. An unknown level or channel stops the app. A logged line is always one line, and a field named like a password, token, secret, key or cookie is blanked. The message and other values are written as you give them, so never pass a secret, a request body or an environment value.
+`LOG_LEVEL` (default `info`) drops lower lines. `LOG_CHANNEL` is one or a list of `stderr` (default), `daily`, `single` and `syslog`; `single` appends to `app.log` in `LOG_PATH` and never rotates it, and `syslog` writes to stderr with the `<severity>` prefix that systemd's journal reads. With `LOG_SYSLOG_ADDR=ip:port` (an address, not a host name) it sends each line to that server instead, as an RFC 5424 datagram over UDP, with the app's keys, tokens and whatever reads as a secret blanked. Lines wait in `syslog.spool` in `LOG_PATH` until `marrow.ship_telemetry` (the server) or `marrow.export_telemetry` (workers and commands) sends them, about two seconds later; UDP loses what the server does not take. `LOG_STDERR_LEVEL`, `LOG_DAILY_LEVEL`, `LOG_SINGLE_LEVEL` and `LOG_SYSLOG_LEVEL` give one channel a level of its own. `daily` writes `app.YYYY-MM-DD.log` (UTC, readable by its owner only) in `LOG_PATH` (default `storage/logs`) and keeps `LOG_DAILY_DAYS` files (default 14, `0` for all). `LOG_FORMAT=json` writes one JSON object a line. An unknown level or channel stops the app, which names the setting. A logged line is always one line, and a field named like a password, token, secret, key or cookie is blanked. The message and other values are written as you give them, so never pass a secret, a request body or an environment value.
 
-An error nothing handled goes to the report hook, `errors.Reporter` in `http/errors.blood`, with secrets blanked as far as they can be recognised. It logs it; edit it to send it elsewhere too, adding what that takes to its `needs`. Call `marrow.report_error(config, "$e")` where you catch an error yourself. A panic is not reported: Blood 0.0.26 offers no way to catch one. A 500 that the built-in account routes answer themselves appears only as the request's line.
+An error nothing handled goes to the report hook, `errors.Reporter` in `http/errors.blood`, with secrets blanked as far as they can be recognised. It logs it; edit it to send it elsewhere too, adding what that takes to its `needs`. Call `marrow.report_error(config, "$e")` where you catch an error yourself. A panic cannot be caught in Blood 0.0.26. In a request, or in a job the server's own background worker runs, it ends the server, with the trap on stderr: run the app under something that restarts it. A job's panic is reported by the worker once it knows of it: at once for a job with a timeout ("it panicked", the trap is on stderr), and otherwise when the reservation has run out (five minutes) and a worker looks again, as "its worker stopped before it finished". A panicking request is never reported. The built-in sign-in and token routes log the cause of a 500 of their own, and `marrow.auth_reported` and `marrow.auth_api_reported` also send it to the hook; only the path is named, never what was sent. **Apps made earlier** put these two in place of `marrow.auth` and `marrow.auth_api_heard` in `app.blood`, and copy `report_lost` and its call in `work_background` from `starter/main.blood`.
 
 `errors.Reporter` may override `fn dont_report(kind: str) -> bool` to leave errors unreported: a kind of your own `marrow.Failure` types, or for any other error what comes before its first `:`.
 
@@ -1043,8 +1054,8 @@ An error nothing handled goes to the report hook, `errors.Reporter` in `http/err
 ```
 let reports: marrow.ReportThrottle = marrow.ReportThrottle.new(5)
 defer { marrow.ReportThrottle.close(move reports) }
-// in through_global(.., reports: marrow.ReportThrottle):
-.None => provide { marrow.ThrottledReports(reports) } { answer(mut req, config, pages) }
+// in through_global(.., table: marrow.Routes, reports: marrow.ReportThrottle):
+.None => provide { marrow.ThrottledReports(reports) } { answer(mut req, config, pages, table) }
 ```
 
 It is off unless you add this. It counts in this process only.
@@ -1055,13 +1066,15 @@ A form's `FormRequest` may add `fn dont_flash() -> Vec<str> { ["card_number"] }`
 
 `LOG_QUERIES=true` logs each statement and its time at `info`; `LOG_SLOW_QUERIES_MS=500` warns of slow ones. Bound values are never logged, and text and numbers written into the SQL show as `?`. It covers the statements of web requests (`app.blood`), and of jobs, the background worker and console commands (`main.blood`): each provides `marrow.QueryLog`.
 
+**The signed-in user is read once a request.** `app.blood` provides `marrow.ReadOnce`, a layer over `sql.Db` that answers `current_user`'s two lookups (the account and its sign-in) from memory after the first time, and counts a bearer token's lookup as the account's. Any statement but a `SELECT` makes the next question ask the database again, so a new email, password, second factor, sign-out or disabled account is seen at once; every request still checks revocation and expiry. Two writes are not noticed until the next request: one made by a database function of your own inside a `SELECT`, and one made on another connection (`marrow.On`). A write through a service or closure set up outside this `provide` is not noticed until the next request either. Apps made earlier: see UPGRADE.md.
+
 `marrow.is_unique_violation(e)`, `is_foreign_key_violation`, `is_constraint_violation`, `is_transient` and `database_status(e)` (404, 409, 503 or 500) read a `sql.Error`.
 
 ### Tracing
 
 `TRACE_FILE=storage/logs/traces.jsonl` writes a span for each request and each of its statements, one line of OTLP JSON each, which the OpenTelemetry Collector's `otlpjsonfile` receiver reads; `OTEL_SERVICE_NAME` names the service. A request's `traceparent` header is continued, and log lines carry `trace_id`. Jobs (`marrow.begin_job_run`, `marrow.end_job_run`) and console commands (`marrow.begin_command`, `marrow.end_command`) each get a trace of their own, with their statements under it. A span names the command or the job and its queue, never arguments, payloads or error text.
 
-`OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` for a full URL) also sends the spans to a collector over OTLP/HTTP with JSON, with `OTEL_EXPORTER_OTLP_HEADERS=name=value,..`. No request or job waits for it: the spans wait in `TRACE_FILE` (default `storage/traces/spans.jsonl`), which the export takes and empties, and stay there while the collector is down (about the newest 20 MB are kept). A waiting file that is not UTF-8, as a write cut short can leave it, is renamed to `*.unreadable` and skipped. An export takes each file under a name of its own, so two processes do not send the same one (a file left by a process that died is taken over after a minute, and may then be sent twice), and goes on for a few seconds at most, leaving the rest for the next. `queue:work` exports between jobs, before it reserves the next. A long run of letters and digits in a span's `url.path` is blanked. Without an endpoint the file is kept and not rotated.
+`OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` for a full URL) also sends the spans to a collector over OTLP/HTTP with JSON, with `OTEL_EXPORTER_OTLP_HEADERS=name=value,..` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (which wins for the same name), their values percent-decoded. Spans a collector refuses with 401 or 403 are kept until the credentials are fixed. No request or job waits for it: the spans wait in `TRACE_FILE` (default `storage/traces/spans.jsonl`), which the export takes and empties, and stay there while the collector is down (about the newest 20 MB are kept). A waiting file that is not UTF-8, as a write cut short can leave it, is renamed to `*.unreadable` and skipped. An export takes each file under a name of its own, so two processes do not send the same one (a file left by a process that died is taken over after a minute, and may then be sent twice), and goes on for a few seconds at most, leaving the rest for the next. `queue:work` exports between jobs, before it reserves the next. A long run of letters and digits in a span's `url.path` is blanked. Without an endpoint the file is kept and not rotated.
 
 ### Context
 
@@ -1082,7 +1095,7 @@ One process serves on several threads (on 12 CPUs, 60), so one slow request does
 | Setting | Default | |
 |---|---|---|
 | `WEB_THREADS` | 5 per CPU, from 16 to 64 | threads serving requests, up to 128 |
-| `PASSWORD_HASHES` | the CPUs, at most 512 MiB of hashing (8 at 64 MiB) | requests carrying a password handled at once, so also the most Argon2id hashes running (64 MiB each); the rest wait |
+| `PASSWORD_HASHES` | the CPUs, at most 512 MiB of hashing (8 at 64 MiB) | requests carrying a password handled at once, so also the most Argon2id hashes running (64 MiB each); a few more wait and the rest get a 503 |
 | `DB_READERS` | one per CPU | read-only connections shared by the threads; writes queue on one more |
 | `WEB_MAX_CONNECTIONS` | 10000 | shared out between the threads; more wait to be accepted |
 | `WEB_REQUEST_SECONDS` | 30 | time for a request to arrive, and for an idle connection to live |
@@ -1091,11 +1104,11 @@ One process serves on several threads (on 12 CPUs, 60), so one slow request does
 | `LOG_REQUESTS` | `true` | `false` stops the line logged for each request |
 | `LOG_FORMAT` | `text` | `json` writes each log line as one JSON object; see [Logging](#logging) |
 
-Every response of the served app has an `X-Request-Id` header, and the request's line names it. An incoming `X-Request-Id` of 1 to 128 ASCII letters, digits, `-`, `_`, `.` or `:` is kept; otherwise a new one is made: 32 hex digits, a random prefix per process and then a count, so it names a request and is not a secret. The line has the path only: no query string, headers, cookies or body. On SIGINT or SIGTERM the server stops accepting and finishes requests in progress, for up to `WEB_DRAIN_SECONDS`.
+Every response of the served app has an `X-Request-Id` header, and the request's line names it. An incoming `X-Request-Id` of 1 to 128 ASCII letters, digits, `-`, `_`, `.` or `:` is kept; otherwise a new one is made: 32 hex digits, a random prefix per process and then a count, so it names a request and is not a secret. The line has the path only: no query string, headers, cookies or body. On SIGINT or SIGTERM the server stops accepting and finishes requests in progress, for up to `WEB_DRAIN_SECONDS`. A serving thread that fails logs why, stops the server and makes it exit with an error, so a supervisor set to restart on failure starts it again. New apps watch for the signals (`marrow.stop_signals()`, handed to `serve_ticking`) before they warm pages and start threads; see UPGRADE.md for earlier ones.
 
 A handler runs on the thread that read its request and keeps it until it answers. Password hashing and slow queries therefore occupy threads; hand longer work to the queue with `marrow.dispatch`. A connection already held by a busy thread waits for it.
 
-Only `PASSWORD_HASHES` requests with a `password` or `current_password` field, or a Basic header under `/api/`, are handled at once, so a flood of sign-ins uses that many times 64 MiB rather than one per thread. A place is held until the request is answered, so it also limits how many `auth.basic` requests run at once; clients that call often should use API tokens. A waiting one still holds its thread, so as many sign-ins at once as there are threads delay every other request. Hashing cannot be moved to `http.WorkerPool`: Blood 0.0.26 does not let a worker use the app or its database. Marrow's sign-ins refuse an empty password without hashing. Hashing your own code does with a password from elsewhere (the query string, another field or header, or outside a request) is not counted.
+Only `PASSWORD_HASHES` requests with a `password` or `current_password` field, or a Basic header under `/api/`, are handled at once, so a flood of sign-ins uses that many times 64 MiB rather than one per thread. A place is held until the request is answered, so it also limits how many `auth.basic` requests run at once; clients that call often should use API tokens. A waiting one still holds its thread, so only a quarter of the threads beyond `PASSWORD_HASHES` may wait, and never the last thread (with 60 threads and 8 hashes, 23 requests in all). Beyond that a password request is answered at once with 503 and `Retry-After: 1`, real sign-ins included for as long as a flood lasts, while other requests are still served. Hashing cannot be moved to `http.WorkerPool`: Blood 0.0.26 does not let a worker use the app or its database. Marrow's sign-ins refuse an empty password without hashing. Hashing your own code does with a password from elsewhere (the query string, another field or header, or outside a request) is not counted.
 
 On macOS every serving thread wakes for each new connection, so connections that are not kept alive cost more CPU the more threads there are. Keep-alive, or a proxy that keeps its connections to the app open, avoids it; `WEB_THREADS` lowers it.
 
@@ -1118,7 +1131,7 @@ pub fn Post.can_view(post: Post, user: Option<marrow.User>) -> marrow.Access {
 
 In your own handler write `post.can_view(user).authorize()?`; `marrow.access_if(condition)` turns a `bool` into an `Access`, and `marrow.owner_access(user, owner)` is the owner-or-admin rule.
 
-**Roles and named abilities.** List your roles in `http/abilities.blood` (`["editor"]`), give one with `blood run -- user:role ada@example.com editor` (or `marrow.set_role(email, "editor", ["editor"])`), and ask with `user.has_role(["editor"])` or the `role:editor,writer` middleware. An account has one role, and `role:` names exactly who passes: admins too only if listed. An ability that belongs to no model can be named in the same file:
+**Roles and named abilities.** List your roles in `http/abilities.blood` (`["editor"]`), give one with `marrow user:role ada@example.com editor` (or `marrow.set_role(email, "editor", ["editor"])`), and ask with `user.has_role(["editor"])` or the `role:editor,writer` middleware. An account has one role, and `role:` names exactly who passes: admins too only if listed. An ability that belongs to no model can be named in the same file:
 
 ```blood
 fn reports_view(user: marrow.User) -> marrow.Access { marrow.access_if(user.has_role(["editor"])) }
@@ -1224,7 +1237,7 @@ A token is shown once, when it is made; only its digest is stored. There are thr
   ```
 
   The answer is 201 with `{"token": "mt_..", "scopes": [..]}`. `code` is an authenticator or recovery code and is needed only when two-factor sign-in is on; without `scopes` the token has full access, and without `expires_in_days` (1 to 3650) it does not expire. Wrong input is a 422 and too many tries a 429. It shares the sign-in page's limits, 5 tries a minute for an address (and by client address behind a trusted proxy), and the second step's 5 codes a minute.
-- On the server: `blood run -- token:create <email> <name> [days] [scopes]`. `token:revoke <email>` removes all of an account's tokens.
+- On the server: `marrow token:create <email> <name> [days] [scopes]`. `days` is 0 to 3650; left out or 0 the token does not expire, and anything else is refused. `token:revoke <email>` removes all of an account's tokens.
 
 **Scopes** limit what a token may do. They are names of your choosing: declare them in the `SessionConfig` as `token_scopes: ["posts.read", "posts.write"]`, so `/tokens` can offer them and `/api/tokens` accept them, and ask for one with route middleware:
 
@@ -1238,7 +1251,7 @@ A token without it gets 403 with `WWW-Authenticate: Bearer error="insufficient_s
 
 No token can widen its own scopes: a token does not open `/tokens`, `/api/tokens` asks for the password, and nothing changes a token once made. If your own API handler calls `marrow.create_token`, you give that up.
 
-`/tokens` offers an expiry of 7, 30, 90 or 365 days; the default is none. Changing or resetting the password removes them all. `blood run -- token:prune`, or `marrow.prune_tokens()` on a schedule (new apps do it daily), deletes those that expired more than a day ago. An app signs out with `DELETE /api/tokens/current`, which answers 204 and removes only the token sent, whatever its scopes; the user can revoke any of theirs at `/tokens`.
+`/tokens` offers an expiry of 7, 30, 90 or 365 days; the default is none. Changing or resetting the password removes them all. `marrow token:prune`, or `marrow.prune_tokens()` on a schedule (new apps do it daily), deletes those that expired more than a day ago. An app signs out with `DELETE /api/tokens/current`, which answers 204 and removes only the token sent, whatever its scopes; the user can revoke any of theirs at `/tokens`.
 
 Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the same as `create_token`'s `prefix`) to use your own; tokens made before keep working.
 
@@ -1260,11 +1273,11 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - "Remember me" keeps a visitor signed in for 30 days. Signing out ends that device's sign-in; `/sessions` lists them and signs out the others. A sign-in lasts at most 90 days. Apps made earlier need `marrow.sign_in_migrations(n)`.
 - `/account/delete`, linked from `/account`, asks for the password again and then removes the account, its sign-ins, API tokens, reset link and recovery codes. Your own tables lose its rows where their foreign key cascades. `marrow.delete_account(id)` does the same from code.
 - Signing in (the form and `POST /api/tokens`) stores the password again when its hash was made at any other Argon2id cost than now, as Laravel Rust does: lowering the cost therefore lowers stored hashes too. `marrow.once` and `auth.basic` check a hash and leave it as it is. Until an account is rewritten, a wrong password takes as long as for an unknown address if its hash is cheaper than new ones, but not if it is costlier.
-- `/forgot` makes a one-hour reset link. A link that is used up or expired shows no form. Set `APP_URL` to the address visitors use. A reset never turns two-factor sign-in off. Changing the email makes the account unverified until the new address is verified. It is refused while two-factor sign-in is on (turn it off at `/two-factor` first): otherwise someone could move an account with their own second step onto your address, and you could not get in even after a password reset.
+- `/forgot` makes a one-hour reset link. A link that is used up or expired shows no form. Set `APP_URL` to the address visitors use. A reset never turns two-factor sign-in off. Changing the email makes the account unverified until the new address is verified. It is refused while two-factor sign-in is on (turn it off at `/two-factor` first): otherwise someone could move an account with their own second step onto your address, and you could not get in even after a password reset. A change to the password, email or two-factor sign-in that was already under way when a password reset landed writes nothing, deleting the account included, and `marrow.sign_out_others` does nothing for a session the reset has ended.
 - Registering and changing the email take one bare address only, not `Name <address>`. Verification, reset and change-notice mail is not sent to a stored address that is not bare, and no reset link is made for it. `Name <address>` is for mail your own code builds.
 - Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
-- **Mail is printed to the terminal** until `MAIL_PORT` names a mail server. Then it is queued, and `blood run -- queue:work` delivers it. See [Sending mail](#sending-mail).
+- **Mail is printed to the terminal** on your machine (`APP_ENV=local`) until `MAIL_PORT` names a mail server. Then it is queued, and `marrow queue:work` delivers it. See [Sending mail](#sending-mail).
 - For HTML mail set `html` on the `Mail`, usually `marrow.mail_layout(title, html"<p>$text</p>", footer)`; `body` stays the plain-text version. Attach files with `attachments: [marrow.attach("invoice.pdf", bytes, "application/pdf")]`, at most 25 MiB together. More is refused when the mail is sent, with `mail_fault` saying so. A file name may hold any text but quotes, slashes, backslashes and control characters; an inline image's name is plain ASCII without spaces.
 - In tests nothing is sent: with `queue_mail: true`, `marrow.queued_mail(config.key)?` reads back the messages waiting (they are encrypted; the `assert_mail_*` helpers take the key as their last argument), and `marrow.queued_jobs(name)?` the jobs.
 - [API](#api) requests sign in with a bearer token.
@@ -1287,15 +1300,16 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - A request over a limit gets 429 (JSON for an API client) with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0` and `X-RateLimit-Reset`. Other responses of a throttled route, and of one behind `token`, carry `X-RateLimit-Limit` and `X-RateLimit-Remaining`, when `middleware.after` returns `marrow.route_after(name, mut session, response)`, as a new app's does. Apps made earlier are limited without it, but need that line for the headers.
 - Behind your own proxy, set `APP_TRUST_PROXY=true` to also limit each client address: 20 sign-ins, 5 registrations and 5 reset requests a minute. The address is the last one in `X-Forwarded-For`, so the proxy must append or set that header. A port, brackets and an IPv6 zone are dropped and an IPv4-mapped address counts as IPv4, so `1.2.3.4:5000` and `[2001:db8::1]:443` are fine (an IPv6 address with a port needs the brackets). Anything that is not an address counts as `"unknown"`, one limit shared by all such requests; `marrow.forwarded_for` answers the same way. The server cannot see the connection's own address, so without the setting there is no per-client limit. Never set it if visitors can reach the server directly: they would choose their own address. Apps made earlier add `trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true"` to the `SessionConfig` in `main.blood`. The sign-in limit of 5 tries a minute is then counted per account and client network (an IPv4 address or an IPv6 /64), so a stranger's guesses do not lock the owner out. The cost: someone guessing from many networks gets 5 tries a minute from each. `marrow.once` is given no client, so it counts every try at the account.
 - `token:create <email> <name> <days>` makes a token that expires.
-- `console/schedule.blood` lists the tasks in `tasks()` and runs each by name in `run_task`, which answers `.None` when it worked and `.Some(reason)` when it did not. A task is `marrow.Task { name: "report", cron: "0 8 * * 1" }`. An expression that cannot be read is never due; `marrow.cron_valid` checks one in a test.
+- `console/schedule.blood` lists the tasks in `tasks()` and runs each by name in `run_task`, which answers `.None` when it worked and `.Some(reason)` when it did not. A task is `marrow.Task { name: "report", cron: "0 8 * * 1" }`. An expression that cannot be read is never due (month and day names such as `MON-FRI` are not read), and `schedule:run` says so on stderr, as for a window; `marrow.cron_valid` checks one in a test.
 - `zone: "Europe/Berlin"` reads the expression on that zone's clock, daylight saving included, from the server's `/usr/share/zoneinfo` (a server without it names the task on stderr and never runs it). A time the clock jumps over is not made up for. When the clock is put back, a task tied to some hours runs once, and one that runs every hour runs in both. `offset: 120` is a fixed two hours ahead of UTC, `-300` five behind.
 - `every_seconds: 10` (a divisor of 60) repeats the task in each minute `cron` names. `schedule:run` then stays until the minute ends, so `schedule:work` may wait up to a minute after Ctrl+C. Tasks run one after another: a slow one delays the rest, and a missed turn is not made up for. `schedule:interrupt` (after a deploy) makes every `schedule:run` in progress on the database stop repeating: tasks due that minute still run once, a task already running finishes, and later runs are not affected. In your own loop it needs nothing: `next_due` answers `.None`. Apps made earlier copy that command's branch from `starter/main.blood`.
+- `schedule:clear-cache` releases the overlap lock of each task that holds one, after a run that was killed before it could; a run still going is then no longer protected. Which server has a `one_server` task's minute, and other locks, stay. Apps made earlier copy that command's branch too.
 - `between: "08:00-17:00"` and `unless_between:` are read on the task's clock. For other conditions, `wanted(name)` in `console/schedule.blood` answers `false` to skip a run (`marrow.weekdays()` and the like are UTC).
 - `environments: ["production"]` runs the task only where `APP_ENV` is one of these. **Unset counts as `production`.**
 - `job: "log"` (with `payload`, `queue`) queues a job, `command: ["cache:prune"]` runs a command of the app, `exec: [program, args..]` a program, `shell: "..."` a `/bin/sh` line. Such a task needs no branch in `run_task`; `overlap` on a `job` covers the queueing only.
 - `ping_before`, `ping_after`, `ping_success`, `ping_failure` are addresses asked for with GET (ten seconds at most). A failed ping is noted on stderr, without the address, and changes nothing else.
 - `overlap: 3600` skips the task while its last run still holds its lock, for an hour at most. `one_server: true` runs it (with its repeats) on one of the servers sharing the database.
-- `before(name)` runs ahead of a task and can stop it with `.Some(reason)`. `after(result)` sees `result.failed()`, `result.error` and `result.output`: report failures or successes there. A task that fails does not stop the others, and `schedule:run` then exits with a failure.
+- `before(name)` runs ahead of a task and can stop it with `.Some(reason)`. `after(result)` sees `result.failed()`, `result.error` and `result.output`: report failures or successes there. A task that fails, a database error in `wanted` or around the run included, does not stop the others, and `schedule:run` then exits with a failure.
 - `output: "storage/report.log"` (with `append: true` to add to it) keeps what the task writes to stdout and stderr. The task then runs in its own process, so a crash in it counts as its failure; without `output`, a crash ends the whole `schedule:run`. The folder must exist. `run_task` there sees a new process.
 - `schedule:work` starts `schedule:run` every minute without waiting for the one before. Ctrl+C lets the runs in hand finish.
 - An app made earlier keeps working with its old loop, which leaves out tasks with `zone` or `environments` and ignores `every_seconds`, `wanted`, pings and the declared actions: copy `console/schedule.blood` and `run_schedule` of `main.blood` from a new app to get them. `marrow.due(n)`, `daily_at`, `cron` and the other questions still answer for the current minute.
@@ -1315,17 +1329,17 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 
 **Ticks.** `bootstrap.ticks()` names work the server does every so often on a thread of its own, and the `bootstrap.Ticking` layer does it: `marrow.Tick { name: "flush", every_ms: 10_000, immediately: false, at_shutdown: true }`. Every server process runs its own; for once across servers use the scheduler. An app that serves with `serve_broadcasting` runs no ticks. There is no `defer()`: Blood cannot run code after a response is sent, so queue a job.
 
-**One binary.** Views are compiled in already. `blood run -- embed` writes the files of `public/` and `lang/` into `embedded/files.blood`, so the next `blood build app.main -o app` carries them; hidden files (but for `public/.well-known/`), env files (`.env`, `.env.*`, `*.env`) and links are never taken, and `embed` names what it skipped. The program writes them out where it starts, replacing files it wrote itself, removing those it no longer carries, and leaving ones changed since (recorded in `storage/embedded.txt`; a program that carries nothing removes nothing). A file it found already identical is not its own, so it is neither replaced nor removed later. A record written before this rule cannot tell the two apart: the files it lists are still replaced, but removed only after a newer program has written them. `embed --clear` empties it again; run `build` first if `public/islands/` should be included.
+**One binary.** Views are compiled in already. `marrow embed` writes the files of `public/` and `lang/` into `embedded/files.blood`, so the next `marrow build` carries them; hidden files (but for `public/.well-known/`), env files (`.env`, `.env.*`, `*.env`) and links are never taken, and `embed` names what it skipped. The program writes them out where it starts, replacing files it wrote itself, removing those it no longer carries, and leaving ones changed since (recorded in `storage/embedded.txt`; a program that carries nothing removes nothing). A file it found already identical is not its own, so it is neither replaced nor removed later. A record written before this rule cannot tell the two apart: the files it lists are still replaced, but removed only after a newer program has written them. `embed --clear` empties it again; run `build` first if `public/islands/` should be included.
 
 Apps made earlier: copy `bootstrap/`, `configuration/` and `embedded/`, and the lines that use them from `main.blood`, `routes/web.blood` and `console/commands.blood`.
 
 ## Flags, commands, pages and languages
 
-- `marrow.feature_enabled("name")`, switched with `blood run -- feature:on name`. Needs `marrow.feature_migrations(n)`.
+- `marrow.feature_enabled("name")`, switched with `marrow feature:on name`. Needs `marrow.feature_migrations(n)`.
 - Per user or other scope: `marrow.feature_value("button", marrow.user_scope(id), || -> str { "blue" })` asks the closure once and keeps the answer (`feature_active` for on/off; `"false"` is inactive). Change it with `activate_feature`, `deactivate_feature`, `forget_feature`, `set_feature_everyone` (stored scopes only) or `feature:purge name`. Needs `marrow.feature_scope_migrations(n)`.
 - Guard a route with flags: `feature:a,b` answers 400 unless all are on, `feature.any:a,b` unless one is, and `feature.redirect:/upgrade,a` sends the visitor to `/upgrade` instead. The signed-in user's stored value (the guests' for a visitor) wins over the global switch; the middleware asks no resolver, so call `feature_active` first where one should decide. Needs both feature migrations.
 - In a test, `marrow.fake_feature("name")`, `fake_feature("name", false)` or `fake_feature_value("button", "red")` pins what every scope gets, without asking resolvers. It writes to the test's database.
-- Add your own commands in `console/commands.blood`, or with `marrow make:command`; `list()` there names them for `blood run -- list`. An app made earlier needs that `list()`, and the `// marrow:commands`, `// marrow:run` and `// marrow:jobs` markers, before the generators work.
+- Add your own commands in `console/commands.blood`, or with `marrow make:command`; `list()` there names them for `marrow list`, and a name it lacks is refused with a failure before anything is migrated. An app made earlier needs that `list()`, and the `// marrow:commands`, `// marrow:run` and `// marrow:jobs` markers, before the generators work.
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`. `Meta` and `PublicPage` also take `head: marrow.Head { .. }` for Open Graph, Twitter cards, `robots` and JSON-LD; see [head metadata](#head-metadata).
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
 - Set `SessionConfig { .., languages: marrow.languages(["en", "pl"]) }` and rejected forms and flash messages follow the visitor's choice, else `Accept-Language`. In `lang/pl.txt`, a rule's line is `validation.min_length=:Attribute: co najmniej :min` (or `validation.field.rule`), an upload's rules are `file_type` (`:values`) and `file_size` (`:max`, in bytes), a name is `validation.attributes.email=adres`, and any other message is keyed by its English text (`Signed out.=Wylogowano.`). Start translated messages with a capital. `session.t(key, values)` and `session.t_choice(key, count)` (`plik|pliki|plików`, `{0}`, `[5,*]`) translate your own pages. The built-in pages' headings and labels are keyed by their English text too (`Sign in=Zaloguj się`), as are an `abort`'s message and status name on `marrow.abort_page`. The 403, 404 and 500 pages of `http/errors.blood` are keyed the same way (`Not found=Nie znaleziono`). The sign-in pages' emails are translated too, into the account's saved language (see [Mail extras](#mail-extras)); `marrow.account_links` and token scope names stay English.
@@ -1404,7 +1418,7 @@ New apps give them to listeners like any event: `events.heard` wraps each as `ev
 
 ## Two-factor and notifications
 
-- Signed-in users turn on two-factor sign-in at `/two-factor`, once their email address is verified; until then the page offers to send the verification link. This keeps someone who registered with another person's address from locking them out. `marrow.enable_two_factor` in your own code does not check it. The setup page shows a QR code, drawn by Marrow itself, and the key to type instead. Recovery codes are shown once; the same page makes new ones after asking for the password. Turning it off signs out the account's other sessions.
+- Signed-in users turn on two-factor sign-in at `/two-factor`, once their email address is verified; until then the page offers to send the verification link. This keeps someone who registered with another person's address from locking them out. `marrow.enable_two_factor` in your own code does not check it. The setup page shows a QR code, drawn by Marrow itself, and the key to type instead. Recovery codes are shown once; the same page makes new ones after asking for the password. Turning it off signs out the account's other sessions. An account gets five tries at a code a minute, at the sign-in step and at setup together; wrong passwords on the `/two-factor` forms do not use them up. A password reset or change, and signing out everywhere else, send a waiting second step back to the sign-in page and replace a secret that was shown but not yet turned on, so scan the code again.
 - Secrets are stored encrypted under a key derived from `APP_KEY`, so set it to something permanent. After it changes without the old key in `APP_PREVIOUS_KEYS`, codes from the app are refused (the second step is still asked for): sign in with a recovery code, turn two-factor off and set it up again.
 - A secret saved by an earlier version still works and is encrypted the first time it is used.
 - `marrow.notify(user_id, message, url)` adds to the user's `/notifications` page.
@@ -1457,6 +1471,32 @@ Requests run side by side, so a check followed by a write belongs in one [transa
 
 **Apps made earlier:** copy in the new `vendor/marrow/` and run `migrate` (serving does it too). That gives the ids and the account page. It needs `marrow.migrate` rather than `sql.migrate` in `main.blood`. The rebuild copies every such table once, so back the database up first and expect it to take a moment on a large one. Your own handlers and models are not changed: a resource with a `:unique` or `references` column still checks before its transaction and can answer 500 to one of two identical requests, and `factory_with` is not safe to run twice at once. Copy the shape from a newly generated resource.
 
+## Models written by hand
+
+`make:resource` writes a model's methods as code you own. For a table you describe yourself, `@derive(marrow.Model)` writes the basic ones:
+
+```blood
+@derive(sql.Row, marrow.Model)
+pub struct Note {
+    pub id: i64
+    pub title: str
+    pub created_at: str
+    pub updated_at: str
+}
+
+let note = models.Note.create(models.Note { id: 0, title: "Hello", created_at: "", updated_at: "" })?
+note.title = "Hi"
+let _ = models.Note.update(note)?
+let found = models.Note.find(note.id)?
+```
+
+- `table()`, `query()`, `find(id)` (an `Option`), `all()` (by id), `create(record)` (returns the row made), `update(record)` and `delete(id)` (both return how many rows).
+- The table is the struct's name in snake case and plural (`Note` is `notes`); `@marrow.Model(table: "people")` on the struct names another.
+- It needs `id: i64`. Every other field is a column of the same name, or the one `@sql.Row(column: "..")` names (`id`, the timestamps and `deleted_at` too); a `bool` is an integer column, as Marrow's migrations make it. A `sql.Row` written by hand must list in `columns()` one column for each field, in order.
+- `id`, `created_at`, `updated_at` and `deleted_at` are never written from the record, so the last three need a database default or `null`. `update` sets `updated_at`.
+- A `deleted_at` field makes the model soft-deleting: `delete` marks the row, and `query`, `find`, `all` and `update` leave it out. `query().with_trashed()` reads it.
+- No hooks, policies, validation or `fillable` list run, and there are no relationships. A struct with its own function of one of these names cannot derive it.
+
 ## Queries and scopes
 
 ```blood
@@ -1466,9 +1506,12 @@ let _ = marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabl
 ```
 
 - Narrow: `where_eq`, `where_in`, and `filter` with any `sql` condition (`sql.gt`, `sql.like`, `sql.is_null`, `sql.or_all`, `sql"..."`). Typed column names work: `.filter(sql.eq(models.Post.c().title, "Hello"))`.
+- Common conditions: `where_null`, `where_not_null`, `where_between`, `where_gt`, `where_ge`, `where_lt`, `where_le` and `where_like` (ignores case; on SQLite for ASCII only). On SQLite a word compared with a number column by `where_gt` and its like, or `where_between`, counts as greater than any number, so check what a visitor sends; on PostgreSQL it matches no row.
 - Group and combine: `or_where`, `or_where_eq`, `where_group` (below).
 - A value its column cannot hold, such as `seven` for a number, matches no row, on PostgreSQL as on SQLite, and writes nothing. That covers the values given to `where_eq`, `or_where_eq`, `where_in`, `where_key` and `where_pivot`, and to the `exists` and `unique` rules. What you write yourself (`sql"..."`, `sql.eq`, `sql.gt` and the like in `filter`, `having` or `where_pivot`'s `filter_pivot`) is sent as it is, and PostgreSQL fails the query, so check such a value first. A value that PostgreSQL reads in another spelling, such as `Jan 2 2027 10:00 UTC` for a time or a UUID without hyphens, is compared as usual: where Marrow cannot tell, it asks the database (`pg_input_is_valid`; before PostgreSQL 16 the value is sent as it is, and one the column cannot hold then fails the query). `marrow.Postgres` reads a table's column types once and keeps them; it reads them again after its own `CREATE`, `ALTER`, `DROP`, `DO` or batch, and before altering a value, so a type changed by another process turns no value into one that matches nothing.
-- Sort and cut: `order_by`, `order_by_desc`, `latest`, `take`, `skip`.
+- Sort and cut: `order_by`, `order_by_desc`, `latest`, `oldest` (both by the key, or `latest("created_at")`), `take`, `skip`.
+- Look: `to_sql()` gives the statement and its bound values without running it.
+- Long lists: `where_in` and relation loads send each number or text once, and 500 or more of them as one JSON value, which SQLite looks up (`json_each`) where it would compare every row with each placeholder. `marrow.Postgres` turns it back into placeholders; on `sql.pg` without it such a query fails. A list in your own `sql"..."` is sent as it is.
 - Run: `all`, `first`, `count`, `exists`, `sum`, `min`, `max`, `avg`. Aggregates ignore `take` and `skip`; all but `count` and `exists` are `.None` over no values.
 - `marrow.upsert` needs a unique index or primary key on the columns it matches, and every required column in the row.
 
@@ -1494,7 +1537,7 @@ marrow.query("posts").where_eq("id", id).increment("views")?
 marrow.query("products").where_eq("id", id).filter(sql.ge(sql.ident("stock"), 1i64)).decrement("stock")?
 ```
 
-They take conditions only: a query with a join, group, sort, `take` or `skip` fails. No hook runs, `updated_at` is left alone and a null stays null. The page cache sees them like any other write.
+They take conditions only: a query with a join, group, sort, `take` or `skip` fails. No hook runs and a null stays null. On a model's query (`models.Post.query()`) they set `updated_at`, as bulk `update` and a soft `delete` do; `marrow.query("posts")` writes only what it is told, unless you add `.stamped()`. The page cache sees them like any other write.
 
 **Bulk writes.** `update` sets columns in every matching row, `delete` removes the rows, and `insert_or_ignore` adds the rows that no unique index or primary key stands in the way of. Each is one statement and returns a count.
 
@@ -1507,7 +1550,7 @@ let _ = marrow.insert_or_ignore("tags", [[("name", sql.text("news"))], [("name",
 - `update` and `delete` keep to the query's conditions and global scopes, and refuse what `increment` refuses, as well as `select`, `distinct`, locks and unions: they never change more rows than the query reads. To narrow by another table, a sort or a limit, give `where_in_query` a second query. **A query with no conditions changes every row.**
 - `delete` sets `deleted_at` when the query knows the table is soft-deleting: it came from `soft_deleting` (a soft-deleting model's `query()`), or used `without_trashed`, `with_trashed` or `only_trashed`. A bare `marrow.query("posts")` removes the rows.
 - `force_delete` removes them either way. Unlike Laravel it keeps to every global scope, so trashed rows go only with `with_trashed()` or `only_trashed()`.
-- No hooks run and `updated_at` is left alone.
+- No hooks run. `updated_at` is set on a model's query, and by `marrow.upsert` on a row it changes, unless you give a value.
 
 **One value, one row.** `value<T>(column)` is the first row's value, `.None` without a row or for a null; `pluck<T>(column)` is that column of every row, read as `Option<T>` if it can be null. Both replace what the query selects. `sole<T>()` is the only matching row, and fails with `marrow.Abort`: 404 for none, 500 for more than one.
 
@@ -1518,14 +1561,14 @@ marrow.query("posts").when(mine, { move q => q.where_eq("user_id", id) })
     .when_some(search, { move q, term => q.filter(sql.like(sql.ident("title"), "%$term%")) })
 ```
 
-**Find or make.** `first_or_create` returns the row whose columns hold the first list, or inserts one with both lists. `update_or_create` also writes the second list to a row it finds (the lowest `id` of several). Both give `.record` and `.created`.
+**Find or make.** `first_or_create` returns the row whose columns hold the first list, or inserts one with both lists. `update_or_create` also writes the second list to a row it finds (the lowest `id` of several). Both give `.record` and `.created`. A soft-deleted row (`deleted_at`) is not found: a new one is made, or, where a unique index still holds the deleted one, the call fails with `sql.Error.UniqueViolation`.
 
 ```blood
 let tag = marrow.first_or_create<models.Tag>("tags", [("name", sql.text("blood"))])?
 let seat = marrow.update_or_create<models.Seat>("seats", [("user_id", sql.int(id))], [("row", sql.int(4))])?
 ```
 
-Calls that arrive at once make one row: the search and insert share a write transaction, with a lock on the table's name on PostgreSQL. Add a unique index on the columns you search too, which also holds against inserts made any other way. They run no model hooks and set no `updated_at`.
+Calls that arrive at once make one row: the search and insert share a write transaction, with a lock on the table's name on PostgreSQL. Add a unique index on the columns you search too, which also holds against inserts made any other way. They run no model hooks; `update_or_create` sets `updated_at` on a row it writes.
 
 **Distinct.** `marrow.query("posts").select(["user_id"]).distinct()` leaves out repeated rows. `count`, `sum`, `min`, `max` and `avg` are then over the rows that remain. `load_by` refuses `distinct` with `take` or `skip`.
 
@@ -1551,7 +1594,7 @@ let _ = marrow.query("posts").where_eq("draft", 1).chunk_by_id<models.Post>(100,
 
 Use `chunk_by_id` when the function changes or deletes what the query reads: `chunk` counts its way along the sort, so rows that leave make it skip others. `chunk` needs an `order_by`; `chunk_by_id` sorts by `id` (pass `true` last for newest first) and takes no joins or groups. The function's failures come out of the call.
 
-**Row locks.** `lock_for_update` and `shared_lock` hold the rows a query reads until the transaction ends, and `skip_locked` leaves out rows someone else holds. Use them inside `sql.tx_write` or `sql.tx`; outside a transaction they hold nothing. SQLite has no row locks and leaves them out, where `sql.tx_write` already runs one transaction at a time. A lock in a subquery or union fails rather than being dropped.
+**Row locks.** `lock_for_update` and `shared_lock` hold the rows a query reads until the transaction ends, and `skip_locked` leaves out rows someone else holds. Use them inside `sql.tx_write` or `sql.tx`; outside a transaction they hold nothing. SQLite has no row locks and leaves them out, where `sql.tx_write` already runs one transaction at a time. A lock in a subquery or union fails rather than being dropped. Generated `update`, `change`, `delete`, `restore` and `prune` lock their row first; in code of your own, `marrow.lock_row("posts", id)` does.
 
 A scope is a function that narrows a query:
 
@@ -1587,11 +1630,11 @@ marrow.query("posts").select(["user_id"]).select_count("total").select_sum("view
 
 ## Migrations and failed jobs
 
-- `blood run -- migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**. It can reverse creating a table or index, adding a column, a named constraint (`foreign`, `check`) and renaming; a migration that drops or changes anything else is left for you.
+- `marrow migrate:rollback` undoes the highest-numbered migration and **deletes what it holds**. It can reverse creating a table or index, adding a column, a named constraint (`foreign`, `check`) and renaming; a migration that drops or changes anything else is left for you.
 - In production, which is `APP_ENV=production` or no `APP_ENV` at all, `migrate:rollback`, `db:seed` and `queue:flush` ask before they run, and are refused where there is no terminal to ask at; `--force` skips the question. `migrate:fresh`, `migrate:reset` and `migrate:refresh` need `--force` everywhere. Guard your own destructive commands with `marrow.confirm_to_proceed(std.os.args())`. Unlike Laravel, `migrate` never asks. Apps made earlier get the rollback and flush guards on upgrading, and copy the `db:seed` branch from `starter/main.blood`.
-- **Upgrading: an unset `APP_ENV` is now production** (it used to count as local development). On your own machine add `APP_ENV=local` to `.env`; elsewhere that is not production, such as staging or CI, set `APP_ENV` to its name or pass `--force`. Without it, the commands above ask or refuse, and the `APP_DEBUG` page and mail previews stay off.
+- **Upgrading:** an unset `APP_ENV` used to count as local development. Add `APP_ENV=local` to `.env` on your own machine, and name other environments that are not production, such as staging or CI. Without it the `APP_DEBUG` page and mail previews stay off too.
 - `migrate:rollback --step=3` undoes the last three, `migrate:reset --force` all of them, and `migrate:refresh [--step=N] --force` undoes and runs them again. All of them **delete data**. Unless every migration in range can be reversed, nothing changes and the command fails. Apps made earlier copy this branch from `starter/main.blood`.
-- `blood run -- migrate:fresh --force` **drops every table and view, with all their data**, and runs every migration again. Without `--force` it refuses and exits with a failure. Apps made earlier copy that branch, and `Unconfirmed`, from `starter/main.blood`.
+- `marrow migrate:fresh --force` **drops every table and view, with all their data**, and runs every migration again. Without `--force` it refuses and exits with a failure. Apps made earlier copy that branch, and `Unconfirmed`, from `starter/main.blood`.
 - `marrow make:migration <name> [column...]` adds a numbered file to `database/migrations/` and lists it. `create_tags name:string:unique` makes a table; `add_slug_to_posts slug:string:nullable:unique` adds columns, each of which must be nullable or have a default. Without columns, any other name gives a blank file whose line in `database/migrations.blood` is commented out until you have written it. It does not change your models: add the fields yourself.
 - `queue:failed` lists jobs that used up their tries. `queue:retry` queues all of them again, `queue:retry 4 9` those two. `queue:forget 4` deletes one for good and `queue:flush` all of them; `queue:flush --hours=48` only those that failed at least 48 hours ago, and `queue:prune-failed` (for cron) those older than a day, or `--hours=N`. A job on its last try that a worker still has is left out of all of these. Going by age needs `all.append_move(marrow.failed_time_migrations(n))` (one version); jobs that failed before it count as old. Apps made earlier copy the failed-jobs branch of `starter/main.blood`.
 
@@ -1612,7 +1655,7 @@ Call `marrow.dispatch("report", payload, delay)?` from a handler, after the writ
 - `queue:retry-batch 3 4` queues the failed jobs of those batches again. As in Laravel Rust, a cancelled batch is refused, and without `allow_failures` the first failure cancels one (`queue:retry <id>` still works on its jobs).
 - None takes a connection: they act on the database in use. For a held connection call the functions inside `provide { marrow.On("mail") } { .. }`. Apps made earlier copy these commands' branch from `starter/main.blood`.
 
-**Rate limits and sign-in under load.** `all.append_move(marrow.limit_index_migrations(35))`, after `limit_migrations`, adds indexes to `rate_hits` and `login_attempts`, so counting a use does not read the whole table. New apps have it; without it the limits are the same, only slower as the tables grow.
+**Rate limits and sign-in under load.** `all.append_move(marrow.limit_index_migrations(35))`, after `limit_migrations`, adds indexes to `rate_hits` and `login_attempts`, so counting a use does not read the whole table. New apps have it; without it the limits are the same, only slower as the tables grow. `all.append_move(marrow.limit_cleanup_migrations(37))` does the same for the removal of expired rows that throttles and sign-in limits do on each request; on SQLite the sign-in limits' removal still reads the whole table.
 
 **Named queues.** `marrow.dispatch_with(name, payload, marrow.JobOptions { queue: "high" })` puts a job on the queue `high`; `dispatch_unique(name, payload, id, 0, 0, "high")`, `dispatch_chain(jobs, "high")` and `BatchOptions { queue: "high" }` do the same, and a chain's later jobs and a batch's callbacks stay there. `queue:work --queue=high,default` takes everything ready on `high` before anything on `default`. Without `--queue` a worker works only `default`, where `dispatch` and queued mail and notifications go, so name every queue you use in some worker. Apps made earlier add `all.append_move(marrow.queue_name_migrations(n))` and `all.append_move(marrow.job_timeout_migrations(n + 1))` to their migrations before they use this worker.
 
@@ -1637,36 +1680,7 @@ Needs `marrow.queue_migrations(n)` (two versions); apps made earlier must add it
 - **Debounced.** `marrow.dispatch_debounced("index", id, id, marrow.JobOptions { delay: 30 }, 300)` replaces a waiting job of the same name and id, so only the last of a burst runs; the last argument bounds how long a burst can put it off. Needs `queue_migrations`.
 - **At once.** `marrow.dispatch_sync("report", "7", { job => jobs.handle(job) })` runs the handler in the caller and records nothing.
 - **Batches.** `marrow.add_to_batch(id, jobs)` adds to a batch that has not ended or been cancelled; `batch.progress()`, `processed()`, `is_finished()`, `is_cancelled()`.
-- **Background (after the response).** Dispatch with `marrow.JobOptions { queue: marrow.BACKGROUND_QUEUE }` and `serve` works that queue on a thread of its own (new apps have this). Earlier apps add, in `main.blood` around `marrow.serve(options)?` in `serve_app`:
-
-```
-let stop = std.sync.Atomic.new<bool>(false)
-scope {
-    let worker = fork { work_background(stop) }
-    defer {
-        stop.store(true, std.sync.Ordering.SeqCst)
-        std.tasks.Task.join_ok(move worker)
-    }
-    marrow.serve(options)?
-}
-```
-
-with
-
-```
-fn work_background(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Stdio, std.sys.Clock } {
-    while marrow.next_background_job(stop) is .Some(job) {
-        let recorded: Option<()> = try record_background(job)
-        if recorded is .None { std.sys.Stdio.eprintln("background job ${job.id} could not be recorded") }
-    }
-}
-
-fn record_background(job: marrow.Job) needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
-    if marrow.refuse_background(job)? is .None {
-        let _ = marrow.settle_job(job, jobs.handle(job))?
-    }
-}
-```
+- **Background (after the response).** Dispatch with `marrow.JobOptions { queue: marrow.BACKGROUND_QUEUE }` and `serve` works that queue on a thread of its own (new apps have this). Earlier apps copy `work_with`, `work_background`, `record_background` and the thread around `marrow.serve` in `serve_app` from `starter/main.blood`.
 
 The jobs stay in the table until they run. A thread cannot share `std.sys.Env`, so a handler run here reads a copy of the settings taken when the server started; a job's `timeout` is not enforced. `marrow.refuse_background` fails a mail, notification or encrypted job on that queue at once, saying why, instead of letting it use up its tries.
 
@@ -1703,7 +1717,7 @@ marrow.alter_table("notes").string("state").default_text("open").rename_column("
 
 Besides `string`, `text`, `integer`, `boolean`, `date` and `timestamp` there are `decimal(name, total, places)`, `json`, `jsonb`, `uuid` and `enumeration(name, ["draft", "live"])`. Read a decimal into `marrow.Decimal` (its `text` holds the digits; Blood has no decimal number to compute with) and the others into `str`. In a schema-builder migration SQLite holds a decimal as a number that is exact to about 15 digits; `make:resource` columns are exact (see [Generated resources](#generated-resources)).
 
-`change()` replaces a column's definition: `marrow.alter_table("notes").integer("rank").nullable().change()`. It needs `nullable` or a default, and a check on the column goes unless given again. The column keeps its place, indexes, unique constraint and foreign key. SQLite keeps a value the new type cannot hold, PostgreSQL refuses. It cannot be rolled back.
+`change()` replaces a column's definition: `marrow.alter_table("notes").integer("rank").nullable().change()`. It needs `nullable` or a default, and a check on the column goes unless given again. The column keeps its place, indexes, unique constraint and foreign key. SQLite keeps a value the new type cannot hold, PostgreSQL refuses, but rounds a number to the new type's decimal places. It cannot be rolled back.
 
 ### Constraints and inspection
 
@@ -1771,7 +1785,7 @@ pub fn order(mut flow: marrow.Flow) -> str needs { sql.Db, std.sys.Clock } {
 }
 ```
 
-- Opt in: add `all.append_move(marrow.workflow_run_migrations(n))` (two versions; also `workflow_migrations` and `queue_migrations`) and, in `jobs/handle.blood`, `if job.name == marrow.WORKFLOW_JOB { return marrow.run_workflow(job, { flow => if flow.name == "order" { workflows.order(mut flow) } else { flow.unknown() } }) }`, adding `sql.Db` and `std.sys.Clock` to `handle`'s `needs`. A queue worker moves runs along.
+- Opt in: add `all.append_move(marrow.workflow_run_migrations(n))` (two versions; also `workflow_migrations` and `queue_migrations`; a new app has those two, so `n` is 36, or 37 if the broadcast table holds 36) and, in `jobs/handle.blood`, `if job.name == marrow.WORKFLOW_JOB { return marrow.run_workflow(job, { flow => if flow.name == "order" { workflows.order(mut flow) } else { flow.unknown() } }) }`, adding `sql.Db` and `std.sys.Clock` to `handle`'s `needs`. A queue worker moves runs along.
 - `marrow.start_workflow("order", input, marrow.WorkflowOptions { tries: 3, lease: 300 })` returns the run's id. `find_workflow`, `list_workflows`, `cancel_workflow`, `signal_workflow(id, "approval", payload)`, `retry_workflow`, `recover_workflows` and `prune_workflows` manage runs. Once those migrations are added, new apps have the commands `workflow:list [status]`, `show`, `cancel`, `retry`, `signal <id> <name> [payload]`, `recover` and `prune [hours]`; an app made earlier calls `marrow.workflow_command(std.os.args())` for them from `main.blood`.
 - A step returns `.Ok(result)` or `.Err(reason)`. `.Err` is tried again after 10 seconds, then 20 and so on; after `tries` the run is `failed`, and `retry_workflow` carries on from that step.
 - What runs more than once: the code between steps runs on every pass, so keep effects inside steps. A `step` runs at least once: if its worker stops after it acted and before it was recorded, or it takes longer than `lease` seconds and another worker takes over, it runs again, so give outside services a key such as `"${flow.id}:charge"`. A `transaction` step's database writes are committed with its record, so they happen exactly once.
@@ -1788,7 +1802,7 @@ For steps inside a job of your own, `marrow.step_result` and `marrow.finish_step
 
 **Apps made earlier** get the `no-store` default and lazy session cookies by copying in the new `vendor/marrow/`. Asset caching, public pages and islands need these edits, as in `starter/`: in `app.blood` pass served files through `marrow.asset_response`, pages through `marrow.stamped` and `marrow.hinted`, and add `App.Pages`, the page cache and the public branch; add `fixed_pages`, `data_pages`, `shared_parts`, `personal_parts` and `page_paths` to `routes/web.blood`. In `main.blood` replace `sql.migrate` with `marrow.migrate`, without which a migration that renames or drops a column fails once a page has been cached.
 
-**Apps with a page cache from before** (breaking): take `app.blood`, `routes/web.blood`, `public/marrow.js` and the build and serve parts of `main.blood` from `starter/`; `PublicPage.body` is a list of pieces and `tail` is gone, `public_fixed` and `public_live` are `fixed_page` and `data_page`, `page_for` takes the session and the page, `hinted` no longer takes the routes, and `public/account.js` is gone. A generated record page from before keeps working once its handler uses these; its owner buttons move to `personal_parts`, as `make:resource` writes them now.
+**Apps with a page cache from before** (breaking): follow [UPGRADE.md, "Public pages and the page cache"](UPGRADE.md#public-pages-and-the-page-cache). It changes your own files; do not copy `routes/web.blood` from `starter/`, which would replace your routes.
 
 ## Generated resources
 
@@ -1906,7 +1920,7 @@ For a `reply` made with `post:references`:
 - With `post:references:unique` it is one to one: `post.reply()` returns an `Option`, and the post's page shows that one or a link to make it.
 - `Reply.find_or_fail(id)` ends the request with 404 when there is no record. It needs `marrow.Abort` in the `fails` row of each function on the way to `routes.dispatch`, which a new app already has.
 
-**Eager loading** is one query per relationship, however many records there are. `load_by` reads a has-many of a whole list, and the query before it constrains and sorts; `take` applies to each parent on its own. To nest, give `marrow.loaded` of one load to the next:
+**Eager loading** is one query per relationship, however many records there are. `load_by` reads a has-many of a whole list, and the query before it constrains and sorts; `take` applies to each parent on its own. A `group_by` is grouped within each parent (select the parent's column); a `having` without one is refused. To nest, give `marrow.loaded` of one load to the next:
 
 ```
 let comments = marrow.query("comments").where_eq("rating", 5).order_by_desc("id").take(3).load_by<models.Comment>("story_id", ids, { c => c.story_id })?
@@ -2060,6 +2074,8 @@ The columns must not be null (a null fails the query). The cursor holds those va
 
 **Simple**, for numbered pages of a large table: `marrow.query("posts").latest().simple_page<models.Post>(marrow.query_value(req, "page"), 20)?` runs one query and counts nothing. It has `items`, `has_more`, `links(path)` for Previous and Next, `json(data, path)` in the shape of Laravel's simple paginator, and `exact` for `PublicPage.keep`. It replaces the query's `skip` and `take`; give it a sort. Generated resources do not use it.
 
+**With a total**: `marrow.query("posts").latest().paginate<models.Post>(marrow.query_value(req, "page"), 20)?` counts and reads in one call (two queries). It has `items`, `paging` (for `links` and `json`) and `exact`. As in Laravel, a page past the last is empty, where `marrow.paging` moves it to the last.
+
 **APIs.** A generated API list takes `?per_page=` (20, at most 100) and answers in the shape of Laravel's paginator: `data`, `current_page`, `last_page`, `per_page`, `total`, `from`, `to`, `path`, the first, last, previous and next page URLs and `links`; a cursor list has `data`, `path`, `per_page`, `next_cursor`, `next_page_url`, `prev_cursor` and `prev_page_url`. In your own handlers use `marrow.per_page(req, 20, 100)`, `paging.json(data, path)` and `page.json(data, path, size)`.
 
 **Public pages.** The page number or cursor is part of the stored page's key: `data_page("posts.index", .{ reads: ["posts"], vary: ["q", "page"] })`, and `r.also_vary("posts.show", "replies_page")` for a child list, both written by `make:resource`. A value you read but do not list there is always empty on a public page. A page asked for with a number it does not have, or a cursor naming no record of the list, is shown and not stored (`PublicPage.keep`; set it from `paging.exact(asked)` or `page.exact`).
@@ -2129,9 +2145,9 @@ let result = marrow.Process.new("git", ["log", "-1"]).in_dir(repo).timeout(30).r
 
 ## Testing requests, responses, jobs and mail
 
-**One test.** A failure ends with a `rerun:` line naming the test in full, quoted: `blood test 'app.a visitor can register, sign out and sign in again' --engine native`. Copy the whole name, namespace and all. `blood test -k 'register'` runs every test whose name contains the text.
+**One test.** A failure ends with a `rerun:` line naming the test in full, quoted: `blood test 'app.a visitor can register, sign out and sign in again' --engine native`, which `marrow test` takes too. Copy the whole name, namespace and all. `marrow test -k 'register'` runs every test whose name contains the text.
 
-`marrow.tested(response)` wraps what `http.call` returned. Its assertions chain, and a failure says what was expected and what the response held instead: the status, `Location`, session errors and the start of the body.
+`marrow.tested(response)` wraps what `http.call` returned. Its assertions chain, and a failure says what was expected and what the response held instead: the status, `Location`, session errors and the start of the body, and, from `marrow.client()`, the request (`request: POST /posts`). Blood gives a helper no way to learn its caller's line, so the file and line shown are the framework's; the test's name and that request line say where to look.
 
 ```blood
 let _ = marrow.tested(http.call(.Post, "/posts", marrow.acting_as(1), "_token=t&title="))
@@ -2152,7 +2168,7 @@ let _ = marrow.tested(http.call(.Get, "/api/posts"))
 - Validation, from the session or a JSON 422: `assert_invalid`, `assert_invalid_message`, `assert_valid`. A 422 HTML page has no list to read: use `assert_see`.
 - JSON: `assert_json_path`, `assert_json_missing_path`, `assert_json_count`, `assert_json`, `assert_exact_json`, `assert_json_fragment`, `assert_json_missing`, `assert_json_structure`. Documents are JSON text; a number given to `assert_json_path` needs its type (`1i64`).
 
-Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed: provide `std.sys.Stdio.Capture` and use `assert_mail_sent(to, subject, containing)`, `assert_mail_sent_times(times, to, subject)` or `assert_mail_not_sent(to, subject)`, which see the printed text (not the HTML); `marrow.sent_mail()` lists it. For queued mail set `queue_mail: true`, and give each `assert_mail_*` the key the mail was queued with as its last argument (arguments are positional, so pass `""` for a filter you skip).
+Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed: provide `std.sys.Stdio.Capture` and use `assert_mail_sent(to, subject, containing)`, `assert_mail_sent_times(times, to, subject)` or `assert_mail_not_sent(to, subject)`, which see the printed text (not the HTML); `marrow.sent_mail()` lists it. Account mail is printed only with `print_mail: true` in the session configuration. For queued mail set `queue_mail: true`, and give each `assert_mail_*` the key the mail was queued with as its last argument (arguments are positional, so pass `""` for a filter you skip).
 
 ### Building requests
 
@@ -2233,7 +2249,7 @@ assert marrow.database_count("posts")? == 3
 
 ## Sessions and CSRF
 
-- Sessions live in a cookie encrypted with `APP_KEY` (at least 32 bytes). Without it the app uses a temporary key and sessions end on restart. The cookie is encrypted (AES-256-GCM), so the visitor can neither read nor change it. Cookies that earlier versions only signed still work and are encrypted when next saved.
+- Sessions live in a cookie encrypted with `APP_KEY` (at least 32 bytes). Without it `serve` refuses to start, except where `APP_ENV` is `local`, `development` or `testing`: there it uses a temporary key and sessions end on restart. The cookie is encrypted (AES-256-GCM), so the visitor can neither read nor change it. Cookies that earlier versions only signed still work and are encrypted when next saved.
 - `session.flash("Saved.")` shows a message on the next page that calls `session.take_notice()`.
 - `session.put("cart", "3")` keeps a value; `get`, `pull` and `forget` read and remove it. `session.flash_value("status", "sent")` keeps one until `session.take_flash("status")` reads it (it does not expire after one request, as Laravel's does). `session.reflash()` puts back what this request has read (flashed values, the notice, old input) for another read, and `keep_flash(["status"])` only those values.
 - Lists, numbers and `@derive(std.Json)` types are kept as JSON: `put_json("ids", ids)`, `get_json<Vec<i64>>("ids")`, `push("seen", id)` and `increment("visits")`. A value of another type is left as it is and reads as `.None`. JSON fields a type does not have are ignored, though: `get_json` reads a wider struct as a narrower one, and `push` then rewrites the whole list without the extra fields, so use one type per key.
@@ -2242,7 +2258,7 @@ assert marrow.database_count("posts")? == 3
 - `login` and `logout` (also `invalidate`) change the CSRF token. `session.regenerate()` changes it and keeps everything. A copy of an earlier cookie keeps its old token until it expires; ending its sign-in at `/sessions` ends it. A handler that calls it needs `std.sys.Random` in its `needs` and in those of `dispatch`.
 - After a rejected form, `session.remember(..)` keeps the errors and input and `session.old(..)` brings them back.
 - Every write needs the session's token: add `marrow.csrf_field(session.token())` to each form, or send an `X-CSRF-Token` header.
-- The blog sends the cookie over plain HTTP for localhost. Set `secure: true` in `SessionConfig` behind HTTPS.
+- The blog sends the cookie over plain HTTP for localhost. A new app sends it over HTTPS only with `APP_HTTPS=true`; in the blog, set `secure: true` in `SessionConfig`.
 
 ## Encryption and key rotation
 
@@ -2254,9 +2270,9 @@ if secrets is .Some(e) {
 }
 ```
 
-Keep the result in a `TEXT` column; there is no encrypted column type, so encrypt before writing and decrypt after reading. The first argument names the place and is authenticated: a value copied to another row or column does not open there.
+Keep the result in a `TEXT` column; encrypt before writing and decrypt after reading, or make the model's field a [`marrow.Encrypted`](#hidden-columns-fill-hooks-and-casts). The first argument names the place and is authenticated: a value copied to another row or column does not open there.
 
-To replace `APP_KEY`, set the new one and list the old one in `APP_PREVIOUS_KEYS` (comma-separated, each at least 32 bytes). Sessions, signed URLs, verification links, two-factor secrets and encrypted values made with a previous key are still read; everything new is written with the current key. A two-factor secret moves to the current key when next used. Your own columns move only when you write them again, so keep the old key listed until then. Never list a key that leaked: whoever holds it could still make sessions and links.
+To replace `APP_KEY`, set the new one and list the old one in `APP_PREVIOUS_KEYS` (comma-separated, each at least 32 bytes). Sessions, signed URLs, verification links, two-factor secrets and encrypted values made with a previous key are still read; everything new is written with the current key. A two-factor secret moves to the current key when next used. Your own columns move only when you write them again, so keep the old key listed until then. Never list a key that leaked: whoever holds it could still make sessions and links. For a key in `.env` that earlier versions read with its quotes or ` #` comment, the old reading is listed for you (UPGRADE.md).
 
 ## Layout
 
@@ -2320,7 +2336,7 @@ if !errors.is_empty() { .. }
 
 `marrow.text_table(headers, rows)` returns the rows boxed, to write with `std.sys.Stdio`.
 
-**Help.** `blood run -- help migrate:fresh`, or `--help` after a built-in command, says what it takes and runs nothing. `help` with one of your commands prints its line from `commands.list()`; its `--help` is its own to handle, with `marrow.signature`.
+**Help.** `marrow help migrate:fresh`, or `--help` after a built-in command, says what it takes and runs nothing. `help` with one of your commands, or `--help` after it, prints its line from `commands.list()` and runs nothing. A command that writes its own help with `marrow.signature` is named in the third argument: `marrow.help_for(std.os.args(), commands.list(), ["report:send"])` in `main.blood`.
 
 **Progress.** `let bar = marrow.progress_bar(total)`, then `bar.advance()` for each step and `bar.finish()`. It draws on stderr; outside a terminal only `finish` writes.
 
@@ -2335,8 +2351,39 @@ Run in the app's folder. None overwrites a file, and a name is lowercase letters
 | `marrow make:job send_report` | `jobs/send_report.blood` and its line in `jobs/handle.blood`; a job may read the database, send mail (`marrow.user_by_id(record.user_id)` gives the owner's address) and use files |
 | `marrow make:mail welcome` | `mail/welcome.blood`: `mail.welcome(address)` returns a `marrow.Mail` |
 | `marrow make:policy reports.view` | an ability in `policies/`, defined in `http/abilities.blood` |
+| `marrow make:route posts.archive '/posts/{year:integer}/{slug}'` | a route in `routes/web.blood` and `http/handlers/posts_archive.blood` |
 | `marrow make:middleware business_hours` | `http/middleware/business_hours.blood` and its branch in `app.blood` |
 | `marrow make:test comments` | `tests/comments_tests.blood` |
 | `marrow make:seeder demo_accounts` | `database/seeders/demo_accounts.blood`, listed for `db:seed` |
 
 Apps made earlier get `help` by copying the `marrow.help_for` lines from `starter/main.blood`.
+
+## Contributing
+
+This part is for working on Marrow itself, in this repository; an app needs none of it.
+
+- `marrow/`: the framework: routing, validation, views, sessions and CSRF, accounts, database, cache, queues, scheduling, mail and testing.
+- `cli/` and `starter/`: the `marrow` command and the files `marrow new` writes.
+- `blog/`: an example app: a `Post` model on SQLite, a controller, views, migrations and tests.
+
+```bash
+blood pkg lock
+blood check
+blood test
+```
+
+The command carries the files of `starter/` and `marrow/` in `cli/bundle.blood`. After changing either, rebuild that file, check it, and build the command again (`blood run marrow_cli.main` runs the command from source, so it is never stale):
+
+```bash
+blood run marrow_cli.main -- bundle
+blood run marrow_cli.main -- bundle --check
+blood build marrow_cli.main -o ~/.blood/bin/marrow
+```
+
+### The example blog
+
+```bash
+cd blog && APP_ENV=local marrow serve
+```
+
+It listens on http://localhost:3000 and keeps its data in `blog.db` in the folder you run it from. Register at `/register` before writing posts. The blog comes without a `.env`, so without `APP_ENV=local` it counts as production, where `serve` needs `APP_KEY`.

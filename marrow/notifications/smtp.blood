@@ -26,7 +26,10 @@ pub struct MailConfig {
     /// A PEM file of the only certificate authorities to trust, for a mail
     /// server with a private one. Empty trusts the system's.
     pub ca_file: str = ""
-    /// The longest one delivery may take.
+    /// The longest that connecting, signing in and the commands before the
+    /// message may take together. Sending the message gets this and a second
+    /// more for each 100 KiB, and the server's answer to it four times this; a
+    /// delivery never takes over 270 s, or this if it is longer.
     pub timeout_ms: u64 = 30000
     /// `APP_KEY` and `APP_PREVIOUS_KEYS`, which open queued mail.
     pub key: str = ""
@@ -90,6 +93,10 @@ fn mail_settings_fault() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys
     let config = try { mail_config()? } catch {
         std.Malformed { .. } => return .Some("MAIL_PORT must be a number up to 65535 and MAIL_ENCRYPTION one of starttls, tls and none")
         std.Overflow { .. } => return .Some("MAIL_PORT must be a number up to 65535")
+    }
+    // Half set up, a server would send nothing and say nothing.
+    if config.port == 0 && !developing() && (!setting("MAIL_HOST", "").is_empty() || !config.username.is_empty() || !config.password.is_empty()) {
+        return .Some("MAIL_PORT is not set, so no mail would be sent: set it, or remove MAIL_HOST, MAIL_USERNAME and MAIL_PASSWORD")
     }
     mail_config_fault(config)
 }
@@ -334,7 +341,7 @@ fn exchange(move link: Link, mut seen: std.bytes.Bytes, line: str, status: u64, 
 /// does not offer `name` at all.
 fn offered(ehlo: str, name: str) -> Option<str> {
     for line in ehlo.split("\r\n") {
-        if line.len() < 4 { continue() }
+        if line.len() < 4 || !line.is_char_boundary(4) { continue() }
         let rest: view str = line[4..]
         let upper = rest.to_owned().upper()
         if upper == name { return .Some("") }
@@ -570,8 +577,21 @@ fn open_session(move fd: std.os.Fd, mut seen: std.bytes.Bytes, config: MailConfi
     }
 }
 
-/// Signs in when asked to and hands the message over.
-fn hand_over(move link: Link, mut seen: std.bytes.Bytes, ehlo: str, to: [str], message: str, config: MailConfig, deadline: u64) -> (Link, Option<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// The longest a delivery takes, attachment downloads included: under the 300 s
+/// a queued job is reserved for, so that no second worker sends it meanwhile.
+const DELIVERY_MILLIS: u64 = 270_000
+
+/// How long a message of `bytes` may take to send.
+fn sending_millis(timeout_ms: u64, bytes: u64) -> u64 { timeout_ms + bytes * 1000 / 102400 }
+
+/// The `Clock.now` time `millis` from now, and no later than `ends`.
+fn until(millis: u64, ends: u64) -> u64 needs { std.sys.Clock } {
+    std.num.min(std.sys.Clock.now() + millis * 1_000_000, ends)
+}
+
+/// Signs in when asked to and hands the message over, by `deadline` up to the
+/// message and by `ends` at the latest.
+fn hand_over(move link: Link, mut seen: std.bytes.Bytes, ehlo: str, to: [str], message: str, config: MailConfig, deadline: u64, ends: u64) -> (Link, Option<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let current = link
     if !config.username.is_empty() {
         let (next, failed) = authenticate(move current, mut seen, ehlo, config, deadline)
@@ -581,15 +601,21 @@ fn hand_over(move link: Link, mut seen: std.bytes.Bytes, ehlo: str, to: [str], m
     let steps: Vec<(str, u64, str)> = [("MAIL FROM:<${config.from}>\r\n", 250u64, "the sender was refused")]
     for one in to { steps.push(("RCPT TO:<$one>\r\n", 250u64, "a recipient was refused")) }
     steps.push(("DATA\r\n", 354u64, "DATA was refused"))
-    steps.push((message.clone(), 250u64, "the message was refused"))
     for i in 0..steps.len() {
         let (line, status, refused) = steps[i].clone()
         let (next, answer) = exchange(move current, mut seen, line, status, refused, deadline)
         current = next
         if answer is .Err(why) { return (current, .Some(why.clone())) }
     }
+    // A large message takes longer, and a server may scan it before it answers.
+    // Giving up on the answer would send the same mail again.
+    let (sent, failed) = write_all(move current, message, until(sending_millis(config.timeout_ms, message.len()), ends))
+    if failed is .Some(why) { return (sent, .Some(why.clone())) }
+    let answered_by = until(config.timeout_ms * 4, ends)
+    let (answered, answer) = exchange(move sent, mut seen, "", 250, "the message was refused", answered_by)
+    if answer is .Err(why) { return (answered, .Some(why.clone())) }
     // The message is accepted, whatever becomes of the goodbye.
-    let (done, _) = write_all(move current, "QUIT\r\n", deadline)
+    let (done, _) = write_all(move answered, "QUIT\r\n", answered_by)
     (done, .None)
 }
 
@@ -598,6 +624,12 @@ fn hand_over(move link: Link, mut seen: std.bytes.Bytes, ehlo: str, to: [str], m
 /// `message_id` is the part before the `@` of `Message-ID`; a retry should give
 /// the same one. Left empty it is random.
 pub fn smtp_send(mail: Mail, config: MailConfig, message_id: str = "") -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
+    let ends = std.sys.Clock.now() + std.num.max(DELIVERY_MILLIS, config.timeout_ms) * 1_000_000
+    smtp_send_by(mail, config, message_id, ends)
+}
+
+/// `smtp_send` that gives up at `ends`, a `Clock.now` time.
+fn smtp_send_by(mail: Mail, config: MailConfig, message_id: str, ends: u64) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
     if unsafe_sign_in(config) { return .Some(UNSAFE_SIGN_IN) }
     if has_urls(mail) {
         let whole = try { std.json.decode<Mail>(std.json.encode(mail))? } catch {
@@ -605,7 +637,7 @@ pub fn smtp_send(mail: Mail, config: MailConfig, message_id: str = "") -> Option
         }
         let downloaded = try { fetch_attachments(mut whole, http.ClientFetchConfig {})? }
         if downloaded is .Err(failure) { return .Some("an attachment was not downloaded: ${failure.why}") }
-        return smtp_send(whole, config, message_id)
+        return smtp_send_by(whole, config, message_id, ends)
     }
     let unique = if !message_id.is_empty() { message_id.clone() } else {
         try {
@@ -621,7 +653,7 @@ pub fn smtp_send(mail: Mail, config: MailConfig, message_id: str = "") -> Option
     let .Some(message) = smtp_message(mail, config.from, config.from_name, date, "$unique@$domain") else {
         return .Some("an address, a name, the subject or a file is not allowed")
     }
-    let deadline = std.sys.Clock.now() + config.timeout_ms * 1_000_000
+    let deadline = until(config.timeout_ms, ends)
     let fd = try { reach(config, deadline)? } catch {
         Stopped { why } => return .Some(why)
     }
@@ -631,7 +663,7 @@ pub fn smtp_send(mail: Mail, config: MailConfig, message_id: str = "") -> Option
         .Ok(opened) => {
             let (link, ehlo) = opened
             // `smtp_message` has checked every address.
-            let (done, failed) = hand_over(move link, mut seen, ehlo, envelope(mail).view_of(), message, config, deadline)
+            let (done, failed) = hand_over(move link, mut seen, ehlo, envelope(mail).view_of(), message, config, deadline, ends)
             close_link(move done)
             failed
         }

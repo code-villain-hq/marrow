@@ -33,7 +33,7 @@ blood build marrow_cli.main -o ~/.blood/bin/marrow
 Then take `vendor/marrow/` from a new project, which leaves the framework's own tests out. This replaces any change you made inside `vendor/marrow/`:
 
 ```bash
-new=$(mktemp -d) && (cd "$new" && marrow new fresh) && rm -rf vendor/marrow && cp -R "$new/fresh/vendor/marrow" vendor/marrow
+new=$(mktemp -d) && (cd "$new" && marrow new fresh --no-lock) && rm -rf vendor/marrow && cp -R "$new/fresh/vendor/marrow" vendor/marrow
 ```
 
 ## 3. `workspace.blood`
@@ -157,7 +157,132 @@ These also apply to an app made by a later Marrow than the first.
 - **`marrow.cache_flexible` needs `std.sys.Random`** and fails with `std.os.Errno`: add both wherever it is called.
 - **WebSockets and event streams that send an `Origin` need this site's, with the scheme of `APP_URL`.** Behind HTTPS set `APP_URL` to the `https://` address, or browsers are refused.
 - **Behind a proxy that rewrites `Host`, add `forwarded: marrow.trusted_forwarded()` to the `SessionConfig`** in `main.blood`, and name `host` in `APP_TRUST_FORWARDED`. The CSRF, origin and `Referer` checks then compare with the host your proxy names (README.md, the forwarded headers).
-- **Naming a route that does not exist now stops the app at start.** This covers `r.protect`, `max_body`, `without_csrf`, `cache_headers` and the `public_*` options; add the routes before the options that name them.
+- **Naming a route that does not exist now stops the app at start.** This covers `r.protect`, `max_body`, `without_csrf`, `cache_headers` and the public page options; add the routes before the options that name them.
+- **`marrow.log_options` and `marrow.server_options` need `std.sys.Stdio`**, to name a setting they cannot read. A function of yours that lists its own `needs` and calls one must list it too.
+- **To have more failures reported** (optional; the old calls still work): in `app.blood` use `marrow.auth_reported` and `marrow.auth_api_reported` in place of `marrow.auth` and `marrow.auth_api_heard`; in `main.blood` copy `report_lost` and its call in `work_background`, and the `schedule:clear-cache` branch, from `starter/main.blood`.
+- **`first_or_create` and `update_or_create` no longer find a soft-deleted row** (`deleted_at`). They insert a new one, or fail with `sql.Error.UniqueViolation` where a unique index still holds the deleted one.
+- **Models made earlier keep their code.** In one with `timestamps`, add `.stamped()` to the query in `query()`, so that bulk `update`, `increment` and `delete` move `updated_at`. On PostgreSQL, add `marrow.lock_row("<table>", id)?` as the first line of `patched`, `rewritten`, `removed`, `revived`, `purged` and `pruned`. A handler that keeps an uploaded file needs the same line before it reads the old name.
+- The `APP_KEY` rule on a server and how `main.blood` reads yes/no settings changed too: see "`.env`, `APP_KEY` and mail on a server" and "Console and settings fixes" below.
+
+## Public pages and the page cache
+
+For an app with public pages (`public_fixed` or `public_live` in `routes/web.blood`, as every app had since public pages came in). This is a breaking change: after step 2, `blood check` refuses until the edits below are made. Skip it for an app without public pages. **Make them in your own files**: copying `routes/web.blood` from `starter/` would replace all your routes. The examples use a resource `posts`.
+
+Take the two new files from a new project, as in step 2:
+
+```bash
+new=$(mktemp -d) && (cd "$new" && marrow new fresh --no-lock) && cp "$new/fresh/public/marrow.js" public/marrow.js && rm -f public/account.js
+```
+
+Without `public/marrow.js` the app builds and runs, but record buttons never appear on shared pages.
+
+### `routes/web.blood`
+
+1. Above `// marrow:ids`, add `const CONTROLS: u32 = 4`. Use another number if a route of yours has 4.
+2. In `table()`, rename the options. Keep the `if models.Post.open()` blocks around them, and `also_vary` as it is.
+
+   | Before | After |
+   | --- | --- |
+   | `r.public_fixed("about")` | `r.fixed_page("about")` |
+   | `r.public_live("posts.show")` | `r.data_page("posts.show")` |
+   | `r.public_live("posts.index", ["q", "page"])` | `r.data_page("posts.index", .{ vary: ["q", "page"] })` |
+
+   And above `// marrow:routes` add the part that shows the record buttons:
+
+   ```blood
+   r.personal_part("record.controls", "/_part/controls/{resource}/{id}", CONTROLS)
+   ```
+
+3. Rename `live_pages` to `data_pages`.
+4. A page's `body` is now a list, and `tail` is gone: `body: x` becomes `body: [.Html(x)]`, and `body: x, tail: y` becomes `body: [.Html(x), .Html(y)]`. Do this in `fixed_pages`, `data_pages` and every handler that makes a `marrow.PublicPage`.
+5. Replace `own_parts` with these three functions, keeping `// marrow:own` in `personal_parts`:
+
+   ```blood
+   pub fn shared_parts(visit: marrow.Visit) -> Option<html.Html> needs { sql.Db } fails { sql.Error } {
+       .None
+   }
+
+   pub fn personal_parts(visit: marrow.Visit, viewer: marrow.Viewer) -> Option<html.Html> needs { sql.Db } fails { sql.Error } {
+       if visit.route == CONTROLS && visit.param(0) == "posts" { return .Some(posts.controls(visit.number(1), viewer.user, viewer.token)?) }
+       // marrow:own
+       .None
+   }
+
+   pub fn page_paths(route: u32) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+       []
+   }
+   ```
+
+   Each line of `own_parts` for a resource, `if visit.route == POSTS + 3 { .. }`, becomes one `CONTROLS` line like the one above. For a resource with a `route_key`, load the record with `find_by_<column>(visit.param(1))` and pass its `id`. A part of your own needs its own `r.personal_part` and a `marrow.lazy` or `.Inline` where the page shows it (README.md, "Parts").
+6. In `dispatch` or `answer`, `marrow.page_for` lost its last argument: `marrow.page_for(mut session, .Some(page), html.Html.empty())?` becomes `marrow.page_for(mut session, .Some(page))?`.
+
+### `http/handlers/`, for each resource
+
+In `show_page`, take the buttons as a last argument, and put them (or their place) between the record and its lists:
+
+```blood
+pub fn show_page(id: i64, user: Option<marrow.User>, asked: marrow.Asked, move buttons: Option<html.Html> = .None) -> Option<marrow.PublicPage> needs { sql.Db } fails { sql.Error } {
+    // .. as before, then:
+    let controls_place = buttons ?? marrow.lazy(routes.url("record.controls", ["posts", "$id"]))
+    .Some(marrow.PublicPage { title: "Post", body: [.Html(views.posts.show(record)), .Html(controls_place), .Html(html.Html.concat(related.view_of()))], keep })
+}
+```
+
+Keep `asked: marrow.Asked, move buttons:` on that one line: `make:resource` looks for it. A resource with a `route_key` passes `record.route_key()` in place of `"$id"`. `show` then gives its visitor their buttons directly, so they need no JavaScript:
+
+```blood
+pub fn show(record: models.Post, asked: marrow.Asked, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = marrow.current_user(session)?
+    let buttons = controls(record.id, user, session.token())?
+    marrow.page_for(mut session, show_page(record.id, user, asked, .Some(buttons))?)?
+}
+```
+
+### `app.blood`
+
+1. In `layer App.Pages`, replace `live` and `own` with:
+
+   ```blood
+   fn data(visit: marrow.Visit) -> Option<marrow.PublicPage> fails { sql.Error } { routes.data_pages(visit)? }
+
+   fn part(visit: marrow.Visit) -> Option<html.Html> fails { sql.Error } { routes.shared_parts(visit)? }
+
+   fn personal(visit: marrow.Visit, viewer: marrow.Viewer) -> Option<html.Html> fails { sql.Error } { routes.personal_parts(visit, viewer)? }
+
+   fn paths(route: u32) -> Vec<Vec<str>> fails { sql.Error } { routes.page_paths(route)? }
+   ```
+
+2. `marrow.PageCache.new()` becomes `marrow.PageCache.for_server(config)`.
+3. Delete `let kind = table.kind(visit.route)`, and call `marrow.public_response(req, table, visit, pages, config)?`.
+4. In the `catch` of `marrow.account_fragment`, put this arm above `e => ..`:
+
+   ```blood
+   std.os.Errno { .. } => {
+       marrow.report_error(config, "no random bytes")
+       marrow.failed(req, config, "no random bytes")
+   }
+   ```
+
+5. Only for islands that send requests: copy the `/_token` branch from `starter/app.blood`.
+
+### `main.blood`
+
+1. Replace the body of `if command == "build" { .. }` with `build(std.os.args().contains("--require-database"), std.os.args().contains("--fast"))?` and `return`, and copy the functions `build`, `build_on_postgres`, `build_data` and `cache_limits` from `starter/main.blood`.
+2. Add `build: marrow.build_identity(), page_cache: cache_limits()` to the `marrow.SessionConfig` of `serve`.
+3. In `serve_app`, add `marrow.check_page_reads(routes.table())?` right after `bootstrap.boot()?`, and `marrow.BuildRefused` to the function's `fails`.
+
+### `tests/`
+
+A signed-in visitor's page still holds their menu, so tests of it stand. Two other things change:
+
+- The buttons of a shared record page are no longer in its HTML. In a generated resource test, `http.call(.Get, "/posts/1", marrow.acting_as(1))` followed by `.contains("/posts/1/delete")` becomes the same check of `"/_part/controls/posts/1"`.
+- A test that looks for `<link rel="prefetch" href="/about">` should look for `<meta name="marrow-prefetch" content="/about ">`.
+
+### What behaves differently
+
+- A page that read the database expired after 60 seconds. A `data_page` is kept until a table changes, so one that shows the time, or a value from the `cache` table, needs `.{ max_age: 60 }` or `purge` (README.md, "Public pages"). Naming its tables with `reads` keeps it longer; left out, any write rebuilds it.
+- Record buttons on a shared page need JavaScript.
+- Run `./app build` again: what an earlier build left in `dist/` is replaced.
 
 ## 5. `database/migrations.blood`
 
@@ -183,20 +308,21 @@ Under `all.append_move(marrow.service_migrations(3))`, make the list of Marrow's
     all.append_move(marrow.job_context_migrations(32))
     all.append_move(marrow.locale_migrations(33))
     all.append_move(marrow.limit_index_migrations(35))
+    all.append_move(marrow.limit_cleanup_migrations(37))
 ```
 
-Some of these change tables that others make. With the earlier ones missing, `blood test` and `migrate` stop with only `sql.Error`. `blood run -- migrate:status` lists any that are still missing from the file. A line added later, even after the others have run, is run by the next `migrate`.
+Some of these change tables that others make. With the earlier ones missing, `blood test` and `migrate` stop with only `sql.Error`. `marrow migrate:status` lists any that are still missing from the file. A line added later, even after the others have run, is run by the next `migrate`.
 
 ## 6. Check, migrate, start
 
 ```bash
 blood check
-blood test
-blood run -- migrate
-blood run -- migrate:status
+marrow test
+marrow migrate
+marrow migrate:status
 ```
 
-`migrate` reports how many migrations were missing: 30 for an app made by the first Marrow. Then start the server and workers again.
+`migrate` reports how many migrations were missing: 31 for an app made by the first Marrow. Then start the server and workers again.
 
 `migrate:rollback` undoes the highest version, which is one of **your** tables, not the upgrade, and deletes its rows. To go back, restore the backup and the old `vendor/marrow/`.
 
@@ -217,6 +343,16 @@ blood run -- migrate:status
 ## Optional
 
 A request without an `X-Request-Id` gets a new one. To stop `App.Web` drawing random bytes for each, add `let ids: marrow.RequestIds = marrow.RequestIds.new()` to its state in `app.blood` and call `ids.log_context(req)` in place of `marrow.log_context(req)`, as `starter/app.blood` does.
+
+### Read the signed-in user once a request
+
+`current_user` is asked by each middleware, policy and handler that needs it, and reads the database each time. To read once, add `marrow.ReadOnce` to the `provide` around `through_global` in `handle` of `app.blood`, right after `marrow.QueryLog(..)`:
+
+```blood
+provide { marrow.Logger(config.log, context.clone()), marrow.Context.Logged, marrow.Context.Live(""), marrow.QueryLog(config.log, context), marrow.ReadOnce, errors.Reporter } {
+```
+
+An app whose `handle` provides nothing wraps its body in `provide { marrow.ReadOnce } { .. }`, as `blog/app.blood` does. Provide it for one request only: around the server or a long-running job it would not see what other processes change.
 
 ### Build the route table once
 
@@ -240,6 +376,18 @@ For `uploads:prune`, which deletes uploaded files that no row names (README.md s
 
 The steps above keep the app behaving as before, with these differences: form fields other than passwords are trimmed, and queued mail is encrypted with `APP_KEY`. Newer features (CORS, trusted hosts, public pages, `_method`, the mail settings check, request logging and so on) need their wiring copied from `starter/`; [README.md](README.md) says what each needs under "Apps made earlier".
 
+## `.env`, `APP_KEY` and mail on a server
+
+A development machine is one with `APP_ENV` `local`, `development` or `testing`. Every other value, and none, is a server.
+
+- **A server does not start without an `APP_KEY` of 32 bytes or more.** In `main.blood`, delete `app_key()` and use `key: marrow.serving_key()?` in `SessionConfig`.
+- **A server does not start with mail half set up**: `MAIL_HOST`, `MAIL_USERNAME` or `MAIL_PASSWORD` without `MAIL_PORT`. This needs no change in your code.
+- **Mail that is not sent is printed in full only on a development machine.** A server logs the recipient and subject. Add `print_mail: marrow.developing()` to `SessionConfig` in `main.blood`, or account mail prints no link on your machine either. A test that reads a link from printed mail needs `print_mail: true`, or `APP_ENV=testing` when it calls `send_mail` itself.
+- **A `.env` that cannot be read stops start-up**: unreadable, not UTF-8, or with a line that is not `NAME=value`. In `main.blood`, call `marrow.check_env_file()?` before `bootstrap.register()?`, inside the same `try`.
+- `.env` lines are now read as Laravel reads them: `export NAME=value`, spaces around `=`, single quotes and a byte order mark work, `\"`, `\\`, `\$` and `\n` are escapes inside double quotes, and ` #` starts a comment after a value without quotes (quote a value that holds one). A quoted value may not run over several lines, and `$OTHER` is not expanded.
+- **An `APP_KEY` in `.env` that this reads differently** (single quotes, ` #`, or an escape in double quotes) keeps working with nothing to change: `marrow.setting("APP_PREVIOUS_KEYS", ..)` also lists the old reading, so what it sealed (sessions, two-factor secrets, queued mail, encrypted columns) still opens, and new values use the key as read now. This needs `previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", ""))` in the `SessionConfig` in `main.blood`, as `starter/main.blood` has; add it if yours lacks it. Keep the line in `.env` as it is. If you move the key to the environment or rewrite the line, first put the old text, everything after `APP_KEY=`, in double quotes in `APP_PREVIOUS_KEYS` (with a `\` before each `"` and `\` inside).
+- A single-quoted key that is under 32 bytes without its quotes is still used with them. A key made under 32 bytes by a ` #` comment stops a server, which says to put double quotes around everything after `APP_KEY=`.
+
 ## PostgreSQL
 
 The first Marrow had only SQLite. README.md, "PostgreSQL", says how to switch an app; Marrow has no tool that moves existing rows from SQLite.
@@ -251,6 +399,19 @@ std.sys.Stdio.eprintln(migrations.create_gadgets().up)
 ```
 
 Remove the line, and replace that migration's `up: marrow.create_table(..)...build()` with the printed text as a string, exactly: `up: r#"CREATE TABLE ..."#`.
+
+## Console and settings fixes
+
+Copying `vendor/marrow/` gives some of these. The rest are in `main.blood`, which is yours: copy them from `starter/main.blood`.
+
+- **A mistyped command** such as `migrate:statsu` applied pending migrations and exited 0. In `main.blood`, add `UnknownCommand`, `listed` and `unknown`, use them in the last branch of `console` before `migrate_from_schema`, and add the error to the `fails` of `console`, `observed_console` and `main`. **Each command of your own then needs its line in `commands.list()`**, as `make:command` writes.
+- **A bad `days` in `token:create`** (`30d`, `-1`) made a token with full access that never expired. Copy `token_days`, `BadArgument` and the `token:create` branch. Then look for such tokens: `SELECT id, user_id, name FROM api_tokens WHERE expires = 0`. An unknown email or a missing name now also fails, in `user:admin`, `user:role`, `token:*` and `feature:*`.
+- **`APP_HTTPS=1` or `yes` left the session cookie without `Secure`**, and `APP_TRUST_PROXY=1` left proxy trust off. Copy `flag` and use it for `APP_HTTPS`, `APP_TRUST_PROXY` and `LOG_REQUESTS`; a value that is no yes or no now stops the app. Check what yours are set to: a `1` that did nothing starts to count.
+- **A database error in one scheduled task** ended the whole `schedule:run`. Copy `run_schedule` and `scheduled_failed`.
+- **`--help` after one of your own commands** now prints its line from `commands.list()` and does not run it. If a command writes its own help with `marrow.signature`, name it: `marrow.help_for(std.os.args(), commands.list(), ["report:send"])`.
+- A task whose `cron` or window cannot be read is now named on stderr by `schedule:run`.
+- `.gitignore`: add `/app` and `/dist/`, and `.env` and `*.db*` if you started from `blog/`.
+- An app copied from `blog/`: add `hashing: marrow.hash_cost()` to the `SessionConfig`, or `ARGON_MEMORY` and `ARGON_TIME` are ignored.
 
 ## Negative numbers in typed input
 
@@ -265,5 +426,10 @@ New passwords are hashed with Argon2id at 64 MiB and 4 passes (before: 19 MiB an
 - A value of your own in `ARGON_MEMORY` or `ARGON_TIME` is still used, even where it is now below the default. Remove it unless you mean it.
 - An empty password is now refused by `once`, `auth.basic`, sign-in and password confirmation without being checked, even against a hash of an empty password.
 - `marrow.needs_rehash` is now true for any cost other than the one asked for, not only a lower one, and for a string that is not a hash it can read.
+- **A JSON body nested more than 64 levels deep is a 422**, and **password requests beyond a few waiting ones are a 503** with `Retry-After`; a client that signs in many times at once should retry.
 - To keep the old cost, set `ARGON_MEMORY=19456` and `ARGON_TIME=2`. Going back to the old `vendor/marrow/` also works: it reads the new hashes.
 - A test build is slow at hashing: about a second a hash at the new cost, against a 30 second limit per test. `marrow.testing_config()` now hashes at the old cost; in tests, also pass `marrow.testing_cost()` to `marrow.hash_password`.
+
+## Stopping while starting
+
+A SIGTERM sent after "warmed" but before the server listens ends the process without a drain, and on Linux the background threads started in `serve_app` can take the signal that way at any time. In `main.blood`, in `serve_app`, add `let signals = marrow.stop_signals()?` just after `bootstrap.boot()?` and pass `.Some(signals)` as the last argument of `marrow.serve_ticking` (or of `marrow.serve` or `marrow.serve_broadcasting`).

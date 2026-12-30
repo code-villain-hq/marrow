@@ -39,6 +39,8 @@ test "a secret saved unencrypted still works and is encrypted when used" {
         assert stored.starts_with("v1:")
         assert !stored.contains("3132333435363738")
         assert open_secret(1, stored, config) is .Some(secret) && secret == "3132333435363738393031323334353637383930"
+        // The same code is not taken twice.
+        assert !check_totp(1, current_code(), config)?
         let _ = sql"UPDATE users SET totp_last = 0".exec()?
         assert check_totp(1, current_code(), config)?
     }
@@ -219,14 +221,14 @@ test "the address stays as it is while two-factor sign-in is on" {
         assert body_text(refused).contains("cannot be changed while two-factor sign-in is on: turn it off first")
         // The write refuses too, should two-factor be turned on in between.
         let ada = User { id: 1, name: "Ada", email: "ada@example.com", role: "user" }
-        assert !change_profile(ada, "Eve", "victim@example.com", testing_config())?
+        assert !change_profile(ada, 0, "Eve", "victim@example.com", testing_config())?
         assert sql"SELECT COUNT(*) FROM users WHERE name = 'Ada' AND email = 'ada@example.com' AND verified_at = 1".scalar<i64>()? == 1
         // And two-factor is not turned on for an address that is not verified.
         let _ = sql"UPDATE users SET totp_enabled = 0, verified_at = 0".exec()?
-        assert enable_while_verified(1)? is .None
+        assert enable_while_verified(1, 0)? is .None
         assert !two_factor_enabled(1)?
         let _ = sql"UPDATE users SET verified_at = 1".exec()?
-        assert enable_while_verified(1)? is .Some(codes) && codes.len() == 8
+        assert enable_while_verified(1, 0)? is .Some(codes) && codes.len() == 8
         // The name and a change of case are still saved.
         assert http.call(.Post, "/account/profile", acting_as(1), "_token=t&name=Grace&email=ADA%40example.com").status == 303
         assert sql"SELECT name FROM users WHERE id = 1".scalar<str>()? == "Grace"
@@ -235,5 +237,40 @@ test "the address stays as it is while two-factor sign-in is on" {
         assert !two_factor_enabled(1)?
         assert http.call(.Post, "/account/profile", acting_as(1), form).status == 303
         assert sql"SELECT email FROM users WHERE id = 1".scalar<str>()? == "victim@example.com"
+    }
+}
+
+test "the sign-in step takes five codes a minute, then not even a right one" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, HeardPages } {
+        confirm_setup()?
+        let _ = sql.migrate(two_factor_migrations(30))?
+        let _ = sql"CREATE TABLE heard(name TEXT NOT NULL)".exec()?
+        let codes = enable_two_factor(1)?
+        let first = http.call(.Post, "/login", acting_as(0), "_token=t&email=ada%40example.com&password=correct+horse")
+        let pending = headers_after(first)
+        for _ in 0i64..5 {
+            assert http.call(.Post, "/two-factor/challenge", pending, "_token=t&code=nope").status == 303
+        }
+        let code = codes[0].clone()
+        assert http.call(.Post, "/two-factor/challenge", pending, "_token=t&code=$code").status == 429
+        assert sql"SELECT COUNT(*) FROM user_sessions".scalar<i64>()? == 0
+        assert sql"SELECT COUNT(*) FROM recovery_codes".scalar<i64>()? == 8
+    }
+}
+
+test "a challenge left too long asks for the password again" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, HeardPages } {
+        confirm_setup()?
+        let _ = sql.migrate(two_factor_migrations(30))?
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let waiting = Session.new("t", TEST_EXPIRY)
+        waiting.challenge(1, 0, false, now + CHALLENGE_SECONDS)
+        assert waiting.pending(now + CHALLENGE_SECONDS - 1) == 1
+        assert waiting.pending(now + CHALLENGE_SECONDS) == 0
+        assert http.call(.Get, "/two-factor/challenge", headers_for(test_cookie(waiting))).status == 200
+        let late = Session.new("t", TEST_EXPIRY)
+        late.challenge(1, 0, false, now - 1)
+        let answer = http.call(.Get, "/two-factor/challenge", headers_for(test_cookie(late)))
+        assert answer.header("Location") is .Some(at) && at == "/login"
     }
 }

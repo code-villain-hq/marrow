@@ -109,7 +109,7 @@ Check how laravel/rust-framework does it first (`src/foundation/connections.rs`,
 - [ ] Password hashing and other slow work off the serving threads (`http.WorkerPool`) -- Blood cannot: `sql.Db` is not shareable, so a worker pool cannot serve App routes (from signatures and docs, not compiled). Many serving threads soften the effect.
 - [x] Async work inside a request: a small helper over `std.tasks` (scope, all, race, cancellation, `PoolTasks`), deterministic in tests
 - [x] Connection limit, header and body time limits, clean shutdown
-First run (2026-12-29, provisional, `../bench`): ahead on the database page, level on writes, behind on sign-in (about half), JSON and no keep-alive.
+First run (2026-12-29, provisional, `../bench`): ahead on the database page, level on writes, behind on sign-in (about half), JSON and no keep-alive. Sign-in figures here and below predate the stronger password hash and compare against a lower bcrypt cost: measure again (`../bench/README.md`).
 
 - [x] Cap concurrent password hashes (limits memory; did not raise sign-in throughput)
 - [ ] No keep-alive: every thread wakes per accept (confirmed) -- Blood cannot: the accept loop is in `pkg/http`. Tune `WEB_THREADS`.
@@ -117,7 +117,7 @@ First run (2026-12-29, provisional, `../bench`): ahead on the database page, lev
 - [x] Rerun on mains power (`dd699d3`): ahead on page, database page and responsiveness during sign-ins; level on JSON with several load processes; behind on sign-in (55-60%), writes (~60%) and no keep-alive (~65%)
 - [ ] Writes -- Blood cannot (for now): chosen 2026-12-29 to sync like Laravel Rust, but `bsqlite` flushes checkpoints harder and a project cannot override it. Report upstream; durability settings left as they are.
 - [ ] Performance target (set 2026-12-28): match or beat Laravel Rust on the same app and data. Benchmark, profile, fix the biggest cost, repeat; where Blood cannot get there, record why and by how much
-- [ ] Benchmark against Laravel PHP and Laravel Rust (needs a go-ahead for the downloads)
+- [ ] Benchmark against Laravel PHP (needs a go-ahead for the downloads); Laravel Rust is measured in `../bench`
 
 ## Choices to check (made while you were away)
 
