@@ -28185,8 +28185,8 @@ pub struct InputRules {
     pub before: str = ""
     pub before_or_equal: str = ""
     /// `table.column`, or a table whose column has the field's name. To let a
-    /// record keep its value, call `errors.ignore(field, id)` in the closure of
-    /// `validated_with`.
+    /// record keep its value, call `errors.ignore(field, id)`, or `ignore_key`
+    /// for a text id, in the closure of `validated_with`.
     pub unique: str = ""
     /// `table.column`, or a table, checked by its `id`. On a `Vec<str>`, of
     /// every item.
@@ -30777,6 +30777,8 @@ pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { sql.Db, 
     let mail = try { std.json.decode<Mail>(plain)? } catch {
         std.json.Bad { .. } => return .Some("the queued mail cannot be read")
     }
+    // The downloads and the delivery share the job's reservation.
+    let ends = std.sys.Clock.now() + std.num.max(DELIVERY_MILLIS, config.timeout_ms) * 1_000_000
     // Downloaded here, so a URL that will never do fails the job at once.
     let downloaded = try { fetch_attachments(mut mail, http.ClientFetchConfig {})? }
     if downloaded is .Err(failure) {
@@ -30788,7 +30790,7 @@ pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { sql.Db, 
     }
     // The same for every try of this job.
     let digest = std.crypto.hkdf_sha256_extract("marrow/message-id", "${job.id}\n${job.payload}")
-    let failed = smtp_send(mail, config, std.enc.hex_str(digest[0..16]))
+    let failed = smtp_send_by(mail, config, std.enc.hex_str(digest[0..16]), ends)
     if failed is .Some(why) && refused_for_good(why) {
         // If this cannot be recorded the job is retried, as for any failure.
         try { give_up(job, why)? } catch { _ => {} }
@@ -30928,6 +30930,38 @@ fn encoded_words(text: str) -> str {
     if !part.is_empty() {
         if !out.is_empty() { out.push("\r\n ") }
         out.push("=?utf-8?B?${std.enc.base64_str(std.bytes.of_str(part), .Standard)}?=")
+    }
+    out
+}
+
+/// The subject as its header carries it: folded at spaces onto lines of 76
+/// characters, or in encoded words when it is not ASCII or holds a word no line
+/// could take.
+fn subject_header(subject: str) -> str {
+    if !ascii(subject) { return encoded_words(subject) }
+    let out = ""
+    // The width of the line so far, which `Subject: ` begins.
+    let line: u64 = 9
+    let start: u64 = 0
+    let text = false
+    for i in 0..subject.len() + 1 {
+        // A line may break before a space that a word follows, after another word.
+        let at_end = i == subject.len()
+        let breaks = !at_end && text && subject.byte(i) == ' ' && i + 1 < subject.len() && subject.byte(i + 1) != ' '
+        if !at_end && !breaks {
+            if subject.byte(i) != ' ' { text = true }
+            continue
+        }
+        let piece: view str = subject[start..i]
+        if piece.len() > 900 { return encoded_words(subject) }
+        if start > 0 && line + piece.len() > 76 {
+            out.push("\r\n")
+            line = 0
+        }
+        out.push(piece.to_owned())
+        line += piece.len()
+        start = i
+        text = false
     }
     out
 }
@@ -31128,7 +31162,7 @@ pub fn smtp_message(mail: Mail, from: str, from_name: str = "", date: str = "", 
     let .Some(cc) = listed("Cc", mail.cc.view_of()) else { return .None }
     let replies: Vec<str> = if mail.reply_to.is_empty() { [] } else { [mail.reply_to.clone()] }
     let .Some(reply) = listed("Reply-To", replies.view_of()) else { return .None }
-    let subject = if ascii(mail.subject) { mail.subject.clone() } else { encoded_words(mail.subject) }
+    let subject = subject_header(mail.subject)
     let stamp = if date.is_empty() { "" } else { "Date: $date\r\n" }
     let name = if message_id.is_empty() { "" } else { "Message-ID: <$message_id>\r\n" }
     let head = "${stamp}From: $sender\r\n$to$cc${reply}Subject: $subject\r\n${name}${extra_headers(mail)}MIME-Version: 1.0\r\n"
@@ -31137,6 +31171,10 @@ pub fn smtp_message(mail: Mail, from: str, from_name: str = "", date: str = "", 
         return .Some("$head$parts.\r\n")
     }
     let body = mail.body.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    // SMTP takes no line over 998 bytes, so such a body is encoded.
+    for line in body.clone().split("\r\n") {
+        if line.len() > 998 { return .Some("$head${text_part("text/plain", body)}.\r\n") }
+    }
     // A line starting with a dot gets a second one, so it cannot end the message.
     let stuffed = "\r\n$body".replace("\r\n.", "\r\n..")
     .Some("${head}Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n$stuffed\r\n.\r\n")
@@ -31321,7 +31359,10 @@ pub struct MailConfig {
     /// A PEM file of the only certificate authorities to trust, for a mail
     /// server with a private one. Empty trusts the system's.
     pub ca_file: str = ""
-    /// The longest one delivery may take.
+    /// The longest that connecting, signing in and the commands before the
+    /// message may take together. Sending the message gets this and a second
+    /// more for each 100 KiB, and the server's answer to it four times this; a
+    /// delivery never takes over 270 s, or this if it is longer.
     pub timeout_ms: u64 = 30000
     /// `APP_KEY` and `APP_PREVIOUS_KEYS`, which open queued mail.
     pub key: str = ""
@@ -31869,8 +31910,21 @@ fn open_session(move fd: std.os.Fd, mut seen: std.bytes.Bytes, config: MailConfi
     }
 }
 
-/// Signs in when asked to and hands the message over.
-fn hand_over(move link: Link, mut seen: std.bytes.Bytes, ehlo: str, to: [str], message: str, config: MailConfig, deadline: u64) -> (Link, Option<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// The longest a delivery takes, attachment downloads included: under the 300 s
+/// a queued job is reserved for, so that no second worker sends it meanwhile.
+const DELIVERY_MILLIS: u64 = 270_000
+
+/// How long a message of `bytes` may take to send.
+fn sending_millis(timeout_ms: u64, bytes: u64) -> u64 { timeout_ms + bytes * 1000 / 102400 }
+
+/// The `Clock.now` time `millis` from now, and no later than `ends`.
+fn until(millis: u64, ends: u64) -> u64 needs { std.sys.Clock } {
+    std.num.min(std.sys.Clock.now() + millis * 1_000_000, ends)
+}
+
+/// Signs in when asked to and hands the message over, by `deadline` up to the
+/// message and by `ends` at the latest.
+fn hand_over(move link: Link, mut seen: std.bytes.Bytes, ehlo: str, to: [str], message: str, config: MailConfig, deadline: u64, ends: u64) -> (Link, Option<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let current = link
     if !config.username.is_empty() {
         let (next, failed) = authenticate(move current, mut seen, ehlo, config, deadline)
@@ -31880,15 +31934,21 @@ fn hand_over(move link: Link, mut seen: std.bytes.Bytes, ehlo: str, to: [str], m
     let steps: Vec<(str, u64, str)> = [("MAIL FROM:<${config.from}>\r\n", 250u64, "the sender was refused")]
     for one in to { steps.push(("RCPT TO:<$one>\r\n", 250u64, "a recipient was refused")) }
     steps.push(("DATA\r\n", 354u64, "DATA was refused"))
-    steps.push((message.clone(), 250u64, "the message was refused"))
     for i in 0..steps.len() {
         let (line, status, refused) = steps[i].clone()
         let (next, answer) = exchange(move current, mut seen, line, status, refused, deadline)
         current = next
         if answer is .Err(why) { return (current, .Some(why.clone())) }
     }
+    // A large message takes longer, and a server may scan it before it answers.
+    // Giving up on the answer would send the same mail again.
+    let (sent, failed) = write_all(move current, message, until(sending_millis(config.timeout_ms, message.len()), ends))
+    if failed is .Some(why) { return (sent, .Some(why.clone())) }
+    let answered_by = until(config.timeout_ms * 4, ends)
+    let (answered, answer) = exchange(move sent, mut seen, "", 250, "the message was refused", answered_by)
+    if answer is .Err(why) { return (answered, .Some(why.clone())) }
     // The message is accepted, whatever becomes of the goodbye.
-    let (done, _) = write_all(move current, "QUIT\r\n", deadline)
+    let (done, _) = write_all(move answered, "QUIT\r\n", answered_by)
     (done, .None)
 }
 
@@ -31897,6 +31957,12 @@ fn hand_over(move link: Link, mut seen: std.bytes.Bytes, ehlo: str, to: [str], m
 /// `message_id` is the part before the `@` of `Message-ID`; a retry should give
 /// the same one. Left empty it is random.
 pub fn smtp_send(mail: Mail, config: MailConfig, message_id: str = "") -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
+    let ends = std.sys.Clock.now() + std.num.max(DELIVERY_MILLIS, config.timeout_ms) * 1_000_000
+    smtp_send_by(mail, config, message_id, ends)
+}
+
+/// `smtp_send` that gives up at `ends`, a `Clock.now` time.
+fn smtp_send_by(mail: Mail, config: MailConfig, message_id: str, ends: u64) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
     if unsafe_sign_in(config) { return .Some(UNSAFE_SIGN_IN) }
     if has_urls(mail) {
         let whole = try { std.json.decode<Mail>(std.json.encode(mail))? } catch {
@@ -31904,7 +31970,7 @@ pub fn smtp_send(mail: Mail, config: MailConfig, message_id: str = "") -> Option
         }
         let downloaded = try { fetch_attachments(mut whole, http.ClientFetchConfig {})? }
         if downloaded is .Err(failure) { return .Some("an attachment was not downloaded: ${failure.why}") }
-        return smtp_send(whole, config, message_id)
+        return smtp_send_by(whole, config, message_id, ends)
     }
     let unique = if !message_id.is_empty() { message_id.clone() } else {
         try {
@@ -31920,7 +31986,7 @@ pub fn smtp_send(mail: Mail, config: MailConfig, message_id: str = "") -> Option
     let .Some(message) = smtp_message(mail, config.from, config.from_name, date, "$unique@$domain") else {
         return .Some("an address, a name, the subject or a file is not allowed")
     }
-    let deadline = std.sys.Clock.now() + config.timeout_ms * 1_000_000
+    let deadline = until(config.timeout_ms, ends)
     let fd = try { reach(config, deadline)? } catch {
         Stopped { why } => return .Some(why)
     }
@@ -31930,7 +31996,7 @@ pub fn smtp_send(mail: Mail, config: MailConfig, message_id: str = "") -> Option
         .Ok(opened) => {
             let (link, ehlo) = opened
             // `smtp_message` has checked every address.
-            let (done, failed) = hand_over(move link, mut seen, ehlo, envelope(mail).view_of(), message, config, deadline)
+            let (done, failed) = hand_over(move link, mut seen, ehlo, envelope(mail).view_of(), message, config, deadline, ends)
             close_link(move done)
             failed
         }
@@ -38404,9 +38470,9 @@ pub fn Errors.multiple_of(mut e: Errors, field: str, value: str, divisor: str) {
 
 /// Rejects a value that a row already holds. `target` is `table.column`, or a
 /// table whose column has the field's name. The row with id `ignore` does not
-/// count, for a record that keeps its own value. Both names go into the query,
-/// so write them in your own code; `ignore` is the id of a record you loaded,
-/// never a number from the request.
+/// count, for a record that keeps its own value; `unique_except` takes a text
+/// id. Both names go into the query, so write them in your own code; `ignore`
+/// is the id of a record you loaded, never a number from the request.
 ///
 /// Two requests can both pass before either writes: keep the unique index, and
 /// check inside the transaction that writes to answer with this message.
@@ -38416,16 +38482,44 @@ pub fn Errors.unique<T: sql.ToVal + Clone>(mut e: Errors, field: str, value: T, 
     e.unique_where(field, value, target, ignore, sql"1 = 1")?
 }
 
+/// `unique` for a table whose ids are text, such as UUIDs or ULIDs: the row
+/// with id `key` does not count.
+pub fn Errors.unique_except<T: sql.ToVal + Clone>(mut e: Errors, field: str, value: T, target: str, key: str) needs { sql.Db } fails { sql.Error } {
+    e.unique_except_where(field, value, target, key, sql"1 = 1")?
+}
+
 /// `unique` among the rows that meet `condition`, such as those of one team:
 /// `sql"team_id = $team"`.
 pub fn Errors.unique_where<T: sql.ToVal + Clone>(mut e: Errors, field: str, value: T, target: str, ignore: i64, condition: sql.Query) needs { sql.Db } fails { sql.Error } {
+    let skipped: Option<sql.Val> = if ignore == 0 { .None } else { .Some(sql.Val.Int(ignore)) }
+    e.taken(field, value, target, skipped, condition)?
+}
+
+/// `unique_where` for a table whose ids are text.
+pub fn Errors.unique_except_where<T: sql.ToVal + Clone>(mut e: Errors, field: str, value: T, target: str, key: str, condition: sql.Query) needs { sql.Db } fails { sql.Error } {
+    let skipped: Option<sql.Val> = if key.is_empty() { .None } else { .Some(sql.Val.Text(key.clone())) }
+    e.taken(field, value, target, skipped, condition)?
+}
+
+priv fn Errors.taken<T: sql.ToVal + Clone>(mut e: Errors, field: str, value: T, target: str, skipped: Option<sql.Val>, condition: sql.Query) needs { sql.Db } fails { sql.Error } {
     if e.skips(e.full_name(field)) { return }
     let parts = target.split(".")
-    let table = sql.ident(parts.get_cloned(0) ?? "")
-    let column = sql.ident(parts.get_cloned(1) ?? field.clone())
-    let mark = compared(parts.get_cloned(0) ?? "", parts.get_cloned(1) ?? field.clone())
+    let owner = parts.get_cloned(0) ?? ""
+    let named = parts.get_cloned(1) ?? field.clone()
+    let table = sql.ident(owner)
+    let column = sql.ident(named)
+    let mark = compared(owner, named)
     let held = sql.bind(value.clone())
-    if sql"SELECT COUNT(*) FROM $table WHERE $column = $mark$held AND id != $ignore AND ($condition)".scalar<i64>()? > 0 {
+    // `IS NOT TRUE`, so that an id the column cannot hold leaves every row in.
+    let others = match skipped {
+        .Some(id) => {
+            let kind = compared(owner, "id")
+            let bound = sql.bind(id.clone())
+            sql"(id = $kind$bound) IS NOT TRUE"
+        }
+        .None => sql"1 = 1"
+    }
+    if sql"SELECT COUNT(*) FROM $table WHERE $column = $mark$held AND $others AND ($condition)".scalar<i64>()? > 0 {
         e.reject(field, "unique", "is already taken")
     }
 }
@@ -38585,6 +38679,9 @@ pub fn Errors.max_digits(mut e: Errors, field: str, value: str, max: u64) {
 struct Instant {
     date: str
     shift: i64
+    /// Seconds since 1970 in UTC, and the nanoseconds after them.
+    seconds: i64
+    nanos: i64
 }
 
 /// The number written by the two digits at `at`, or -1.
@@ -38610,10 +38707,16 @@ fn instant_of(value: str) -> Option<Instant> {
     let second = two_digit(value, 17)
     if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 { return .None }
     let end: u64 = 19
+    let nanos: i64 = 0
     if value.byte(end) == '.' {
         end += 1
         let start = end
-        while end < value.len() && value.byte(end) >= '0' && value.byte(end) <= '9' { end += 1 }
+        let unit: i64 = 100_000_000
+        while end < value.len() && value.byte(end) >= '0' && value.byte(end) <= '9' {
+            nanos += (value.byte(end) - '0').to_i64() * unit
+            unit /= 10
+            end += 1
+        }
         if end == start || end - start > 9 { return .None }
     }
     let offset: i64 = 0
@@ -38630,7 +38733,10 @@ fn instant_of(value: str) -> Option<Instant> {
     }
     let utc = hour * 60 + minute - offset
     let shift: i64 = if utc < 0 { -1 } else if utc >= 1440 { 1 } else { 0 }
-    .Some(Instant { date, shift })
+    let days = try { std.time.days_from_civil(std.time.parse_date(date)?) } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(Instant { date, shift, seconds: days * 86400 + utc * 60 + second, nanos })
 }
 
 /// Rejects anything but a date and time with its offset (RFC 3339), such as
@@ -38745,6 +38851,8 @@ struct InputLookup {
     target: str
     /// The id of the row that may keep the value, for `unique`.
     ignore: i64 = 0
+    /// The same, for a table whose ids are text.
+    key: str = ""
 }
 
 /// Whether the field, named from the current `within`, already has an error.
@@ -38773,6 +38881,14 @@ pub fn Errors.ignore(mut e: Errors, field: str, id: i64) {
     }
 }
 
+/// `ignore` for a record whose id is text, such as a UUID or a ULID.
+pub fn Errors.ignore_key(mut e: Errors, field: str, key: str) {
+    let name = e.full_name(field)
+    for i in 0..e.pending.len() {
+        if e.pending[i].field == name { e.pending[i].key = key.clone() }
+    }
+}
+
 /// Looks up what the `unique` and `exists` rules of a derived `Input` asked for.
 /// `validated` and `validated_with` do this; call it after `from_params` of a
 /// struct that declares them. A field that already has an error is left alone.
@@ -38785,8 +38901,13 @@ pub fn Errors.check_database(mut e: Errors) needs { sql.Db } fails { sql.Error }
         let value = e.pending[i].value.clone()
         let target = e.pending[i].target.clone()
         if e.pending[i].unique {
-            let ignore = e.pending[i].ignore
-            e.unique(field, value, target, ignore)?
+            let key = e.pending[i].key.clone()
+            if key.is_empty() {
+                let ignore = e.pending[i].ignore
+                e.unique(field, value, target, ignore)?
+            } else {
+                e.unique_except(field, value, target, key)?
+            }
         } else {
             e.exists(field, value, target)?
         }
@@ -39028,7 +39149,16 @@ fn as_moment(value: str) -> Option<str> {
     timestamp_parts(value)
 }
 
+/// -1, 0 or 1 as `value` is before, at or after `other`. Two values with
+/// offsets are compared as instants. One with an offset and one without have no
+/// order.
 fn order_of_moments(value: str, other: str) -> Option<i64> {
+    if instant_of(value) is .Some(one) {
+        let two = instant_of(other) ?? return .None
+        let before = one.seconds < two.seconds || one.seconds == two.seconds && one.nanos < two.nanos
+        let same = one.seconds == two.seconds && one.nanos == two.nanos
+        return .Some(if before { -1 } else if same { 0 } else { 1 })
+    }
     let a = as_moment(value) ?? return .None
     let b = as_moment(other) ?? return .None
     if a == b { return .Some(0) }
@@ -39040,8 +39170,9 @@ fn order_of_moments(value: str, other: str) -> Option<i64> {
 }
 
 /// Rejects a date that is not after that of `other`. Both are `YYYY-MM-DD`,
-/// with or without a time. To compare with today, pass
-/// `("today", std.time.format_date(..))`.
+/// with or without a time, or both what `datetime` takes. To compare with today,
+/// pass `("today", std.time.format_date(..))`, or use `after_today` for a value
+/// with an offset.
 pub fn Errors.after(mut e: Errors, field: str, value: str, other: (str, str)) {
     let name = other.0.clone()
     if (order_of_moments(value, other.1) ?? -1) <= 0 { e.reject_with(field, "after", "must be a date after $name", [("other", name), ("date", other.1.clone())]) }
@@ -39661,30 +39792,30 @@ pub fn Errors.required_with(mut e: Errors, field: str, value: str, other_value: 
 
 /// Rejects a value that no row holds. `target` is a table, checked by its `id`,
 /// or `table.column`. It goes into the query, so write it in your own code and
-/// never take it from a request. An `id` is a whole number.
+/// never take it from a request. An `id` may be a number or text, such as a
+/// UUID, and is matched only as it is written, in either case of letters.
 pub fn Errors.exists(mut e: Errors, field: str, value: str, target: str) needs { sql.Db } fails { sql.Error } {
     if e.skips(e.full_name(field)) { return }
     let parts = target.split(".")
-    let table = parts.get_cloned(0) ?? ""
-    let column = parts.get_cloned(1) ?? "id"
-    let query = sql.begin(1, 64)
-    query.lit("SELECT COUNT(*) FROM ")
-    query.push_ident(table)
-    query.lit(" WHERE ")
-    query.push_ident(column)
-    query.lit(" = ")
-    query.push_query(compared(table, column))
-    if column == "id" {
-        let id = std.num.parse_i64(value) ?? -1
-        if id < 0 {
-            e.reject(field, "exists", "does not exist")
-            return
-        }
-        query.val(id)
-    } else {
-        query.val(value.clone())
+    let owner = parts.get_cloned(0) ?? ""
+    let named = parts.get_cloned(1) ?? "id"
+    // PostgreSQL takes no NUL in text.
+    if value.contains("\0") {
+        e.reject(field, "exists", "does not exist")
+        return
     }
-    if query.finish().scalar<i64>()? == 0 { e.reject(field, "exists", "does not exist") }
+    let table = sql.ident(owner)
+    let column = sql.ident(named)
+    let mark = compared(owner, named)
+    let held = sql.bind(value.clone())
+    // A number column would also take `1.0` or ` 1` for its row 1.
+    let written = if named == "id" {
+        let again = sql.bind(value.clone())
+        sql"lower(CAST(id AS TEXT)) = lower($again)"
+    } else {
+        sql"1 = 1"
+    }
+    if sql"SELECT COUNT(*) FROM $table WHERE $column = $mark$held AND $written".scalar<i64>()? == 0 { e.reject(field, "exists", "does not exist") }
 }
 "## },
         File { path: "vendor/marrow/validation/validation.blood", text: r##"namespace marrow
@@ -39784,8 +39915,11 @@ pub fn Errors.one_of(mut e: Errors, field: str, value: str, allowed: [str]) {
 
 /// Rejects text that is not a whole number from `min` to `max`.
 pub fn Errors.integer(mut e: Errors, field: str, value: str, min: i64, max: i64) {
-    let number = std.num.parse_i64(value) ?? (min - 1)
-    if number < min || number > max { e.reject_with(field, "integer", "must be a whole number from $min to $max", [("min", "$min"), ("max", "$max")]) }
+    let fits = match optional_int(value) {
+        .Some(number) => number >= min && number <= max
+        .None => false
+    }
+    if !fits { e.reject_with(field, "integer", "must be a whole number from $min to $max", [("min", "$min"), ("max", "$max")]) }
 }
 
 /// Rejects anything but an `http://` or `https://` address without spaces, so
