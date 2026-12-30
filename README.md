@@ -1447,9 +1447,11 @@ let _ = marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabl
 ```
 
 - Narrow: `where_eq`, `where_in`, and `filter` with any `sql` condition (`sql.gt`, `sql.like`, `sql.is_null`, `sql.or_all`, `sql"..."`). Typed column names work: `.filter(sql.eq(models.Post.c().title, "Hello"))`.
+- Common conditions: `where_null`, `where_not_null`, `where_between`, `where_gt`, `where_ge`, `where_lt`, `where_le` and `where_like` (ignores case; on SQLite for ASCII only). On SQLite a word compared with a number column by `where_gt` and its like, or `where_between`, counts as greater than any number, so check what a visitor sends; on PostgreSQL it matches no row.
 - Group and combine: `or_where`, `or_where_eq`, `where_group` (below).
 - A value its column cannot hold, such as `seven` for a number, matches no row, on PostgreSQL as on SQLite, and writes nothing. That covers the values given to `where_eq`, `or_where_eq`, `where_in`, `where_key` and `where_pivot`, and to the `exists` and `unique` rules. What you write yourself (`sql"..."`, `sql.eq`, `sql.gt` and the like in `filter`, `having` or `where_pivot`'s `filter_pivot`) is sent as it is, and PostgreSQL fails the query, so check such a value first. A value that PostgreSQL reads in another spelling, such as `Jan 2 2027 10:00 UTC` for a time or a UUID without hyphens, is compared as usual: where Marrow cannot tell, it asks the database (`pg_input_is_valid`; before PostgreSQL 16 the value is sent as it is, and one the column cannot hold then fails the query). `marrow.Postgres` reads a table's column types once and keeps them; it reads them again after its own `CREATE`, `ALTER`, `DROP`, `DO` or batch, and before altering a value, so a type changed by another process turns no value into one that matches nothing.
-- Sort and cut: `order_by`, `order_by_desc`, `latest`, `take`, `skip`.
+- Sort and cut: `order_by`, `order_by_desc`, `latest`, `oldest` (both by the key, or `latest("created_at")`), `take`, `skip`.
+- Look: `to_sql()` gives the statement and its bound values without running it.
 - Run: `all`, `first`, `count`, `exists`, `sum`, `min`, `max`, `avg`. Aggregates ignore `take` and `skip`; all but `count` and `exists` are `.None` over no values.
 - `marrow.upsert` needs a unique index or primary key on the columns it matches, and every required column in the row.
 
@@ -2011,6 +2013,8 @@ let page = marrow.query("posts").cursor_page_by(["-published_at"], marrow.query_
 The columns must not be null (a null fails the query). The cursor holds those values of a row, readable by the visitor, so do not order by what they may not see; a forged one only moves within the query's conditions. It outlives its row. A cursor made for another order reads as the first page.
 
 **Simple**, for numbered pages of a large table: `marrow.query("posts").latest().simple_page<models.Post>(marrow.query_value(req, "page"), 20)?` runs one query and counts nothing. It has `items`, `has_more`, `links(path)` for Previous and Next, `json(data, path)` in the shape of Laravel's simple paginator, and `exact` for `PublicPage.keep`. It replaces the query's `skip` and `take`; give it a sort. Generated resources do not use it.
+
+**With a total**: `marrow.query("posts").latest().paginate<models.Post>(marrow.query_value(req, "page"), 20)?` counts and reads in one call (two queries). It has `items`, `paging` (for `links` and `json`) and `exact`. As in Laravel, a page past the last is empty, where `marrow.paging` moves it to the last.
 
 **APIs.** A generated API list takes `?per_page=` (20, at most 100) and answers in the shape of Laravel's paginator: `data`, `current_page`, `last_page`, `per_page`, `total`, `from`, `to`, `path`, the first, last, previous and next page URLs and `links`; a cursor list has `data`, `path`, `per_page`, `next_cursor`, `next_page_url`, `prev_cursor` and `prev_page_url`. In your own handlers use `marrow.per_page(req, 20, 100)`, `paging.json(data, path)` and `page.json(data, path, size)`.
 
