@@ -1,0 +1,165 @@
+namespace marrow
+
+// The signed-in visitor is asked for by each middleware, policy and handler
+// that needs to know. Under `ReadOnce` the database is asked once a request.
+//
+// Only statements that start with one of these comments are answered again from
+// memory. Anything that may write forgets what was kept, so a change of email,
+// password or second factor, a sign-out or a disabled account is seen by the
+// next question of the same request.
+
+/// Every mark below starts with this.
+const MARKED: str = "/* marrow:"
+/// The account of `current_user`.
+const USER_LOOKUP: str = "/* marrow:once user */"
+/// The record `sign_in_stands` asks for.
+const SIGN_IN_LOOKUP: str = "/* marrow:once sign-in */"
+/// The lookup of a bearer token, whose first columns are those of `USER_LOOKUP`.
+const TOKEN_LOOKUP: str = "/* marrow:token */"
+/// A write of marrow's own that changes no account and no sign-in.
+const KEEPS: str = "/* marrow:keeps */"
+const ACCOUNT_COLUMNS: u64 = 6
+
+struct Answer {
+    mark: str
+    params: Vec<sql.Val>
+    out: sql.BatchOut
+}
+
+struct Answers {
+    kept: Vec<Answer> = []
+    /// Counts the writes, so an answer read while one ran is not kept.
+    writes: u64 = 0
+    /// A transaction has written, so ending one forgets too.
+    wrote_inside: bool = false
+}
+
+fn forget_answers(held: std.sync.Mutex<Answers>) {
+    held.with { mut h =>
+        h.kept = []
+        h.writes += 1
+    }
+}
+
+/// Forgets for a write made in a transaction, which others see at its commit.
+fn forget_inside(held: std.sync.Mutex<Answers>) {
+    forget_answers(held)
+    held.with { mut h => h.wrote_inside = true }
+}
+
+fn end_transaction(held: std.sync.Mutex<Answers>) {
+    let wrote = held.with { h => h.wrote_inside }
+    if wrote { forget_answers(held) }
+}
+
+fn kept_answer(held: std.sync.Mutex<Answers>, mark: str, params: [sql.Val]) -> (Option<sql.BatchOut>, u64) {
+    held.with { h =>
+        let found: Option<sql.BatchOut> = .None
+        for answer in h.kept {
+            if answer.mark != mark || answer.params.len() != params.len() { continue }
+            let same = true
+            for i in 0..params.len() {
+                if answer.params[i] != params[i] { same = false }
+            }
+            if same { found = .Some(answer.out.clone()) }
+        }
+        (found, h.writes)
+    }
+}
+
+fn keep_answer(held: std.sync.Mutex<Answers>, writes: u64, mark: str, params: [sql.Val], out: sql.BatchOut) {
+    let copy: Vec<sql.Val> = []
+    for i in 0..params.len() { copy.push(params[i].clone()) }
+    let answer = Answer { mark: mark.clone(), params: copy, out: out.clone() }
+    held.with { mut h =>
+        if h.writes == writes { h.kept.push(answer.clone()) }
+    }
+}
+
+/// The account a token lookup found, kept as the answer to `USER_LOOKUP`.
+fn keep_token_account(held: std.sync.Mutex<Answers>, writes: u64, out: sql.BatchOut) {
+    let .Rows { rows } = out else { return }
+    if rows.items.len() != 1 || rows.columns.len() < ACCOUNT_COLUMNS { return }
+    let columns: Vec<str> = []
+    let vals: Vec<sql.Val> = []
+    for i in 0..ACCOUNT_COLUMNS {
+        columns.push(rows.columns[i].clone())
+        vals.push(rows.items[0].vals[i].clone())
+    }
+    let params: Vec<sql.Val> = [vals[0].clone()]
+    let items: Vec<sql.Record> = [sql.Record { vals }]
+    keep_answer(held, writes, USER_LOOKUP, params.view_of(), sql.BatchOut.Rows { rows: sql.Rows { columns, items } })
+}
+
+/// Whether a statement leaves accounts and sign-ins as they are. Only a
+/// `SELECT` and marrow's marked writes are taken to.
+fn keeps_accounts(s: str) -> bool {
+    s.starts_with("SELECT ") || s.starts_with(MARKED)
+}
+
+/// The `sql.Db` in scope, asked once for who is signed in: the account and the
+/// record of its sign-in, or the account of a bearer token. Provide it for one
+/// request and no longer, after `QueryLog` where there is one:
+///
+///     provide { marrow.QueryLog(config.log, context), marrow.ReadOnce } { .. }
+///
+/// What another request changes is seen from the next request on. Inside a
+/// transaction nothing is answered from memory, and every statement but a
+/// `SELECT` forgets what was kept. A `SELECT` that calls a database function of
+/// yours which writes to `users` or `user_sessions` is not noticed.
+pub layer ReadOnce: sql.Db needs { sql.Db } {
+    let held: std.sync.Mutex<Answers> = std.sync.Mutex.new(Answers {})
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let token = s.starts_with(TOKEN_LOOKUP)
+        if tx is .Auto && (token || s.starts_with(USER_LOOKUP) || s.starts_with(SIGN_IN_LOOKUP)) {
+            let mark = if s.starts_with(USER_LOOKUP) { USER_LOOKUP } else { SIGN_IN_LOOKUP }
+            let (found, writes) = kept_answer(held, mark, params)
+            if !token && found is .Some(out) { return out.clone() }
+            let out = sql.Db.run(tx, kind, s, params, stmt_id)?
+            if token {
+                keep_token_account(held, writes, out)
+            } else {
+                keep_answer(held, writes, mark, params, out)
+            }
+            return out
+        }
+        if keeps_accounts(s) { return sql.Db.run(tx, kind, s, params, stmt_id)? }
+        if tx is .Auto { forget_answers(held) } else { forget_inside(held) }
+        defer forget_answers(held)
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        if tx is .Auto { forget_answers(held) } else { forget_inside(held) }
+        defer forget_answers(held)
+        sql.Db.run_batch(tx, ops)?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        forget_inside(held)
+        defer forget_answers(held)
+        sql.Db.exec_script(s)?
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        end_transaction(held)
+        defer end_transaction(held)
+        sql.Db.commit(tx_id)?
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        end_transaction(held)
+        defer end_transaction(held)
+        sql.Db.rollback(tx_id)?
+    }
+
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        end_transaction(held)
+        sql.Db.run_savepoint(tx_id, op, seq)?
+    }
+}

@@ -943,6 +943,8 @@ A form's `FormRequest` may add `fn dont_flash() -> Vec<str> { ["card_number"] }`
 
 `LOG_QUERIES=true` logs each statement and its time at `info`; `LOG_SLOW_QUERIES_MS=500` warns of slow ones. Bound values are never logged, and text and numbers written into the SQL show as `?`. It covers the statements of web requests (`app.blood`), and of jobs, the background worker and console commands (`main.blood`): each provides `marrow.QueryLog`.
 
+**The signed-in user is read once a request.** `app.blood` provides `marrow.ReadOnce`, a layer over `sql.Db` that answers `current_user`'s two lookups (the account and its sign-in) from memory after the first time, and counts a bearer token's lookup as the account's. Any statement but a `SELECT` makes the next question ask the database again, so a new email, password, second factor, sign-out or disabled account is seen at once; every request still checks revocation and expiry. Two writes are not noticed until the next request: one made by a database function of your own inside a `SELECT`, and one made on another connection (`marrow.On`). Apps made earlier: see UPGRADE.md.
+
 `marrow.is_unique_violation(e)`, `is_foreign_key_violation`, `is_constraint_violation`, `is_transient` and `database_status(e)` (404, 409, 503 or 500) read a `sql.Error`.
 
 ### Tracing

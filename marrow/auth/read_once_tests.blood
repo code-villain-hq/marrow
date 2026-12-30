@@ -1,0 +1,177 @@
+namespace marrow
+
+// `ReadOnce` asks once, and never answers with what has since changed.
+
+/// Keeps the text of every statement that reaches the database.
+layer Seen(into: view std.sync.Mutex<Vec<str>>): sql.Db needs { sql.Db } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        into.with { mut all => all.push(s.clone()) }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    ..
+}
+
+fn reads_seen(seen: std.sync.Mutex<Vec<str>>, part: str) -> u64 {
+    seen.with { all =>
+        let found: u64 = 0
+        for one in all {
+            if one.contains(part) { found += 1 }
+        }
+        found
+    }
+}
+
+fn close_seen(move seen: std.sync.Mutex<Vec<str>>) {
+    let _ = std.sync.Mutex.into_inner(move seen)
+}
+
+const ACCOUNT_READ: str = "role, session_version FROM users WHERE id"
+const SIGN_IN_READ: str = "COUNT(*) FROM user_sessions"
+
+/// Account 1, Ada, signed in on a recorded sign-in.
+priv fn once_setup() -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let all = auth_migrations(1)
+    all.append_move(role_migrations(5))
+    all.append_move(account_migrations(6))
+    all.append_move(verify_migrations(9))
+    all.append_move(limit_migrations(11))
+    all.append_move(two_factor_migrations(15))
+    all.append_move(sign_in_migrations(19))
+    all.append_move(token_migrations(20))
+    let _ = sql.migrate(all)?
+    sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', 'x')".exec()?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let session = Session.new("t", now)
+    session.login(1, 0)?
+    session.record("this-one")
+    sql"INSERT INTO user_sessions(sid, user_id, agent, created) VALUES('this-one', 1, 'test', $now)".exec()?
+    session
+}
+
+fn name_of(session: Session) -> str needs { sql.Db } fails { sql.Error } {
+    match current_user(session)? {
+        .Some(user) => "${user.name} <${user.email}>"
+        .None => ""
+    }
+}
+
+test "the account and its sign-in are read once, and again in the next request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        let session = once_setup()?
+        let seen = std.sync.Mutex.new(Vec.new<str>())
+        defer close_seen(move seen)
+        provide { Seen(seen) } {
+            provide { ReadOnce } {
+                for _ in 0..5 { assert name_of(session)? == "Ada <ada@example.com>" }
+            }
+            assert reads_seen(seen, ACCOUNT_READ) == 1 && reads_seen(seen, SIGN_IN_READ) == 1
+            // Another request asks again, and so sees what was done meanwhile.
+            sql"DELETE FROM user_sessions".exec()?
+            provide { ReadOnce } { assert name_of(session)? == "" }
+            assert reads_seen(seen, SIGN_IN_READ) == 2
+        }
+    }
+}
+
+test "a change in the same request is seen by the next question" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        let session = once_setup()?
+        provide { ReadOnce } {
+            assert name_of(session)? == "Ada <ada@example.com>"
+            sql"UPDATE users SET email = 'new@example.com' WHERE id = 1".exec()?
+            assert name_of(session)? == "Ada <new@example.com>"
+            // In a transaction: seen inside it, and after it.
+            sql.tx_write(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    sql"UPDATE users SET name = 'Grace' WHERE id = 1".exec()?
+                    assert name_of(session)? == "Grace <new@example.com>"
+                }
+            })?
+            assert name_of(session)? == "Grace <new@example.com>"
+            // A rolled back change leaves no trace.
+            let undone = try {
+                sql.tx_write(|mut tx: sql.Tx| {
+                    provide { sql.InTx(tx.id()) } {
+                        sql"UPDATE users SET name = 'Nobody' WHERE id = 1".exec()?
+                        assert name_of(session)? == "Nobody <new@example.com>"
+                        sql"INSERT INTO users(id, name, email, password) VALUES(1, 'x', 'x', 'x')".exec()?
+                    }
+                })?
+                false
+            } catch { e => true }
+            assert undone
+            assert name_of(session)? == "Grace <new@example.com>"
+        }
+    }
+}
+
+test "a sign-out, a password change and a disabled account count at once" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        let session = once_setup()?
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        provide { ReadOnce } {
+            assert !name_of(session)?.is_empty()
+            end_sign_in(session)?
+            assert name_of(session)?.is_empty()
+            sql"INSERT INTO user_sessions(sid, user_id, agent, created) VALUES('this-one', 1, 'test', $now)".exec()?
+            assert !name_of(session)?.is_empty()
+            // What a password change and "sign out everywhere else" write.
+            sql"UPDATE users SET session_version = session_version + 1 WHERE id = 1".exec()?
+            assert name_of(session)?.is_empty()
+            sql"UPDATE users SET session_version = 0 WHERE id = 1".exec()?
+            assert !name_of(session)?.is_empty()
+            assert disable_account(1)?
+            assert name_of(session)?.is_empty()
+        }
+    }
+}
+
+test "a second factor turned on is seen at once" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        let session = once_setup()?
+        provide { ReadOnce } {
+            assert !name_of(session)?.is_empty()
+            assert !two_factor_enabled(1)?
+            sql"UPDATE users SET totp_enabled = 1 WHERE id = 1".exec()?
+            assert two_factor_enabled(1)?
+            session.logout()?
+            assert name_of(session)?.is_empty()
+        }
+    }
+}
+
+/// One API route behind "token", set up as an app's `handle` does it.
+layer OnceApi: http.App needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/api/me", 1)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        provide { ReadOnce } {
+            let session = Session.guest()
+            try {
+                if route_middleware(req, "token", mut session)? is .Some(refused) { return refused }
+                let first = signed_in(session)?.name
+                created(ApiError { message: "$first ${signed_in(session)?.name}" })
+            } catch { e => server_error() }
+        }
+    }
+}
+
+test "a token and its account are read once, and a revoked token stays out" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        let _ = once_setup()?
+        let token = create_token(1, "phone")?
+        let header = "authorization: Bearer $token\r\n"
+        let seen = std.sync.Mutex.new(Vec.new<str>())
+        defer close_seen(move seen)
+        provide { Seen(seen) } {
+            provide { OnceApi } {
+                let first = http.call(.Get, "/api/me", header, "")
+                assert first.status == 201 && body_text(first).contains("Ada Ada")
+                // The one lookup, by the token, was also the read of the account.
+                assert reads_seen(seen, "FROM users") == 1
+                revoke_tokens(1)?
+                assert http.call(.Get, "/api/me", header, "").status == 401
+            }
+        }
+    }
+}
