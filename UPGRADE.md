@@ -342,6 +342,9 @@ marrow migrate:status
 
 ## Making new resources
 
+- **`private` now means the owner's alone** (and admins'): another signed-in user gets a 404 and does not find the record in lists or drop-downs. Before, any signed-in user could read it; that is now `signed_in`. **Resources you already generated keep the old rule and can be read by every signed-in user.** To make one owner-only, in its model let `sees_all` return `user is .Some(found) && found.is_admin()` and `can_view` return `if marrow.owns_or_admin(user, record.user_id) { .Allow } else { .NotFound }` (behind the gate, pass that as the default of `decide`), and run its tests: one that lets a second user read a record now expects the 404. A list then reads every record and filters; for a large table copy `readable_by` and the private `listed` from a resource generated now.
+- `ownerless` resources are as before: signed-in users read, admins write. `private ownerless` is now admins only.
+- `--only=` and `--except=` leave actions out; see [Generated resources](README.md#generated-resources).
 - `make:resource` needs `table`, `url` and the middleware loop from step 4.
 - Without public pages (no `// marrow:pages` in `routes/web.blood`), new resources are built without them.
 - A new resource that `references` one made before the upgrade does not compile ("no trait impl providing `fake`"), because the older model has no `fake` for the new factory to make the parent with. Add one to the older model, giving every field, for example in `models/post.blood`:
