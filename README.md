@@ -712,9 +712,9 @@ r.get("feed", "/feed", FEED)
 r.data_page("feed", .{ reads: ["posts"], vary: ["q"] })   // from data_pages, reads ?q=
 ```
 
-A public page is not a handler that returns a response. It gets a `marrow.Visit` (the path's `{...}` parts and the query values you declared, nothing else) and returns a `marrow.PublicPage` (title, description, canonical, body and an optional tail). It has no session, cookie or headers, so it cannot differ by visitor. `fixed_pages` has no `needs`, so the compiler refuses a database or clock call in it. `data_pages` has `needs { sql.Db }`. This is as strong as your code: a page that `provide`s its own capability, or reads a private table by an id in the address, is still yours to get right. A route with middleware is never public.
+A public page is not a handler that returns a response. It gets a `marrow.Visit` (the path's `{...}` parts and the query values you declared, nothing else) and returns a `marrow.PublicPage` (title, description, canonical and a body, which is a list of pieces: `.Html(markup)`, or `.Inline(id, args)` for a [part](#parts)). It has no session, cookie or headers, so it cannot differ by visitor. `fixed_pages` has no `needs`, so the compiler refuses a database or clock call in it. `data_pages` has `needs { sql.Db }`. This is as strong as your code: a page that `provide`s its own capability, or reads a private table by an id in the address, is still yours to get right. A route with middleware is never public.
 
-The server keeps only that shared part and adds each visitor's own parts per request, on the server, with no JavaScript: the account menu and flash message on top, and what `own_parts` returns between the body and the tail. `own_parts(visit, user, token)` is asked only for a signed-in visitor and its answer is never stored; it is where a generated record page gets its edit and delete buttons for the owner or an admin.
+The server keeps only that shared part and adds each visitor's own parts per request, on the server, with no JavaScript: the account menu and flash message on top, and what `own_parts` returns after the body. `own_parts(visit, user, token)` is asked only for a signed-in visitor and its answer is never stored; it is where a generated record page gets its edit and delete buttons for the owner or an admin.
 
 | Request | Response |
 |---|---|
@@ -737,11 +737,22 @@ Run migrations with `marrow.migrate`, not `sql.migrate`. Blood 0.0.26 refuses `A
 
 A guest gets no session cookie until there is something to keep: a form with a CSRF token, a message, or a sign-in.
 
+### Parts
+
+A part is a piece of a public page that is kept and rebuilt on its own, such as a list of the latest comments on an otherwise unchanging page:
+
+```blood
+r.shared_part("latest", "/_part/latest", LATEST, .{ reads: ["comments"] })   // in routes/web.blood
+body: [.Html(views.home.index()), .Inline(LATEST, [])]                       // in a page
+```
+
+`shared_parts` in `routes/web.blood` makes its markup. Like `data_pages` it has the database and is not told who is asking, so it may show only what everyone may see. The server joins the parts into the page per request, so the page needs no JavaScript and a part is rebuilt when its own `reads` change. `args` are the values of the `{...}` in the part's path; a part cannot hold another part, a route with middleware shows parts with `marrow.page_for_parts` (its handler needs `marrow.Pages`), and a page with one gets no file in `dist/static/`. At its own address a part is a page; asked for with a `Marrow-Part` header it is the bare markup, never indexed.
+
 ### Head metadata
 
 ```blood
 let head = marrow.Head { og_type: "article", image: "https://example.com/cover.png", twitter_card: "summary_large_image", json_ld: [std.json.encode(article)] }
-.Some(marrow.PublicPage { title: post.title, description: post.summary, canonical: url, head, body })
+.Some(marrow.PublicPage { title: post.title, description: post.summary, canonical: url, head, body: [.Html(body)] })
 ```
 
 `Meta` (for `marrow.page_with`) and `PublicPage` take the same `head`. Fields are the `og_*` and `twitter_*` tags, `image` and `image_alt`, `robots` and `json_ld`; an empty one writes nothing. Once an Open Graph field or `image` is set, `og:title` and `og:description` default to the page's; once a Twitter field is set, its title, description and image default to the Open Graph ones. Everything is escaped. A JSON-LD document goes in a `<script type="application/ld+json">` with `<`, `>` and `&` written as `\u003c` and the like, so a value cannot end the element; make it with `std.json.encode`, not by joining text. Give addresses in full: paths are not resolved. A public page's head is shared and cached like its body, so put nothing personal there. `title_template` (`"{title} - My Shop"`) builds the `<title>`, `icons` and `feeds` write `<link>` tags and `theme_color` its meta tag. There are no site-wide defaults: put them in a function that returns a `Head`.

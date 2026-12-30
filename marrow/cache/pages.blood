@@ -25,8 +25,54 @@ struct Kept {
     description: str
     canonical: str
     head: Head
-    body: str
-    tail: str
+    body: Vec<KeptPiece>
+}
+
+/// A `Piece` as it is stored: markup, or the part it names.
+@derive(std.Json)
+struct KeptPiece {
+    inline: bool
+    part: u32
+    args: Vec<str>
+    text: str
+}
+
+fn KeptPiece.piece(k: KeptPiece) -> Piece {
+    if k.inline { .Inline(k.part, k.args.clone()) } else { .Html(html.Html.raw_trusted(k.text.clone())) }
+}
+
+fn kept_pieces(body: Vec<Piece>) -> Vec<KeptPiece> {
+    let out: Vec<KeptPiece> = []
+    for piece in body {
+        match piece {
+            .Html(markup) => out.push(KeptPiece { inline: false, part: 0, args: [], text: html"${markup}".into_str() })
+            .Inline(id, args) => out.push(KeptPiece { inline: true, part: id, args: args.clone(), text: "" })
+        }
+    }
+    out
+}
+
+fn pieces(kept: Vec<KeptPiece>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for piece in kept { out.push(piece.piece()) }
+    out
+}
+
+fn pieces_size(kept: Vec<KeptPiece>) -> u64 {
+    let total: u64 = 0
+    for piece in kept {
+        total += piece.text.len()
+        for arg in piece.args { total += arg.len() }
+    }
+    total
+}
+
+/// Whether any piece holds a CSRF field, which belongs to one visitor.
+fn holds_token(kept: Vec<KeptPiece>) -> bool {
+    for piece in kept {
+        if piece.text.contains("name=\"_token\"") { return true }
+    }
+    false
 }
 
 struct Shelf {
@@ -119,7 +165,7 @@ pub fn PageCache.stamped(cache: PageCache, move response: http.Response) -> http
 /// `asset_response` for a server, with the same memory of file hashes.
 pub fn PageCache.asset_response(cache: PageCache, req: http.Request, move response: http.Response) -> http.Response needs { std.sys.Fs } { asset_headers(cache.assets, req, response) }
 
-fn Kept.size(k: Kept, key: str) -> u64 { key.len() + k.title.len() + k.description.len() + k.canonical.len() + k.head.size() + k.body.len() + k.tail.len() }
+fn Kept.size(k: Kept, key: str) -> u64 { key.len() + k.title.len() + k.description.len() + k.canonical.len() + k.head.size() + pieces_size(k.body) }
 
 fn Head.size(h: Head) -> u64 {
     let total = h.og_type.len() + h.og_title.len() + h.og_description.len() + h.og_url.len() + h.og_site_name.len() + h.og_locale.len() + h.image.len() + h.image_alt.len()
@@ -129,13 +175,11 @@ fn Head.size(h: Head) -> u64 {
 }
 
 fn Kept.page(kept: Kept) -> PublicPage {
-    PublicPage { title: kept.title.clone(), description: kept.description.clone(), canonical: kept.canonical.clone(), head: kept.head.clone(), body: html.Html.raw_trusted(kept.body.clone()), tail: html.Html.raw_trusted(kept.tail.clone()) }
+    PublicPage { title: kept.title.clone(), description: kept.description.clone(), canonical: kept.canonical.clone(), head: kept.head.clone(), body: pieces(kept.body) }
 }
 
 fn kept_from(stamp: str, made: i64, page: PublicPage) -> Kept {
-    let body = html"${page.body}".into_str()
-    let tail = html"${page.tail}".into_str()
-    Kept { stamp: stamp.clone(), made, title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), head: page.head.clone(), body, tail }
+    Kept { stamp: stamp.clone(), made, title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), head: page.head.clone(), body: kept_pieces(page.body) }
 }
 
 /// What a lookup finds: the page, a file of the build to read it from, or
@@ -188,7 +232,7 @@ fn PageCache.get(cache: PageCache, key: str, stamp: str, max_age: i64, now: i64)
 /// the build rendered stays among the build's pages, while there is room.
 priv fn PageCache.put(cache: PageCache, key: str, stamp: str, made: i64, page: PublicPage) {
     let kept = kept_from(stamp, made, page)
-    if key.len() > MAX_KEY_BYTES || kept.body.contains("name=\"_token\"") || kept.tail.contains("name=\"_token\"") { return }
+    if key.len() > MAX_KEY_BYTES || holds_token(kept.body) { return }
     let size = kept.size(key)
     if size > MAX_PAGE_BYTES || size > cache.limits.bytes || cache.limits.pages == 0 { return }
     std.sync.Mutex.with(cache.shelf, |mut s: Shelf| {
@@ -240,12 +284,19 @@ priv fn cache_key(v: Visit) -> str {
 fn PageCache.fetch(cache: PageCache, visit: Visit, policy: PagePolicy) -> Option<PublicPage> needs { Pages, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     let key = cache_key(visit)
     let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let data = policy.kind == .Data
+    let data = policy.kind == .Data || policy.kind == .SharedPart
     // With no stamp (a busy database, say) the page is built and not kept.
     let stamp = if data { cache.stamp(policy.reads) } else { "fixed" }
     let max_age = if data { policy.max_age } else { 0 }
     if !stamp.is_empty() && cache.get(key, stamp, max_age, now) is .Some(page) { return .Some(page) }
-    let made = if data { Pages.data(visit)? } else { Pages.fixed(visit) }
+    let made: Option<PublicPage> = match policy.kind {
+        .SharedPart => match Pages.part(visit)? {
+            .Some(shown) => .Some(PublicPage { title: "", head: Head { robots: "noindex" }, body: [.Html(shown)] })
+            .None => .None
+        }
+        .Data => Pages.data(visit)?
+        _ => Pages.fixed(visit)
+    }
     match made {
         .Some(page) => {
             // A page that wrote, or raced a write, is shown but not kept.
@@ -388,7 +439,7 @@ pub fn check_page_reads(r: Routes) needs { sql.Db } fails { sql.Error, BuildRefu
     defer { PageCache.close(move cache) }
     let versions: Option<Versions> = .None
     for route in r.list {
-        if route.kind != .Data || route.reads.is_empty() { continue }
+        if (route.kind != .Data && route.kind != .SharedPart) || route.reads.is_empty() { continue }
         if versions is .None { versions = .Some(cache.versions()?) }
         let .Some(known) = versions else { return }
         for read in route.reads {
