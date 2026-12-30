@@ -1,0 +1,171 @@
+namespace routes
+
+/// Route ids. Each resource takes ten.
+const HOME: u32 = 0
+const HEALTH: u32 = 1
+pub const API_ME: u32 = 2
+const ABOUT: u32 = 3
+/// The buttons of a record page, which `make:resource` fills in below.
+const CONTROLS: u32 = 4
+const CHIRPS: u32 = 10
+// marrow:ids
+
+/// Every URL the application answers, by name.
+pub fn table() -> marrow.Routes {
+    let r = marrow.Routes.new()
+    r.get("home", "/", HOME)
+    r.get("health", "/up", HEALTH)
+    // The JSON API (routes/api.blood). "token" asks for a bearer token; a
+    // route left out of this group is open to anyone.
+    let api = marrow.Routes.new()
+    api.get("me", "/me", API_ME)
+    r.group("/api", "api.", ["token"], api)
+    // Public pages are opt-in. They are served from `fixed_pages` or
+    // `data_pages` below, never from `dispatch`: the part everyone sees is
+    // kept, and each visitor's menu and message are added per request.
+    r.fixed_page("home")
+    r.personal_part("record.controls", "/_part/controls/{resource}/{id}", CONTROLS)
+    r.get("about", "/about", ABOUT)
+    r.fixed_page("about")
+    r.resource("chirps", "/chirps", CHIRPS)
+    // Writes ask for a signed-in user by themselves; reading does here too.
+    r.protect("chirps.index", "auth")
+    r.protect("chirps.show", "auth")
+    // marrow:routes
+    marrow.mount_packages(mut r, bootstrap.packages())
+    r
+}
+
+/// The scopes an API token can be limited to: `/tokens` offers them and
+/// `POST /api/tokens` accepts them. `make:resource ... api` adds its own.
+pub fn token_scopes() -> Vec<str> {
+    let scopes: Vec<str> = []
+    // marrow:scopes
+    scopes
+}
+
+/// The path of a named route.
+pub fn url(name: str, args: [str]) -> str { table().url(name, args) }
+
+pub fn web(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    marrow.auth_routes(mut b)?
+    table().register(mut b)?
+}
+
+/// `built` is `table()`, which app.blood builds once.
+///
+/// Runs the route's middleware, then its handler, then the middleware again on
+/// the way out: `middleware.after`, last first, for each that let the request
+/// through. They also see an error status from a refusal or an `abort`, but not
+/// a failed database query.
+pub fn dispatch(req: http.Request, mut session: marrow.Session, built: marrow.Routes) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort, std.sys.IoError, std.os.Errno } {
+    let names = built.middleware(req.route_id())
+    let passed: u64 = 0
+    let refused: Option<http.Response> = .None
+    for name in names {
+        refused = middleware.run(name, req, mut session)?
+        if refused is .Some(_) { break }
+        passed += 1
+    }
+    let response = match refused {
+        .Some(refusal) => refusal
+        .None => try { answer(req, mut session, built)? } catch {
+            marrow.Abort { status, message, errors, failure } => session.failed_page(req, status, message, errors, failure)
+            e => { fail e }
+        }
+    }
+    let public = marrow.is_public(response)
+    while passed > 0 {
+        passed -= 1
+        response = middleware.after(names[passed], req, mut session, response)?
+    }
+    marrow.no_wider_cache(public, response)
+}
+
+/// The handler of the request's route. A handler may use what `needs` and
+/// `fails` name here, such as `marrow.upload` with `marrow.store_upload`.
+fn answer(req: http.Request, mut session: marrow.Session, built: marrow.Routes) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort, std.sys.IoError, std.os.Errno } {
+    if built.redirected(req) is .Some(moved) { return moved }
+    if req.route_id() == HEALTH { return home.up()? }
+    if marrow.action(req, CHIRPS) is .Some(action) {
+        // Under another record, as `/posts/{post}/chirps/{id}`, only that
+        // record's own may be reached; a list or a new record there is yours to write.
+        if action is .Index | .Create | .Store {
+            marrow.within(built.parents(req, false), [])?
+        } else {
+            models.Chirp.placed(marrow.record_id(req), built.parents(req, true))?
+        }
+        return match action {
+            .Index => chirps.index(marrow.query_value(req, "page"), mut session)?
+            .Create => chirps.create(req, mut session)?
+            .Store => chirps.store(req, mut session)?
+            .Show(id) => {
+                let record = models.Chirp.viewable(id, marrow.current_user(session)?)?
+                chirps.show(record, mut session)?
+            }
+            .Edit(id) => {
+                let record = models.Chirp.changeable(id, marrow.current_user(session)?)?
+                chirps.edit(record, mut session)
+            }
+            .Update(id) => {
+                let record = models.Chirp.changeable(id, marrow.current_user(session)?)?
+                chirps.update(record, req, mut session)?
+            }
+            .Destroy(id) => {
+                let record = models.Chirp.deletable(id, marrow.current_user(session)?)?
+                chirps.destroy(record, mut session)?
+            }
+        }
+    }
+    // marrow:dispatch
+    if bootstrap.answer(req, mut session)? is .Some(response) { return response }
+    fail marrow.Abort { status: 404 }
+}
+
+/// Public pages that depend only on their address. No `needs`: the compiler
+/// stops these from reading the database, the clock or anything else.
+pub fn fixed_pages(visit: marrow.Visit) -> Option<marrow.PublicPage> {
+    if visit.route == HOME { return .Some(home.show()) }
+    if visit.route == ABOUT { return .Some(about.show()) }
+    .None
+}
+
+/// Public pages that also read the database, marked with
+/// `r.data_page("name", .{ reads: ["posts"], vary: ["q"] })`. They get no session, so they cannot show
+/// anything that depends on who is asking. Kept until a table they read changes.
+pub fn data_pages(visit: marrow.Visit) -> Option<marrow.PublicPage> needs { sql.Db } fails { sql.Error } {
+    // marrow:pages
+    .None
+}
+
+/// Pieces of pages kept and rebuilt on their own, marked with
+/// `r.shared_part("latest", "/_part/latest", LATEST, .{ reads: ["posts"] })` and
+/// joined into a page with `.Inline(LATEST, [])`. Like `data_pages`, they are
+/// not told who is asking.
+pub fn shared_parts(visit: marrow.Visit) -> Option<html.Html> needs { sql.Db } fails { sql.Error } {
+    .None
+}
+
+/// The pieces of pages that depend on who is asking, marked with
+/// `r.personal_part("menu", "/_part/menu", MENU)` and put into a page with
+/// `marrow.lazy(url("menu", []))` or `.Inline(MENU, [])`. Never stored.
+pub fn personal_parts(visit: marrow.Visit, viewer: marrow.Viewer) -> Option<html.Html> needs { sql.Db } fails { sql.Error } {
+    // marrow:own
+    .None
+}
+
+/// Which records of a data route with `{...}` `./app build` renders ahead, as
+/// `if route == POSTS_SHOW { return ids.. }`, each the values of those parts.
+/// The others are built when first asked for.
+pub fn page_paths(route: u32) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    []
+}
+
+/// The paths of the chirps routes.
+pub fn chirps_index_url() -> str { url("chirps.index", []) }
+pub fn chirps_create_url() -> str { url("chirps.create", []) }
+pub fn chirps_store_url() -> str { url("chirps.store", []) }
+pub fn chirps_show_url(id: i64) -> str { url("chirps.show", ["$id"]) }
+pub fn chirps_edit_url(id: i64) -> str { url("chirps.edit", ["$id"]) }
+pub fn chirps_update_url(id: i64) -> str { url("chirps.update", ["$id"]) }
+pub fn chirps_destroy_url(id: i64) -> str { url("chirps.destroy", ["$id"]) }
