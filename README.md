@@ -1168,7 +1168,7 @@ pub fn admins() -> marrow.Guard { marrow.Guard.new("admin", "admins", "/admin/lo
 
 // database/migrations.blood: unused versions of your own.
 all.append_move(marrow.second_guard_migrations(40))
-all.push(admins().migration(42))
+all.push(admins().migration(43))
 
 // A seeder or console command.
 let _ = admins().create("Grace", "grace@example.com", password, config.hashing)?
