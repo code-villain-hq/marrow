@@ -515,7 +515,7 @@ Certificates are always checked. `starttls` fails when the server does not offer
 
 With a mail server set, `serve` and `queue:work` need `APP_KEY` and refuse to start on a `MAIL_` setting that cannot work, before any job loses a try. Queued mail and notifications are encrypted with `APP_KEY` in the `jobs` table; keys in `APP_PREVIOUS_KEYS` still open them, and jobs queued before an upgrade are delivered as they are. Without a key they are stored in the clear with a warning.
 
-A message is from `MAIL_FROM_ADDRESS` unless it sets its own `from` (`from: "Billing <billing@example.com>"`), which the server is then told too, so it must be an address your server lets you send as. Never take it from a visitor; put theirs in `reply_to`. `marrow.send_mail(mail, true, 3600)` queues a message to be delivered no sooner than an hour from now. Printed mail is not delayed.
+A message is from `MAIL_FROM_ADDRESS` unless it sets its own `from` (`from: "Billing <billing@example.com>"`), which the server is then told too, so it must be an address your server lets you send as. Never take it from a visitor; put theirs in `reply_to`. `marrow.send_mail(mail, true, 3600)` queues a message to be delivered no sooner than an hour from now. Printed mail is not delayed. `marrow.queue_mail(mail, marrow.JobOptions { queue: "mail", tries: 5 })` queues one with a named queue, tries, backoff or a timeout of its own.
 
 A 5xx reply fails the job at once (`queue:retry` gives its tries back). A 4xx reply or a network error is tried again after 10 seconds, then 60. Every message has `Date` and a `Message-ID` that is the same on each try.
 
@@ -563,7 +563,7 @@ Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `ca
 
 **Prefixes.** `marrow.prefixed_cache("shop:")` has `put`, `get`, `many`, `decrement`, `remember`, `flush` and the rest, under that prefix; its `flush` removes only its own entries. There is no app-wide prefix setting: each app keeps its cache in its own database.
 
-**Upkeep.** `marrow cache:clear [--prefix=P]` (or `cache_flush`) empties the cache. Held locks (`lock`, unique jobs, `without_overlapping`, scheduled tasks), what running jobs asked of the queue, a `queue:restart`, paused queues and a `schedule:interrupt` stay; rate limits are in another table and are not touched. Expired entries are never read but stay in the table until `cache:prune` (or `cache_prune`) deletes them: run it from cron, or call `marrow.cache_prune` in a scheduled task. **Apps made earlier** add the two commands by copying the `cache:clear` branch from `starter/main.blood`.
+**Upkeep.** `marrow cache:clear [--prefix=P]` (or `cache_flush`) empties the cache; with `-q` it and `cache:prune` print nothing. Held locks (`lock`, unique jobs, `without_overlapping`, scheduled tasks), what running jobs asked of the queue, a `queue:restart`, paused queues and a `schedule:interrupt` stay; rate limits are in another table and are not touched. Expired entries are never read but stay in the table until `cache:prune` (or `cache_prune`) deletes them: run it from cron, or call `marrow.cache_prune` in a scheduled task. **Apps made earlier** add the two commands by copying the `cache:clear` branch from `starter/main.blood`.
 
 **Stale-while-revalidate.** `marrow.cache_flexible("stats", 60, 600, || -> i64 { count() })` keeps a value for ten minutes and calls it fresh for one. After that, one caller makes it again while the others still get the old one. Unlike Laravel, that caller waits for it: Blood cannot run work after a response. `cache_try_flexible("stats", 60, 600, { => try count() })` takes a `make` that can fail: with nothing kept the failure is returned, and when a stale value cannot be made again that caller gets the old one and the failure is printed (the error type needs `@derive(Show)`).
 
@@ -573,7 +573,7 @@ Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `ca
 
 ## Notifications
 
-`marrow.notify(user_id, message, url)` stores one for the `/notifications` page, which links `url` only when it is a path of this site (one leading `/`, no backslash or control character); `unread_count`, `mark_read` and `mark_all_read` go with it. The page shows 50 at a time, with links to older ones (`?page=2`); a screen of your own has them in `screen.newer` and `screen.older`. In your code `marrow.notifications_for(user_id)` is the latest 50, `notifications_for(user_id, page, per_page)` any page, and `notification_page(user_id, asked)` also says whether an older one follows. To queue it, with mail alongside (needs `queue:work`):
+`marrow.notify(user_id, message, url)` stores one for the `/notifications` page, which links `url` only when it is a path of this site (one leading `/`, no backslash or control character); `unread_count`, `mark_read` and `mark_all_read` go with it. The page shows 50 at a time, with links to older ones (`?page=2`); a screen of your own has them in `screen.newer` and `screen.older`. In your code `marrow.notifications_for(user_id)` is the latest 50, `notifications_for(user_id, page, per_page)` any page, and `notification_page(user_id, asked)` also says whether an older one follows. `delete_notification(user_id, id)`, `delete_read_notifications(user_id)` and `delete_notifications(user_id)` remove them. To queue it, with mail alongside (needs `queue:work`):
 
 ```blood
 marrow.queue_notification(user.id, marrow.Notice {
@@ -600,6 +600,8 @@ fn listeners(event: Event) -> Vec<marrow.Listener> {
     }
 }
 ```
+
+`marrow make:event Shipped` adds a variant, its empty list and its `event:list` row, and `marrow make:listener thank Shipped` a listener in `events/` that hears it (without an event name, list it yourself).
 
 `events.dispatch(events.Event.Shipped { order })?` takes the listeners in order. One added with `marrow.listener` runs at once, and the first failure stops the rest and comes back to the caller. One added with `marrow.queued_listener` becomes a job of its own, run by `queue:work` with the delay, tries, backoff and queue given (it needs `queue_migrations`). `listeners` receives the event, so it can leave one out for some events.
 
@@ -1515,7 +1517,7 @@ let found = models.Note.find(note.id)?
 
 - `table()`, `query()`, `find(id)` (an `Option`), `all()` (by id), `create(record)` (returns the row made), `update(record)` and `delete(id)` (both return how many rows).
 - The table is the struct's name in snake case and plural (`Note` is `notes`); `@marrow.Model(table: "people")` on the struct names another.
-- It needs `id: i64`. Every other field is a column of the same name, or the one `@sql.Row(column: "..")` names (`id`, the timestamps and `deleted_at` too); a `bool` is an integer column, as Marrow's migrations make it. A `sql.Row` written by hand must list in `columns()` one column for each field, in order.
+- It needs `id: i64` or `id: str`. A text id (a UUID, a ULID, a code) is the record's own: `create` keeps it, and an empty one gets a version 7 UUID. Every other field is a column of the same name, or the one `@sql.Row(column: "..")` names (`id`, the timestamps and `deleted_at` too); a `bool` is an integer column, as Marrow's migrations make it. A `sql.Row` written by hand must list in `columns()` one column for each field, in order.
 - `id`, `created_at`, `updated_at` and `deleted_at` are never written from the record, so the last three need a database default or `null`. `update` sets `updated_at`.
 - A `deleted_at` field makes the model soft-deleting: `delete` marks the row, and `query`, `find`, `all` and `update` leave it out. `query().with_trashed()` reads it.
 - No hooks, policies, validation or `fillable` list run, and there are no relationships. A struct with its own function of one of these names cannot derive it.
@@ -1536,7 +1538,8 @@ let _ = marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabl
 - Look: `to_sql()` gives the statement and its bound values without running it.
 - Long lists: `where_in` and relation loads send each number or text once, and 500 or more of them as one JSON value, which SQLite looks up (`json_each`) where it would compare every row with each placeholder. `marrow.Postgres` turns it back into placeholders; on `sql.pg` without it such a query fails. A list in your own `sql"..."` is sent as it is.
 - Run: `all`, `first`, `count`, `exists`, `sum`, `min`, `max`, `avg`. Aggregates ignore `take` and `skip`; all but `count` and `exists` are `.None` over no values.
-- `marrow.upsert` needs a unique index or primary key on the columns it matches, and every required column in the row.
+- `order_by_raw(sql.frag("length(title)"))` sorts by an expression, and `in_random_order()` shuffles.
+- `marrow.upsert` needs a unique index or primary key on the columns it matches, and every required column in the row. `marrow.upsert_all(table, unique_by, rows, ["price"])` writes many rows in one statement; the columns listed last (for `upsert` too) are the only ones an existing row takes.
 
 **Grouping.** Conditions all have to hold. `or_where` keeps the rows that the conditions so far keep and also those its own conditions keep, and `where_group` adds several as one:
 
@@ -1753,6 +1756,7 @@ marrow.alter_table("posts").foreign("user_id", "users").cascade_on_delete().chec
 marrow.alter_table("posts").drop_foreign("user_id").drop_check("posts_rank_positive").drop_unique("slug").build()
 ```
 
+- A key that is not a numbered `id`: `references_uuid(column, table)` and `references_text(column, table, "code")` make a column of that type that cascades, and `foreign(column, table, "code")` points a column you have at it.
 - Also `primary(columns)`, `drop_primary`, `index`, `drop_index(name)`. After `references` or `foreign`: `cascade_on_delete`, `restrict_on_delete`, `null_on_delete`, `no_action_on_delete`, and the `_on_update` four.
 - These, and `change`, need `marrow.migrate` (also in your tests); `sql.migrate` refuses them. On SQLite the table is made again from its definition, keeping rows, ids, indexes, triggers and views, in one transaction; a row that breaks a new constraint fails the migration and changes nothing. Foreign keys are off during such a migration and checked at its end, so a `DELETE` in it does not cascade and fails it instead.
 - `drop_column` refuses while an index or unique constraint covers the column: drop that first.
@@ -2168,7 +2172,8 @@ let result = marrow.Process.new("git", ["log", "-1"]).in_dir(repo).timeout(30).r
 
 `with_header`, `with_token`, `with_basic_auth` and `accept_json` set a header, replacing one of the same name.
 
-- `marrow.Http` returns Blood's `http.ClientResponse` (`is_ok`, `text`, `json<T>`, `header`, `filter_status_ok`). It times out after 30 seconds and retries only methods safe to repeat unless told otherwise. It follows redirects: to another scheme, host or port only a GET or HEAD goes on, without your headers or body, and another method gets the 3xx answer back. A full address ignores `base_url` but is still sent your token, so never pass one a visitor chose. No multipart, pools or response streaming; use `http.Client` itself for those.
+- `marrow.Http` returns Blood's `http.ClientResponse` (`is_ok`, `text`, `json<T>`, `header`, `filter_status_ok`). It times out after 30 seconds and retries only methods safe to repeat unless told otherwise. It follows redirects: to another scheme, host or port only a GET or HEAD goes on, without your headers or body, and another method gets the 3xx answer back. A full address ignores `base_url` but is still sent your token, so never pass one a visitor chose. No pools or response streaming; use `http.Client` itself for those.
+- `attach(field, bytes, filename, content_type)` sends files as `multipart/form-data`, with the fields of `form`: `marrow.Http.new().attach("photo", std.sys.Fs.read(path)?, "me.png", "image/png").post(url)?`. A `json` or `body` set as well is not sent.
 - Calls need `http.Client` and `std.sys.Clock`. New apps provide the client at their root (earlier ones add it): `provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live }`. `http.Client.Live` refuses `http://` and private addresses; for a service on your own network use `http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })`, and never for addresses users supply.
 - `marrow.Process` passes each argument as it is, with no shell. It stops a program after 60 seconds. `environment(pairs)` replaces the whole environment; without it the program inherits yours, secrets included. No input pipe, pools or background processes.
 
@@ -2219,7 +2224,7 @@ let _ = marrow.client().acting_as(1)
 
 ### Database, time and fakes
 
-- Rows: `database_has`, `database_missing`, `database_count` and `assert_database_has`, `assert_database_missing`, `assert_database_count`, `assert_database_empty`, `assert_model_exists(table, id)`, `assert_model_missing`, `assert_soft_deleted(table, row)`, `assert_not_soft_deleted` (each needs `?`).
+- Rows: `database_has`, `database_missing`, `database_count` and `assert_database_has`, `assert_database_missing`, `assert_database_count`, `assert_database_empty`, `assert_model_exists(table, id)`, `assert_model_missing` (the id a number or text, and a third argument names a key other than `id`), `assert_soft_deleted(table, row)`, `assert_not_soft_deleted` (each needs `?`).
 - Time: `provide { marrow.TestTime(start), .. }` is a clock that stands still at `start` (seconds since 1970). `marrow.TimeControl.travel(seconds)` and `travel_to(seconds)` move it, sleeps pass at once, and `assert_slept(seconds)` and `assert_never_slept` check them. SQL's `CURRENT_TIMESTAMP` does not move.
 - Programs: `provide { marrow.FakeProcess }`, then `marrow.ProcessFake.respond("git log *", 0, "output", "")`, `refuse_strays()`, `assert_ran("git", ["log"])`, `assert_ran_times`, `assert_ran_matching`, `assert_not_ran`, `assert_nothing_ran`.
 - Outgoing HTTP: `provide { http.Client.Stub(http.ClientStubConfig.empty()), .. }`, answer with `http.ClientStubCtrl.on_get(path, status, body)` and friends, and check with `assert_http_sent(method, url)`, `assert_http_not_sent`, `assert_http_sent_where`, `assert_http_sent_count`, `assert_nothing_sent_over_http`. `*` in a URL stands for any text.
@@ -2380,6 +2385,8 @@ Run in the app's folder. None overwrites a file, and a name is lowercase letters
 | Command | Makes |
 |---|---|
 | `marrow make:job send_report` | `jobs/send_report.blood` and its line in `jobs/handle.blood`; a job may read the database, send mail (`marrow.user_by_id(record.user_id)` gives the owner's address) and use files |
+| `marrow make:event OrderShipped` | the variant, listener list and `event:list` row in `events/listeners.blood` |
+| `marrow make:listener send_receipt OrderShipped` | `events/send_receipt.blood`, its branch of `listen` and its place in the event's list |
 | `marrow make:mail welcome` | `mail/welcome.blood`: `mail.welcome(address)` returns a `marrow.Mail` |
 | `marrow make:policy reports.view` | an ability in `policies/`, defined in `http/abilities.blood` |
 | `marrow make:route posts.archive '/posts/{year:integer}/{slug}'` | a route in `routes/web.blood` and `http/handlers/posts_archive.blood` |

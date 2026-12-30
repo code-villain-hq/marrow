@@ -477,6 +477,10 @@ A SIGTERM sent after "warmed" but before the server listens ends the process wit
 
 On a new SQLite file, servers started at the same moment could all stop after five seconds with `Error.Busy`. In `main.blood`, in the `serve` branch, copy the two lines with `marrow.start_again` from `starter/main.blood` to just before the `provide` block that migrates.
 
+## `make:event` and `make:listener`
+
+They write above four comments in `events/listeners.blood`: `// marrow:events` as the last line of `enum Event`, `// marrow:listeners` as the last of the `match` in `listeners`, `// marrow:listen` before the `abort` in `listen`, and `// marrow:list` in `list`, which builds its rows with `all.push`. Copy those from `starter/events/listeners.blood`; its `list` also shows the listeners of sign-ins.
+
 ## Flags switched off
 
 `feature:off` now overrides stored per-scope values and resolvers. A flag that an app switched off earlier, and gave to some users with `activate_feature`, is off for them too: run `feature:on name` or `feature:purge name`.

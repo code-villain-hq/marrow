@@ -457,6 +457,7 @@ pub enum Event {
     Noted { message: str }
     /// What the sign-in pages or a sign-in by API did: see `heard`.
     Auth { happened: marrow.AuthEvent }
+    // marrow:events
 }
 
 /// Each event's listeners, in the order they run. `marrow.queued_listener`
@@ -466,12 +467,17 @@ fn listeners(event: Event) -> Vec<marrow.Listener> {
         .Noted { .. } => [marrow.listener("log")]
         // Name your listeners of sign-ins here, as `marrow.listener("audit")`.
         .Auth { .. } => []
+        // marrow:listeners
     }
 }
 
-/// What `event:list` shows. Add each new event here.
+/// What `event:list` shows. Add each new event here, as `make:event` does.
 pub fn list() -> Vec<(str, Vec<marrow.Listener>)> {
-    [("Noted", listeners(.Noted { message: "" }))]
+    let all: Vec<(str, Vec<marrow.Listener>)> = []
+    all.push(("Noted", listeners(.Noted { message: "" })))
+    all.push(("Auth", listeners(.Auth(.Registered { user: 0 }))))
+    // marrow:list
+    all
 }
 
 /// Runs one listener. Add what listeners need to these rows and to `run_queued`.
@@ -480,6 +486,7 @@ fn listen(name: str, event: Event) needs { std.sys.Stdio } fails { marrow.Abort 
         std.sys.Stdio.eprintln(message)
         return
     }
+    // marrow:listen
     marrow.abort(500, "no listener is named $name")?
 }
 
@@ -7064,16 +7071,27 @@ pub fn build_identity() -> str needs { std.sys.Env, std.sys.Fs } {
         File { path: "vendor/marrow/cache/commands.blood", text: r##"namespace marrow
 
 /// The commands about the application cache: `cache:clear [--prefix=P]` and
-/// `cache:prune`. Prints what was removed and what was kept. Anything else
-/// after the name fails, so a mistyped flag never clears everything.
+/// `cache:prune`. Prints what was removed and what was kept, unless `-q`; `-n`
+/// is taken and changes nothing, as neither asks. Anything else after the name
+/// fails, so a mistyped flag never clears everything.
 pub fn cache_command(args: Vec<str>) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.Malformed } {
-    let command = args.get_cloned(0) ?? ""
-    if command == "cache:prune" && args.len() == 1 {
-        std.sys.Stdio.eprintln("${cache_prune()?} expired cache row(s) removed")
-    } else if command == "cache:clear" && args.len() <= 2 {
+    let quiet = false
+    let line: Vec<str> = []
+    for arg in args {
+        if arg == "-q" || arg == "--quiet" {
+            quiet = true
+        } else if arg != "-n" && arg != "--no-interaction" {
+            line.push(arg.clone())
+        }
+    }
+    let command = line.get_cloned(0) ?? ""
+    if command == "cache:prune" && line.len() == 1 {
+        let removed = cache_prune()?
+        if !quiet { std.sys.Stdio.eprintln("$removed expired cache row(s) removed") }
+    } else if command == "cache:clear" && line.len() <= 2 {
         let prefix = ""
-        if args.len() == 2 {
-            let flag = args[1].clone()
+        if line.len() == 2 {
+            let flag = line[1].clone()
             if !flag.starts_with("--prefix=") || flag == "--prefix=" { fail std.Malformed { at: 1 } }
             let parts = flag.split("=")
             prefix = parts[1].clone()
@@ -7082,8 +7100,10 @@ pub fn cache_command(args: Vec<str>) needs { sql.Db, std.sys.Clock, std.sys.Stdi
         let cleared = flush_entries(prefix)?
         let now = now_seconds()
         let locks = sql"SELECT COUNT(*) FROM cache WHERE substr(key, 1, 12) = 'marrow_lock:' AND expires > $now AND substr(key, 1, length($prefix)) = $prefix".scalar<i64>()?
-        std.sys.Stdio.eprintln("$cleared cache entr(ies) cleared")
-        std.sys.Stdio.eprintln("kept $locks held lock(s), with queue signals; rate limits are not part of the cache")
+        if !quiet {
+            std.sys.Stdio.eprintln("$cleared cache entr(ies) cleared")
+            std.sys.Stdio.eprintln("kept $locks held lock(s), with queue signals; rate limits are not part of the cache")
+        }
     } else {
         fail std.Malformed { at: 1 }
     }
@@ -12121,6 +12141,16 @@ pub struct Http {
     priv follow: bool = true
     priv kind: str = ""
     priv text: str = ""
+    priv fields: Vec<(str, str)> = []
+    priv files: Vec<FilePart> = []
+}
+
+/// One file of a multipart request.
+struct FilePart {
+    name: str
+    filename: str
+    kind: str
+    contents: Vec<u8>
 }
 
 pub fn Http.new() -> Http { Http {} }
@@ -12207,7 +12237,52 @@ pub fn Http.form(move h: Http, fields: [(str, str)]) -> Http {
         text.push("=")
         std.enc.push_percent(mut text, pair.1, .Form)
     }
-    h.body("application/x-www-form-urlencoded", text)
+    for pair in fields { h.fields.push((pair.0.clone(), pair.1.clone())) }
+    let formed = h.body("application/x-www-form-urlencoded", text)
+    formed.kind = "form"
+    formed
+}
+
+/// Sends `contents` as the file field `name`, which makes the request
+/// `multipart/form-data`: Laravel's `attach`. Call it once for each file. The
+/// fields of `form` go with the files; a `json` or `body` set as well is not
+/// sent. Without a `filename` the part is an ordinary field.
+///
+///     marrow.Http.new().attach("photo", std.sys.Fs.read(path)?, "me.png", "image/png").post(url)?
+pub fn Http.attach(move h: Http, name: str, move contents: Vec<u8>, filename: str = "", content_type: str = "") -> Http {
+    h.files.push(FilePart { name: name.clone(), filename: filename.clone(), kind: content_type.clone(), contents })
+    h
+}
+
+/// The multipart body and its boundary, which is a digest of what it holds, so
+/// that no file can hold it.
+fn Http.parts(h: Http) -> (str, Vec<u8>) {
+    let held = std.bytes.Bytes.new()
+    for pair in h.fields {
+        held.push_str(pair.0)
+        held.push_str(pair.1)
+    }
+    for file in h.files {
+        held.push_str(file.name)
+        held.push_str(file.filename)
+        held.push_bytes(file.contents.view_of())
+    }
+    let digest = std.crypto.hkdf_sha256_extract("marrow/multipart", held.view_of())
+    let boundary = "marrow-${std.enc.hex_str(digest[0..16])}"
+    let out = std.bytes.Bytes.new()
+    for pair in h.fields {
+        out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"${part_name(pair.0)}\"\r\n\r\n${pair.1}\r\n")
+    }
+    for file in h.files {
+        out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"${part_name(file.name)}\"")
+        if !file.filename.is_empty() { out.push_str("; filename=\"${part_name(file.filename)}\"") }
+        if !file.kind.is_empty() { out.push_str("\r\nContent-Type: ${file.kind}") }
+        out.push_str("\r\n\r\n")
+        out.push_bytes(file.contents.view_of())
+        out.push_str("\r\n")
+    }
+    out.push_str("--$boundary--\r\n")
+    (boundary, std.bytes.Bytes.into_vec(move out))
 }
 
 /// The address a path leads to, with the query parameters.
@@ -12247,14 +12322,28 @@ fn Http.build(h: Http, method: http.Method, url: str, headers: bool, body: bool)
     for pair in h.headers {
         let name = std.text.ascii_lower_str(pair.0)
         // These describe a body that is not being sent.
-        if !headers || (!body && !h.kind.is_empty() && (name == "content-type" || name == "content-length" || name == "content-encoding")) { continue }
+        let describes = name == "content-type" || name == "content-length" || name == "content-encoding"
+        if !headers || (!body && (!h.kind.is_empty() || !h.files.is_empty()) && describes) || (!h.files.is_empty() && describes) { continue }
         try { request.headers.append(pair.0, pair.1)? } catch {
             err => fail http.ClientError.Request { method, url: url.clone(), kind: .InvalidHeader { err } }
         }
     }
-    if body && h.kind == "json" {
+    if body && !h.files.is_empty() {
+        let (boundary, data) = h.parts()
+        for file in h.files {
+            // A type that would add a line is refused, as a header is.
+            let checked = http.ClientHeaders.new()
+            try { checked.append("content-type", file.kind)? } catch {
+                err => fail http.ClientError.Request { method, url: url.clone(), kind: .InvalidHeader { err } }
+            }
+        }
+        try { request.headers.append("content-type", "multipart/form-data; boundary=$boundary")? } catch {
+            err => fail http.ClientError.Request { method, url: url.clone(), kind: .InvalidHeader { err } }
+        }
+        request = request.with_bytes_body(data)
+    } else if body && h.kind == "json" {
         request = request.with_json_body(h.text)
-    } else if body && h.kind == "text" {
+    } else if body && (h.kind == "text" || h.kind == "form") {
         request = request.with_text_body(h.text)
     }
     let ms = (if h.seconds < 1 { 1 } else { h.seconds }).to_u64() * 1000
@@ -18415,7 +18504,7 @@ fn plain(changes: KeyChanges<i64>) -> Changes {
 // Reads and writes for a model written by hand, as Laravel Rust derives them on
 // the model's struct. Generated apps write their own, with hooks and policies.
 
-/// `@derive(sql.Row, marrow.Model)` on a struct with an `id: i64` writes its
+/// `@derive(sql.Row, marrow.Model)` on a struct with an `id` of `i64` or `str` writes its
 /// `table`, `query`, `find`, `all`, `create`, `update` and `delete`:
 ///
 ///     @derive(sql.Row, marrow.Model)
@@ -18439,9 +18528,12 @@ fn plain(changes: KeyChanges<i64>) -> Changes {
 /// `updated_at`. A field `deleted_at` makes the model soft-deleting: `delete`
 /// marks the row and `query`, `find`, `all` and `update` leave it out.
 ///
+/// A text `id` (a UUID, a ULID, a code) is the record's own: `create` keeps it,
+/// and an empty one gets a version 7 UUID, as Laravel's `HasUuids`.
+///
 /// No hooks, policies or fillable lists run. A struct that has its own function
 /// of one of these names cannot derive this.
-@deriver(derive_model, uses: [model_table, model_column, model_query, model_find, model_all, model_create, model_update, model_delete, model_value, Select, sql.Db, sql.Row, std.Option, std.Vec], outputs: ["fn {T}.table", "fn {T}.query", "fn {T}.find", "fn {T}.all", "fn {T}.create", "fn {T}.update", "fn {T}.delete"], attrs: ModelOptions)
+@deriver(derive_model, uses: [model_table, model_column, model_query, model_find, model_all, model_create, model_create_keyed, model_update, model_delete, model_value, Select, sql.Db, sql.Row, std.Option, std.Vec], outputs: ["fn {T}.table", "fn {T}.query", "fn {T}.find", "fn {T}.all", "fn {T}.create", "fn {T}.update", "fn {T}.delete"], attrs: ModelOptions)
 pub trait Model {}
 
 /// The keys of `@marrow.Model(..)`.
@@ -18465,8 +18557,8 @@ pub fn model_query(table: str, key: str, gone: str, stamp: str = "") -> Select {
     if gone.is_empty() { q } else { q.gone_in(gone).soft_deleting() }
 }
 
-pub fn model_find<T: sql.Row>(table: str, key: str, gone: str, id: i64) -> Option<T> needs { sql.Db } fails { sql.Error } {
-    model_query(table, key, gone).where_eq(key, id).first<T>()?
+pub fn model_find<T: sql.Row, K: sql.ToVal>(table: str, key: str, gone: str, id: K) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    model_query(table, key, gone).where_eq(key, id.to_val()?).first<T>()?
 }
 
 pub fn model_all<T: sql.Row>(table: str, key: str, gone: str) -> Vec<T> needs { sql.Db } fails { sql.Error } {
@@ -18497,8 +18589,17 @@ pub fn model_create<T: sql.Row>(table: str, values: [(str, sql.Val)]) -> T needs
     insert.returning_one<T>()?
 }
 
+/// `model_create` for a text key, which the record names or, left empty, is
+/// given a UUID.
+pub fn model_create_keyed<T: sql.Row>(table: str, key: str, id: str, values: [(str, sql.Val)]) -> T needs { sql.Db } fails { sql.Error } {
+    let made = if id.is_empty() { uuid()? } else { id.clone() }
+    let every: Vec<(str, sql.Val)> = [(key.clone(), sql.text(made))]
+    for pair in values { every.push((pair.0.clone(), pair.1.clone())) }
+    model_create<T>(table, every.view_of())?
+}
+
 /// `stamp`, unless empty, is the column of `updated_at`, which is set too.
-pub fn model_update(table: str, key: str, gone: str, stamp: str, id: i64, values: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn model_update<K: sql.ToVal>(table: str, key: str, gone: str, stamp: str, id: K, values: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
     let changes: Vec<sql.Query> = []
     for pair in values {
         let (column, value) = pair
@@ -18511,11 +18612,11 @@ pub fn model_update(table: str, key: str, gone: str, stamp: str, id: i64, values
         let now = sql.frag("CURRENT_TIMESTAMP")
         changes.push(sql"$name = $now")
     }
-    model_query(table, key, gone).where_eq(key, id).write(changes)?
+    model_query(table, key, gone).where_eq(key, id.to_val()?).write(changes)?
 }
 
-pub fn model_delete(table: str, key: str, gone: str, id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
-    model_query(table, key, gone).where_eq(key, id).delete()?
+pub fn model_delete<K: sql.ToVal>(table: str, key: str, gone: str, id: K) -> i64 needs { sql.Db } fails { sql.Error } {
+    model_query(table, key, gone).where_eq(key, id.to_val()?).delete()?
 }
 
 @budget(max_steps: 4000000)
@@ -18528,18 +18629,21 @@ pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan {
     let attrs = std.meta.def_attrs(s, s.target)
     let given = try { std.meta.attr_str(attrs, "table", "")? } catch { std.meta.Refused { field, reason } => return std.meta.DerivePlan.Refuse { field, reason } }
     let has_id = false
+    let text_id = false
     let id_at: u64 = 0
     let gone_at: Option<u64> = .None
     let stamp_at: Option<u64> = .None
     for i in 0..fields.len() {
         if fields[i].name == "id" {
             id_at = i
-            has_id = std.meta.ty_node(s, fields[i].ty) is std.meta.TyNode.Scalar { kind: .I64 }
+            let kind = std.meta.ty_node(s, fields[i].ty)
+            text_id = kind is std.meta.TyNode.Str
+            has_id = text_id || kind is std.meta.TyNode.Scalar { kind: .I64 }
         }
         if fields[i].name == "deleted_at" { gone_at = .Some(i) }
         if fields[i].name == "updated_at" { stamp_at = .Some(i) }
     }
-    if !has_id { return std.meta.DerivePlan.Refuse { field: "id", reason: "Model needs a field `id: i64`" } }
+    if !has_id { return std.meta.DerivePlan.Refuse { field: "id", reason: "Model needs a field `id: i64` or `id: str`" } }
 
     let b = std.meta.builder(s)
     let option: std.meta.Def = try { std.meta.declared_use(s, "std.Option")? } catch { std.meta.Refused { field, reason } => return std.meta.DerivePlan.Refuse { field, reason } }
@@ -18559,7 +18663,8 @@ pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan {
         let i64_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: .I64 })
         let params: std.Vec<std.meta.ParamSig> = std.Vec.new()
         if method == "find" || method == "delete" {
-            params.push(std.meta.ParamSig { name: "id", ty: i64_ty, convention: .Read, attrs: [], refined: .None })
+            let key_ty = if text_id { std.meta.push_ty(mut b, std.meta.TyNode.Str) } else { i64_ty }
+            params.push(std.meta.ParamSig { name: "id", ty: key_ty, convention: .Read, attrs: [], refined: .None })
         }
         if method == "create" || method == "update" {
             params.push(std.meta.ParamSig { name: "record", ty: me, convention: .Read, attrs: [], refined: .None })
@@ -18588,7 +18693,13 @@ pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan {
             let values = model_columns(mut b, row, s.target, fields)
             if method == "create" {
                 return_type = me
-                quote { marrow.model_create($table, $values)? }
+                if text_id {
+                    let record = std.meta.param(mut b, 0)
+                    let id = std.meta.field_expr(mut b, record, "id")
+                    quote { marrow.model_create_keyed($table, $key, $id, $values)? }
+                } else {
+                    quote { marrow.model_create($table, $values)? }
+                }
             } else {
                 let stamp = model_column_at(mut b, row, s.target, stamp_at)
                 let record = std.meta.param(mut b, 0)
@@ -19596,6 +19707,21 @@ pub fn Select.order_by_desc(move q: Select, column: str) -> Select {
     next
 }
 
+/// Sorts by an expression of your own, after any sort already given. Its values
+/// are bound, but names and keywords are written as given.
+///
+///     q.order_by_raw(sql.frag("length(title) DESC"))
+pub fn Select.order_by_raw(move q: Select, expression: sql.Query) -> Select {
+    let next = q
+    next.orders.push(expression.clone())
+    next
+}
+
+/// Sorts in a new random order each time: Laravel's `inRandomOrder`.
+pub fn Select.in_random_order(move q: Select) -> Select {
+    q.order_by_raw(sql.frag("RANDOM()"))
+}
+
 /// Newest first: by `column`, or by the key (`id`) when none is named. It sorts
 /// after any sort already given.
 ///
@@ -20030,42 +20156,52 @@ pub fn next_id(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
 }
 
 /// Inserts a row, or updates the one that already has the same values in
-/// `unique_by`, which needs a unique index or primary key. With no other
-/// column to change, the existing row is left alone. Returns how many rows
-/// were written. A row that is changed in a table with a text `updated_at`
-/// gets the time, unless `row` gives one.
+/// `unique_by`, which needs a unique index or primary key. The row that is there
+/// takes the columns named in `update`; with none named, every column of `row`
+/// outside `unique_by`, and with no such column it is left alone. Returns how
+/// many rows were written. A row that is changed in a table with a text
+/// `updated_at` gets the time, unless that column is one of those taken.
 ///
 ///     marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabled", sql.int(1))])?
-pub fn upsert(table: str, unique_by: [str], row: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
-    let names: Vec<sql.Query> = []
-    let values: Vec<sql.Query> = []
+pub fn upsert(table: str, unique_by: [str], row: [(str, sql.Val)], update: [str] = []) -> i64 needs { sql.Db } fails { sql.Error } {
+    upsert_all(table, unique_by, [row.to_vec()], update)?
+}
+
+/// `upsert` for many rows in one statement. Every row names the same columns, in
+/// any order, and `update` names only columns they give. PostgreSQL refuses two
+/// rows with the same `unique_by` values.
+///
+///     marrow.upsert_all("fares", ["from_city", "to_city"], rows, ["price"])?
+pub fn upsert_all(table: str, unique_by: [str], rows: [Vec<(str, sql.Val)>], update: [str] = []) -> i64 needs { sql.Db } fails { sql.Error } {
+    if rows.is_empty() { return 0 }
+    let (columns, insert) = inserting(table, rows)?
+    let taken: Vec<str> = []
+    if update.is_empty() {
+        for column in columns {
+            let is_key = false
+            for key in unique_by {
+                if key == column { is_key = true }
+            }
+            if !is_key { taken.push(column.clone()) }
+        }
+    } else {
+        for column in update {
+            let given = false
+            for other in columns {
+                if other == column { given = true }
+            }
+            if !given { fail sql.Error.Usage }
+            taken.push(column.clone())
+        }
+    }
     let changes: Vec<sql.Query> = []
+    for column in taken {
+        let name = sql.ident(column)
+        changes.push(sql"$name = excluded.$name")
+    }
+    if !changes.is_empty() && stamps(table, taken)? { changes.push(sql.frag("updated_at = CURRENT_TIMESTAMP")) }
     let keys: Vec<sql.Query> = []
     for key in unique_by { keys.push(sql.ident(key)) }
-    for pair in row {
-        let (column, value) = pair
-        names.push(sql.ident(column))
-        values.push(sql.bind(value.clone()))
-        let is_key = false
-        for key in unique_by {
-            if key == column { is_key = true }
-        }
-        if !is_key {
-            let name = sql.ident(column)
-            changes.push(sql"$name = excluded.$name")
-        }
-    }
-    if !changes.is_empty() {
-        let given: Vec<str> = []
-        for pair in row {
-            let (column, _) = pair
-            given.push(column.clone())
-        }
-        if stamps(table, given)? { changes.push(sql.frag("updated_at = CURRENT_TIMESTAMP")) }
-    }
-    let target = sql.ident(table)
-    let columns = sql.join_queries(names, ", ")
-    let bound = sql.join_queries(values, ", ")
     let conflict = sql.join_queries(keys, ", ")
     let action = if changes.is_empty() {
         sql"DO NOTHING"
@@ -20073,7 +20209,42 @@ pub fn upsert(table: str, unique_by: [str], row: [(str, sql.Val)]) -> i64 needs 
         let assigned = sql.join_queries(changes, ", ")
         sql"DO UPDATE SET $assigned"
     }
-    sql"INSERT INTO $target($columns) VALUES($bound) ON CONFLICT($conflict) $action".exec()?
+    sql"$insert ON CONFLICT($conflict) $action".exec()?
+}
+
+/// The columns that `rows` name, and the `INSERT` of them all. Every row names
+/// the same columns, in any order.
+fn inserting(table: str, rows: [Vec<(str, sql.Val)>]) -> (Vec<str>, sql.Query) fails { sql.Error } {
+    let columns: Vec<str> = []
+    for pair in rows[0] {
+        let (column, _) = pair
+        columns.push(column.clone())
+    }
+    if columns.is_empty() { fail sql.Error.Usage }
+    let tuples: Vec<sql.Query> = []
+    for row in rows {
+        if row.len() != columns.len() { fail sql.Error.Usage }
+        let values: Vec<sql.Query> = []
+        for column in columns {
+            let found = false
+            for pair in row {
+                let (name, value) = pair
+                if !found && name == column {
+                    values.push(sql.bind(value.clone()))
+                    found = true
+                }
+            }
+            if !found { fail sql.Error.Usage }
+        }
+        let bound = sql.join_queries(values, ", ")
+        tuples.push(sql"($bound)")
+    }
+    let names: Vec<sql.Query> = []
+    for column in columns { names.push(sql.ident(column)) }
+    let target = sql.ident(table)
+    let listed = sql.join_queries(names, ", ")
+    let every = sql.join_queries(tuples, ", ")
+    (columns, sql"INSERT INTO $target($listed) VALUES $every")
 }
 
 /// Whether a write of the columns `given` should set `updated_at` as well.
@@ -20104,36 +20275,8 @@ fn holds_text_time(type_name: str) -> bool needs { sql.Db } {
 ///     marrow.insert_or_ignore("tags", [[("name", sql.text("news"))], [("name", sql.text("tips"))]])?
 pub fn insert_or_ignore(table: str, rows: [Vec<(str, sql.Val)>]) -> i64 needs { sql.Db } fails { sql.Error } {
     if rows.is_empty() { return 0 }
-    let columns: Vec<str> = []
-    for pair in rows[0] {
-        let (column, _) = pair
-        columns.push(column.clone())
-    }
-    if columns.is_empty() { fail sql.Error.Usage }
-    let tuples: Vec<sql.Query> = []
-    for row in rows {
-        if row.len() != columns.len() { fail sql.Error.Usage }
-        let values: Vec<sql.Query> = []
-        for column in columns {
-            let found = false
-            for pair in row {
-                let (name, value) = pair
-                if !found && name == column {
-                    values.push(sql.bind(value.clone()))
-                    found = true
-                }
-            }
-            if !found { fail sql.Error.Usage }
-        }
-        let bound = sql.join_queries(values, ", ")
-        tuples.push(sql"($bound)")
-    }
-    let names: Vec<sql.Query> = []
-    for column in columns { names.push(sql.ident(column)) }
-    let target = sql.ident(table)
-    let listed = sql.join_queries(names, ", ")
-    let every = sql.join_queries(tuples, ", ")
-    sql"INSERT INTO $target($listed) VALUES $every ON CONFLICT DO NOTHING".exec()?
+    let (_, insert) = inserting(table, rows)?
+    sql"$insert ON CONFLICT DO NOTHING".exec()?
 }
 
 @derive(Copy, sql.Row)
@@ -21283,6 +21426,8 @@ struct SchemaPart {
     change: bool = false
     /// The table this column or foreign key points at, else empty.
     target: str = ""
+    /// The column of `target` pointed at.
+    key: str = "id"
     /// The foreign key's actions; empty for the usual one.
     on_delete: str = ""
     on_update: str = ""
@@ -21429,12 +21574,29 @@ pub fn TableSpec.references(move t: TableSpec, name: str, table: str) -> TableSp
     t.add(SchemaPart { name: name.clone(), kind: "INTEGER", tail: "REFERENCES $table(id) ON DELETE CASCADE", target: table.clone() })
 }
 
-/// Makes a column that is already there point at a row of `table`. Nothing
+/// As `references`, for a table whose key is a UUID: Laravel's `foreignUuid`.
+/// `key` is the column of `table` pointed at, which has to be its primary key or
+/// unique.
+pub fn TableSpec.references_uuid(move t: TableSpec, name: str, table: str, key: str = "id") -> TableSpec {
+    t.referring(name, "UUID_TEXT", table, key)
+}
+
+/// As `references`, for a key of text, such as a ULID or a code.
+pub fn TableSpec.references_text(move t: TableSpec, name: str, table: str, key: str = "id") -> TableSpec {
+    t.referring(name, "TEXT", table, key)
+}
+
+fn TableSpec.referring(move t: TableSpec, name: str, kind: str, table: str, key: str) -> TableSpec {
+    t.add(SchemaPart { name: name.clone(), kind: kind.clone(), tail: "REFERENCES $table($key) ON DELETE CASCADE", target: table.clone(), key: key.clone() })
+}
+
+/// Makes a column that is already there point at a row of `table`, by its `id`
+/// or by `key`, which has to be its primary key or unique. Nothing
 /// happens to it when that row goes, so the delete is refused, unless an
 /// `.._on_delete` method says otherwise. The key is named
 /// `<table>_<column>_foreign`, and rows that point nowhere refuse the migration.
-pub fn TableSpec.foreign(move t: TableSpec, column: str, table: str) -> TableSpec {
-    t.add(SchemaPart { name: column.clone(), kind: "", target: table.clone(), constraint: true })
+pub fn TableSpec.foreign(move t: TableSpec, column: str, table: str, key: str = "id") -> TableSpec {
+    t.add(SchemaPart { name: column.clone(), kind: "", target: table.clone(), key: key.clone(), constraint: true })
 }
 
 /// Adds the constraint `name`, which every row has to satisfy.
@@ -21503,7 +21665,7 @@ fn refer(mut part: SchemaPart) {
     if part.constraint || part.target.is_empty() { return }
     let usual = if part.nullable { "SET NULL" } else { "CASCADE" }
     let delete = if part.on_delete.is_empty() { usual.clone() } else { part.on_delete.clone() }
-    let tail = "REFERENCES ${part.target}(id) ON DELETE $delete"
+    let tail = "REFERENCES ${part.target}(${part.key}) ON DELETE $delete"
     if !part.on_update.is_empty() { tail.push(" ON UPDATE ${part.on_update}") }
     part.tail = tail
 }
@@ -21715,7 +21877,7 @@ pub fn TableSpec.build(move t: TableSpec) -> str {
     let constraints: Vec<str> = []
     for part in t.parts {
         if part.constraint && part.statement.is_empty() {
-            let key = "FOREIGN KEY (${part.name}) REFERENCES ${part.target}(id)"
+            let key = "FOREIGN KEY (${part.name}) REFERENCES ${part.target}(${part.key})"
             if !part.on_delete.is_empty() { key.push(" ON DELETE ${part.on_delete}") }
             if !part.on_update.is_empty() { key.push(" ON UPDATE ${part.on_update}") }
             let named = "CONSTRAINT ${index_name(part.table, part.name, "foreign")} $key"
@@ -32458,14 +32620,25 @@ fn seal_queued(key: str, name: str, plain: str, now: i64) -> Option<str> {
 /// notifications carry reset and verification links, and a failed job stays in
 /// the table. Without a key of 32 bytes it is stored as it is, with a warning;
 /// `require_mail_settings` refuses to run with mail on and no key.
-fn dispatch_sealed(key: str, name: str, plain: str, delay: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+fn dispatch_sealed(key: str, name: str, plain: str, options: JobOptions) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if key.len() < 32 {
         std.sys.Stdio.eprintln("APP_KEY is unset or shorter than 32 bytes: the queued $name job is not encrypted")
-        dispatch(name, plain, delay)?
+        dispatch_as(name, plain, options)?
     } else if seal_queued(key, name, plain, std.sys.Clock.wall().ns) is .Some(payload) {
-        dispatch(name, payload, delay)?
+        dispatch_as(name, payload, options)?
     } else {
         std.sys.Stdio.eprintln("the $name job could not be encrypted, so it was not queued")
+    }
+}
+
+/// `dispatch_with`, or plain `dispatch`, which needs no queue columns, when only
+/// the delay differs from a job's usual settings.
+fn dispatch_as(name: str, payload: str, options: JobOptions) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let usual = JobOptions {}
+    if options.tries == usual.tries && options.backoff.is_empty() && options.queue == usual.queue && options.timeout == 0 && options.retry_for == 0 && options.max_exceptions == 0 && options.context.is_empty() {
+        dispatch(name, payload, options.delay)?
+    } else {
+        dispatch_with(name, payload, options)?
     }
 }
 
@@ -32487,6 +32660,20 @@ pub fn send_mail(mail: Mail, queued: bool, delay: i64 = 0) needs { sql.Db, std.s
     send_mail_with(mail, queued, key, developing(), delay)?
 }
 
+/// Queues `mail` with job settings of its own: a named queue, a delay, tries,
+/// backoff or a timeout, as Laravel's `onQueue` and `later`. It is always
+/// queued, and encrypted as `send_mail` does; mail that `mail_fault` faults is
+/// not. Settings other than the delay need the queue's migrations.
+///
+///     marrow.queue_mail(mail, marrow.JobOptions { queue: "mail", tries: 5 })?
+pub fn queue_mail(mail: Mail, options: JobOptions) needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+    if mail_fault(mail) is .Some(why) {
+        std.sys.Stdio.eprintln("mail not sent: $why")
+        return
+    }
+    dispatch_sealed(setting("APP_KEY", ""), MAIL_JOB, std.json.encode(mail), options)?
+}
+
 /// `send_mail` for a caller that holds the app key.
 fn send_mail_with(mail: Mail, queued: bool, key: str, print_text: bool, delay: i64 = 0) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if mail_fault(mail) is .Some(why) {
@@ -32494,7 +32681,7 @@ fn send_mail_with(mail: Mail, queued: bool, key: str, print_text: bool, delay: i
         return
     }
     if queued {
-        dispatch_sealed(key, MAIL_JOB, std.json.encode(mail), delay)?
+        dispatch_sealed(key, MAIL_JOB, std.json.encode(mail), JobOptions { delay })?
     } else if !print_text {
         // A body holds reset and verification links, and headers may too: a
         // server's log must not.
@@ -33029,6 +33216,21 @@ pub fn mark_all_read(user: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE notifications SET read = 1 WHERE user_id = $user".exec()?
 }
 
+/// Removes one of the user's notifications, and says whether there was one.
+pub fn delete_notification(user: i64, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM notifications WHERE user_id = $user AND id = $id".exec()? > 0
+}
+
+/// Removes the notifications the user has read, and returns how many.
+pub fn delete_read_notifications(user: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM notifications WHERE user_id = $user AND read = 1".exec()?
+}
+
+/// Removes all of the user's notifications, and returns how many.
+pub fn delete_notifications(user: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM notifications WHERE user_id = $user".exec()?
+}
+
 /// Whether `url` is a path of this site. A browser reads `\` as `/` and drops
 /// tabs and line ends, so either could make `/x` lead elsewhere.
 fn own_link(url: str) -> bool {
@@ -33107,13 +33309,13 @@ pub struct QueuedNotification {
 pub fn queue_notification(user: i64, notice: Notice, delay: i64 = 0) needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
     let key = setting("APP_KEY", "")
     if notice.database {
-        dispatch_sealed(key, NOTIFICATION_JOB, std.json.encode(QueuedNotification { user, message: notice.message.clone(), url: notice.url.clone() }), delay)?
+        dispatch_sealed(key, NOTIFICATION_JOB, std.json.encode(QueuedNotification { user, message: notice.message.clone(), url: notice.url.clone() }), JobOptions { delay })?
     }
     if notice.mail is .Some(mail) {
         if mail_fault(mail) is .Some(why) {
             std.sys.Stdio.eprintln("mail not sent: $why")
         } else {
-            dispatch_sealed(key, MAIL_JOB, std.json.encode(mail), delay)?
+            dispatch_sealed(key, MAIL_JOB, std.json.encode(mail), JobOptions { delay })?
         }
     }
 }
@@ -40020,14 +40222,15 @@ pub fn assert_database_empty(table: str) needs { sql.Db, std.test.Asserts } fail
     assert_database_count(table, 0)?
 }
 
-/// The record with this id is there, soft-deleted or not.
-pub fn assert_model_exists(table: str, id: i64) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
-    if database_count(table, [("id", sql.int(id))])? == 0 { std.test.fail_msg("expected `$table` to hold the record $id") }
+/// The record with this id is there, soft-deleted or not. The id is a number or
+/// text; `column` names a key other than `id`.
+pub fn assert_model_exists<K: sql.ToVal + std.Show>(table: str, id: K, column: str = "id") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    if database_count(table, [(column.clone(), id.to_val()?)])? == 0 { std.test.fail_msg("expected `$table` to hold the record $id") }
 }
 
 /// The record with this id is gone from the table.
-pub fn assert_model_missing(table: str, id: i64) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
-    if database_count(table, [("id", sql.int(id))])? != 0 { std.test.fail_msg("expected `$table` not to hold the record $id") }
+pub fn assert_model_missing<K: sql.ToVal + std.Show>(table: str, id: K, column: str = "id") needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    if database_count(table, [(column.clone(), id.to_val()?)])? != 0 { std.test.fail_msg("expected `$table` not to hold the record $id") }
 }
 
 /// A row with these values is there with a `deleted_at`.
