@@ -54,7 +54,7 @@ The server listens on localhost only. Put a reverse proxy that terminates HTTPS 
 
 The app already sends the right `Cache-Control`: a proxy or CDN that follows it needs no rules. Public pages are `public, max-age=0, must-revalidate` with `Vary: Cookie`, so the cache must either honour `Vary` or be told to pass requests with a `marrow_session` cookie straight to the app. Never tell it to ignore `private`, `no-store` or cookies.
 
-Serving `dist/` from the proxy is optional. Those files hold the signed-out menu, so serve them only to requests without a session; `public/account.js` also fills in the real menu from `/_account` (never stored) if a signed-in visitor gets one. Add the security headers there yourself, because the app is not involved. For nginx:
+Serving `dist/` from the proxy is optional. Those files hold the signed-out menu and no message, so serve them only to requests without a session; `public/marrow.js` puts the menu of a signed-in visitor in from `/_account` (never stored). Add the security headers there yourself, because the app is not involved. For nginx:
 
 ```nginx
 map $cookie_marrow_session $prebuilt { "" /dist/static; default /none; }

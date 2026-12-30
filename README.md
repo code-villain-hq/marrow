@@ -714,12 +714,12 @@ r.data_page("feed", .{ reads: ["posts"], vary: ["q"] })   // from data_pages, re
 
 A public page is not a handler that returns a response. It gets a `marrow.Visit` (the path's `{...}` parts and the query values you declared, nothing else) and returns a `marrow.PublicPage` (title, description, canonical and a body, which is a list of pieces: `.Html(markup)`, or `.Inline(id, args)` for a [part](#parts)). It has no session, cookie or headers, so it cannot differ by visitor. `fixed_pages` has no `needs`, so the compiler refuses a database or clock call in it. `data_pages` has `needs { sql.Db }`. This is as strong as your code: a page that `provide`s its own capability, or reads a private table by an id in the address, is still yours to get right. A route with middleware is never public.
 
-The server keeps only that shared part and adds each visitor's own parts per request, on the server, with no JavaScript: the account menu and flash message on top, and what `own_parts` returns after the body. `own_parts(visit, user, token)` is asked only for a signed-in visitor and its answer is never stored; it is where a generated record page gets its edit and delete buttons for the owner or an admin.
+Every visitor is given the same copy, signed in or not. The account menu above a page is a lazy part: the copy holds the signed-out one and `marrow.js` puts the visitor's own in its place. A response is made for one visitor, and is `private, no-store`, when a message waits for them or the page has an inline personal part. `PublicPage.account` is `.Lazy` by default; `.Inline` makes the menu on the server, with no JavaScript, at the cost of a private response for anyone with a session, and `.Hidden` leaves it out.
 
 | Request | Response |
 |---|---|
-| no session cookie or `Authorization` | signed-out menu; `public, max-age=0, must-revalidate`, `ETag`, `Vary: Cookie` |
-| with a session | their menu, token and message; `private, no-store` |
+| anyone | the shared copy; `public, max-age=0, must-revalidate`, `ETag` |
+| a message waits, or an inline personal part or menu and a session | their own; `private, no-store`, `Vary: Cookie` |
 
 **Generated resources** made `public` keep the list (per page number or cursor; searches are built each time) and each record page, with its child lists (per page of each). `index_page` and `show_page` in the handlers build them and are not told who is asking, so **everyone sees the same records**. To show some records only to some people, remove the `data_page` line or protect the route (`r.protect("stories.show", "auth")`): the page is then built per request through `dispatch`, where `marrow.page_for` takes the same shared page, and you can check the session there. The generated test expects the pages to be public. Sign-in forms and create and edit forms are never kept.
 
@@ -790,7 +790,7 @@ It also compiles `islands/`. `serve` reads the pages back from `dist/` (`dist/ma
 
 `dist/static/` holds the fixed pages as a signed-out visitor sees them, for a proxy or CDN to serve (see [DEPLOY.md](DEPLOY.md)). The rest of `dist/` is for `serve` alone.
 
-A page that links (`<a href="/about">`) to a public route with a fixed address gets `<link rel="prefetch">` for it, five at most. Sign-in pages, private routes and anything that changes data are never prefetched. Stylesheets are also named in a `Link: rel=preload` header.
+Stylesheets are also named in a `Link: rel=preload` header.
 
 ## Islands
 
@@ -1764,9 +1764,9 @@ For steps inside a job of your own, `marrow.step_result` and `marrow.finish_step
 - `/account` changes name, email and password.
 - `public/app.css` is loaded by every page.
 
-**Apps made earlier** get the `no-store` default and lazy session cookies by copying in the new `vendor/marrow/`. Asset caching, public pages and islands need these edits, as in `starter/`: in `app.blood` pass served files through `marrow.asset_response`, pages through `marrow.stamped` and `marrow.hinted`, and add `App.Pages`, the page cache and the public branch; add `fixed_pages`, `data_pages` and `own_parts` to `routes/web.blood`. In `main.blood` replace `sql.migrate` with `marrow.migrate`, without which a migration that renames or drops a column fails once a page has been cached.
+**Apps made earlier** get the `no-store` default and lazy session cookies by copying in the new `vendor/marrow/`. Asset caching, public pages and islands need these edits, as in `starter/`: in `app.blood` pass served files through `marrow.asset_response`, pages through `marrow.stamped` and `marrow.hinted`, and add `App.Pages`, the page cache and the public branch; add `fixed_pages`, `data_pages`, `shared_parts`, `personal_parts` and `page_paths` to `routes/web.blood`. In `main.blood` replace `sql.migrate` with `marrow.migrate`, without which a migration that renames or drops a column fails once a page has been cached.
 
-**Apps with a page cache from before** (breaking): add `own` to `App.Pages` calling `routes.own_parts`; use `pages.stamped` and `pages.asset_response` in place of the `marrow.` ones to remember file hashes; call `marrow.warm` in `serve`; `marrow.public_document` takes a fourth argument, the visitor's own part (`html.Html.empty()`). `make:resource` now needs the `// marrow:pages` and `// marrow:own` comments in `data_pages` and `own_parts` in `routes/web.blood`, as in `starter/`. Resources made earlier keep working and stay private.
+**Apps with a page cache from before** (breaking): take `app.blood`, `routes/web.blood`, `public/marrow.js` and the build and serve parts of `main.blood` from `starter/`; `PublicPage.body` is a list of pieces and `tail` is gone, `public_fixed` and `public_live` are `fixed_page` and `data_page`, `page_for` takes the session and the page, `hinted` no longer takes the routes, and `public/account.js` is gone. A generated record page from before keeps working once its handler uses these; its owner buttons move to `personal_parts`, as `make:resource` writes them now.
 
 ## Generated resources
 
