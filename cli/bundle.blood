@@ -209,7 +209,10 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
                 }
             }
         }
-        return marrow.secure(marrow.hinted(req, table, pages.stamped(errors.respond(req, config, answer))))
+        // `public_response` has finished its own page: only an error page is new.
+        let shown = errors.respond(req, config, answer)
+        let done = if shown.status >= 400 { pages.stamped(shown) } else { shown }
+        return marrow.secure(marrow.hinted(req, table, done))
     }
     // A route that opted out of CSRF has no session: its cookie is neither
     // read nor written, so a forged request cannot act for anyone.
@@ -737,7 +740,7 @@ fn token_days(given: Option<str>) -> Option<i64> {
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BuildRefused, marrow.BadSetting, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument, marrow.CommandFailed } {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited, http.Client.Live, marrow.Events.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited, http.Client.Live, marrow.Events.Live, marrow.DotEnv } {
         let command = std.os.args().get_cloned(0) ?? "serve"
         // `help <command>`, and `--help` after a built-in: nothing is run.
         if marrow.help_for(std.os.args(), commands.list()) is .Some(text) {
@@ -804,7 +807,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         }
         if command == "serve" {
             marrow.require_mail_settings()?
-            let config = marrow.SessionConfig { key: marrow.serving_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, print_mail: marrow.developing(), trust_proxy: flag("APP_TRUST_PROXY", false)?, forwarded: marrow.trusted_forwarded(), log_requests: flag("LOG_REQUESTS", true)?, token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost(), build: marrow.build_identity(), page_cache: cache_limits() }
+            let config = marrow.SessionConfig { key: marrow.serving_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, production: marrow.in_production(), url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, print_mail: marrow.developing(), trust_proxy: flag("APP_TRUST_PROXY", false)?, forwarded: marrow.trusted_forwarded(), log_requests: flag("LOG_REQUESTS", true)?, token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost(), build: marrow.build_identity(), page_cache: cache_limits() }
             for file in config.languages.broken() { std.sys.Stdio.eprintln("$file cannot be read as texts: nothing is read from it") }
             let options = marrow.server_options(port.to_u16())?
             // `DB_CONNECTION=pgsql` and `DB_URL` pick PostgreSQL. Its pool holds
@@ -945,14 +948,17 @@ fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>, log: marrow.Log
 /// notification and encrypted jobs are refused here, and a job's `timeout` is
 /// not enforced.
 fn work_background(stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
-    while marrow.next_background_job(stop) is .Some(job) {
-        // A run a panic cut short, which ends the server: reported once.
-        let told: Option<()> = try report_lost(log)
-        if told is .None { std.sys.Stdio.eprintln("lost background jobs could not be read") }
-        let recorded: Option<()> = try record_background(job, log)
-        if recorded is .None {
-            provide { marrow.Logger(log, marrow.LogContext {}), errors.Reporter } {
-                marrow.report_error(report_keys(), "background job ${job.id} could not be recorded")
+    // The thread's own reading of `.env`, taken as it starts.
+    provide { marrow.DotEnv } {
+        while marrow.next_background_job(stop) is .Some(job) {
+            // A run a panic cut short, which ends the server: reported once.
+            let told: Option<()> = try report_lost(log)
+            if told is .None { std.sys.Stdio.eprintln("lost background jobs could not be read") }
+            let recorded: Option<()> = try record_background(job, log)
+            if recorded is .None {
+                provide { marrow.Logger(log, marrow.LogContext {}), errors.Reporter } {
+                    marrow.report_error(report_keys(), "background job ${job.id} could not be recorded")
+                }
             }
         }
     }
@@ -2379,6 +2385,10 @@ const EMAIL_LOCKED: str = "cannot be changed while two-factor sign-in is on: tur
 /// new address, either of which may be a stranger's.
 const EMAIL_CHANGES: i64 = 3
 
+/// Addresses that may be refused in an hour, as already registered: enough to
+/// put a typing mistake right, too few to look through a list of addresses.
+const EMAIL_REFUSALS: i64 = 10
+
 /// Saves a new name and email. A new email needs the password, has to be free
 /// and has to be verified again; the old address is told. With two-factor
 /// sign-in on it is refused: it would leave the second step in front of the
@@ -2404,17 +2414,26 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
             .None => return too_many_attempts(session)
         }
     }
-    // Counted last, so that a refused form does not use one up.
-    if moved && errors.is_empty() && too_many("email:$id", EMAIL_CHANGES, 3600)? {
+    // Counted last and given back below, so that a refused form does not use
+    // one up.
+    let refusals = "email-refused:$id"
+    let changes = "email:$id"
+    if moved && errors.is_empty() && too_many(refusals, EMAIL_REFUSALS, 3600)? {
+        errors.add("email", "was tried too often: try again in an hour")
+    }
+    if moved && errors.is_empty() && too_many(changes, EMAIL_CHANGES, 3600)? {
+        take_back(refusals)?
         errors.add("email", "was changed too often: try again in an hour")
     }
     if !errors.is_empty() { return account_page(user, session, "", errors) }
     let version = session.version()
     if !change_profile(user, version, name, email, config, session.locale())? {
+        if moved { take_back(changes)? }
         if !version_stands(id, version)? { return to_login(req, mut session) }
         errors.add("email", if two_factor_enabled(id)? { EMAIL_LOCKED } else { "is already registered" })
         return account_page(user, session, "", errors)
     }
+    if moved { take_back(refusals)? }
     session.flash("Saved.")
     redirect("/account")
 }
@@ -2938,7 +2957,9 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
     }
     if route == AUTH + 9 { return .Some(verify(req, mut session, config)?) }
     if route == AUTH + 10 {
-        if current_user(session)? is .Some(user) { send_verification(user, config, session.locale())? }
+        if current_user(session)? is .Some(user) {
+            if !resend_verification(user, config, session.locale())? { return .Some(too_many_attempts(session)) }
+        }
         session.flash("If your address is not verified yet, a link is on its way.")
         return .Some(redirect("/verify"))
     }
@@ -5449,24 +5470,54 @@ pub fn verified(user: i64) -> bool needs { sql.Db } fails { sql.Error } {
 /// Mails the signed-in user a verification link, at most once a minute, in
 /// `locale` when `config.languages` has its lines.
 pub fn send_verification(user: User, config: SessionConfig, locale: str = "") needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> () {
+    let _ = mail_verification(user, config, locale)?
+}
+
+/// `send_verification`, saying whether a mail went out.
+fn mail_verification(user: User, config: SessionConfig, locale: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } { store_verification(user, config, locale)? }
     })?
 }
 
+/// Links an account may ask for again in an hour: the address may be a
+/// stranger's, and the pause alone would still let 60 through.
+const RESENDS: i64 = 3
+
+/// `send_verification` for the "Send it again" button: false when the account
+/// has asked too often.
+fn resend_verification(user: User, config: SessionConfig, locale: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if verified(user.id)? { return true }
+    let key = "verify:${user.id}"
+    if too_many(key, RESENDS, 3600)? {
+        // Within the pause nothing would be sent anyway.
+        return sent_lately(user.id)?
+    }
+    // Only a mail that went out counts.
+    if !mail_verification(user, config, locale)? { take_back(key)? }
+    true
+}
+
+/// Whether a link was mailed within the pause.
+fn sent_lately(user: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let since = std.sys.Clock.wall().ns / 1_000_000_000 - RESEND_PAUSE_SECONDS
+    sql"SELECT COUNT(*) FROM users WHERE id = $user AND verify_sent > 0 AND verify_sent > $since".scalar<i64>()? > 0
+}
+
 /// The writes of a verification mail, run in one transaction, so a link that
 /// could not be queued can be asked for again at once.
-fn store_verification(user: User, config: SessionConfig, locale: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+fn store_verification(user: User, config: SessionConfig, locale: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let id = user.id
     let since = now - RESEND_PAUSE_SECONDS
     // Never 0, which means no mail was sent.
     let sent = std.num.max(now, 1)
-    if sql"UPDATE users SET verify_sent = $sent WHERE id = $id AND verified_at = 0 AND (verify_sent = 0 OR verify_sent <= $since)".exec()? == 0 { return }
+    if sql"UPDATE users SET verify_sent = $sent WHERE id = $id AND verified_at = 0 AND (verify_sent = 0 OR verify_sent <= $since)".exec()? == 0 { return false }
     let expires = now + VERIFY_SECONDS
     let signature = verify_signature(config.key, id, user.email, expires)
     let link = "${config.url}/verify?id=$id&expires=$expires&signature=$signature"
     send_account_mail(Mail { to: user.email.clone(), subject: config.languages.t(locale, "Verify your email address"), body: config.languages.t(locale, "Open this link within a day: :link", [("link", link)]) }, config.queue_mail, config.key, config.print_mail)?
+    true
 }
 
 /// Marks the account verified if the link is genuine and still in time.
@@ -7770,10 +7821,11 @@ pub struct PageCache {
     priv shelf: std.sync.Mutex<Shelf>
     priv assets: Assets
     priv limits: CacheLimits
+    priv production: bool
 }
 
 pub fn PageCache.new(limits: CacheLimits = CacheLimits {}) -> PageCache {
-    PageCache { shelf: std.sync.Mutex.new(Shelf { pages: Map.new(), bytes: 0, built: Map.new(), built_bytes: 0, watched: -1 }), assets: Assets.new(), limits }
+    PageCache { shelf: std.sync.Mutex.new(Shelf { pages: Map.new(), bytes: 0, built: Map.new(), built_bytes: 0, watched: -1 }), assets: Assets.new(), limits, production: false }
 }
 
 /// The server's cache, holding what `./app build` rendered for this very build
@@ -7803,8 +7855,13 @@ fn PageCache.load(cache: PageCache, build: str) needs { std.sys.Fs } {
     }
 }
 
-/// `open` with the server's settings.
-pub fn PageCache.for_server(config: SessionConfig) -> PageCache needs { std.sys.Fs } { PageCache.open(config.build, config.page_cache) }
+/// `open` with the server's settings. Where `config.production`, pages ask
+/// about a linked file at most once a second.
+pub fn PageCache.for_server(config: SessionConfig) -> PageCache needs { std.sys.Fs } {
+    let cache = PageCache.open(config.build, config.page_cache)
+    cache.production = config.production
+    cache
+}
 
 /// How many pages of the last build are known.
 pub fn PageCache.prebuilt(cache: PageCache) -> u64 {
@@ -7812,7 +7869,7 @@ pub fn PageCache.prebuilt(cache: PageCache) -> u64 {
 }
 
 pub fn PageCache.close(move cache: PageCache) {
-    let PageCache { shelf, assets, limits } = move cache
+    let PageCache { shelf, assets, limits, production: _ } = move cache
     let _ = std.sync.Mutex.into_inner(move shelf)
     Assets.close(move assets)
 }
@@ -7827,7 +7884,10 @@ pub fn PageCache.bytes(cache: PageCache) -> u64 {
 
 /// Finishes an HTML page as `stamped` does, hashing each linked file only when
 /// it has changed.
-pub fn PageCache.stamped(cache: PageCache, move response: http.Response) -> http.Response needs { std.sys.Fs } { stamp_page(cache.assets, response) }
+pub fn PageCache.stamped(cache: PageCache, move response: http.Response) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let clock: u64 = if cache.production { std.sys.Clock.now() } else { 0 }
+    stamp_page(cache.assets, response, clock)
+}
 
 /// `asset_response` for a server, with the same memory of file hashes.
 pub fn PageCache.asset_response(cache: PageCache, req: http.Request, move response: http.Response) -> http.Response needs { std.sys.Fs } { asset_headers(cache.assets, req, response) }
@@ -9800,6 +9860,7 @@ fn published_texts() -> Vec<str> {
         "is already registered",
         "cannot be changed while two-factor sign-in is on: turn it off first",
         "was changed too often: try again in an hour",
+        "was tried too often: try again in an hour",
         "and password do not match",
         "include one that does not exist",
         "is needed: two-factor sign-in is on",
@@ -10917,6 +10978,68 @@ pub fn check_env_file() needs { std.sys.Fs } fails { BadSetting } {
     }
 }
 
+// Names `DotEnv` answers itself. They are not variables of the process, so
+// `std.sys.Env.vars()` never holds them, nor anything read from `.env`.
+const DOTENV_READ: str = "marrow:dotenv"
+const DOTENV_TEXT: str = "marrow:dotenv-text"
+const DOTENV_VALUE: str = "marrow:dotenv:"
+
+/// What `DotEnv` read: the whole text, for what has to look at the lines, and
+/// each name's value as `dotenv_value` gives it.
+struct DotEnvFile {
+    text: Option<str>
+    values: Map<str, str>
+}
+
+/// The `.env` in the working directory, or `.None` where an outer `DotEnv`
+/// already holds it.
+fn read_dotenv() -> Option<DotEnvFile> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(DOTENV_READ) is .Some(_) { return .None }
+    let text = try { std.sys.Fs.read_text(".env")? } catch {
+        std.sys.IoError { .. } => return .Some(DotEnvFile { text: .None, values: Map.new() })
+        std.Malformed { .. } => return .Some(DotEnvFile { text: .None, values: Map.new() })
+    }
+    let values: Map<str, str> = Map.new()
+    for line in env_lines(text) {
+        if env_line(line) is .Assigns { name, value } && !values.contains_str(name) { values.insert(name.clone(), value.clone()) }
+    }
+    .Some(DotEnvFile { text: .Some(text), values })
+}
+
+/// Reads `.env` once, for `setting` to answer from within the block: without
+/// it every lookup reads the file again. What the file held when the block was
+/// entered is what it reads, and process variables still win.
+///
+///     provide { marrow.DotEnv } { .. }
+///
+/// A thread does not share it: give the thread one of its own.
+pub layer DotEnv: std.sys.Env needs { std.sys.Env, std.sys.Fs } {
+    let file: Option<DotEnvFile> = read_dotenv()
+
+    fn var(name: str) -> std.Option<str> {
+        if file is .Some(held) {
+            if name == DOTENV_READ { return .Some("read") }
+            if name == DOTENV_TEXT { return held.text.clone() }
+            if name.starts_with(DOTENV_VALUE) {
+                let key: view str = name[DOTENV_VALUE.len()..]
+                return held.values.get_cloned(key.to_owned())
+            }
+        }
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
+/// The text of `.env`, as `DotEnv` holds it where there is one. `.None` when
+/// the file cannot be read.
+fn env_text() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(DOTENV_READ) is .Some(_) { return std.sys.Env.var(DOTENV_TEXT) }
+    try { .Some(std.sys.Fs.read_text(".env")?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
 /// A setting from the environment, else from `.env` in the working directory,
 /// else `fallback`.
 ///
@@ -10928,10 +11051,11 @@ pub fn setting(name: str, fallback: str) -> str needs { std.sys.Env, std.sys.Fs 
     let given = std.sys.Env.var_non_empty(name)
     let listing = name == "APP_PREVIOUS_KEYS"
     if !listing && given is .Some(value) { return value.clone() }
-    let text = try { std.sys.Fs.read_text(".env")? } catch {
-        std.sys.IoError { .. } => return given ?? fallback.clone()
-        std.Malformed { .. } => return given ?? fallback.clone()
+    // Held by name, but for the two keys, which are also read the old way.
+    if !listing && name != "APP_KEY" && std.sys.Env.var(DOTENV_READ) is .Some(_) {
+        return std.sys.Env.var("$DOTENV_VALUE$name") ?? fallback.clone()
     }
+    let .Some(text) = env_text() else { return given ?? fallback.clone() }
     if listing {
         let own_list = given is .None
         let listed = given ?? dotenv_value(text, name) ?? fallback.clone()
@@ -11022,10 +11146,7 @@ pub fn developing() -> bool needs { std.sys.Env, std.sys.Fs } {
 fn short_key() -> str needs { std.sys.Env, std.sys.Fs } {
     let short = "is unset or shorter than 32 bytes"
     if std.sys.Env.var_non_empty("APP_KEY") is .Some(_) { return short }
-    let text = try { std.sys.Fs.read_text(".env")? } catch {
-        std.sys.IoError { .. } => return short
-        std.Malformed { .. } => return short
-    }
+    let .Some(text) = env_text() else { return short }
     let now = dotenv_value(text, "APP_KEY") ?? ""
     let old = first_reading(text, "APP_KEY") ?? ""
     if now.is_empty() || old.len() < 32 || old == now { return short }
@@ -13543,6 +13664,10 @@ fn channel_level(name: str) -> Option<std.log.Level> fails { std.Malformed } {
 /// `OTEL_EXPORTER_OTLP_HEADERS` with `OTEL_EXPORTER_OTLP_TRACES_HEADERS`. A
 /// setting that cannot be read is named on stderr.
 pub fn log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.Overflow } {
+    provide { DotEnv } { read_log_options()? }
+}
+
+fn read_log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.Overflow } {
     let level = setting("LOG_LEVEL", "")
     if !level.is_empty() && log_level(level) is .None { fail bad_log_setting("LOG_LEVEL") }
     let channels = setting("LOG_CHANNEL", "")
@@ -15828,7 +15953,7 @@ pub fn Select.chunk<T: sql.Row + Clone>(move q: Select, size: i64, each: (Vec<T>
         let take = smaller(left, size)
         if take < 1 { break }
         next.offset = offset
-        let rows = next.locked(next.rows(.Some(take))).query_as<T>()?
+        let rows = prepared(next.locked(next.rows(.Some(take)))).query_as<T>()?
         let count = rows.len().to_i64()
         if count == 0 { break }
         if !each(rows)? { return false }
@@ -15864,7 +15989,7 @@ pub fn Select.chunk_by_id<T: sql.Row + Clone>(move q: Select, size: i64, id_of: 
         }
         // The query's own `skip` is past after the first part.
         narrowed.offset = if after is .None { offset } else { 0 }
-        let rows = narrowed.locked(narrowed.rows(.Some(take))).query_as<T>()?
+        let rows = prepared(narrowed.locked(narrowed.rows(.Some(take)))).query_as<T>()?
         let count = rows.len().to_i64()
         if count == 0 { break }
         let last = id_of(rows[rows.len() - 1])
@@ -15901,7 +16026,7 @@ pub fn Select.chunk_by_key<T: sql.Row + Clone>(move q: Select, size: i64, id_of:
         }
         // The query's own `skip` is past after the first part.
         narrowed.offset = if after is .None { offset } else { 0 }
-        let rows = narrowed.locked(narrowed.rows(.Some(take))).query_as<T>()?
+        let rows = prepared(narrowed.locked(narrowed.rows(.Some(take)))).query_as<T>()?
         let count = rows.len().to_i64()
         if count == 0 { break }
         let last = id_of(rows[rows.len() - 1])
@@ -16906,7 +17031,7 @@ fn Select.mark(q: Select, names: [str], spec: [str], id: i64, back: bool) -> Mar
     let values: Vec<str> = []
     for name in names {
         let column = column_ref(name)
-        let found = sql"SELECT $column AS marrow_value FROM $from WHERE $key = $id".query_as<Plucked>()?
+        let found = prepared(sql"SELECT $column AS marrow_value FROM $from WHERE $key = $id").query_as<Plucked>()?
         if found.is_empty() { fail sql.Error.NotFound }
         match found[0].marrow_value.held.clone() {
             .Int(n) => { kinds.push("i"); values.push("$n") }
@@ -16927,7 +17052,7 @@ fn Select.fits(q: Select, m: Mark, names: [str], spec: [str]) -> bool needs { sq
     let filter = sql.where_all(q.conditions())
     let from = q.from_part()
     let key = column_ref(q.key)
-    let found = sql"SELECT $key FROM $from $filter LIMIT 1".scalar_opt<i64>()?
+    let found = prepared(sql"SELECT $key FROM $from $filter LIMIT 1").scalar_opt<i64>()?
     // With no row to compare with, the first page is as good.
     let .Some(id) = found else { return false }
     let real = q.mark(names, spec, id, false)?.t
@@ -16984,7 +17109,7 @@ pub fn Select.cursor_page_by<T: sql.Row + Clone>(move q: Select, columns: [str],
         filters.push(sql.or_all(nulls))
         let filter = sql.where_all(filters)
         let from = narrowed.from_part()
-        if sql"SELECT COUNT(*) FROM $from $filter".scalar<i64>()? > 0 { fail sql.Error.Usage }
+        if prepared(sql"SELECT COUNT(*) FROM $from $filter").scalar<i64>()? > 0 { fail sql.Error.Usage }
     }
 
     let back = false
@@ -17001,7 +17126,7 @@ pub fn Select.cursor_page_by<T: sql.Row + Clone>(move q: Select, columns: [str],
         filters.push(sql"$key = $id")
         let filter = sql.where_all(filters)
         let from = narrowed.from_part()
-        if sql"SELECT COUNT(*) FROM $from $filter".scalar<i64>()? > 0 { exact = narrowed.mark(names, spec, id, back)?.text() == asked }
+        if prepared(sql"SELECT COUNT(*) FROM $from $filter").scalar<i64>()? > 0 { exact = narrowed.mark(names, spec, id, back)?.text() == asked }
         // Past the first column, or level with it and past the next, and so on.
         let ways: Vec<sql.Query> = []
         for i in 0..names.len() + 1 {
@@ -17024,7 +17149,7 @@ pub fn Select.cursor_page_by<T: sql.Row + Clone>(move q: Select, columns: [str],
     let by = narrowed.key.clone()
     narrowed = if last_falls == back { narrowed.order_by(by) } else { narrowed.order_by_desc(by) }
     // One more than the page holds tells whether another page follows.
-    let rows = narrowed.locked(narrowed.rows(.Some(size + 1))).query_as<T>()?
+    let rows = prepared(narrowed.locked(narrowed.rows(.Some(size + 1)))).query_as<T>()?
     let more = rows.len().to_i64() > size
     let count = if more { size.to_u64() } else { rows.len() }
     let shown: Vec<T> = []
@@ -18131,7 +18256,7 @@ pub fn Select.count_keys<K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Cl
     let name = column_ref(column)
     let source = narrowed.source()
     let group = column_ref(column)
-    for row in sql"SELECT $name AS parent, COUNT(*) AS total $source GROUP BY $group".query_as<KeyCounted>()? {
+    for row in prepared(sql"SELECT $name AS parent, COUNT(*) AS total $source GROUP BY $group").query_as<KeyCounted>()? {
         counts.insert(row.parent.read<K>()?, row.total)
     }
     counts
@@ -18145,7 +18270,7 @@ pub fn count_keys<K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone>(ta
     let name = sql.ident(column)
     let listed = one_of(table, column, ids)
     if live { listed = sql.and_all([listed, sql.frag("deleted_at IS NULL")]) }
-    for row in sql"SELECT $name AS parent, COUNT(*) AS total FROM $from WHERE $listed GROUP BY $name".query_as<KeyCounted>()? {
+    for row in prepared(sql"SELECT $name AS parent, COUNT(*) AS total FROM $from WHERE $listed GROUP BY $name").query_as<KeyCounted>()? {
         counts.insert(row.parent.read<K>()?, row.total)
     }
     counts
@@ -18194,14 +18319,14 @@ fn Select.load_filed<K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone,
     for part in narrowed.orders { grouped.push(part.clone()) }
     let rows = if narrowed.limit is .None && narrowed.offset == 0 {
         let sorted = sql.order_by(grouped)
-        narrowed.locked(sql"$head $source $grouping $sorted").query_as<T>()?
+        prepared(narrowed.locked(sql"$head $source $grouping $sorted")).query_as<T>()?
     } else {
         let past = narrowed.offset
         let take = narrowed.limit ?? (std.i64.MAX - past)
         let last = if take > std.i64.MAX - past { std.i64.MAX } else { past + take }
         let partition = column_ref(column)
         let ranked = sql.order_by(narrowed.spelled_orders()?)
-        sql"SELECT * FROM (SELECT $columns, $parent AS marrow_parent, ROW_NUMBER() OVER (PARTITION BY $partition $ranked) AS marrow_row $source $grouping) AS ranked WHERE marrow_row > $past AND marrow_row <= $last ORDER BY marrow_parent, marrow_row".query_as<T>()?
+        prepared(sql"SELECT * FROM (SELECT $columns, $parent AS marrow_parent, ROW_NUMBER() OVER (PARTITION BY $partition $ranked) AS marrow_row $source $grouping) AS ranked WHERE marrow_row > $past AND marrow_row <= $last ORDER BY marrow_parent, marrow_row").query_as<T>()?
     }
     filed<K, T>(rows, values, key)?
 }
@@ -18240,7 +18365,7 @@ pub fn Select.load_through_keys<O: sql.ToVal + sql.FromVal + std.Eq + std.Hash +
     let from = sql.ident(middle)
     let near = sql.ident(near_key)
     let listed = one_of(middle, near_key, ids)
-    for row in sql"SELECT id AS parent, $near AS total FROM $from WHERE $listed".query_as<KeyPair>()? {
+    for row in prepared(sql"SELECT id AS parent, $near AS total FROM $from WHERE $listed").query_as<KeyPair>()? {
         parents.insert(row.parent.read<M>()?, row.total.read<O>()?)
     }
     // A row whose middle one is not among these is filed under none.
@@ -18613,7 +18738,7 @@ fn apply_keys(table: str, own: str, id: sql.Val, other: str, ids: Vec<sql.Val>, 
     let theirs = sql.ident(other)
     let record = sql.bind(id.clone())
     let linked: Vec<sql.Val> = []
-    for row in sql"SELECT $theirs AS linked FROM $from WHERE $mine = $record ORDER BY $theirs".query_as<KeyLinked>()? {
+    for row in prepared(sql"SELECT $theirs AS linked FROM $from WHERE $mine = $record ORDER BY $theirs").query_as<KeyLinked>()? {
         linked.push(row.linked.value.clone())
     }
     let attached: Vec<sql.Val> = []
@@ -20101,12 +20226,26 @@ fn Select.rows(q: Select, limit: Option<i64>) -> sql.Query {
     sql"$head $source $grouping $order LIMIT $count OFFSET $offset"
 }
 
+/// The most bound values a statement may have and still be kept prepared. Each
+/// length of a `where_in` list is a statement of its own, so long lists would
+/// push every other statement out of the connection's cache of 64.
+const PREPARED_VALUES: u64 = 8
+
+/// `read`, kept prepared by the SQLite connection that runs it. A query that
+/// names a table is otherwise prepared again every time. PostgreSQL is left out:
+/// there a kept statement fails once the table's columns change under it, as
+/// they do when migrations run beside a serving app.
+fn prepared(move read: sql.Query) -> sql.Query needs { sql.Db } {
+    if read.param_count() > PREPARED_VALUES || on_postgres() { return read }
+    read.with_prepare(.Always)
+}
+
 pub fn Select.all<T: sql.Row>(move q: Select) -> Vec<T> needs { sql.Db } fails { sql.Error } {
-    q.locked(q.rows(q.limit)).query_as<T>()?
+    prepared(q.locked(q.rows(q.limit))).query_as<T>()?
 }
 
 pub fn Select.first<T: sql.Row>(move q: Select) -> Option<T> needs { sql.Db } fails { sql.Error } {
-    q.locked(q.rows(.Some(1))).query_opt<T>()?
+    prepared(q.locked(q.rows(.Some(1)))).query_opt<T>()?
 }
 
 pub fn Select.count(move q: Select) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -20116,11 +20255,11 @@ pub fn Select.count(move q: Select) -> i64 needs { sql.Db } fails { sql.Error } 
 /// `count`, keeping the query for more.
 fn Select.counted(q: Select) -> i64 needs { sql.Db } fails { sql.Error } {
     let source = q.source()
-    if q.groups.is_empty() && q.havings.is_empty() && !q.distinct { return sql"SELECT COUNT(*) $source".scalar<i64>()? }
+    if q.groups.is_empty() && q.havings.is_empty() && !q.distinct { return prepared(sql"SELECT COUNT(*) $source").scalar<i64>()? }
     // The number of groups, or of distinct rows.
     let head = q.head()
     let grouping = q.grouping()
-    sql"SELECT COUNT(*) FROM ($head $source $grouping) AS grouped".scalar<i64>()?
+    prepared(sql"SELECT COUNT(*) FROM ($head $source $grouping) AS grouped").scalar<i64>()?
 }
 
 pub fn Select.exists(move q: Select) -> bool needs { sql.Db } fails { sql.Error } {
@@ -20133,7 +20272,7 @@ pub fn Select.exists(move q: Select) -> bool needs { sql.Db } fails { sql.Error 
         sql"$head $source $grouping"
     }
     // The database stops at the first row.
-    sql"SELECT CASE WHEN EXISTS($found) THEN 1 ELSE 0 END".scalar<i64>()? != 0
+    prepared(sql"SELECT CASE WHEN EXISTS($found) THEN 1 ELSE 0 END").scalar<i64>()? != 0
 }
 
 /// `.None` when no row has a value in the column; the same for `min`, `max`
@@ -20153,9 +20292,9 @@ pub fn Select.sum<T: sql.FromVal>(move q: Select, column: str) -> Option<T> need
         // numbers stays one.
         let (first, _) = q.totalled(column)
         let (again, _) = q.totalled(column)
-        return sql"SELECT CASE WHEN typeof(SUM($first)) = 'real' THEN ROUND(SUM($again), $places) ELSE SUM($name) END $source".scalar_opt<T>()?
+        return prepared(sql"SELECT CASE WHEN typeof(SUM($first)) = 'real' THEN ROUND(SUM($again), $places) ELSE SUM($name) END $source").scalar_opt<T>()?
     }
-    sql"SELECT SUM($name) $source".scalar_opt<T>()?
+    prepared(sql"SELECT SUM($name) $source").scalar_opt<T>()?
 }
 
 /// The places of a column that SQLite knows as `NUMERIC(total, places)` or, as
@@ -20179,17 +20318,17 @@ fn Select.decimal_places(q: Select, column: str) -> Option<i64> needs { sql.Db }
 
 pub fn Select.min<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
     let (name, source) = q.totalled(column)
-    sql"SELECT MIN($name) $source".scalar_opt<T>()?
+    prepared(sql"SELECT MIN($name) $source").scalar_opt<T>()?
 }
 
 pub fn Select.max<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
     let (name, source) = q.totalled(column)
-    sql"SELECT MAX($name) $source".scalar_opt<T>()?
+    prepared(sql"SELECT MAX($name) $source").scalar_opt<T>()?
 }
 
 pub fn Select.avg(move q: Select, column: str) -> Option<f64> needs { sql.Db } fails { sql.Error } {
     let (name, source) = q.totalled(column)
-    sql"SELECT CAST(AVG($name) AS DOUBLE PRECISION) $source".scalar_opt<f64>()?
+    prepared(sql"SELECT CAST(AVG($name) AS DOUBLE PRECISION) $source").scalar_opt<f64>()?
 }
 
 /// One cell as the database gave it, decoded once its type is known.
@@ -20213,7 +20352,7 @@ struct Plucked {
 pub fn Select.value<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
     let narrowed = q
     narrowed.selects = [column_ref(column)]
-    narrowed.locked(narrowed.rows(.Some(1))).scalar_opt<T>()?
+    prepared(narrowed.locked(narrowed.rows(.Some(1)))).scalar_opt<T>()?
 }
 
 /// The column of every matching row. It replaces what the query selects. Read a
@@ -20225,7 +20364,7 @@ pub fn Select.pluck<T: sql.FromVal>(move q: Select, column: str) -> Vec<T> needs
     let name = column_ref(column)
     narrowed.selects = [sql"$name AS marrow_value"]
     let found: Vec<T> = []
-    for row in narrowed.locked(narrowed.rows(narrowed.limit)).query_as<Plucked>()? {
+    for row in prepared(narrowed.locked(narrowed.rows(narrowed.limit))).query_as<Plucked>()? {
         found.push(T.from_val(row.marrow_value.held.clone())?)
     }
     found
@@ -20238,7 +20377,7 @@ pub fn Select.sole<T: sql.Row + Clone>(move q: Select) -> T needs { sql.Db } fai
         .Some(n) => if n >= 0 && n < 2 { n } else { 2 }
         .None => 2
     }
-    let rows = q.locked(q.rows(.Some(few))).query_as<T>()?
+    let rows = prepared(q.locked(q.rows(.Some(few)))).query_as<T>()?
     if rows.is_empty() { abort(404)? }
     if rows.len() > 1 { abort(500, "more than one record matched")? }
     rows[0].clone()
@@ -20378,7 +20517,7 @@ pub fn Select.cursor_page<T: sql.Row + Clone>(move q: Select, asked: str, per_pa
         filters.push(sql"$key = $id")
         let filter = sql.where_all(filters)
         let from = narrowed.from_part()
-        let found = sql"SELECT COUNT(*) FROM $from $filter".scalar<i64>()?
+        let found = prepared(sql"SELECT COUNT(*) FROM $from $filter").scalar<i64>()?
         exact = found > 0
         // Going back reads away from the cursor, then turns the rows round.
         let past = column_ref(narrowed.key)
@@ -20389,7 +20528,7 @@ pub fn Select.cursor_page<T: sql.Row + Clone>(move q: Select, asked: str, per_pa
     narrowed = if ascending { narrowed.order_by(by) } else { narrowed.order_by_desc(by) }
     narrowed.offset = 0
     // One more than the page holds tells whether another page follows.
-    let rows = narrowed.locked(narrowed.rows(.Some(size + 1))).query_as<T>()?
+    let rows = prepared(narrowed.locked(narrowed.rows(.Some(size + 1)))).query_as<T>()?
     let more = rows.len().to_i64() > size
     let shown: Vec<T> = []
     let count = if more { size.to_u64() } else { rows.len() }
@@ -20423,7 +20562,7 @@ pub fn Select.cursor_page_text<T: sql.Row + Clone>(move q: Select, asked: str, p
         filters.push(sql"$key = $id")
         let filter = sql.where_all(filters)
         let from = narrowed.from_part()
-        exact = sql"SELECT COUNT(*) FROM $from $filter".scalar<i64>()? > 0
+        exact = prepared(sql"SELECT COUNT(*) FROM $from $filter").scalar<i64>()? > 0
         // Going back reads away from the cursor, then turns the rows round.
         let past = column_ref(narrowed.key)
         narrowed = narrowed.filter(if back == oldest_first { sql"$past < $id" } else { sql"$past > $id" })
@@ -20432,7 +20571,7 @@ pub fn Select.cursor_page_text<T: sql.Row + Clone>(move q: Select, asked: str, p
     narrowed = if back != oldest_first { narrowed.order_by(by) } else { narrowed.order_by_desc(by) }
     narrowed.offset = 0
     // One more than the page holds tells whether another page follows.
-    let rows = narrowed.locked(narrowed.rows(.Some(size + 1))).query_as<T>()?
+    let rows = prepared(narrowed.locked(narrowed.rows(.Some(size + 1)))).query_as<T>()?
     let more = rows.len().to_i64() > size
     let shown: Vec<T> = []
     let count = if more { size.to_u64() } else { rows.len() }
@@ -22783,10 +22922,17 @@ struct Asset {
     changed: i64
     inode: u64
     version: str
+    /// When the file was last asked about, by the monotonic clock.
+    checked: u64
 }
 
+/// How long a production server's pages go by a hash before asking the file
+/// system about its file again.
+const TRUSTED_NS: u64 = 1_000_000_000
+
 /// Hashes of the files in `public/`, so a page does not read them again until
-/// they change. Each lookup only asks the file system about the file.
+/// they change. A lookup asks the file system about the file, or, given the
+/// time, does so at most once a second.
 struct Assets {
     seen: std.sync.Mutex<Map<str, Asset>>
 }
@@ -22798,9 +22944,18 @@ fn Assets.close(move assets: Assets) {
     let _ = std.sync.Mutex.into_inner(move seen)
 }
 
-/// `asset_version`, remembered.
-fn Assets.version(assets: Assets, path: str) -> str needs { std.sys.Fs } {
+/// `asset_version`, remembered. `at` is the monotonic clock's reading, to go by
+/// a hash for `TRUSTED_NS` after the file was last asked about, or 0 to ask now.
+fn Assets.version(assets: Assets, path: str, at: u64 = 0) -> str needs { std.sys.Fs } {
     if path.contains("..") { return "" }
+    if at != 0 {
+        let trusted = std.sync.Mutex.with(assets.seen, |mut seen: Map<str, Asset>| -> Option<str> {
+            let .Some(asset) = seen.lookup(path.clone()) else { return .None }
+            if at >= asset.checked + TRUSTED_NS { return .None }
+            .Some(asset.version.clone())
+        })
+        if trusted is .Some(version) { return version }
+    }
     let now = try { std.sys.Fs.stat("public/$path")? } catch {
         std.sys.IoError { .. } => return ""
     }
@@ -22809,14 +22964,19 @@ fn Assets.version(assets: Assets, path: str) -> str needs { std.sys.Fs } {
         if asset.len != now.len || asset.modified != now.modified.ns || asset.changed != now.changed.ns || asset.inode != now.inode { return .None }
         .Some(asset.version.clone())
     })
-    if kept is .Some(version) { return version }
-    let version = asset_version(path)
-    if !version.is_empty() {
-        std.sync.Mutex.with(assets.seen, |mut seen: Map<str, Asset>| {
-            if seen.len() < MAX_ASSETS { seen.insert(path.clone(), Asset { len: now.len, modified: now.modified.ns, changed: now.changed.ns, inode: now.inode, version: version.clone() }) }
-        })
+    if kept is .Some(version) {
+        if at != 0 { assets.remember(path, now, version.clone(), at) }
+        return version
     }
+    let version = asset_version(path)
+    if !version.is_empty() { assets.remember(path, now, version.clone(), at) }
     version
+}
+
+fn Assets.remember(assets: Assets, path: str, now: std.sys.Stat, version: str, at: u64) {
+    std.sync.Mutex.with(assets.seen, |mut seen: Map<str, Asset>| {
+        if seen.len() < MAX_ASSETS || seen.lookup(path.clone()) is .Some(_) { seen.insert(path.clone(), Asset { len: now.len, modified: now.modified.ns, changed: now.changed.ns, inode: now.inode, version: version.clone(), checked: at }) }
+    })
 }
 
 /// The fingerprint of the file `public/<path>`, or empty when there is none.
@@ -22870,11 +23030,13 @@ fn asset_headers(assets: Assets, req: http.Request, move response: http.Response
 pub fn stamp_assets(text: str) -> str needs { std.sys.Fs } {
     let assets = Assets.new()
     defer { Assets.close(move assets) }
-    stamp_links(assets, text)
+    stamp_links(assets, text) ?? text.clone()
 }
 
-fn stamp_links(assets: Assets, text: str) -> str needs { std.sys.Fs } {
-    let out = std.bytes.Bytes.with_capacity(text.len() + 64)
+/// `text` with its links fingerprinted, or `.None` when none needs it.
+fn stamp_links(assets: Assets, text: str, clock: u64 = 0) -> Option<str> needs { std.sys.Fs } {
+    // Nothing is copied or set aside until a link needs its fingerprint.
+    let out = std.bytes.Bytes.new()
     let copied: u64 = 0
     let from: u64 = 0
     loop {
@@ -22885,26 +23047,31 @@ fn stamp_links(assets: Assets, text: str) -> str needs { std.sys.Fs } {
         from = start
         if end >= text.len() { break }
         let linked = named(text, at, "href") || named(text, at, "src")
-        let inner: view str = text[start..end]
-        let path = inner.to_owned()
-        // Vite's files are named after their content already, and a module
-        // loaded under two addresses would run twice.
-        if linked && !path.is_empty() && !path.contains("?") && !path.contains("#") && !path.starts_with(VITE_BUILT) {
-            let version = assets.version(path)
-            if !version.is_empty() {
-                let before: view str = text[copied..end]
-                out.push_str(before.to_owned())
-                out.push_str("?v=")
-                out.push_str(version)
-                copied = end
+        if linked {
+            let inner: view str = text[start..end]
+            let path = inner.to_owned()
+            // Vite's files are named after their content already, and a module
+            // loaded under two addresses would run twice.
+            if !path.is_empty() && !path.contains("?") && !path.contains("#") && !path.starts_with(VITE_BUILT) {
+                let version = assets.version(path, clock)
+                if !version.is_empty() {
+                    if copied == 0 { out = std.bytes.Bytes.with_capacity(text.len() + 64) }
+                    let before: view str = text[copied..end]
+                    out.push_str(before.to_owned())
+                    out.push_str("?v=")
+                    out.push_str(version)
+                    copied = end
+                }
             }
         }
         continue()
     }
-    if copied == 0 { return text.clone() }
+    if copied == 0 { return .None }
     let rest: view str = text[copied..]
     out.push_str(rest.to_owned())
-    std.text.from_utf8_slice(out.view_of()) ?? text.clone()
+    try { .Some(std.text.from_utf8_slice(out.view_of())?) } catch {
+        std.Malformed { .. } => .None
+    }
 }
 
 /// Whether `name` is in `text` just before `at`. Byte by byte: what comes
@@ -22924,12 +23091,37 @@ pub fn stamped(move response: http.Response) -> http.Response needs { std.sys.Fs
     stamp_page(assets, response)
 }
 
-fn stamp_page(assets: Assets, move response: http.Response) -> http.Response needs { std.sys.Fs } {
+fn stamp_page(assets: Assets, move response: http.Response, clock: u64 = 0) -> http.Response needs { std.sys.Fs } {
     if !is_html(response) { return response }
-    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
-    if text.is_empty() { return response }
-    response.body = .Text(stamp_links(assets, load_vite(load_islands(text))))
+    // A page with nothing to change keeps its body: it is read where it is.
+    let changed = match response.body {
+        .Text(text) => finished(assets, text, clock)
+        _ => finished(assets, std.text.from_utf8_slice(response.body.as_bytes()) ?? "", clock)
+    }
+    match move changed {
+        .Some(page) => { response.body = .Text(page) }
+        .None => {}
+    }
     response
+}
+
+/// `text` as a finished page, or `.None` when it is one already.
+fn finished(assets: Assets, text: str, clock: u64) -> Option<str> needs { std.sys.Fs } {
+    if text.is_empty() { return .None }
+    let loaded: Option<str> = match move add_islands(text) {
+        .Some(with) => match move load_vite(with) {
+            .Some(moved) => .Some(moved)
+            .None => .Some(with)
+        }
+        .None => load_vite(text)
+    }
+    match move loaded {
+        .Some(page) => match move stamp_links(assets, page, clock) {
+            .Some(linked) => .Some(linked)
+            .None => .Some(page)
+        }
+        .None => stamp_links(assets, text, clock)
+    }
 }
 
 pub fn is_html(response: http.Response) -> bool {
@@ -24468,10 +24660,20 @@ fn linked(text: str, tag: str) -> Vec<str> {
 /// this one links to are public ones.
 pub fn hinted(req: http.Request, r: Routes, move response: http.Response) -> http.Response {
     if response.status != 200 || !is_html(response) { return response }
-    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
-    for sheet in linked(text, "<link rel=\"stylesheet\" href=\"") {
+    let (sheets, page) = match response.body {
+        .Text(text) => page_hints(req, r, text)
+        _ => page_hints(req, r, std.text.from_utf8_slice(response.body.as_bytes()) ?? "")
+    }
+    for sheet in sheets {
         response = response.with_added_header("Link", "<$sheet>; rel=preload; as=style")
     }
+    if page is .Some(text) { response.body = .Text(text.clone()) }
+    response
+}
+
+/// The stylesheets `text` uses, and `text` with its prefetch tags when it gets any.
+fn page_hints(req: http.Request, r: Routes, text: str) -> (Vec<str>, Option<str>) {
+    let sheets = linked(text, "<link rel=\"stylesheet\" href=\"")
     let here = std.text.from_utf8_slice(req.path()) ?? ""
     let ahead: Vec<str> = []
     for path in linked(text, "<a href=\"") {
@@ -24480,12 +24682,14 @@ pub fn hinted(req: http.Request, r: Routes, move response: http.Response) -> htt
         ahead.push(path.clone())
     }
     // These are route patterns, so they hold no quote or space.
-    if !ahead.is_empty() && text.contains("<script src=\"/marrow.js") {
+    let page: Option<str> = if !ahead.is_empty() && text.contains("<script src=\"/marrow.js") && text.contains("</head>") {
         let listed = ""
         for path in ahead { listed.push("$path ") }
-        response.body = .Text(text.replace("</head>", "<meta name=\"marrow-prefetch\" content=\"$listed\">\n</head>"))
+        .Some(text.replace("</head>", "<meta name=\"marrow-prefetch\" content=\"$listed\">\n</head>"))
+    } else {
+        .None
     }
-    response
+    (sheets, page)
 }
 "## },
         File { path: "vendor/marrow/http/hosts.blood", text: r##"namespace marrow
@@ -24690,6 +24894,81 @@ fn check_body_depth(body: [u8]) fails { Abort } {
         } else if (c == '}' || c == ']') && depth > 0 {
             depth -= 1
         }
+    }
+}
+
+/// Whether the bytes hold a NUL, as it is or written `%00`.
+fn writes_nul(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 { return true }
+        if bytes[i] == '%' && i + 2 < bytes.len() && bytes[i + 1] == '0' && bytes[i + 2] == '0' { return true }
+    }
+    false
+}
+
+/// The 400 for a request with a NUL character in its path, query string, form
+/// or JSON body, which PostgreSQL would answer with a 500. As `params` does, a
+/// form field loses those at its ends first, and a password may hold one. An
+/// uploaded file's bytes may too, and so may a body of a route that takes no
+/// CSRF token: a webhook or an upload reads its bytes itself.
+fn input_refusal(req: http.Request, routes: Routes) -> Option<http.Response> {
+    let exempt = routes.csrf_exempt(req.route_id())
+    if !writes_nul(req.path()) && !writes_nul(req.query()) && (exempt || !body_holds_nul(req)) { return .None }
+    let message = "The request holds a NUL character."
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    .Some(if path.starts_with("/api/") { api_error(400, message) } else { http.Response.text(400, message) })
+}
+
+fn body_holds_nul(req: http.Request) -> bool {
+    let body = req.body_bytes()
+    if body.len() == 0 { return false }
+    let kind = req.header("content-type") ?? ""
+    let boundary = boundary_of(kind)
+    if !boundary.is_empty() {
+        for part in parts(body, boundary) {
+            if part.filename.contains("\0") || part.name.contains("\0") { return true }
+            if !part.filename.is_empty() { continue }
+            if holds_nul(part.name, tidy(part.name, std.text.from_utf8_slice(body[part.from..part.to]) ?? "")) { return true }
+        }
+        return false
+    }
+    let text = std.text.from_utf8_slice(body) ?? return false
+    // JSON can only write one as `\u0000`, whatever the request says it is.
+    // One nested too deeply is for its reader to refuse.
+    if text.contains("\\u0000") {
+        try {
+            check_body_depth(body)?
+            if json_holds_nul(std.json.Value.parse_bytes(body)?) { return true }
+        } catch {
+            std.json.Bad { .. } => {}
+            Abort { .. } => {}
+        }
+    }
+    let form = kind.is_empty() || std.text.ascii_lower_str(kind).starts_with("application/x-www-form-urlencoded")
+    if !form || !writes_nul(body) { return false }
+    for pair in http.Form.parse(text) {
+        if holds_nul(pair.0, tidy(pair.0, pair.1)) { return true }
+    }
+    false
+}
+
+fn json_holds_nul(value: std.json.Value) -> bool {
+    match value {
+        .Str { value: text } => text.contains("\0")
+        .List { items } => {
+            for i in 0..items.len() {
+                if json_holds_nul(items[i]) { return true }
+            }
+            false
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i].contains("\0") { return true }
+                if !keeps_spaces(keys[i]) && json_holds_nul(values[i]) { return true }
+            }
+            false
+        }
+        _ => false
     }
 }
 
@@ -25065,16 +25344,16 @@ fn island_name(name: str) -> bool {
     true
 }
 
-pub fn has_islands(response: http.Response) -> bool {
-    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
-    text.contains(ISLAND)
-}
+pub fn has_islands(response: http.Response) -> bool { body_has(response, ISLAND) }
 
 /// Adds the loader, and a preload of each island's module, to a page that has
 /// islands. A page without any loads no script at all.
-pub fn load_islands(text: str) -> str {
+pub fn load_islands(text: str) -> str { add_islands(text) ?? text.clone() }
+
+/// `load_islands`, or `.None` when there is nothing to add.
+fn add_islands(text: str) -> Option<str> {
     // A page may pass here twice; its modules must be loaded once.
-    if !text.contains(ISLAND) || text.contains("data-island-module=\"") { return text.clone() }
+    if !text.contains(ISLAND) || text.contains("data-island-module=\"") { return .None }
     let seen: Vec<str> = []
     let tags = ""
     for name in linked(text, ISLAND) {
@@ -25082,9 +25361,9 @@ pub fn load_islands(text: str) -> str {
         tags.push("<link rel=\"preload\" href=\"/islands/$name.wasm\" as=\"fetch\" crossorigin data-island-module=\"$name\">\n")
         seen.push(name.clone())
     }
-    if seen.is_empty() { return text.clone() }
+    if seen.is_empty() || !text.contains("</head>") { return .None }
     tags.push("<script type=\"module\" src=\"/islands.js\"></script>\n")
-    text.replace("</head>", "$tags</head>")
+    .Some(text.replace("</head>", "$tags</head>"))
 }
 "## },
         File { path: "vendor/marrow/http/middleware.blood", text: r##"namespace marrow
@@ -25833,7 +26112,7 @@ pub fn params(req: http.Request) -> Params {
             if !part.filename.is_empty() { continue }
             // One more than the limit, so that a form request can tell.
             if pairs.len() > MAX_PAIRS { break }
-            pairs.push((part.name.clone(), tidy(part.name, std.text.from_utf8_slice(raw[part.from..part.to]) ?? "")))
+            add_field(mut pairs, part.name, std.text.from_utf8_slice(raw[part.from..part.to]) ?? "")
         }
         return Params { pairs }
     }
@@ -25841,9 +26120,22 @@ pub fn params(req: http.Request) -> Params {
     let pairs: Vec<(str, str)> = []
     for pair in http.Form.parse(body) {
         if pairs.len() > MAX_PAIRS { break }
-        pairs.push((pair.0.clone(), tidy(pair.0, pair.1)))
+        add_field(mut pairs, pair.0, pair.1)
     }
     Params { pairs }
+}
+
+/// Adds a field as `params` reads it. One that `holds_nul` is left out, for a
+/// body whose type `input_refusal` did not take for a form.
+fn add_field(mut pairs: Vec<(str, str)>, name: str, value: str) {
+    let tidied = tidy(name, value)
+    if !holds_nul(name, tidied) { pairs.push((name.clone(), tidied)) }
+}
+
+/// Whether a field, once tidied, has a NUL character, which PostgreSQL text
+/// cannot hold. A password may: only its hash is stored.
+fn holds_nul(name: str, value: str) -> bool {
+    !keeps_spaces(name) && (name.contains("\0") || value.contains("\0"))
 }
 
 /// The value of `key`, or empty text when the field was not sent.
@@ -25974,9 +26266,12 @@ pub fn Routes.precognitive(mut r: Routes, name: str) {
 /// that should wait for the real submission.
 pub fn is_precognitive(req: http.Request) -> bool { (req.header("precognition") ?? "") == "true" }
 
-/// The 400 for a precognition request that no `precognitive` route takes, so
-/// that it cannot do what the real submission would. Call it before handling.
+/// The 400 for a request to refuse before anything handles it: one with a NUL
+/// character in its input (`input_refusal`), and a precognition request that no
+/// `precognitive` route takes, so that it cannot do what the real submission
+/// would. Call it before handling.
 pub fn precognition_refusal(req: http.Request, routes: Routes) -> Option<http.Response> {
+    if input_refusal(req, routes) is .Some(refused) { return .Some(refused) }
     if !is_precognitive(req) { return .None }
     let method = req.method()
     if method == .Post || method == .Put || method == .Patch {
@@ -27191,8 +27486,16 @@ pub fn cache_policy(move response: http.Response) -> http.Response {
 /// Whether a response holds something meant for one visitor.
 pub fn personal(response: http.Response) -> bool {
     if response.header("Set-Cookie") is .Some(_) { return true }
-    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
-    text.contains("name=\"_token\"")
+    body_has(response, "name=\"_token\"")
+}
+
+/// Whether the body holds `part`. A text body is searched where it is, without
+/// being copied first.
+fn body_has(response: http.Response, part: str) -> bool {
+    match response.body {
+        .Text(text) => text.contains(part)
+        _ => (std.text.from_utf8_slice(response.body.as_bytes()) ?? "").contains(part)
+    }
 }
 
 pub fn forbidden() -> http.Response {
@@ -28381,6 +28684,31 @@ pub fn Routes.protect(mut r: Routes, name: str, middleware: str) {
     for i in r.named(name, "protect") { r.list[i].middleware.push(middleware.clone()) }
 }
 
+/// Whether a route has this name, for a setting on a route that `only`,
+/// `except` or a nested mount may have left out: `protect` and the others
+/// refuse a name no route has.
+pub fn Routes.routed(r: Routes, name: str) -> bool {
+    for route in r.list {
+        if route.name == name { return true }
+    }
+    false
+}
+
+/// Adds middleware to the list and record pages of the resource `resource`,
+/// however it is mounted: under a parent (`users.photos`), shallow or in a
+/// named group. Routes that take a token are left alone. Mount first. Finding
+/// no route is not an error, since either page may be left out.
+pub fn Routes.protect_reads(mut r: Routes, resource: str, middleware: str) {
+    let nested = ".$resource"
+    for i in 0..r.list.len() {
+        if r.list[i].resource != resource && !r.list[i].resource.ends_with(nested) { continue }
+        let action = last_part(r.list[i].name, '.')
+        if action != "index" && action != "show" { continue }
+        if r.list[i].middleware.contains("token") { continue }
+        r.list[i].middleware.push(middleware.clone())
+    }
+}
+
 /// Sets the largest request body, in bytes, of every route with this name,
 /// instead of 1 MB (6 MB with uploads). A larger one gets a 413 before any of
 /// the application runs.
@@ -28617,9 +28945,15 @@ pub fn Routes.url(r: Routes, name: str, args: [str]) -> str {
         let out = ""
         let used: u64 = 0
         let inside = false
+        // The start of the literal text not yet copied. `{`, `}` and `*` are
+        // ASCII, so a run can be sliced at them.
+        let from: u64 = 0
+        let tail = route.pattern.len()
         for i in 0..route.pattern.len() {
             let c = route.pattern.byte(i)
             if c == '{' {
+                // Encoded when the route was added.
+                if !inside { push_run(mut out, route.pattern, from, i) }
                 inside = true
                 if used < count {
                     if args[used].is_empty() { return "/missing-route/$name" }
@@ -28628,20 +28962,22 @@ pub fn Routes.url(r: Routes, name: str, args: [str]) -> str {
                 used += 1
             } else if c == '*' && !inside {
                 // Only ever the start of the last segment.
+                push_run(mut out, route.pattern, from, i)
                 if used < count {
                     if args[used].is_empty() { return "/missing-route/$name" }
                     out.push(escape_rest(args[used]))
                 }
                 used += 1
+                tail = i
+                from = i
                 break
             } else if c == '}' {
+                if !inside { push_run(mut out, route.pattern, from, i) }
                 inside = false
-            } else if !inside {
-                // Encoded when the route was added.
-                let one: view str = route.pattern[i..i + 1]
-                out.push(one.to_owned())
+                from = i + 1
             }
         }
+        if !inside { push_run(mut out, route.pattern, from, tail) }
         if used == count { return one_slash(out) }
     }
     "/missing-route/$name"
@@ -28663,26 +28999,37 @@ fn one_slash(path: str) -> str {
     local.to_owned()
 }
 
+/// Appends `text[from..to]`, which must begin and end between characters.
+fn push_run(mut out: str, text: str, from: u64, to: u64) {
+    if to <= from { return }
+    let run: view str = text[from..to]
+    out.push(run)
+}
+
+const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+
+/// Appends `text[from..to]`, percent-encoded, to `out`. Bytes that need no
+/// encoding are copied in runs.
+fn escape_into(mut out: str, text: str, from: u64, to: u64, dots: bool) {
+    let start = from
+    for i in from..to {
+        let c = text.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || (dots && c == '.')
+        if plain { continue }
+        // A run holds only ASCII, so it starts and ends between characters.
+        push_run(mut out, text, start, i)
+        out.push("%")
+        out.push(HEX_DIGITS[(c / 16).to_u64()])
+        out.push(HEX_DIGITS[(c % 16).to_u64()])
+        start = i + 1
+    }
+    push_run(mut out, text, start, to)
+}
+
 /// Percent-encodes everything that could change the meaning of a path.
 pub fn escape_segment(text: str) -> str {
     let out = ""
-    let digits = "0123456789ABCDEF"
-    for i in 0..text.len() {
-        let c = text.byte(i)
-        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
-        if plain {
-            let one: view str = text[i..i + 1]
-            out.push(one.to_owned())
-        } else {
-            let high = (c / 16).to_u64()
-            let low = (c % 16).to_u64()
-            let first: view str = digits[high..high + 1]
-            let second: view str = digits[low..low + 1]
-            out.push("%")
-            out.push(first.to_owned())
-            out.push(second.to_owned())
-        }
-    }
+    escape_into(mut out, text, 0, text.len(), false)
     out
 }
 
@@ -28693,10 +29040,9 @@ fn escape_rest(text: str) -> str {
     let from: u64 = 0
     for i in 0..text.len() + 1 {
         if i < text.len() && text.byte(i) != '/' { continue }
-        let part: view str = text[from..i]
-        let segment = part.to_owned()
-        let escaped = escape_segment(segment)
-        out.push(if segment == "." || segment == ".." { escaped } else { escaped.replace("%2E", ".") })
+        let length = i - from
+        let dot_part = (length == 1 && text.byte(from) == '.') || (length == 2 && text.byte(from) == '.' && text.byte(from + 1) == '.')
+        escape_into(mut out, text, from, i, !dot_part)
         if i < text.len() { out.push("/") }
         from = i + 1
     }
@@ -29539,6 +29885,10 @@ fn device_keys() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
 /// `LOG_REQUESTS`, `APP_TRUST_PROXY`, `APP_KEY`, `APP_PREVIOUS_KEYS` and those
 /// `log_options` reads.
 pub fn server_options(port: u16) -> ServerOptions needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed, std.Overflow } {
+    provide { DotEnv } { read_server_options(port)? }
+}
+
+fn read_server_options(port: u16) -> ServerOptions needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed, std.Overflow } {
     let cpus = std.tasks.Tasks.width()
     let threads = std.num.clamp(count_setting("WEB_THREADS", default_threads(cpus))?, 1, MAX_THREADS)
     ServerOptions {
@@ -29809,6 +30159,9 @@ pub struct SessionConfig {
     pub previous_keys: Vec<str> = []
     /// Send the cookie only over HTTPS. Turn off for local development.
     pub secure: bool = true
+    /// `APP_ENV` is production (`marrow.in_production`), for
+    /// `PageCache.for_server`.
+    pub production: bool = false
     /// The address visitors use, for links sent by mail. Never taken from a request.
     pub url: str = "http://localhost:3000"
     /// `ASSET_URL`, as given to `AssetHost`, so that a public page's `ETag`
@@ -31813,14 +32166,26 @@ fn function_word(name: str) -> str {
     out
 }
 
+/// For the tests of `make:resource`'s URL functions: whether the written path
+/// is still the route's. A route left out with `only` or `except` has no path to
+/// compare.
+pub fn path_agrees(written: str, from_table: str) -> bool {
+    written == from_table || from_table.starts_with("/missing-route/")
+}
+
 /// The `routes/urls.blood` that `route:urls` writes: a typed function for each
 /// named route of `table`, so that a misspelt route or a missing part does not
-/// compile. `post.show` becomes `post_show_url`. A part constrained with
+/// compile, and each writes its path out, so that a link does not build the
+/// table; a test in the file says when a route has moved since. It asks the
+/// table rather than calling the functions, which lint would report as only
+/// tested. `post.show`
+/// becomes `post_show_url`. A part constrained with
 /// `where_number` is an `i64`, any other a `str`. A function `written` already
 /// defines is left out.
 pub fn url_functions(table: Routes, written: str) -> str {
     let out = "namespace routes\n\n// Written by `marrow route:urls`. Run it again after changing the routes;\n// delete this file first if it no longer compiles. Do not edit.\n"
     let made: Vec<str> = []
+    let checks = ""
     for route in table.list {
         if route.name.is_empty() || route.fallback || route.status != 0 || route.alias_of is .Some(_) { continue }
         let name = "${function_word(route.name)}_url"
@@ -31830,8 +32195,12 @@ pub fn url_functions(table: Routes, written: str) -> str {
         if parts.len() == 3 && parts[0] == "api" && written.contains("fn ${parts[1]}_api_${parts[2]}_url(") { continue }
         made.push(name.clone())
         let params: Vec<str> = []
-        let args: Vec<str> = []
+        let parts_in: Vec<str> = []
+        let samples: Vec<str> = []
         let used: Vec<str> = []
+        // What `url` is asked when a text part is empty, and which parts are.
+        let args: Vec<str> = []
+        let empty: Vec<str> = []
         for part in param_names(route.pattern) {
             let word = function_word(part)
             while used.contains(word.clone()) { word = "${word}_" }
@@ -31841,13 +32210,57 @@ pub fn url_functions(table: Routes, written: str) -> str {
                 if c.param == part && c.pattern == "[0-9]+" { number = true }
             }
             params.push("$word: ${if number { "i64" } else { "str" }}")
+            parts_in.push(if number { "$${$word}" } else { "$${marrow.escape_segment($word)}" })
             args.push(if number { "\"$$$word\"" } else { "$word.clone()" })
+            if !number { empty.push("$word.is_empty()") }
+            samples.push(if number { "1" } else { "a b/c.d" })
         }
         // A name is written into source: one that could end the string is left out.
         if route.name.contains("\"") || route.name.contains("$$") || route.name.contains("\\") { continue }
-        out.push("\npub fn $name(${std.text.join(params, ", ")}) -> str { url(\"${route.name}\", [${std.text.join(args, ", ")}]) }\n")
+        // `url` answers for an empty part, and for the rest of a path, which it
+        // keeps from starting with `//`.
+        let asked = "url(\"${route.name}\", [${std.text.join(args, ", ")}])"
+        let written_out = "\"${literal_path(route.pattern, parts_in)}\""
+        let body = if route.pattern.contains("/*") { asked } else if empty.is_empty() { written_out } else { "if ${std.text.join(empty, " || ")} { $asked } else { $written_out }" }
+        out.push("\npub fn $name(${std.text.join(params, ", ")}) -> str { $body }\n")
+        let sampled: Vec<str> = []
+        for sample in samples { sampled.push("\"$sample\"") }
+        let now = table.url(route.name, samples)
+        checks.push("    assert url(\"${route.name}\", [${std.text.join(sampled, ", ")}]) == \"${written_text(now, 0, now.len())}\"\n")
     }
+    if !checks.is_empty() { out.push("\ntest \"the routes are where routes/urls.blood says\" {\n$checks}\n") }
     out
+}
+
+/// What goes between the quotes of a string that is `pattern` with `parts` in
+/// place of its `{..}`, as `Routes.url` fills them.
+fn literal_path(pattern: str, parts: Vec<str>) -> str {
+    let out = ""
+    let used: u64 = 0
+    let inside = false
+    let from: u64 = 0
+    for i in 0..pattern.len() {
+        let c = pattern.byte(i)
+        if c == '{' {
+            if !inside {
+                out.push(written_text(pattern, from, i))
+                out.push(parts.get_cloned(used) ?? "")
+                used += 1
+            }
+            inside = true
+        } else if c == '}' {
+            inside = false
+            from = i + 1
+        }
+    }
+    if !inside { out.push(written_text(pattern, from, pattern.len())) }
+    out
+}
+
+fn written_text(text: str, from: u64, to: u64) -> str {
+    if to <= from { return "" }
+    let run: view str = text[from..to]
+    run.to_owned().replace("\\", "\\\\").replace("\"", "\\\"").replace("$$", "$$$$")
 }
 
 /// Writes `routes/urls.blood`, leaving out what the other files of routes/
@@ -32586,9 +32999,10 @@ fn entry_tags(entries: [str]) -> str needs { std.sys.Fs } {
     out
 }
 
-/// `text` with each `vite_tags` mark taken out and its tags put in the head.
-fn load_vite(text: str) -> str needs { std.sys.Fs } {
-    if !text.contains(VITE_MARK) { return text.clone() }
+/// `text` with each `vite_tags` mark taken out and its tags put in the head, or
+/// `.None` when it has no mark.
+fn load_vite(text: str) -> Option<str> needs { std.sys.Fs } {
+    if !text.contains(VITE_MARK) { return .None }
     let out = ""
     let entries: Vec<str> = []
     let first = true
@@ -32608,8 +33022,8 @@ fn load_vite(text: str) -> str needs { std.sys.Fs } {
         out.push(rest.to_owned())
     }
     let tags = entry_tags(entries.view_of())
-    if out.contains("</head>") { return out.replace("</head>", "$tags</head>") }
-    "$tags$out"
+    if out.contains("</head>") { return .Some(out.replace("</head>", "$tags</head>")) }
+    .Some("$tags$out")
 }
 
 /// Lets a page that loads from the running Vite dev server do so: its content
@@ -34036,6 +34450,10 @@ pub fn this_machine(host: str) -> bool {
 /// `MAIL_ENCRYPTION` is `starttls`, `tls` or `none`; left empty it is `tls`
 /// for port 465, `none` for a server on this machine and `starttls` otherwise.
 pub fn mail_config() -> MailConfig needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, std.Overflow } {
+    provide { DotEnv } { read_mail_config()? }
+}
+
+fn read_mail_config() -> MailConfig needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, std.Overflow } {
     let port = std.num.parse_u64(setting("MAIL_PORT", "0"))?
     if port > 65535 { fail std.Malformed { at: 0 } }
     let host = setting("MAIL_HOST", "127.0.0.1")

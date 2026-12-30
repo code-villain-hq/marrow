@@ -490,6 +490,8 @@ They write above four comments in `events/listeners.blood`: `// marrow:events` a
 - **`session.login` is gone.** A sign-in it made was never recorded, so signing out and "Sign out everywhere else" left a copy of its cookie signed in. Call `marrow.sign_in(req, mut session, user, version, remember)` instead. Cookies `login` already made keep working until they expire; `marrow.sign_out_others` or a password change ends them.
 - **An `https://` `APP_URL` without `APP_HTTPS` sent the session cookie without `Secure`.** In `main.blood`, use `flag("APP_HTTPS", marrow.served_over_https())`, as `starter/main.blood` does. An `APP_HTTPS=false` you have set stays off.
 - An account can change its email address three times an hour. Nothing to change.
+- "Send it again" mails a verification link three times an hour, and a NUL character in a request is a 400. Nothing to change beyond the new `vendor/marrow`.
+- **A private resource mounted under a parent told guests which records exist.** In `routes/web.blood`, in each resource's dispatch, before `placed` (and before `id_for_route`, where there is one), add `marrow.access_if(!models.Photo.sees_none(marrow.current_user(session)?)).authorize()?`. Replace the two `r.protect("photos.index", "auth")` and `r.protect("photos.show", "auth")` lines of its guest block with `r.protect_reads("photos", "auth")`, which also lets the app start when you leave one of those pages out. A public resource's `r.data_page` lines and a file resource's `r.max_body` lines take `if r.routed("photos.show")` and the like for the same reason.
 
 ## Flags switched off
 
