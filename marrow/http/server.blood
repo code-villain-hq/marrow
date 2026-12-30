@@ -137,36 +137,79 @@ pub fn server_options(port: u16) -> ServerOptions needs { std.sys.Env, std.sys.F
     }
 }
 
+/// Watches SIGINT and SIGTERM for `serve`. An app that starts threads or says it
+/// is up before it serves calls this first and hands the watcher over: a signal
+/// sent before then ends the process without a drain, and on Linux a thread
+/// started earlier still takes it that way.
+pub fn stop_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+}
+
+/// The listening socket and the watcher of a server about to start. A bad route
+/// table is reported here, once, before any thread starts.
+fn open_server(port: u16, move signals: Option<std.sys.SignalWatcher>) -> (std.os.Fd, std.sys.SignalWatcher) needs { http.App, std.sys.Net, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
+    let watcher = match move signals {
+        .Some(watching) => watching
+        .None => stop_signals()?
+    }
+    let listener = try { listen_checked(port)? } catch {
+        e => {
+            std.sys.Signals.close(move watcher) ?? ()
+            fail e
+        }
+    }
+    (listener, watcher)
+}
+
+fn listen_checked(port: u16) -> std.os.Fd needs { http.App, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
+    check_app_routes()?
+    http.listen(port)?
+}
+
 /// Serves the `http.App` in scope on `127.0.0.1` with `options.threads`
 /// threads, until SIGINT or SIGTERM. Requests in progress are then finished.
-/// The `sql.Db` behind the app is shared by the threads.
-pub fn serve(options: ServerOptions) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
-    // A bad route table is reported once, before any thread starts.
-    check_app_routes()?
-    let listener = http.listen(options.port)?
-    defer std.sys.Net.close(move listener) ?? ()
+/// The `sql.Db` behind the app is shared by the threads. `signals` is from
+/// `stop_signals`, when the app watched before calling. Fails when it stopped
+/// because a serving thread did.
+pub fn serve(options: ServerOptions, move signals: Option<std.sys.SignalWatcher> = .None) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
     // Opened before the threads, which on Linux must inherit its signal mask.
-    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    let (listener, watcher) = open_server(options.port, move signals)?
+    defer std.sys.Net.close(move listener) ?? ()
     let stop = std.sync.Atomic.new<bool>(false)
+    let failed = std.sync.Atomic.new<bool>(false)
     std.sys.Stdio.eprintln("serving on http://localhost:${options.port} with ${options.threads} thread(s)")
     provide { PasswordGate(options.password_hashes) } {
         provide { RequestLog(options.log_requests, options.log, false) } {
-            serve_threads(listener, options, 0, stop, watcher)
+            serve_threads(listener, options, 0, stop, failed, watcher)
         }
     }
     std.sys.Signals.close(move watcher) ?? ()
     std.sys.Stdio.eprintln("stopped")
+    check_threads(failed)?
+}
+
+/// Fails when a thread's failure is what stopped the server, so the process
+/// exits with an error and its supervisor starts it again.
+fn check_threads(failed: std.sync.Atomic<bool>) fails { std.sys.IoError } {
+    if failed.load(std.sync.Ordering.SeqCst) { fail std.sys.io(.Invalid, "a serving thread") }
+}
+
+/// Logs what made a thread fail and has the others stop.
+fn thread_failed(cause: str, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("a serving thread failed: $cause: stopping")
+    failed.store(true, std.sync.Ordering.SeqCst)
+    stop.store(true, std.sync.Ordering.SeqCst)
 }
 
 /// Starts one thread for each step down, and waits for a signal at the bottom.
-fn serve_threads(listener: std.os.Fd, options: ServerOptions, started: u64, stop: std.sync.Atomic<bool>, watcher: std.sys.SignalWatcher) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+fn serve_threads(listener: std.os.Fd, options: ServerOptions, started: u64, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, watcher: std.sys.SignalWatcher) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
     if started >= options.threads {
-        wait_for_stop(stop, watcher)
+        wait_for_stop(stop, failed, watcher)
         return
     }
     scope {
-        let thread = fork { serve_thread(listener, options, stop) }
-        serve_threads(listener, options, started + 1, stop, watcher)
+        let thread = fork { serve_thread(listener, options, stop, failed) }
+        serve_threads(listener, options, started + 1, stop, failed, watcher)
         std.tasks.Task.join_ok(move thread)
     }
 }
@@ -177,21 +220,20 @@ fn serve_threads(listener: std.os.Fd, options: ServerOptions, started: u64, stop
 /// with presence channels.
 /// `config` is the one the app's sessions use. Each thread holds its streams
 /// beside its other connections, so they keep no request waiting.
-pub fn serve_broadcasting(options: ServerOptions, config: SessionConfig) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
-    check_app_routes()?
-    let listener = http.listen(options.port)?
+pub fn serve_broadcasting(options: ServerOptions, config: SessionConfig, move signals: Option<std.sys.SignalWatcher> = .None) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    let (listener, watcher) = open_server(options.port, move signals)?
     defer std.sys.Net.close(move listener) ?? ()
-    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     let stop = std.sync.Atomic.new<bool>(false)
+    let failed = std.sync.Atomic.new<bool>(false)
     let places = std.sync.Mutex.new(StreamPlaces {})
     std.sys.Stdio.eprintln("serving on http://localhost:${options.port} with ${options.threads} thread(s), broadcasting")
     // WebSockets are handed from the serving threads to one of their own.
     let arrivals = std.sync.Mutex.new(Vec.new<Arrival>())
     scope {
-        let sockets = fork { socket_thread(arrivals, places, stop, socket_secret(config)) }
+        let sockets = fork { socket_thread(arrivals, places, stop, failed, socket_secret(config)) }
         provide { PasswordGate(options.password_hashes) } {
             provide { RequestLog(options.log_requests, options.log, true) } {
-                broadcast_threads(listener, options, config, 0, stop, places, arrivals, watcher)
+                broadcast_threads(listener, options, config, 0, stop, failed, places, arrivals, watcher)
             }
         }
         std.tasks.Task.join_ok(move sockets)
@@ -200,24 +242,25 @@ pub fn serve_broadcasting(options: ServerOptions, config: SessionConfig) needs {
     let _ = std.sync.Mutex.into_inner(move places)
     std.sys.Signals.close(move watcher) ?? ()
     std.sys.Stdio.eprintln("stopped")
+    check_threads(failed)?
 }
 
 /// The streams and WebSockets that may be open at once.
 fn most_listeners(options: ServerOptions) -> u64 { std.num.min(options.broadcast_connections, std.num.max(options.max_connections / 2, 1)) }
 
-fn broadcast_threads(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, started: u64, stop: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, arrivals: std.sync.Mutex<Vec<Arrival>>, watcher: std.sys.SignalWatcher) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+fn broadcast_threads(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, started: u64, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, arrivals: std.sync.Mutex<Vec<Arrival>>, watcher: std.sys.SignalWatcher) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
     if started >= options.threads {
-        wait_for_stop(stop, watcher)
+        wait_for_stop(stop, failed, watcher)
         return
     }
     scope {
-        let thread = fork { broadcast_thread(listener, options, config, stop, places, arrivals) }
-        broadcast_threads(listener, options, config, started + 1, stop, places, arrivals, watcher)
+        let thread = fork { broadcast_thread(listener, options, config, stop, failed, places, arrivals) }
+        broadcast_threads(listener, options, config, started + 1, stop, failed, places, arrivals, watcher)
         std.tasks.Task.join_ok(move thread)
     }
 }
 
-fn broadcast_thread(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, stop: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, arrivals: std.sync.Mutex<Vec<Arrival>>) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+fn broadcast_thread(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, arrivals: std.sync.Mutex<Vec<Arrival>>) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
     let most = most_listeners(options)
     // Never all of a thread's connections: it would stop accepting requests.
     let here = std.num.min(most, std.num.max(options.per_thread() / 2, 1))
@@ -233,20 +276,18 @@ fn broadcast_thread(listener: std.os.Fd, options: ServerOptions, config: Session
             http.serve_exchange_on(listener, serve_options(options))?
         }
     } catch {
-        _ => {
-            std.sys.Stdio.eprintln("a serving thread failed: stopping")
-            stop.store(true, std.sync.Ordering.SeqCst)
-        }
+        std.sys.IoError { kind, path } => thread_failed("$kind $path", stop, failed)
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => thread_failed("conflicting routes", stop, failed)
     }
 }
 
-fn wait_for_stop(stop: std.sync.Atomic<bool>, watcher: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+fn wait_for_stop(stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, watcher: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
     while !stop.load(std.sync.Ordering.SeqCst) {
         try {
             if std.sys.Signals.wait(watcher, .Some(200_000_000))? is .Some(_) { break }
         } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("cannot wait for signals: stopping")
+            std.sys.IoError { kind, path } => {
+                thread_failed("cannot wait for signals: $kind $path", stop, failed)
                 break
             }
         }
@@ -267,16 +308,14 @@ fn serve_options(options: ServerOptions) -> http.ServeOptions {
     }
 }
 
-fn serve_thread(listener: std.os.Fd, options: ServerOptions, stop: std.sync.Atomic<bool>) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+fn serve_thread(listener: std.os.Fd, options: ServerOptions, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let server = serve_options(options)
     try {
         http.serve_on(listener, server, |_ms: u64| -> http.TickAction {
             if stop.load(std.sync.Ordering.SeqCst) { http.TickAction.Stop } else { http.TickAction.Continue }
         })?
     } catch {
-        _ => {
-            std.sys.Stdio.eprintln("a serving thread failed: stopping")
-            stop.store(true, std.sync.Ordering.SeqCst)
-        }
+        std.sys.IoError { kind, path } => thread_failed("$kind $path", stop, failed)
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => thread_failed("conflicting routes", stop, failed)
     }
 }

@@ -609,7 +609,7 @@ pub layer App.Channels: marrow.Channels needs { sql.Db } {
 }
 ```
 
-3. In `serve_app` in `main.blood`, call `provide { App.Channels } { marrow.serve_broadcasting(options, config)? }` instead of the `marrow.serve_ticking` line (`bootstrap.ticks()` then never runs). An app with public channels only provides `marrow.Channels.Refuse`.
+3. In `serve_app` in `main.blood`, call `provide { App.Channels } { marrow.serve_broadcasting(options, config, .Some(signals))? }` instead of the `marrow.serve_ticking` line (`bootstrap.ticks()` then never runs). An app with public channels only provides `marrow.Channels.Refuse`.
 
 Send with `marrow.broadcast("news", "posted", json)?` or `marrow.broadcast_private("orders.7", "shipped", json)?`, from a handler or a queued job. Inside a transaction it is sent only if the transaction commits. Listen in the page:
 
@@ -1023,7 +1023,7 @@ One process serves on several threads (on 12 CPUs, 60), so one slow request does
 | `LOG_REQUESTS` | `true` | `false` stops the line logged for each request |
 | `LOG_FORMAT` | `text` | `json` writes each log line as one JSON object; see [Logging](#logging) |
 
-Every response of the served app has an `X-Request-Id` header, and the request's line names it. An incoming `X-Request-Id` of 1 to 128 ASCII letters, digits, `-`, `_`, `.` or `:` is kept; otherwise a new one is made: 32 hex digits, a random prefix per process and then a count, so it names a request and is not a secret. The line has the path only: no query string, headers, cookies or body. On SIGINT or SIGTERM the server stops accepting and finishes requests in progress, for up to `WEB_DRAIN_SECONDS`.
+Every response of the served app has an `X-Request-Id` header, and the request's line names it. An incoming `X-Request-Id` of 1 to 128 ASCII letters, digits, `-`, `_`, `.` or `:` is kept; otherwise a new one is made: 32 hex digits, a random prefix per process and then a count, so it names a request and is not a secret. The line has the path only: no query string, headers, cookies or body. On SIGINT or SIGTERM the server stops accepting and finishes requests in progress, for up to `WEB_DRAIN_SECONDS`. A serving thread that fails logs why, stops the server and makes it exit with an error, so a supervisor set to restart on failure starts it again. New apps watch for the signals (`marrow.stop_signals()`, handed to `serve_ticking`) before they warm pages and start threads; see UPGRADE.md for earlier ones.
 
 A handler runs on the thread that read its request and keeps it until it answers. Password hashing and slow queries therefore occupy threads; hand longer work to the queue with `marrow.dispatch`. A connection already held by a busy thread waits for it.
 
@@ -1572,6 +1572,8 @@ Needs `marrow.queue_migrations(n)` (two versions); apps made earlier must add it
 - **Background (after the response).** Dispatch with `marrow.JobOptions { queue: marrow.BACKGROUND_QUEUE }` and `serve` works that queue on a thread of its own (new apps have this). Earlier apps add, in `main.blood` around `marrow.serve(options)?` in `serve_app`:
 
 ```
+// Before the thread, so that SIGTERM drains the server.
+let signals = marrow.stop_signals()?
 let stop = std.sync.Atomic.new<bool>(false)
 scope {
     let worker = fork { work_background(stop) }
@@ -1579,7 +1581,7 @@ scope {
         stop.store(true, std.sync.Ordering.SeqCst)
         std.tasks.Task.join_ok(move worker)
     }
-    marrow.serve(options)?
+    marrow.serve(options, .Some(signals))?
 }
 ```
 
