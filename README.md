@@ -1603,7 +1603,7 @@ marrow.alter_table("notes").string("state").default_text("open").rename_column("
 
 ### Column types and changes
 
-Besides `string`, `text`, `integer`, `boolean`, `date` and `timestamp` there are `decimal(name, total, places)`, `json`, `jsonb`, `uuid` and `enumeration(name, ["draft", "live"])`. Read a decimal into `marrow.Decimal` (its `text` holds the digits; Blood has no decimal number to compute with) and the others into `str`. SQLite holds a decimal as a number that is exact to about 15 digits.
+Besides `string`, `text`, `integer`, `boolean`, `date` and `timestamp` there are `decimal(name, total, places)`, `json`, `jsonb`, `uuid` and `enumeration(name, ["draft", "live"])`. Read a decimal into `marrow.Decimal` (its `text` holds the digits; Blood has no decimal number to compute with) and the others into `str`. In a schema-builder migration SQLite holds a decimal as a number that is exact to about 15 digits; `make:resource` columns are exact (see [Generated resources](#generated-resources)).
 
 `change()` replaces a column's definition: `marrow.alter_table("notes").integer("rank").nullable().change()`. It needs `nullable` or a default, and a check on the column goes unless given again. The column keeps its place, indexes, unique constraint and foreign key. SQLite keeps a value the new type cannot hold, PostgreSQL refuses. It cannot be rolled back.
 
@@ -1698,13 +1698,34 @@ For steps inside a job of your own, `marrow.step_result` and `marrow.finish_step
 marrow make:resource event title:string venue:references:nullable done:boolean due:date starts:timestamp seats:integer:nullable:default=10 timestamps
 ```
 
-- A column is `name:type` (`string`, `text`, `integer`, `boolean`, `date`, `timestamp`, `file`, `image`) or `other:references`, followed by `:nullable`, `:unique`, `:hidden` and, last, `:default=value`. `timestamps` adds `created_at` and `updated_at`.
+- A column is `name:type` (`string`, `text`, `integer`, `decimal`, `float`, `boolean`, `date`, `timestamp`, `enum`, `json`, `file`, `image`) or `other:references`, followed by `:nullable`, `:unique`, `:hidden` and, last, `:default=value`. `timestamps` adds `created_at` and `updated_at`.
+- `price:decimal:10,2` is Laravel Rust's `decimal(total, places)`; without a size it is `8,2`, and `total` is at most 65. `status:enum:draft,live` lists the values (letters, digits, `-`, `_`). The size and the values come before any flag. `meta:json` holds any JSON; see [Decimal, float, enum and JSON columns](#decimal-float-enum-and-json-columns).
 - `name:uuid` or `name:ulid` adds a unique key the model fills when a record is saved; see [UUID and ULID keys](#uuid-and-ulid-keys).
 - Forms use number, checkbox, date and date-and-time inputs, and each value is validated. Nullable columns are `Option` fields in the model, and may be left blank. A default fills the new-record form and the database column.
 - `api` also adds a JSON API at `/api/<names>`: `GET` and `POST` on the list, `GET`, `PUT` and `DELETE` on one record, behind the `token` middleware, with the same validation and policies as the pages, and a test of it. `PUT` replaces the whole record. The API has no `deleted_at` or timestamp fields. Apps made earlier need a `// marrow:api` line in `routes/api.blood`, above its final 404.
 - Times are UTC, stored as `YYYY-MM-DD HH:MM:SS`; the form says so and does not convert from the visitor's time zone.
 - With `timestamps`, `update` moves `updated_at` and leaves `created_at` alone, whatever the struct holds. (This changed: new models have no `revise`, and older ones keep theirs.)
 - A boolean cannot be nullable or unique, and SQL keywords such as `order` or `on` cannot name columns, and neither can `html` or `marrow` in `make:resource`, whose views call those modules. A default may not contain quotes, backslashes, `$`, braces, `;`, `?` or `__`.
+
+### Decimal, float, enum and JSON columns
+
+```bash
+marrow make:resource product price:decimal:10,2 ratio:float:nullable status:enum:draft,live:default=draft meta:json
+```
+
+| Column | SQLite | PostgreSQL | Model field | API |
+|---|---|---|---|---|
+| `decimal` | text | `NUMERIC(t, p)` | `marrow.Decimal` | a string, `"12.50"` |
+| `float` | `REAL` | `DOUBLE PRECISION` | `f64` | a number |
+| `enum` | text with a `CHECK` | the same | `str` | a string |
+| `json` | text | `JSON` | `str` | the value itself, nested |
+
+- **Decimals keep every digit** on both databases. A value is stored with exactly its places (`7` as `7.00`), so it reads and compares the same on both. Too many digits are refused by validation and, for `create`, `update` and `change`, by the model (`sql.Error.Decode`), so nothing is rounded. SQL of your own, `marrow.upsert` and bulk writes are not checked. In JSON send a decimal as a string or a number; both keep their digits. Blood has no decimal arithmetic: the value is its `text`, and the `decimal` package computes with it.
+- **On SQLite a decimal is text to SQL**: `ORDER BY price` and `price > 10` compare characters, and `SUM` and `AVG` go through a float. Use `CAST(price AS REAL)` where an approximate answer will do, or PostgreSQL. This is the price of exactness: SQLite has no exact decimal type.
+- An enum's values are listed by `Product.status_values()`, which validation and the drop-down use. The table's `CHECK` holds them too, so a new value needs a migration. It is a `str`, not a Blood enum, and cannot be `:unique`.
+- JSON is kept as written. The form is a text area; over the API send the value itself (`"meta": {"a": [1.50]}`), not a string of it, and `null` or `""` for none. It takes no default and cannot be `:unique`.
+- `make:migration` takes the same types. `make:pivot` takes all but `decimal`.
+- An app made earlier needs the current `vendor/marrow/`, and is told so.
 
 ### File and image columns
 

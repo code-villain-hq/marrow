@@ -35,6 +35,11 @@ pub struct Column {
     pub keyed: bool = false
     /// Whether the referenced model's id is text: a UUID or a ULID.
     pub str_key: bool = false
+    /// The digits of a `decimal`, and how many of them are after the point.
+    pub total: u64 = 8
+    pub places: u64 = 2
+    /// What an `enum` takes.
+    pub values: Vec<str> = []
 }
 
 /// Names a resource may not take: folders and namespaces an app already uses.
@@ -87,8 +92,8 @@ pub fn type_name(one: str) -> str {
     out
 }
 
-const KINDS: [str; 8] = ["string", "text", "integer", "boolean", "date", "timestamp", "file", "image"]
-const SPEC: str = "write columns as name:type (string, text, integer, boolean, date, timestamp, file or image) or other:references, then :nullable, :unique, :hidden or :default=value (other:references also :touch)"
+const KINDS: [str; 12] = ["string", "text", "integer", "boolean", "date", "timestamp", "file", "image", "decimal", "float", "enum", "json"]
+const SPEC: str = "write columns as name:type (string, text, integer, decimal, float, boolean, date, timestamp, enum, json, file or image) or other:references, with name:decimal:total,places and name:enum:one,two, then :nullable, :unique, :hidden or :default=value (other:references also :touch)"
 
 /// What to write instead of a type from another framework.
 fn kind_hint(kind: str) -> str {
@@ -97,7 +102,9 @@ fn kind_hint(kind: str) -> str {
     if kind == "bool" { return ". Did you mean boolean?" }
     if kind == "datetime" { return ". Did you mean timestamp?" }
     if kind == "str" || kind == "varchar" || kind == "email" { return ". Did you mean string?" }
-    if kind == "float" || kind == "decimal" { return ". There is no decimal column: keep an integer, such as cents" }
+    if kind == "double" || kind == "real" { return ". Did you mean float?" }
+    if kind == "numeric" || kind == "money" { return ". Did you mean decimal?" }
+    if kind == "jsonb" { return ". Did you mean json?" }
     if kind == "file" || kind == "image" { return ". There is no file column: keep the stored name in a string:nullable column, see Uploads in Marrow's README" }
     ""
 }
@@ -146,7 +153,19 @@ pub fn column(spec: str) -> Column fails { Refused } {
             if word == found.name { fail Refused { reason: "${found.name} is an SQL keyword: pick another column name" } }
         }
     }
-    for i in 2..parts.len() {
+    // A decimal's size and an enum's values come right after the type.
+    let flags: u64 = 2
+    let detail = parts.get_cloned(2) ?? ""
+    if found.kind == "decimal" && !detail.is_empty() && detail.byte(0) >= '0' && detail.byte(0) <= '9' {
+        let (total, places) = decimal_size(detail)?
+        found.total = total
+        found.places = places
+        flags = 3
+    } else if found.kind == "enum" {
+        found.values = enum_values(found.name, detail)?
+        flags = 3
+    }
+    for i in flags..parts.len() {
         let flag = parts[i].clone()
         if flag == "nullable" {
             found.nullable = true
@@ -163,19 +182,83 @@ pub fn column(spec: str) -> Column fails { Refused } {
     if found.kind == "boolean" && (found.nullable || found.unique) {
         fail Refused { reason: "a boolean is true or false: it cannot be nullable or unique" }
     }
+    // Too few values to number records by, and not comparable on PostgreSQL.
+    if found.kind == "enum" && found.unique { fail Refused { reason: "an enum column cannot be unique" } }
+    if found.kind == "json" && (found.unique || has_default) { fail Refused { reason: "a json column takes only :nullable and :hidden" } }
     // The column holds the name the server gave the stored file.
     if holds_file(found) && (found.unique || found.hidden || has_default) {
         fail Refused { reason: "a file or image column takes only :nullable" }
     }
     if has_default {
         found.has_default = true
-        found.fallback = checked_default(found.kind, fallback)?
+        found.fallback = checked_default(found, fallback)?
     }
     found
 }
 
+/// `10,2` of `price:decimal:10,2`.
+fn decimal_size(written: str) -> (u64, u64) fails { Refused } {
+    let parts = written.split(",")
+    let total = std.num.parse_u64(parts.get_cloned(0) ?? "") ?? 0
+    let places = std.num.parse_u64(parts.get_cloned(1) ?? "") ?? 99
+    // Laravel's decimal(total, places), within what PostgreSQL and `fake` take.
+    if parts.len() != 2 || total < 1 || total > 65 || places > total { fail Refused { reason: "write a decimal's size as total,places, such as price:decimal:10,2 (at most 65 digits)" } }
+    (total, places)
+}
+
+/// `draft,live` of `status:enum:draft,live`. They go into SQL and Blood source.
+fn enum_values(column: str, written: str) -> Vec<str> fails { Refused } {
+    let values: Vec<str> = []
+    let parts = written.split(",")
+    for value in parts {
+        let fine = !value.is_empty() && value.len() <= 64 && !value.contains("__")
+        for c in value.chars() {
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { fine = false }
+        }
+        if !fine || values.contains(value) { fail Refused { reason: "list the different values of an enum, such as $column:enum:draft,live (letters, digits, - and _)" } }
+        values.push(value.clone())
+    }
+    values
+}
+
+/// A decimal default as the column holds it.
+fn decimal_default(value: str, total: u64, places: u64) -> str fails { Refused } {
+    let negative = value.starts_with("-")
+    let whole = ""
+    let fraction = ""
+    let point = false
+    let digits = false
+    let fine = true
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if i == 0 && c == '-' { continue }
+        if c == '.' && !point {
+            point = true
+        } else if c >= '0' && c <= '9' {
+            digits = true
+            let digit: view str = value[i..i + 1]
+            if point {
+                fraction.push(digit.to_owned())
+            } else if c != '0' || !whole.is_empty() {
+                whole.push(digit.to_owned())
+            }
+        } else {
+            fine = false
+        }
+    }
+    if !fine || !digits || fraction.len() > places || whole.len() + places > total {
+        fail Refused { reason: "the default of a decimal is a number that fits its $total digits and $places places" }
+    }
+    for _ in fraction.len()..places { fraction.push("0") }
+    let out = if negative { "-" } else { "" }
+    out.push(if whole.is_empty() { "0" } else { whole.clone() })
+    if places > 0 { out.push(".$fraction") }
+    out
+}
+
 /// A default goes into both SQL and Blood source, so only plain text is taken.
-fn checked_default(kind: str, value: str) -> str fails { Refused } {
+fn checked_default(c: Column, value: str) -> str fails { Refused } {
+    let kind = c.kind.clone()
     for banned in ["\"", "\\", "$", "{", "}", ";", "?", "__", "\n", "\r"] {
         if value.contains(banned) { fail Refused { reason: "a default may not hold quotes, backslashes, $$, braces, ;, ?, __ or new lines" } }
     }
@@ -185,6 +268,12 @@ fn checked_default(kind: str, value: str) -> str fails { Refused } {
             std.Malformed { .. } => fail Refused { reason: "the default of an integer is a whole number" }
             std.Overflow { .. } => fail Refused { reason: "the default is too large" }
         }
+    } else if kind == "decimal" {
+        return decimal_default(value, c.total, c.places)?
+    } else if kind == "float" {
+        if marrow_float(value) is .None { fail Refused { reason: "the default of a float is a number" } }
+    } else if kind == "enum" {
+        if !c.values.contains(value) { fail Refused { reason: "the default of an enum is one of its values" } }
     } else if kind == "boolean" {
         if value != "true" && value != "false" { fail Refused { reason: "the default of a boolean is true or false" } }
     } else if kind == "date" {
@@ -205,6 +294,13 @@ fn checked_default(kind: str, value: str) -> str fails { Refused } {
     value.clone()
 }
 
+/// A finite number, or `.None`.
+fn marrow_float(value: str) -> Option<f64> {
+    let parsed = try { std.num.parse_f64(value)? } catch { std.Malformed { .. } => return .None }
+    if parsed - parsed != 0.0 { return .None }
+    .Some(parsed)
+}
+
 fn check_date(value: str) fails { Refused } {
     let _ = try { std.time.parse_date(value)? } catch {
         std.Malformed { .. } => fail Refused { reason: "a default date is written YYYY-MM-DD" }
@@ -212,7 +308,38 @@ fn check_date(value: str) fails { Refused } {
 }
 
 /// Whether a column holds text, in the database and in the model.
-fn textual(c: Column) -> bool { c.kind == "string" || c.kind == "text" || c.kind == "date" || c.kind == "timestamp" || holds_file(c) || c.str_key }
+fn textual(c: Column) -> bool { c.kind == "string" || c.kind == "text" || c.kind == "date" || c.kind == "timestamp" || c.kind == "enum" || c.kind == "json" || holds_file(c) || c.str_key }
+
+/// Whether a column is one of those an older framework does not take.
+fn typed(c: Column) -> bool { c.kind == "decimal" || c.kind == "float" || c.kind == "enum" || c.kind == "json" }
+
+/// Refuses such columns in an app whose framework is from before them.
+fn check_typed(columns: Vec<Column>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Refused } {
+    let needed = false
+    for c in columns {
+        if typed(c) { needed = true }
+    }
+    if !needed || !std.sys.Fs.exists("vendor/marrow")? { return }
+    let framework = "vendor/marrow/database/decimal.blood"
+    if !std.sys.Fs.exists(framework)? || !std.sys.Fs.read_text(framework)?.contains("fn decimal_column(") {
+        fail Refused { reason: "vendor/marrow is older than this marrow: update it first" }
+    }
+}
+
+/// What a write gives the column from the record `from`. A decimal that does
+/// not fit and text that is not JSON fail there, on either database.
+fn written_value(c: Column, from: str) -> str {
+    let held = "$from.${c.name}"
+    let checked = if c.kind == "decimal" {
+        "marrow.decimal_column(__v__, ${c.total}, ${c.places})?"
+    } else if c.kind == "json" {
+        "marrow.json_column(__v__)?"
+    } else {
+        return held
+    }
+    if !c.nullable { return checked.replace("__v__", held) }
+    "if $held is .Some(found) { ${field_type(c)}.Some(${checked.replace("__v__", "found")}) } else { ${field_type(c)}.None }"
+}
 
 /// Whether a column names an uploaded file.
 fn holds_file(c: Column) -> bool { c.kind == "file" || c.kind == "image" }
@@ -236,17 +363,29 @@ fn body_limit(columns: Vec<Column>) -> str {
 
 /// The type of a column's field in the model.
 fn field_type(c: Column) -> str {
-    let plain = if textual(c) { "str" } else if c.kind == "boolean" { "bool" } else { "i64" }
+    let plain = if textual(c) { "str" } else if c.kind == "boolean" { "bool" } else if c.kind == "decimal" { "marrow.Decimal" } else if c.kind == "float" { "f64" } else { "i64" }
     if c.nullable { "Option<$plain>" } else { plain.clone() }
 }
 
 /// A column as written inside `CREATE TABLE` or after `ADD COLUMN`.
 pub fn column_sql(c: Column) -> str {
-    let storage = if textual(c) { "TEXT" } else { "INTEGER" }
+    // SQLite keeps `DECIMAL_TEXT` as text, so that no digit of a decimal is
+    // lost, and PostgreSQL takes it as NUMERIC.
+    let storage = if c.kind == "decimal" {
+        "DECIMAL_TEXT(${c.total}, ${c.places})"
+    } else if c.kind == "float" {
+        "REAL"
+    } else if c.kind == "json" {
+        "JSON_TEXT"
+    } else if textual(c) {
+        "TEXT"
+    } else {
+        "INTEGER"
+    }
     let out = "${c.name} $storage"
     if !c.nullable { out.push(" NOT NULL") }
     if c.has_default {
-        let value = if textual(c) {
+        let value = if textual(c) || c.kind == "decimal" {
             "'${c.fallback.replace("'", "''")}'"
         } else if c.kind == "boolean" {
             if c.fallback == "true" { "1" } else { "0" }
@@ -258,6 +397,11 @@ pub fn column_sql(c: Column) -> str {
         out.push(" DEFAULT 0")
     }
     if c.unique { out.push(" UNIQUE") }
+    if c.kind == "enum" {
+        let listed: Vec<str> = []
+        for value in c.values { listed.push("'$value'") }
+        out.push(" CHECK (${c.name} IN (${std.text.join(listed, ", ")}))")
+    }
     if c.kind == "references" {
         let gone = if c.nullable { "SET NULL" } else { "CASCADE" }
         out.push(" REFERENCES ${plural(c.target)}(id) ON DELETE $gone")
@@ -280,7 +424,7 @@ pub fn label_column(model: str, type_name: str) -> str {
         if !inside { continue }
         if text == "}" { break }
         // Neither a hidden value nor a stored file's name can name a record.
-        if text.starts_with("/// Hidden") || text.starts_with("/// A stored upload") || text.starts_with("/// The key of") { hidden = true }
+        if text.starts_with("/// JSON") || text.starts_with("/// Hidden") || text.starts_with("/// A stored upload") || text.starts_with("/// The key of") { hidden = true }
         if !text.starts_with("pub ") || !text.contains(":") { continue }
         let colon = text.find(":") ?? 0
         let name: view str = text[4..colon]
@@ -341,6 +485,18 @@ fn rules_for(c: Column) -> str {
     } else if c.kind == "integer" {
         rules.push(r#"    errors.integer("__c__", form.text("__c__"), -1_000_000_000_000, 1_000_000_000_000)
 "#)
+    } else if c.kind == "decimal" {
+        rules.push(r#"    errors.fits_decimal("__c__", form.text("__c__"), __total__, __places__)
+"#.replace("__total__", "${c.total}").replace("__places__", "${c.places}"))
+    } else if c.kind == "float" {
+        rules.push(r#"    errors.numeric("__c__", form.text("__c__"))
+"#)
+    } else if c.kind == "enum" {
+        rules.push(r#"    errors.one_of("__c__", form.text("__c__"), __Model__.__c___values())
+"#)
+    } else if c.kind == "json" {
+        rules.push(r#"    errors.json("__c__", form.text("__c__"))
+"#)
     } else if c.kind == "boolean" {
         rules.push(r#"    errors.boolean("__c__", form.text("__c__"))
 "#)
@@ -381,6 +537,11 @@ fn value_for(c: Column) -> str {
         r#"marrow.checked(form.text("__c__"))"#
     } else if c.kind == "integer" || (c.kind == "references" && !c.str_key) {
         if c.nullable { r#"marrow.optional_int(form.text("__c__"))"# } else { r#"std.num.parse_i64(form.text("__c__")) ?? 0"# }
+    } else if c.kind == "decimal" {
+        let places = "${c.places}"
+        if c.nullable { r#"marrow.optional_decimal(form.text("__c__"), __places__)"#.replace("__places__", places) } else { r#"marrow.decimal(marrow.decimal_value(form.text("__c__"), __places__))"#.replace("__places__", places) }
+    } else if c.kind == "float" {
+        if c.nullable { r#"marrow.optional_float(form.text("__c__"))"# } else { r#"std.num.parse_f64(form.text("__c__")) ?? 0.0"# }
     } else if c.kind == "timestamp" {
         if c.nullable { r#"marrow.blank_to_none(marrow.timestamp_value(form.text("__c__")))"# } else { r#"marrow.timestamp_value(form.text("__c__"))"# }
     } else {
@@ -401,6 +562,14 @@ fn fake_for(c: Column) -> str {
         if c.unique { "n" } else { "1" }
     } else if c.kind == "integer" {
         "n"
+    } else if c.kind == "decimal" {
+        "marrow.fake_decimal(n, ${c.total}, ${c.places})"
+    } else if c.kind == "float" {
+        "n.to_f64() + 0.5"
+    } else if c.kind == "enum" {
+        "marrow.fake_choice(n, __Model__.__c___values())"
+    } else if c.kind == "json" {
+        r#""{\"n\": $n}""#
     } else if c.kind == "boolean" {
         "n % 2 == 1"
     } else if c.kind == "date" {
@@ -465,6 +634,7 @@ priv fn model_file(columns: Vec<Column>, one: str, many: str, stamped: bool = fa
                 links.push(link_for(c))
             }
         }
+        if c.kind == "json" { fields.push("    /// JSON, kept as it was written.\n") }
         if c.hidden { fields.push("    /// Hidden: left out of the pages, the search and the API.\n") }
         if c.primary { fields.push("    /// The primary key; it never changes.\n") }
         fields.push("    pub ${c.name}: ${field_type(c)}\n")
@@ -891,6 +1061,17 @@ pub fn __Model__.touched(id: i64) needs { sql.Db } fails { sql.Error } {
 }
 "##)
     }
+    for c in columns {
+        if c.kind != "enum" { continue }
+        let listed: Vec<str> = []
+        for value in c.values { listed.push("\"$value\"") }
+        let values = r##"
+/// The values `__c__` takes. The table's CHECK holds them too, so a new one
+/// needs a migration.
+pub fn __Model__.__c___values() -> Vec<str> { [__values__] }
+"##
+        owned.push(values.replace("__c__", c.name).replace("__values__", std.text.join(listed, ", ")))
+    }
     let matching = ""
     let fakes = ""
     for c in columns {
@@ -906,9 +1087,13 @@ pub fn __Model__.taken___c__(value: __type__, except: i64) -> bool needs { sql.D
     sql"SELECT COUNT(*) FROM __many__ WHERE __c__ = $value AND id != $except".scalar<i64>()? > 0
 }
 "##
-            let held = if textual(c) { "str" } else { "i64" }
+            let held = if textual(c) || c.kind == "decimal" { "str" } else if c.kind == "float" { "f64" } else { "i64" }
             let except = if primary.is_empty() { "i64" } else { "str" }
             let taken = taken.replace("except: i64", "except: $except")
+            if c.kind == "decimal" {
+                // Compared as the column holds it, however it was written.
+                taken = taken.replace("    sql\"SELECT", "    let held = marrow.decimal_value(value, ${c.places})\n    sql\"SELECT").replace("= $$value", "= $$held")
+            }
             owned.push(taken.replace("__c__", c.name).replace("__type__", held))
             let finder = r##"
 /// The record with this __c__, as `find` reads by id.
@@ -918,6 +1103,7 @@ pub fn __Model__.find_by___c__(value: __type__) -> Option<__Model__> needs { sql
     found
 }
 "##
+            if c.kind == "decimal" { finder = finder.replace("__c__\", value)", "__c__\", marrow.decimal_value(value, ${c.places}))") }
             owned.push(finder.replace("__c__", c.name).replace("__type__", held))
             owned.push(bound_by(c.name, held))
         }
@@ -938,10 +1124,12 @@ pub fn __Model__.fake(user_id: i64, n: i64) -> __Model__ {
     let selected = if stamped { "$list, created_at, updated_at" } else { list.clone() }
     let sets = each(columns, r#"__c__ = $__c___value"#, ", ")
     let stamps = if stamped { ", updated_at = CURRENT_TIMESTAMP" } else { "" }
-    let kept = each(stored, r#"    let __c___value = next.__c__
-"#, "")
-    let rekept = each(columns, r#"    let __c___value = next.__c__
-"#, "")
+    let kept = ""
+    let rekept = ""
+    for c in stored {
+        kept.push("    let ${c.name}_value = ${written_value(c, "next")}\n")
+    }
+    for c in columns { rekept.push("    let ${c.name}_value = ${written_value(c, "next")}\n") }
     let made_keys = ""
     let held_keys = ""
     let held_again = ""
@@ -969,11 +1157,15 @@ pub fn __Model__.find_by___c__(__c__: str) -> Option<__Model__> needs { sql.Db }
     }
     let compared = each(columns, r#"    if old.__c__ != next.__c__ { changed.push("__c__") }
 "#, "")
-    let assigned = each(columns, r#"    if changed.contains("__c__") {
-        let value = next.__c__
+    let assigned = ""
+    for c in columns {
+        let lines = r#"    if changed.contains("__c__") {
+        let value = __value__
         sets.push(sql"__c__ = $value")
     }
-"#, "")
+"#
+        assigned.push(lines.replace("__value__", written_value(c, "next")).replace("__c__", c.name))
+    }
     let touched = if stamped { "    sets.push(sql\"updated_at = CURRENT_TIMESTAMP\")\n" } else { "" }
     let quiet_exists = r#"    if !marrow.query("__many__")__scoped__.where_eq("id", record.id).exists()? { return 0 }
     let next = record.clone()"#.replace("__scoped__", if soft { ".soft_deleting()" } else { "" })
@@ -987,7 +1179,7 @@ __held__"#.replace("__scoped__", if soft { ".soft_deleting()" } else { "" }).rep
     if !key_links.is_empty() {
         template = template.replace("marrow.within(parents, [__links__(\"user\", .Some(record.user_id))])?", "marrow.within_keys(parents, [__links__(\"user\", .Some(record.user_id))], [${key_links}])?")
     }
-    let out = fill("$template$owned", one, many).replace("__find__", fill("${find_method(soft)}$finders", one, many)).replace("__writes__", fill(writes, one, many)).replace("__reads_list__", fill(reads_list, one, many)).replace("__listed__", fill(listed, one, many)).replace("__match__", matching).replace("__fields__", fields).replace("__selected__", selected).replace("__list__", list).replace("__values__", bound).replace("__rules__", rules).replace("__reads__", reads).replace("__links__", links).replace("__fillable__", std.text.join(fillable, ", ")).replace("__fills__", fills)
+    let out = fill("$template$owned", one, many).replace("__find__", fill("${find_method(soft)}$finders", one, many)).replace("__writes__", fill(writes, one, many)).replace("__reads_list__", fill(reads_list, one, many)).replace("__listed__", fill(listed, one, many)).replace("__match__", matching).replace("__fields__", fields).replace("__selected__", selected).replace("__list__", list).replace("__values__", bound).replace("__rules__", rules.replace("__Model__", type_name(one))).replace("__reads__", reads).replace("__links__", links).replace("__fillable__", std.text.join(fillable, ", ")).replace("__fills__", fills)
     let taken = if named.is_empty() { "" } else { "/// The `_name` of a file is what `marrow.store_field` returned. Nothing in\n/// `form` sets it, so no sender can point a record at another's file.\n" }
     let done = out.replace("__from_form__", taken).replace("__named__", named).replace("__scoped__", scoped).replace("__and_deleted__", and_deleted)
     if primary.is_empty() { done } else { text_model(done, one, many, primary, cursored, named_key) }
@@ -1577,7 +1769,7 @@ fn views_file(columns: Vec<Column>, one: str, many: str, stamped: bool = false, 
     // Label a record in a list by a column that always has something to show.
     let first = "id"
     for c in columns {
-        if c.kind != "references" && c.kind != "boolean" && !c.nullable && !c.hidden && !holds_file(c) {
+        if c.kind != "references" && c.kind != "boolean" && c.kind != "json" && !c.nullable && !c.hidden && !holds_file(c) {
             first = c.name.clone()
             break
         }
@@ -1611,7 +1803,12 @@ fn views_file(columns: Vec<Column>, one: str, many: str, stamped: bool = false, 
 "#.replace("__c__", c.name))
             continue
         }
-        let helper = if c.kind == "text" {
+        if c.kind == "enum" {
+            inputs.push(r#"    let ___c___input = marrow.select_field_text("__c__", "__c__", __c__, marrow.value_choices(models.__Model__.__c___values()))
+"#.replace("__c__", c.name))
+            continue
+        }
+        let helper = if c.kind == "text" || c.kind == "json" {
             "text_area"
         } else if c.kind == "integer" {
             "number_field"
@@ -1822,7 +2019,7 @@ __inputs__    html"""
         if c.keyed { live_params.push(", ${c.target}_key: str") } else if c.soft { live_params.push(", ${c.target}_live: bool") }
     }
     let filled = template.replace("__live_params__", live_params).replace("__single__", single).replace("__maps__", maps).replace("__passed__", passed).replace("__empty__", empty).replace("__labels__", labels)
-    fill(filled, one, many).replace("__first__", first).replace("__shown__", shown).replace("__parents__", parents).replace("__lets__", parent_lets).replace("__params__", params).replace("__inputs__", inputs).replace("__slots__", slots).replace("__enctype__", if file_columns(columns).is_empty() { "" } else { r#" enctype="multipart/form-data""# })
+    fill(filled, one, many).replace("__first__", first).replace("__shown__", shown).replace("__parents__", parents).replace("__lets__", parent_lets).replace("__params__", params).replace("__inputs__", inputs.replace("__Model__", type_name(one))).replace("__slots__", slots).replace("__enctype__", if file_columns(columns).is_empty() { "" } else { r#" enctype="multipart/form-data""# })
 }
 
 /// What the create form starts with: the query string, else the default.
@@ -1897,7 +2094,9 @@ priv fn handlers_file(columns: Vec<Column>, one: str, many: str, cursored: bool 
         if !c.unique { continue }
         let value = if c.kind == "timestamp" {
             r#"marrow.timestamp_value(form.text("__c__"))"#
-        } else if textual(c) {
+        } else if c.kind == "float" {
+            r#"std.num.parse_f64(form.text("__c__")) ?? 0.0"#
+        } else if textual(c) || c.kind == "decimal" {
             r#"form.text("__c__")"#
         } else {
             r#"std.num.parse_i64(form.text("__c__")) ?? 0"#
@@ -2182,8 +2381,18 @@ fn api_handlers(columns: Vec<Column>, cursored: bool, keys: Vec<Column> = []) ->
             values.push(", __c__: if __empty__ { .None } else { .Some(routes.url(\"api.__many__.file\", [\"$${record.id}\", \"__c__\"])) }".replace("__empty__", empty).replace("__c__", c.name))
             continue
         }
-        fields.push("    pub ${c.name}: ${field_type(c)}\n")
+        // A decimal is sent as text, which no reader rounds, and a JSON
+        // column as the value it writes.
+        let sent = field_type(c)
         let value = if textual(c) { "record.${c.name}.clone()" } else { "record.${c.name}" }
+        if c.kind == "decimal" {
+            sent = if c.nullable { "Option<str>" } else { "str" }
+            value = if c.nullable { "if record.${c.name} is .Some(found) { .Some(found.text.clone()) } else { .None }" } else { "record.${c.name}.text.clone()" }
+        } else if c.kind == "json" {
+            sent = if c.nullable { "Option<std.json.Value>" } else { "std.json.Value" }
+            value = if c.nullable { "marrow.optional_json_document(record.${c.name}.clone())" } else { "marrow.json_document(record.${c.name})" }
+        }
+        fields.push("    pub ${c.name}: $sent\n")
         values.push(", ${c.name}: $value")
     }
     for k in keys {
@@ -2265,7 +2474,12 @@ pub fn api_destroy(record: models.__Model__) -> http.Response needs { sql.Db__go
 }
 "##
     let params = if file_columns(columns).is_empty() { "json_params" } else { "body_params" }
-    template.replace("__params__", params).replace("__fields__", fields).replace("__values__", values).replace("__list__", list)
+    let documents: Vec<str> = []
+    for c in columns {
+        if c.kind == "json" { documents.push("\"${c.name}\"") }
+    }
+    let read = if documents.is_empty() { "$params(req)" } else { "${params}_with(req, [${std.text.join(documents, ", ")}])" }
+    template.replace("__params__(req)", read).replace("__fields__", fields).replace("__values__", values).replace("__list__", list)
 }
 
 /// What an API resource adds to `routes/web.blood`.
@@ -2375,6 +2589,9 @@ fn edit_row(columns: Vec<Column>) -> str {
 
 /// What a generated test sends for a column.
 fn test_value(c: Column) -> str {
+    if c.kind == "enum" { return c.values[0].clone() }
+    // A decimal with no digit before the point takes no 1.
+    if c.kind == "decimal" && c.total == c.places { return "0.5" }
     if c.kind == "date" { "2027-01-02" } else if c.kind == "timestamp" { "2027-01-02T10:30" } else if c.slugged { "slug-1" } else { "1" }
 }
 
@@ -2391,7 +2608,8 @@ fn api_test(columns: Vec<Column>, one: str, many: str) -> str {
             continue
         }
         let value = test_value(c)
-        body.push("\"${c.name}\":\"$value\"")
+        // A JSON column takes a nested value.
+        body.push(if c.kind == "json" { "\"${c.name}\":{\"a\":[1.50,true]}" } else { "\"${c.name}\":\"$value\"" })
         if c.kind == "references" { references = true }
     }
     // A record that points at another needs one to exist, which this test
@@ -2619,7 +2837,7 @@ test "a deleted __one__ is gone from every page" {
     } else {
         ""
     }
-    let out = "${template.replace("__after__", "$after$repeat").replace("__paged__", paged)}$at_once$trashed"
+    let out = "${template.replace("__after__", "$after$repeat").replace("__paged__", paged)}$at_once$trashed${typed_test(columns)}"
     if !filed { return fill(out, one, many).replace("__form__", form) }
     // The same requests, sent as a form with files.
     let multipart = out.replace("marrow.guest_headers(), \"_token=t__form__\"", "__many___sending(marrow.guest_headers()), __many___form(\"1\", true)")
@@ -2636,6 +2854,71 @@ test "a deleted __one__ is gone from every page" {
     let uploads = upload_tests(columns, soft)
     if unnamed { uploads = without_kept_test(uploads) }
     fill("${multipart.replace("__many___form(", shared)}$uploads", one, many)
+}
+
+/// The test of the decimal, float, enum and JSON columns: what is read back is
+/// what was written, to the last digit, and the rest is refused.
+fn typed_test(columns: Vec<Column>) -> str {
+    let set = ""
+    let read = ""
+    let refused = ""
+    for c in columns {
+        if !typed(c) { continue }
+        let value = ""
+        let same = ""
+        if c.kind == "decimal" {
+            // The largest the column holds.
+            let largest = ""
+            if c.total == c.places { largest.push("0") }
+            for _ in c.places..c.total { largest.push("9") }
+            if c.places > 0 { largest.push(".") }
+            for _ in 0..c.places { largest.push("9") }
+            value = "marrow.decimal(\"$largest\")"
+            same = "__found__.text == \"$largest\""
+            refused.push("        next = found.clone()\n        next.${c.name} = ${if c.nullable { ".Some(marrow.decimal(\"0.${zeros(c.places)}1\"))" } else { "marrow.decimal(\"0.${zeros(c.places)}1\")" }}\n        let refused_${c.name}: Option<i64> = try models.__Model__.update(next)\n        assert refused_${c.name} is .None\n")
+        } else if c.kind == "float" {
+            value = "1234.5625"
+            same = "__found__ == 1234.5625"
+        } else if c.kind == "enum" {
+            value = "\"${c.values[c.values.len() - 1]}\""
+            same = "__found__ == \"${c.values[c.values.len() - 1]}\""
+            refused.push("        assert (try sql\"UPDATE __many__ SET ${c.name} = 'no such value'\".exec()).is_err()\n")
+        } else {
+            value = "\"{\\\"n\\\": [12345678901234567890.0123456789]}\""
+            same = "__found__.contains(\"12345678901234567890.0123456789\")"
+        }
+        set.push("            next.${c.name} = ${if c.nullable { ".Some($value)" } else { value.clone() }}\n")
+        if c.nullable {
+            read.push("        assert found.${c.name} is .Some(kept_${c.name}) && ${same.replace("__found__", "kept_${c.name}")}\n")
+        } else {
+            read.push("        assert ${same.replace("__found__", "found.${c.name}")}\n")
+        }
+    }
+    if set.is_empty() { return "" }
+    if refused.contains("next = found") { refused = "        let next = found.clone()\n$refused" }
+    let template = r##"
+test "a __one__ keeps what its columns take, to the last digit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        let _ = sql"INSERT INTO users(id, name, email, password, role) VALUES(1, 'Ada', 'ada@example.com', '', 'user')".exec()?
+        let made = models.__Model__.factory_with(1, 1, { move record =>
+            let next = record
+__set__            next
+        })?
+        let .Some(found) = models.__Model__.find(made[0].id)? else {
+            assert false
+            return
+        }
+__read____refused__    }
+}
+"##
+    template.replace("__set__", set).replace("__read__", read).replace("__refused__", refused)
+}
+
+fn zeros(count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push("0") }
+    out
 }
 
 /// The test of the file columns: what is sent, kept, replaced, refused and
@@ -3069,6 +3352,7 @@ pub fn make_resource(one: str, specs: Vec<str>) -> Vec<str> needs { std.sys.Fs }
     let (unrouted, route_key) = without_route_key(unkeyed)?
     let (rest, keys) = without_keys(unrouted)?
     let (given, stamped) = read_columns(rest)?
+    check_typed(given)?
     for k in keys {
         for c in given {
             if c.name == k.name { fail Refused { reason: "the column ${k.name} is given twice" } }

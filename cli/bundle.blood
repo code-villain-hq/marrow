@@ -13571,6 +13571,24 @@ impl<T: std.Json> sql.Param for Json<T> {
     fn write_sql(x: Json<T>, mut b: sql.QueryBuilder) { b.push_val(sql.text(std.json.encode(x.value))) }
 }
 
+/// A JSON column's text as the value it writes, for an API to send nested. Its
+/// numbers keep every digit. Text that is not JSON reads as `null`.
+pub fn json_document(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+/// `json_document` of a column that may be empty.
+pub fn optional_json_document(text: Option<str>) -> Option<std.json.Value> {
+    let .Some(found) = text else { return .None }
+    .Some(json_document(found))
+}
+
+/// What a JSON column is to be given: SQLite would keep any text.
+pub fn json_column(text: str) -> str fails { sql.Error } {
+    try { let _ = std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail sql.Error.Decode }
+    text.clone()
+}
+
 /// An encrypted column: Laravel's `encrypted` cast. It holds the sealed text, as
 /// `Encrypter.encrypt` writes it, so reading a model needs no key and the plain
 /// text is only had by asking for it. It prints as `[encrypted]` and has no
@@ -14796,12 +14814,103 @@ pub fn Select.cursor_page_by<T: sql.Row + Clone>(move q: Select, columns: [str],
 
 /// The value of a decimal column, as its digits: PostgreSQL gives every place
 /// (`12.50`), SQLite drops trailing zeros (`12.5`).
-@derive(Show, Eq)
+@derive(Eq)
 pub struct Decimal {
     pub text: str
 }
 
 pub fn decimal(text: str) -> Decimal { Decimal { text: text.clone() } }
+
+/// A decimal prints as its digits.
+impl std.Show for Decimal {
+    fn show(x: Decimal, mut s: str) { s.push(x.text) }
+}
+
+/// And is written into a page as them.
+impl html.Render for Decimal {
+    fn render_into(v: Decimal, mut b: html.Interpolator) { b.text(v.text) }
+}
+
+/// A number's sign, its digits before the point without leading zeros and
+/// those after it without trailing ones. `.None` for anything else than digits
+/// with an optional sign and point: no exponents.
+fn decimal_parts(text: str) -> Option<(bool, str, str)> {
+    let value = text.trim()
+    let whole = ""
+    let fraction = ""
+    let point = false
+    let any = false
+    let negative = false
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if i == 0 && (c == '-' || c == '+') {
+            negative = c == '-'
+            continue
+        }
+        if c == '.' && !point {
+            point = true
+            continue
+        }
+        if c < '0' || c > '9' { return .None }
+        any = true
+        let digit: view str = value[i..i + 1]
+        if point {
+            fraction.push(digit.to_owned())
+        } else if c != '0' || !whole.is_empty() {
+            whole.push(digit.to_owned())
+        }
+    }
+    if !any { return .None }
+    let end = fraction.len()
+    while end > 0 && fraction.byte(end - 1) == '0' { end -= 1 }
+    let kept: view str = fraction[0..end]
+    .Some((negative && (!whole.is_empty() || end > 0), whole, kept.to_owned()))
+}
+
+/// `text` with exactly `places` digits after the point, as a decimal column
+/// holds it: `7` is `7.00`. Every digit is kept: text that is no number, or
+/// has more places than that, is returned as it is.
+pub fn decimal_value(text: str, places: u64) -> str {
+    let .Some(found) = decimal_parts(text) else { return text.clone() }
+    let (negative, whole, fraction) = found
+    if fraction.len() > places { return text.clone() }
+    let out = if negative { "-" } else { "" }
+    out.push(if whole.is_empty() { "0" } else { whole.clone() })
+    if places > 0 {
+        out.push(".")
+        out.push(fraction)
+        for _ in fraction.len()..places { out.push("0") }
+    }
+    out
+}
+
+/// The `decimal_value` of a field that may be left blank.
+pub fn optional_decimal(text: str, places: u64) -> Option<Decimal> {
+    if text.trim().is_empty() { .None } else { .Some(decimal(decimal_value(text, places))) }
+}
+
+/// What a column of `total` digits, `places` of them after the point, is to be
+/// given. It fails rather than let a database round or keep something else.
+pub fn decimal_column(value: Decimal, total: u64, places: u64) -> Decimal fails { sql.Error } {
+    let .Some(found) = decimal_parts(value.text) else { fail sql.Error.Decode }
+    if found.1.len() + places > total || found.2.len() > places { fail sql.Error.Decode }
+    decimal(decimal_value(value.text, places))
+}
+
+/// A made-up value for such a column, different for each `n` that fits.
+pub fn fake_decimal(n: i64, total: u64, places: u64) -> Decimal {
+    let digits = "${std.num.max(n, 0)}"
+    while digits.len() < places + 1 { digits = "0$digits" }
+    if digits.len() > total {
+        let low: view str = digits[digits.len() - total..digits.len()]
+        digits = low.to_owned()
+    }
+    let split = digits.len() - places
+    let whole: view str = digits[0..split]
+    let fraction: view str = digits[split..digits.len()]
+    let joined = if places == 0 { whole.to_owned() } else { "${whole.to_owned()}.${fraction.to_owned()}" }
+    decimal(decimal_value(joined, places))
+}
 
 impl sql.FromVal for Decimal {
     fn from_val(v: sql.Val) -> Decimal fails { sql.Error } {
@@ -16528,6 +16637,8 @@ fn cast_type(marker: str) -> str {
 ///   as on SQLite;
 /// - `JSON_TEXT`, `JSONB_TEXT` and `UUID_TEXT`, which SQLite takes as text,
 ///   become `JSON`, `JSONB` and `UUID`, and `/*::TYPE*/` becomes a cast;
+/// - `DECIMAL_TEXT(t, p)`, which SQLite keeps as text so that every digit
+///   stays, becomes `NUMERIC(t, p)`;
 /// - `LIKE` becomes `ILIKE`, as SQLite's ignores case; `instr` becomes `strpos`.
 pub fn pg_sql(s: str) -> str {
     let n = s.len()
@@ -16584,6 +16695,8 @@ pub fn pg_sql(s: str) -> str {
             to = "DOUBLE PRECISION"
         } else if typed && word == "BLOB" {
             to = "BYTEA"
+        } else if typed && word == "DECIMAL_TEXT" {
+            to = "NUMERIC"
         } else if typed && word == "JSON_TEXT" {
             to = "JSON"
         } else if typed && word == "JSONB_TEXT" {
@@ -20935,8 +21048,11 @@ pub fn store_field(req: http.Request, field: str, image: bool = false) -> str ne
 
 /// The fields of an API request that may carry files: a
 /// `multipart/form-data` body, otherwise JSON as `json_params` reads it.
-pub fn body_params(req: http.Request) -> Params fails { Abort } {
-    if boundary_of(req.header("content-type") ?? "").is_empty() { return json_params(req)? }
+pub fn body_params(req: http.Request) -> Params fails { Abort } { body_params_with(req, [])? }
+
+/// `body_params` with the JSON fields of `json_params_with`.
+pub fn body_params_with(req: http.Request, documents: [str]) -> Params fails { Abort } {
+    if boundary_of(req.header("content-type") ?? "").is_empty() { return json_params_with(req, documents)? }
     params(req)
 }
 "## },
@@ -21408,7 +21524,12 @@ pub fn json_body<T: std.Json>(req: http.Request) -> T fails { Abort } {
 /// Text is trimmed as form fields are, `true` reads as a ticked box and `null`
 /// as a field left empty. A body that is not JSON is a 400; one that is not an
 /// object of single values is a 422.
-pub fn json_params(req: http.Request) -> Params fails { Abort } {
+pub fn json_params(req: http.Request) -> Params fails { Abort } { json_params_with(req, [])? }
+
+/// `json_params` where the fields named in `documents` may hold any JSON, which
+/// is given as its text, with every digit of its numbers. `null` and `""` still
+/// read as a field left empty.
+pub fn json_params_with(req: http.Request, documents: [str]) -> Params fails { Abort } {
     let value = try { std.json.Value.parse_bytes(req.body_bytes())? } catch {
         std.json.Bad { .. } => fail Abort { status: 400, message: "The body is not valid JSON." }
     }
@@ -21417,6 +21538,19 @@ pub fn json_params(req: http.Request) -> Params fails { Abort } {
         .Object { keys, values } => {
             for i in 0..keys.len() {
                 let name = keys[i].clone()
+                let document = false
+                for wanted in documents {
+                    if wanted == name { document = true }
+                }
+                if document {
+                    let text = match values[i] {
+                        .Null => ""
+                        .Str { value } => if value.is_empty() { "" } else { std.json.Value.encode(values[i].clone()) }
+                        _ => std.json.Value.encode(values[i].clone())
+                    }
+                    pairs.push((name, text))
+                    continue
+                }
                 let text = match values[i] {
                     .Null => ""
                     .Bool { value } => if value { "on" } else { "" }
@@ -27179,6 +27313,13 @@ pub fn select_field(name: str, label: str, value: str, choices: Vec<Choice>) -> 
 pub struct TextChoice {
     pub id: str
     pub label: str
+}
+
+/// The choices of a column that takes only these values.
+pub fn value_choices(values: [str]) -> Vec<TextChoice> {
+    let out: Vec<TextChoice> = []
+    for value in values { out.push(TextChoice { id: value.clone(), label: value.clone() }) }
+    out
 }
 
 /// `select_field` for records whose key is text.
@@ -36028,6 +36169,22 @@ pub fn Errors.decimal(mut e: Errors, field: str, value: str, min: u64, max: u64 
     }
 }
 
+/// Rejects anything but a number that a column of `total` digits, `places` of
+/// them after the point, holds exactly. Zeros that change nothing do not count.
+pub fn Errors.fits_decimal(mut e: Errors, field: str, value: str, total: u64, places: u64) {
+    let .Some(found) = decimal_parts(value) else {
+        e.reject(field, "numeric", "must be a number")
+        return
+    }
+    if found.2.len() > places {
+        let wanted = if places == 0 { "0" } else { "0 to $places" }
+        e.reject_with(field, "decimal", "must have $wanted decimal places", [("decimal", wanted)])
+    } else if found.1.len() + places > total {
+        let most = total - places
+        e.reject_with(field, "whole_digits", "must have at most $most digits before the point", [("max", "$most")])
+    }
+}
+
 /// Rejects a date (with or without a time) other than that of `other`.
 pub fn Errors.date_equals(mut e: Errors, field: str, value: str, other: (str, str)) {
     let name = other.0.clone()
@@ -37042,6 +37199,18 @@ pub fn optional_int(value: str) -> Option<i64> {
         std.Malformed { .. } => .None
         std.Overflow { .. } => .None
     }
+}
+
+/// A finite number, or `.None` for anything else.
+pub fn optional_float(value: str) -> Option<f64> {
+    let parsed = try { std.num.parse_f64(value)? } catch { std.Malformed { .. } => return .None }
+    if parsed - parsed != 0.0 { return .None }
+    .Some(parsed)
+}
+
+/// One of `values` for each `n`, for factories.
+pub fn fake_choice(n: i64, values: [str]) -> str {
+    values[(std.num.max(n, 0).to_u64()) % values.len()].clone()
 }
 
 /// The text of a value that may be absent, empty when it is.
