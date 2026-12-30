@@ -262,6 +262,11 @@ pub fn dispatch_unique(name: str, payload: str, id: str, unique_for: i64 = 0, de
             let key = "unique:$name:$id"
             if !take_lock(key, "", unique_for)? { false } else {
                 push_job(name, payload, JobOptions { delay, queue: queue.clone() }, key, "", 0)?
+                // The claim is this job's: only it gives it up.
+                let id = sql"SELECT id FROM jobs WHERE unique_key = $key ORDER BY id DESC LIMIT 1".scalar<i64>()?
+                let owner = "$id"
+                let lock_key = "marrow_lock:$key"
+                let _ = sql"UPDATE cache SET value = $owner WHERE key = $lock_key".exec()?
                 true
             }
         }
@@ -335,6 +340,12 @@ pub fn dispatch_batch(jobs: Vec<QueuedJob>, options: BatchOptions) -> i64 needs 
                 let _ = sql"UPDATE job_batches SET created_at = $now WHERE id = $id".exec()?
                 stamp_batch(id)?
             }
+            // With no job to end it, it ends here.
+            if total == 0 {
+                for callback in [options.then_job.clone(), options.finally_job.clone()] {
+                    if !callback.is_empty() { push_callback(callback, id, options.queue, options.context)? }
+                }
+            }
             id
         }
     })?
@@ -399,15 +410,28 @@ fn fail_lost_jobs(named: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error
         sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout FROM jobs WHERE attempts >= max_tries AND available <= $now AND available <> 0 AND error = ''"
     }
     let lost = look.query_as<Job>()?
-    for job in lost { fail_unrun(job, "its worker stopped before it finished")? }
+    for job in lost {
+        let found = job.clone()
+        if !named { found.queue = kept_queue(job.id)? }
+        fail_unrun(found, "its worker stopped before it finished")?
+    }
     fail_released_and_lost(named)?
+}
+
+/// The queue of a job read without it, as an app may not have the column.
+/// What follows the job is queued there.
+fn kept_queue(id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    if !has_column("jobs", "queue")? { return "default" }
+    sql"SELECT queue FROM jobs WHERE id = $id".scalar_opt<str>()? ?? "default"
 }
 
 /// Takes the oldest job that is ready, hiding it from other workers.
 pub fn reserve_job() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     loop {
         let .Some(job) = next_ready()? else { return .None }
-        if begin_job(move job)? is .Some(ready) { return .Some(ready) }
+        let found = job.clone()
+        found.queue = kept_queue(job.id)?
+        if begin_job(move found)? is .Some(ready) { return .Some(ready) }
     }
 }
 
@@ -450,6 +474,15 @@ fn next_ready_from(queues: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Cloc
     .None
 }
 
+/// Gives up a unique job's claim, if it is still this job's: one that lapsed
+/// may have been taken for a newer job since. A claim with no owner was made by
+/// an earlier Marrow.
+fn release_claim(job: Job) needs { sql.Db } fails { sql.Error } {
+    let key = "marrow_lock:${job.unique_key}"
+    let owner = "${job.id}"
+    let _ = sql"DELETE FROM cache WHERE key = $key AND (value = $owner OR value = '')".exec()?
+}
+
 /// Removes a job that succeeded, queues the next of its chain and counts it off
 /// its batch. A job that asked to be released or failed is that instead.
 pub fn finish_job(job: Job) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -472,7 +505,7 @@ fn complete_job(job: Job, context: str) needs { sql.Db, std.sys.Clock } fails { 
         let _ = sql"UPDATE job_batches SET failed = failed - 1 WHERE id = $batch_id AND EXISTS (SELECT 1 FROM jobs WHERE id = $id AND attempts >= max_tries AND available = 0)".exec()?
     }
     if sql"DELETE FROM jobs WHERE id = $id".exec()? == 0 { return }
-    if !job.unique_key.is_empty() { force_release_lock(job.unique_key)? }
+    if !job.unique_key.is_empty() { release_claim(job)? }
     if !job.chain.is_empty() {
         let rest = try { std.json.decode<Vec<QueuedJob>>(job.chain.clone())? } catch {
             std.json.Bad { .. } => Vec.new()
@@ -523,7 +556,7 @@ fn record_failure(job: Job, reason: str, context: str) -> bool needs { sql.Db, s
     // Nor is a job failed for good a second time.
     if sql"UPDATE jobs SET error = $reason, available = $available WHERE id = $id AND attempts = $attempts AND (attempts < max_tries OR available <> 0)".exec()? == 0 { return false }
     if job.attempts < job.max_tries { return true }
-    if !job.unique_key.is_empty() { force_release_lock(job.unique_key)? }
+    if !job.unique_key.is_empty() { release_claim(job)? }
     if job.batch == 0 { return true }
     let batch_id = job.batch
     let _ = sql"UPDATE job_batches SET failed = failed + 1 WHERE id = $batch_id".exec()?
@@ -563,13 +596,35 @@ fn retry(id: i64) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     renew_limits(id)?
     let count = sql.tx_write(|mut tx: sql.Tx| -> i64 {
         provide { sql.InTx(tx.id()) } {
+            // A unique job takes its claim again. One whose claim another
+            // dispatch holds stays failed: for the two statements below it is
+            // made to look not yet due.
+            let claimed = sql"SELECT id AS number, unique_key, available FROM jobs WHERE substr(unique_key, 1, 7) = 'unique:' AND attempts >= max_tries AND available <= $now AND ($id = 0 OR id = $id) ORDER BY id".query_as<Claimant>()?
+            let held: Vec<(i64, i64)> = []
+            for job in claimed {
+                if !take_lock(job.unique_key, "${job.number}", 0)? {
+                    let number = job.number
+                    let _ = sql"UPDATE jobs SET available = $now + 1 WHERE id = $number".exec()?
+                    held.push((number, job.available))
+                }
+            }
             // Only the failures a batch has counted are taken off it.
             let _ = sql"UPDATE job_batches SET failed = failed - (SELECT COUNT(*) FROM jobs WHERE jobs.batch = job_batches.id AND jobs.attempts >= jobs.max_tries AND jobs.available = 0 AND ($id = 0 OR jobs.id = $id))".exec()?
-            sql"UPDATE jobs SET attempts = 0, available = 0 WHERE attempts >= max_tries AND available <= $now AND ($id = 0 OR id = $id)".exec()?
+            let again = sql"UPDATE jobs SET attempts = 0, available = 0 WHERE attempts >= max_tries AND available <= $now AND ($id = 0 OR id = $id)".exec()?
+            for (number, was) in held { let _ = sql"UPDATE jobs SET available = $was WHERE id = $number".exec()? }
+            again
         }
     })?
     reopen_batches()?
     count
+}
+
+/// A failed unique job and the claim it wants back.
+@derive(sql.Row)
+struct Claimant {
+    number: i64
+    unique_key: str
+    available: i64
 }
 
 /// Deletes one failed job for good, and says whether there was one. A job a
@@ -620,7 +675,11 @@ pub fn failed_command(move args: Vec<str>) -> bool needs { sql.Db, std.sys.Clock
         for id in ids {
             let found = if command == "queue:retry" { retry_job(id)? } else { forget_failed(id)? }
             if !found {
-                std.sys.Stdio.eprintln("no failed job has the ID $id")
+                if command == "queue:retry" && sql"SELECT COUNT(*) FROM jobs WHERE id = $id AND attempts >= max_tries".scalar<i64>()? > 0 {
+                    std.sys.Stdio.eprintln("job $id stays failed: another dispatch holds its unique claim, or it is still running")
+                } else {
+                    std.sys.Stdio.eprintln("no failed job has the ID $id")
+                }
                 all = false
             } else if command == "queue:retry" {
                 std.sys.Stdio.eprintln("failed job $id queued again")

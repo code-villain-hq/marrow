@@ -1852,7 +1852,7 @@ fn remove_account(id: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM user_sessions WHERE user_id = $id".exec()?
     let _ = sql"DELETE FROM recovery_codes WHERE user_id = $id".exec()?
     let _ = sql"DELETE FROM password_resets WHERE email = $email".exec()?
-    let _ = sql"DELETE FROM login_attempts WHERE email = $plain".exec()?
+    clear_attempts(plain)?
     let _ = sql"DELETE FROM users WHERE id = $id".exec()?
 }
 
@@ -2081,7 +2081,7 @@ fn use_reset(email: str, hash: str, now: i64, hashed: str) -> bool needs { sql.D
     let _ = sql"DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM users WHERE email = $email)".exec()?
     let _ = sql"DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email = $email)".exec()?
     let plain = normalize_email(email)
-    let _ = sql"DELETE FROM login_attempts WHERE email = $plain".exec()?
+    clear_attempts(plain)?
     true
 }
 
@@ -2564,7 +2564,7 @@ fn login(req: http.Request, mut session: Session, config: SessionConfig) -> http
     let form = params(req)
     let remember = form.text("remember") == "on"
     let column = sign_in_field(config)
-    match check_password(form.text(column), form.text("password"), remember, config.hashing, mut session.events, login_column(config))? {
+    match check_password(form.text(column), form.text("password"), remember, config.hashing, mut session.events, login_column(config), client_network(req, config))? {
         .Limited => too_many_attempts(session)
         .Wrong => {
             let errors = Errors.new()
@@ -2596,8 +2596,8 @@ enum Attempt {
 /// Checks a password, for the sign-in page and for API token sign-in alike, so
 /// both count against the same limit. A right one replaces a hash made at another
 /// cost.
-fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "") -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
-    let found = verify_credentials(typed, password, remember, cost, true, mut heard, column)?
+fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "", from: str = "") -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let found = verify_credentials(typed, password, remember, cost, true, mut heard, column, from)?
     if found is .Right(account) {
         if needs_rehash(account.password, cost) { rehash_password(account.id, password, account.password, cost)? }
     }
@@ -2608,7 +2608,7 @@ fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut
 /// a right password; without it only this try is taken back. "auth.basic" sends
 /// the password with every request, and must not clear the count of someone
 /// else's guesses each time.
-priv fn verify_credentials(typed: str, password: str, remember: bool, cost: HashCost, forget: bool, mut heard: Vec<AuthEvent>, column: str = "") -> Attempt needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+priv fn verify_credentials(typed: str, password: str, remember: bool, cost: HashCost, forget: bool, mut heard: Vec<AuthEvent>, column: str = "", from: str = "") -> Attempt needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
     let plain = normalize_email(typed)
     // What the tries are counted under: the account's address, whatever names
     // it was asked by, so that no second name buys more guesses.
@@ -2626,7 +2626,8 @@ priv fn verify_credentials(typed: str, password: str, remember: bool, cost: Hash
     sql"DELETE FROM login_attempts WHERE at < $since".exec()?
     // Taken before the password is checked: checking is slow, and requests that
     // arrive meanwhile must already see this one.
-    if !take_login_attempt(email, now)? {
+    let tries = attempt_key(email, from)
+    if !take_login_attempt(email, now, from)? {
         heard.push(AuthEvent.LoginThrottled { login: typed.clone() })
         return .Limited
     }
@@ -2658,7 +2659,7 @@ priv fn verify_credentials(typed: str, password: str, remember: bool, cost: Hash
     }
     match account {
         .Some(found) => {
-            if forget { sql"DELETE FROM login_attempts WHERE email = $email".exec()? } else { take_back_attempt(email, now)? }
+            if forget { sql"DELETE FROM login_attempts WHERE email = $tries".exec()? } else { take_back_attempt(tries, now)? }
             heard.push(AuthEvent.CredentialsValidated { user: found.id })
             .Right(found)
         }
@@ -2683,21 +2684,41 @@ fn rehash_password(id: i64, password: str, old: str, cost: HashCost) needs { sql
     let _ = sql"UPDATE users SET password = $hashed WHERE id = $id AND password = $old".exec()?
 }
 
-/// Records one try at this address unless the limit is reached, in one
-/// statement, and on PostgreSQL under a lock on the address. A right password
-/// removes the address's tries.
-fn take_login_attempt(email: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    if !on_postgres() { return add_login_attempt(email, now)? }
+/// What tries are kept under: the account's address and, when the client can
+/// be told apart, the network it asks from, so that a stranger's guesses do not
+/// lock the owner out. An address holds no space.
+fn attempt_key(email: str, from: str) -> str { if from.is_empty() { email.clone() } else { "$email $from" } }
+
+/// Forgets every try at an account, from anywhere.
+fn clear_attempts(email: str) needs { sql.Db } fails { sql.Error } {
+    let prefix = "$email "
+    let _ = sql"DELETE FROM login_attempts WHERE email = $email OR substr(email, 1, length($prefix)) = $prefix".exec()?
+}
+
+/// Records one try at this account from `from` unless the limit is reached, in
+/// one statement, and on PostgreSQL under a lock on the account.
+fn take_login_attempt(email: str, now: i64, from: str = "") -> bool needs { sql.Db } fails { sql.Error } {
+    if !on_postgres() { return add_login_attempt(email, now, from)? }
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } {
             lock_for_transaction("login:$email")?
-            add_login_attempt(email, now)?
+            add_login_attempt(email, now, from)?
         }
     })?
 }
 
-fn add_login_attempt(email: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"INSERT INTO login_attempts(email, at) SELECT $email, $now WHERE (SELECT COUNT(*) FROM login_attempts WHERE email = $email) < $MAX_ATTEMPTS".exec()? == 1
+/// A client's tries count with those made with no known client, and a try with
+/// no known client counts all the account's, so that neither way of asking adds
+/// guesses to the other.
+fn add_login_attempt(email: str, now: i64, from: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let key = attempt_key(email, from)
+    let add = if from.is_empty() {
+        let prefix = "$email "
+        sql"INSERT INTO login_attempts(email, at) SELECT $key, $now WHERE (SELECT COUNT(*) FROM login_attempts WHERE email = $email OR substr(email, 1, length($prefix)) = $prefix) < $MAX_ATTEMPTS"
+    } else {
+        sql"INSERT INTO login_attempts(email, at) SELECT $key, $now WHERE (SELECT COUNT(*) FROM login_attempts WHERE email = $key OR email = $email) < $MAX_ATTEMPTS"
+    }
+    add.exec()? == 1
 }
 
 /// Setting up and turning off the second factor. Both ask for the password, so
@@ -3248,8 +3269,8 @@ pub fn once(email: str, password: str, cost: HashCost, login_field: str = "") ->
     once_heard(email, password, cost, mut heard, login_field)?
 }
 
-fn once_heard(email: str, password: str, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "") -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
-    match verify_credentials(email, password, false, cost, false, mut heard, column)? {
+fn once_heard(email: str, password: str, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "", from: str = "") -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    match verify_credentials(email, password, false, cost, false, mut heard, column, from)? {
         .Limited => .Limited
         .Wrong => .Refused
         .Right(account) => if two_factor_enabled(account.id)? { .Refused } else { .Right(account.user()) }
@@ -3304,7 +3325,7 @@ fn basic_middleware(req: http.Request, mut session: Session) -> Option<http.Resp
         session.events.push(AuthEvent.LoginThrottled { login: given.email.clone() })
         return .Some(too_many_basic())
     }
-    let found = try { once_heard(given.email, given.password, links.hashing, mut session.events, links.login_column)? } catch {
+    let found = try { once_heard(given.email, given.password, links.hashing, mut session.events, links.login_column, client_network(req, config))? } catch {
         std.crypto.Argon2Error.InvalidParallelism | std.crypto.Argon2Error.InvalidIterations | std.crypto.Argon2Error.MemoryTooSmall | std.crypto.Argon2Error.PasswordTooLong | std.crypto.Argon2Error.SaltTooShort | std.crypto.Argon2Error.SaltTooLong | std.crypto.Argon2Error.SecretTooLong | std.crypto.Argon2Error.AssociatedDataTooLong | std.crypto.Argon2Error.TagTooShort | std.crypto.Argon2Error.TagTooLong => return .Some(server_error())
         _ => ?
     }
@@ -4111,7 +4132,7 @@ fn token_sign_in(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEv
         days = asked
     }
     if !errors.is_empty() { return invalid(errors) }
-    let account = match check_password(input.email, input.password, false, config.hashing, mut heard, login_column(config))? {
+    let account = match check_password(input.email, input.password, false, config.hashing, mut heard, login_column(config), client_network(req, config))? {
         .Limited => return api_error(429, "too many attempts")
         .Wrong => {
             errors.add(field, "and password do not match")
@@ -6394,6 +6415,48 @@ fn last_forwarded(raw: [u8], start: u64) -> Option<str> {
         found = last.trim()
     }
     if found.is_empty() || found.len() > MAX_ADDRESS_BYTES { .None } else { .Some(found) }
+}
+
+/// The network a visitor asks from: an IPv4 address, or the /64 of an IPv6
+/// one, which one machine usually has to itself. Empty when visitors cannot be
+/// told apart.
+fn client_network(req: http.Request, config: SessionConfig) -> str {
+    if !config.trust_proxy { return "" }
+    match forwarded_for(req) {
+        .Some(address) => network_of(address)
+        .None => ""
+    }
+}
+
+fn network_of(address: str) -> str {
+    let lower = std.text.ascii_lower_str(address)
+    if !lower.contains(":") { return lower }
+    let halves = lower.split("::")
+    let head = halves.get_cloned(0) ?? ""
+    let tail = halves.get_cloned(1) ?? ""
+    // An IPv4 address written as IPv6.
+    let last = lower.split(":")
+    let end = last.get_cloned(last.len() - 1) ?? ""
+    if end.contains(".") { return end }
+    let groups: Vec<str> = []
+    if !head.is_empty() { for g in head.split(":") { groups.push(without_zeros(g)) } }
+    if halves.len() > 1 {
+        let after: u64 = if tail.is_empty() { 0 } else { tail.split(":").len() }
+        while groups.len() + after < 8 { groups.push("0") }
+        if !tail.is_empty() { for g in tail.split(":") { groups.push(without_zeros(g)) } }
+    }
+    let first: Vec<str> = []
+    for i in 0..4 { first.push(groups.get_cloned(i) ?? "0") }
+    std.text.join(first, ":")
+}
+
+fn without_zeros(group: str) -> str {
+    let kept = group.clone()
+    while kept.len() > 1 && kept.starts_with("0") {
+        let rest: view str = kept[1..]
+        kept = rest.to_owned()
+    }
+    kept
 }
 
 /// Whether this visitor has tried `action` more than `max` times in the last
@@ -30064,6 +30127,11 @@ pub fn dispatch_unique(name: str, payload: str, id: str, unique_for: i64 = 0, de
             let key = "unique:$name:$id"
             if !take_lock(key, "", unique_for)? { false } else {
                 push_job(name, payload, JobOptions { delay, queue: queue.clone() }, key, "", 0)?
+                // The claim is this job's: only it gives it up.
+                let id = sql"SELECT id FROM jobs WHERE unique_key = $key ORDER BY id DESC LIMIT 1".scalar<i64>()?
+                let owner = "$id"
+                let lock_key = "marrow_lock:$key"
+                let _ = sql"UPDATE cache SET value = $owner WHERE key = $lock_key".exec()?
                 true
             }
         }
@@ -30137,6 +30205,12 @@ pub fn dispatch_batch(jobs: Vec<QueuedJob>, options: BatchOptions) -> i64 needs 
                 let _ = sql"UPDATE job_batches SET created_at = $now WHERE id = $id".exec()?
                 stamp_batch(id)?
             }
+            // With no job to end it, it ends here.
+            if total == 0 {
+                for callback in [options.then_job.clone(), options.finally_job.clone()] {
+                    if !callback.is_empty() { push_callback(callback, id, options.queue, options.context)? }
+                }
+            }
             id
         }
     })?
@@ -30201,15 +30275,28 @@ fn fail_lost_jobs(named: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error
         sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout FROM jobs WHERE attempts >= max_tries AND available <= $now AND available <> 0 AND error = ''"
     }
     let lost = look.query_as<Job>()?
-    for job in lost { fail_unrun(job, "its worker stopped before it finished")? }
+    for job in lost {
+        let found = job.clone()
+        if !named { found.queue = kept_queue(job.id)? }
+        fail_unrun(found, "its worker stopped before it finished")?
+    }
     fail_released_and_lost(named)?
+}
+
+/// The queue of a job read without it, as an app may not have the column.
+/// What follows the job is queued there.
+fn kept_queue(id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    if !has_column("jobs", "queue")? { return "default" }
+    sql"SELECT queue FROM jobs WHERE id = $id".scalar_opt<str>()? ?? "default"
 }
 
 /// Takes the oldest job that is ready, hiding it from other workers.
 pub fn reserve_job() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     loop {
         let .Some(job) = next_ready()? else { return .None }
-        if begin_job(move job)? is .Some(ready) { return .Some(ready) }
+        let found = job.clone()
+        found.queue = kept_queue(job.id)?
+        if begin_job(move found)? is .Some(ready) { return .Some(ready) }
     }
 }
 
@@ -30252,6 +30339,15 @@ fn next_ready_from(queues: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Cloc
     .None
 }
 
+/// Gives up a unique job's claim, if it is still this job's: one that lapsed
+/// may have been taken for a newer job since. A claim with no owner was made by
+/// an earlier Marrow.
+fn release_claim(job: Job) needs { sql.Db } fails { sql.Error } {
+    let key = "marrow_lock:${job.unique_key}"
+    let owner = "${job.id}"
+    let _ = sql"DELETE FROM cache WHERE key = $key AND (value = $owner OR value = '')".exec()?
+}
+
 /// Removes a job that succeeded, queues the next of its chain and counts it off
 /// its batch. A job that asked to be released or failed is that instead.
 pub fn finish_job(job: Job) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -30274,7 +30370,7 @@ fn complete_job(job: Job, context: str) needs { sql.Db, std.sys.Clock } fails { 
         let _ = sql"UPDATE job_batches SET failed = failed - 1 WHERE id = $batch_id AND EXISTS (SELECT 1 FROM jobs WHERE id = $id AND attempts >= max_tries AND available = 0)".exec()?
     }
     if sql"DELETE FROM jobs WHERE id = $id".exec()? == 0 { return }
-    if !job.unique_key.is_empty() { force_release_lock(job.unique_key)? }
+    if !job.unique_key.is_empty() { release_claim(job)? }
     if !job.chain.is_empty() {
         let rest = try { std.json.decode<Vec<QueuedJob>>(job.chain.clone())? } catch {
             std.json.Bad { .. } => Vec.new()
@@ -30325,7 +30421,7 @@ fn record_failure(job: Job, reason: str, context: str) -> bool needs { sql.Db, s
     // Nor is a job failed for good a second time.
     if sql"UPDATE jobs SET error = $reason, available = $available WHERE id = $id AND attempts = $attempts AND (attempts < max_tries OR available <> 0)".exec()? == 0 { return false }
     if job.attempts < job.max_tries { return true }
-    if !job.unique_key.is_empty() { force_release_lock(job.unique_key)? }
+    if !job.unique_key.is_empty() { release_claim(job)? }
     if job.batch == 0 { return true }
     let batch_id = job.batch
     let _ = sql"UPDATE job_batches SET failed = failed + 1 WHERE id = $batch_id".exec()?
@@ -30365,13 +30461,35 @@ fn retry(id: i64) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     renew_limits(id)?
     let count = sql.tx_write(|mut tx: sql.Tx| -> i64 {
         provide { sql.InTx(tx.id()) } {
+            // A unique job takes its claim again. One whose claim another
+            // dispatch holds stays failed: for the two statements below it is
+            // made to look not yet due.
+            let claimed = sql"SELECT id AS number, unique_key, available FROM jobs WHERE substr(unique_key, 1, 7) = 'unique:' AND attempts >= max_tries AND available <= $now AND ($id = 0 OR id = $id) ORDER BY id".query_as<Claimant>()?
+            let held: Vec<(i64, i64)> = []
+            for job in claimed {
+                if !take_lock(job.unique_key, "${job.number}", 0)? {
+                    let number = job.number
+                    let _ = sql"UPDATE jobs SET available = $now + 1 WHERE id = $number".exec()?
+                    held.push((number, job.available))
+                }
+            }
             // Only the failures a batch has counted are taken off it.
             let _ = sql"UPDATE job_batches SET failed = failed - (SELECT COUNT(*) FROM jobs WHERE jobs.batch = job_batches.id AND jobs.attempts >= jobs.max_tries AND jobs.available = 0 AND ($id = 0 OR jobs.id = $id))".exec()?
-            sql"UPDATE jobs SET attempts = 0, available = 0 WHERE attempts >= max_tries AND available <= $now AND ($id = 0 OR id = $id)".exec()?
+            let again = sql"UPDATE jobs SET attempts = 0, available = 0 WHERE attempts >= max_tries AND available <= $now AND ($id = 0 OR id = $id)".exec()?
+            for (number, was) in held { let _ = sql"UPDATE jobs SET available = $was WHERE id = $number".exec()? }
+            again
         }
     })?
     reopen_batches()?
     count
+}
+
+/// A failed unique job and the claim it wants back.
+@derive(sql.Row)
+struct Claimant {
+    number: i64
+    unique_key: str
+    available: i64
 }
 
 /// Deletes one failed job for good, and says whether there was one. A job a
@@ -30422,7 +30540,11 @@ pub fn failed_command(move args: Vec<str>) -> bool needs { sql.Db, std.sys.Clock
         for id in ids {
             let found = if command == "queue:retry" { retry_job(id)? } else { forget_failed(id)? }
             if !found {
-                std.sys.Stdio.eprintln("no failed job has the ID $id")
+                if command == "queue:retry" && sql"SELECT COUNT(*) FROM jobs WHERE id = $id AND attempts >= max_tries".scalar<i64>()? > 0 {
+                    std.sys.Stdio.eprintln("job $id stays failed: another dispatch holds its unique claim, or it is still running")
+                } else {
+                    std.sys.Stdio.eprintln("no failed job has the ID $id")
+                }
                 all = false
             } else if command == "queue:retry" {
                 std.sys.Stdio.eprintln("failed job $id queued again")

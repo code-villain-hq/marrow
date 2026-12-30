@@ -1,0 +1,172 @@
+namespace marrow
+
+fn claim_tables() -> Vec<sql.Migration> {
+    let all = service_migrations(1)
+    all.append_move(queue_migrations(3))
+    all.append_move(queue_name_migrations(5))
+    all.append_move(job_timeout_migrations(6))
+    all
+}
+
+fn ready_jobs() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM jobs WHERE attempts = 0".scalar<i64>()?
+}
+
+/// The job next in line, whichever way it is asked for.
+fn claimed(named: bool) -> Job needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let found = if named { reserve_from(["default", "mail"])? } else { reserve_job()? }
+    found ?? Job { id: 0, name: "", payload: "", attempts: 0, max_tries: 0, backoff: "", unique_key: "", chain: "", batch: 0 }
+}
+
+/// Fails the job next in line until it has no tries left.
+fn use_up_tries() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id: i64 = 0
+    for _ in 0..3 {
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let _ = sql"UPDATE jobs SET available = $now WHERE available > $now".exec()?
+        let job = claimed(false)?
+        if job.id == 0 { break }
+        id = job.id
+        fail_job(job, "no")?
+    }
+    id
+}
+
+fn lapse_lock() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE cache SET expires = 0 WHERE key = 'marrow_lock:unique:report:1'".exec()?
+}
+
+fn takes_one() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let _ = migrate(claim_tables())?
+    for named in [false, true] {
+            dispatch("one", "", 0)?
+        dispatch("two", "", 0)?
+        assert claimed(named)?.name == "one"
+        assert ready_jobs()? == 1
+        assert claimed(named)?.name == "two"
+        let _ = sql"DELETE FROM jobs".exec()?
+    }
+}
+
+test "a worker takes one job and leaves the next" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } { takes_one()? }
+}
+
+fn keeps_newer_claim() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let _ = migrate(claim_tables())?
+    assert dispatch_unique("report", "", "1", 60)?
+    let old = claimed(false)?
+    lapse_lock()?
+    assert dispatch_unique("report", "", "1", 60)?
+    finish_job(old)?
+    assert !dispatch_unique("report", "", "1", 60)?
+    finish_job(claimed(false)?)?
+    assert dispatch_unique("report", "", "1", 60)?
+}
+
+test "an old unique job does not give up a newer one's claim" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } { keeps_newer_claim()? }
+}
+
+fn frees_ownerless() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let _ = migrate(claim_tables())?
+    assert dispatch_unique("report", "", "1")?
+    let _ = sql"UPDATE cache SET value = '' WHERE key = 'marrow_lock:unique:report:1'".exec()?
+    finish_job(claimed(false)?)?
+    assert dispatch_unique("report", "", "1")?
+}
+
+test "a unique job queued before owners were kept still gives up its claim" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } { frees_ownerless()? }
+}
+
+fn reclaims_on_retry() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let _ = migrate(claim_tables())?
+    assert dispatch_unique("report", "", "1")?
+    let first = use_up_tries()?
+    assert retry_job(first)?
+    assert !dispatch_unique("report", "", "1")?
+    let _ = use_up_tries()?
+    // Another dispatch now has the claim.
+    assert dispatch_unique("report", "", "1")?
+    assert !retry_job(first)?
+    assert retry_failed()? == 0
+    assert failed_jobs()?.len() == 1
+}
+
+test "a retried unique job takes its claim again, or stays failed" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } { reclaims_on_retry()? }
+}
+
+fn stays_on_queue() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let _ = migrate(claim_tables())?
+    dispatch_chain([QueuedJob { name: "one", payload: "" }, QueuedJob { name: "two", payload: "" }], "mail")?
+    let first = claimed(false)?
+    assert first.queue == "mail"
+    finish_job(first)?
+    assert sql"SELECT COUNT(*) FROM jobs WHERE name = 'two' AND queue = 'mail'".scalar<i64>()? == 1
+}
+
+test "a chain stays on its queue when taken without naming one" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } { stays_on_queue()? }
+}
+
+fn ends_empty_batch() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let _ = migrate(claim_tables())?
+    let id = dispatch_batch([], BatchOptions { then_job: "then", catch_job: "catch", finally_job: "finally" })?
+    assert find_batch(id)?.is_some()
+    let first = claimed(false)?
+    let second = claimed(false)?
+    assert first.name == "then" && first.payload == "$id"
+    assert second.name == "finally"
+    assert claimed(false)?.name == ""
+}
+
+test "an empty batch is finished as soon as it is queued" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } { ends_empty_batch()? }
+}
+
+fn takes_one_in_one() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let _ = migrate(claim_tables())?
+    dispatch("one", "", 0)?
+    dispatch("two", "", 0)?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let until = now + 60
+    assert sql"UPDATE jobs SET attempts = attempts + 1, available = $until WHERE id = (SELECT id FROM jobs WHERE available <= $now AND attempts < max_tries ORDER BY id LIMIT 1)".exec()? == 1
+    assert ready_jobs()? == 1
+}
+
+test "one statement taking a job takes one" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } { takes_one_in_one()? }
+}
+
+fn clear_queue() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = migrate(claim_tables())?
+    sql.Db.exec_script("DELETE FROM jobs; DELETE FROM cache; DELETE FROM job_batches")?
+}
+
+test "PostgreSQL: claims, chains and empty batches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(url) = scratch_schema("marrow_limits_fix_claim")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            clear_queue()?
+            takes_one()?
+            clear_queue()?
+            keeps_newer_claim()?
+            clear_queue()?
+            frees_ownerless()?
+            clear_queue()?
+            reclaims_on_retry()?
+            clear_queue()?
+            stays_on_queue()?
+            clear_queue()?
+            ends_empty_batch()?
+            drop_schema("marrow_limits_fix_claim")?
+        }
+    }
+}

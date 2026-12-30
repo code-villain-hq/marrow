@@ -432,7 +432,7 @@ fn login(req: http.Request, mut session: Session, config: SessionConfig) -> http
     let form = params(req)
     let remember = form.text("remember") == "on"
     let column = sign_in_field(config)
-    match check_password(form.text(column), form.text("password"), remember, config.hashing, mut session.events, login_column(config))? {
+    match check_password(form.text(column), form.text("password"), remember, config.hashing, mut session.events, login_column(config), client_network(req, config))? {
         .Limited => too_many_attempts(session)
         .Wrong => {
             let errors = Errors.new()
@@ -464,8 +464,8 @@ enum Attempt {
 /// Checks a password, for the sign-in page and for API token sign-in alike, so
 /// both count against the same limit. A right one replaces a hash made at another
 /// cost.
-fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "") -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
-    let found = verify_credentials(typed, password, remember, cost, true, mut heard, column)?
+fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "", from: str = "") -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let found = verify_credentials(typed, password, remember, cost, true, mut heard, column, from)?
     if found is .Right(account) {
         if needs_rehash(account.password, cost) { rehash_password(account.id, password, account.password, cost)? }
     }
@@ -476,7 +476,7 @@ fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut
 /// a right password; without it only this try is taken back. "auth.basic" sends
 /// the password with every request, and must not clear the count of someone
 /// else's guesses each time.
-priv fn verify_credentials(typed: str, password: str, remember: bool, cost: HashCost, forget: bool, mut heard: Vec<AuthEvent>, column: str = "") -> Attempt needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+priv fn verify_credentials(typed: str, password: str, remember: bool, cost: HashCost, forget: bool, mut heard: Vec<AuthEvent>, column: str = "", from: str = "") -> Attempt needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
     let plain = normalize_email(typed)
     // What the tries are counted under: the account's address, whatever names
     // it was asked by, so that no second name buys more guesses.
@@ -494,7 +494,8 @@ priv fn verify_credentials(typed: str, password: str, remember: bool, cost: Hash
     sql"DELETE FROM login_attempts WHERE at < $since".exec()?
     // Taken before the password is checked: checking is slow, and requests that
     // arrive meanwhile must already see this one.
-    if !take_login_attempt(email, now)? {
+    let tries = attempt_key(email, from)
+    if !take_login_attempt(email, now, from)? {
         heard.push(AuthEvent.LoginThrottled { login: typed.clone() })
         return .Limited
     }
@@ -526,7 +527,7 @@ priv fn verify_credentials(typed: str, password: str, remember: bool, cost: Hash
     }
     match account {
         .Some(found) => {
-            if forget { sql"DELETE FROM login_attempts WHERE email = $email".exec()? } else { take_back_attempt(email, now)? }
+            if forget { sql"DELETE FROM login_attempts WHERE email = $tries".exec()? } else { take_back_attempt(tries, now)? }
             heard.push(AuthEvent.CredentialsValidated { user: found.id })
             .Right(found)
         }
@@ -551,21 +552,41 @@ fn rehash_password(id: i64, password: str, old: str, cost: HashCost) needs { sql
     let _ = sql"UPDATE users SET password = $hashed WHERE id = $id AND password = $old".exec()?
 }
 
-/// Records one try at this address unless the limit is reached, in one
-/// statement, and on PostgreSQL under a lock on the address. A right password
-/// removes the address's tries.
-fn take_login_attempt(email: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    if !on_postgres() { return add_login_attempt(email, now)? }
+/// What tries are kept under: the account's address and, when the client can
+/// be told apart, the network it asks from, so that a stranger's guesses do not
+/// lock the owner out. An address holds no space.
+fn attempt_key(email: str, from: str) -> str { if from.is_empty() { email.clone() } else { "$email $from" } }
+
+/// Forgets every try at an account, from anywhere.
+fn clear_attempts(email: str) needs { sql.Db } fails { sql.Error } {
+    let prefix = "$email "
+    let _ = sql"DELETE FROM login_attempts WHERE email = $email OR substr(email, 1, length($prefix)) = $prefix".exec()?
+}
+
+/// Records one try at this account from `from` unless the limit is reached, in
+/// one statement, and on PostgreSQL under a lock on the account.
+fn take_login_attempt(email: str, now: i64, from: str = "") -> bool needs { sql.Db } fails { sql.Error } {
+    if !on_postgres() { return add_login_attempt(email, now, from)? }
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } {
             lock_for_transaction("login:$email")?
-            add_login_attempt(email, now)?
+            add_login_attempt(email, now, from)?
         }
     })?
 }
 
-fn add_login_attempt(email: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"INSERT INTO login_attempts(email, at) SELECT $email, $now WHERE (SELECT COUNT(*) FROM login_attempts WHERE email = $email) < $MAX_ATTEMPTS".exec()? == 1
+/// A client's tries count with those made with no known client, and a try with
+/// no known client counts all the account's, so that neither way of asking adds
+/// guesses to the other.
+fn add_login_attempt(email: str, now: i64, from: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let key = attempt_key(email, from)
+    let add = if from.is_empty() {
+        let prefix = "$email "
+        sql"INSERT INTO login_attempts(email, at) SELECT $key, $now WHERE (SELECT COUNT(*) FROM login_attempts WHERE email = $email OR substr(email, 1, length($prefix)) = $prefix) < $MAX_ATTEMPTS"
+    } else {
+        sql"INSERT INTO login_attempts(email, at) SELECT $key, $now WHERE (SELECT COUNT(*) FROM login_attempts WHERE email = $key OR email = $email) < $MAX_ATTEMPTS"
+    }
+    add.exec()? == 1
 }
 
 /// Setting up and turning off the second factor. Both ask for the password, so
