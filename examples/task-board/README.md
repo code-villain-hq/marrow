@@ -1,55 +1,42 @@
-# A Marrow app
+# Task board
 
-Needs Blood 0.0.28 (`blood toolchain install 0.0.28`). `workspace.blood` names it, so `blood` switches to it by itself; other versions may not build it.
+A demo app written with Marrow. Signed-in users keep boards with columns and cards, move cards by dragging, with the keyboard or with plain buttons, attach files, search as they type, and see each other's changes live on a shared board.
 
-Run these in this folder:
+## Run it
+
+Needs Blood 0.0.28, the `marrow` command (see [the root README](../../README.md#install)) and `wasm-ld` for the island.
 
 ```bash
+cd examples/task-board
+mkdir -p vendor/marrow
+rsync -a --delete --exclude '*_tests.blood' ../../marrow/ vendor/marrow/
+printf 'APP_ENV=local\n' > .env    # only if there is no .env yet
+marrow key:generate                # once: stay signed in across restarts
+marrow db:seed                     # two made-up accounts and a shared board
 marrow dev
 ```
 
-Then open http://localhost:3000. `marrow dev` runs the server and queue worker, and rebuilds and restarts them when you change the source. The first build takes a few minutes; later ones are quicker.
+Open http://localhost:3000 and sign in as one of the accounts in [database/seeders.blood](database/seeders.blood), or register. To see live updates, sign in as the other one in a second browser (or a private window). On another port, set both: `APP_PORT=3931 APP_URL=http://localhost:3931 marrow dev`.
 
-| Command | What it does |
-|---|---|
-| `marrow dev` | run the app, rebuilding as you edit |
-| `marrow test` | run the tests (`marrow test -k register` for those whose name holds the word) |
-| `marrow migrate` | apply new migrations (`dev` does this itself) |
-| `marrow make:resource comment author:string body:text` | add a model, pages, routes and tests |
-| `marrow build` | release binary `./app` with its islands and public pages (several minutes) |
-| `marrow <name>` | any command of this app: `marrow list` names them |
-| `marrow help` | every command, grouped |
+## What it does
 
-`marrow` is built once from the Marrow repository (see its `README.md`, which also documents the framework). The `blood` commands keep working too.
+- **Signed in only** (`r.require_sign_in()`).
+- **Own boards only.** A board, its cards and files are seen by its owner and by the accounts it is shared with; anyone else, an admin too, gets a 404. Only the owner renames, shares or deletes it. Every read goes through `services/store.blood`.
+- **Without JavaScript** every action is a form or a link: cards move with a column drop-down and Up and Down buttons, open on their own page, and `?q=` searches.
+- **With it** (`public/board.js`): a card dialog, drag and drop, Shift with an arrow key on a focused card, moves and new cards shown before the server answers (and taken back if it refuses), and toasts.
+- **Live updates** go over the private channel `board.{id}` (`services/channels.blood`). The other windows fetch the columns again, keeping what is being typed. Ending a share ends its updates and sends that window back to the list.
+- **Search** is the island in `ui/finder.blood` and `islands/finder/`.
 
-To keep sessions across restarts, run `marrow key:generate` once: it writes `APP_KEY` to `.env`.
+Each open board holds one stream. Over HTTP/1.1 a browser allows six connections to a site, so more than five boards open in tabs of one browser would stall; put a proxy that speaks HTTP/2 in front.
 
-Until `MAIL_PORT` is set, mail is not sent but printed in the terminal: look there for the link that verifies an address or resets a password. `marrow dev` does not run the scheduler: scheduled tasks (such as pruning API tokens) need `marrow schedule:work` beside it, or `schedule:run` from cron once a minute. To put the app online, see `DEPLOY.md` in the Marrow repository.
+The app has no `http.Client`: an app that has one does not compile with `marrow.serve_broadcasting`.
 
-- `routes/web.blood`: named URL patterns and which handler answers each (`/up` is the health check); build paths with `routes.url(name, args)`
-- `routes/api.blood`: the JSON API under `/api/`; a route asks for a bearer token with the `token` middleware (see the `api` group in `routes/web.blood`), and `scope:<name>` to limit which tokens may; users manage theirs at `/tokens`, and apps get one from `POST /api/tokens`
-- `http/middleware/app.blood`: checks that run before a route
-- `http/errors.blood`: error pages
-- `http/abilities.blood`: named abilities for `can:` middleware
-- `http/handlers/`: one module per resource. To send mail from a handler, queue a job: see "Using more in a handler" in Marrow's README
-- `models/`: table structs, queries, validation
-- `database/migrations.blood`: the list of migrations
-- `database/seeders.blood`: what `db:seed` runs
-- `bootstrap/`, `configuration/`: what is set up at start, and typed settings
-- `tests/`: the app's tests
-- `resources/views/`: one module per resource
-- `vendor/marrow/`: the framework
-- `public/`: files served as they are
-- public pages: the home page and the lists and record pages of generated resources are built once and served to everyone, with each visitor's menu, message and owner buttons added per request. Opt in your own with `r.fixed_page(name)` or `r.data_page(name, .{ reads: ["posts"] })` (the tables it reads) in `routes/web.blood`; `marrow build` prebuilds the fixed ones into `dist/`
-- `islands/`: WebAssembly islands, from `marrow make:island <name>`
-- `jobs/handle.blood`: queued jobs
-- `events/listeners.blood`: the app's events and who listens to them
-- `console/schedule.blood`, `console/commands.blood`: scheduled work and your own commands
+## Tests
 
-Other commands: `marrow migrate:status`, `migrate:rollback [--step=N]`, `migrate:refresh --force`, `db:seed [name]`, `queue:work`, `queue:drain`, `schedule:run`, `schedule:list`, `token:create`, `token:revoke`, `token:prune`. `marrow help <command>` says what one takes. On a server there is no `marrow`: the binary takes the same names, as `./app migrate`.
+```bash
+marrow test
+```
 
-`APP_ENV` unset counts as `production`, where `db:seed`, `migrate:rollback` and `queue:flush` ask or need `--force`. `marrow new` wrote `APP_ENV=local` to `.env`, which git ignores: add that line again on another development machine, and never on a server.
+## How it was made
 
-Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource, add `cursor` to page its list by cursor and `soft_deletes` to keep deleted rows. Models have `factory(count, user_id)` for tests and seeders.
-
-Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS` (unset, on when `APP_URL` starts with `https://`), `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `DB_PATH`, `HTTP_ALLOW` (your own services that handlers may call, such as `http://127.0.0.1:4100`; other outgoing requests go to public HTTPS only). SQLite is used unless `DB_CONNECTION=pgsql` and `DB_URL=postgres://user:password@host:5432/database` are set. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`marrow user:admin <email>`). Each generated model has a policy (`can_view`, `can_create`, `can_change`, `can_delete`); before `can_view` refuses anyone, make the model's `open()` return false so its pages are no longer shared.
+`marrow new task-board`, `marrow make:resource` for boards, lanes, cards and attachments, and `marrow make:island finder`. The generated models and pages were then replaced by hand: access here follows the board, not each record's owner.
