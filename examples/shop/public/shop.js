@@ -12,9 +12,9 @@
   let queue = Promise.resolve();
   let opener = null;
 
-  function show(markup) {
+  // `held` names the product whose row had the keyboard, or is null.
+  function show(markup, held) {
     if (!body) return;
-    const held = body.contains(document.activeElement) ? document.activeElement.closest('form')?.elements.product?.value : null;
     body.innerHTML = markup;
     const count = Number(body.firstElementChild?.dataset.count ?? 0);
     if (badge) {
@@ -30,6 +30,8 @@
   }
 
   function cartRequest(url, form) {
+    // Read now: a disabled button loses the focus before the answer arrives.
+    const held = form && drawer.contains(form) ? form.elements.product.value : null;
     const send = async () => {
       const options = { credentials: 'same-origin', headers: { 'X-Shop': 'drawer' } };
       if (form) {
@@ -39,7 +41,7 @@
       const response = await fetch(url, options);
       const type = response.headers.get('content-type') || '';
       if (!response.ok || response.redirected || !type.startsWith('text/html')) throw new Error(`cart: ${response.status}`);
-      show(await response.text());
+      show(await response.text(), held);
     };
     queue = queue.then(send, send);
     return queue;
