@@ -1,0 +1,162 @@
+namespace marrow
+
+const BIG: u64 = 16_777_216 + 100
+
+layer BigFiles: http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/file/*path", 1)?
+        b.add(.Get, "/storage/*path", 2)?
+        b.add(.Head, "/file/*path", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == 1 || req.route_id() == 3 { return secure(download_file(req, "files", req.param(0) ?? "")) }
+        if req.route_id() == 2 { return secure(public_disk().response(req, req.param(0) ?? "")) }
+        asset_response(req, public_file(req))
+    }
+}
+
+fn big_bytes() -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(BIG)
+    for i in 0..BIG { bytes.push((i % 251).to_u8()) }
+    bytes
+}
+
+fn write_big(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "0123456789abcdef".repeat(BIG / 16 + 1)
+    let cut: view str = text[0..BIG]
+    std.sys.Fs.write_atomic(path, cut.to_owned())?
+}
+
+test "a file too large to send whole is a clear error without a streaming server, never a 404" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("files")?
+            std.sys.Fs.make_dir_all("public")?
+            public_disk().put("big.pdf", "x")?
+            write_big("files/big.zip")?
+            write_big("public/big.bin")?
+            write_big("storage/app/public/big.pdf")?
+            provide { BigFiles } {
+                for path in ["/file/big.zip", "/storage/big.pdf", "/big.bin"] {
+                    let got = http.call(.Get, path)
+                    assert got.status == 501
+                    assert (std.text.from_utf8_slice(got.body.as_bytes()) ?? "").contains("marrow.serve")
+                }
+                assert http.call(.Head, "/file/big.zip").status == 200
+                assert http.call(.Get, "/file/big.zip", "Range: bytes=0-9\r\n").status == 206
+            }
+        }
+    }
+}
+
+fn stream_call(path: str, range: str = "") -> http.TestRes needs { http.Exchange } {
+    let request = http.TestReq.get(path)
+    http.call_exchange(if range.is_empty() { request } else { request.header("Range", range) })
+}
+
+fn answered_header(response: http.TestRes, name: str) -> str {
+    let .Some(value) = response.header(name) else { return "" }
+    value.to_owned()
+}
+
+/// Whether `body` is what `write_big` put at `from` and after.
+fn cycles(body: [u8], from: u64) -> bool {
+    let digits = "0123456789abcdef"
+    for i in 0..body.len() {
+        if body[i] != digits.byte((from + i) % 16) { return false }
+    }
+    true
+}
+
+test "the server streams a large file whole, with its headers" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("files")?
+            std.sys.Fs.make_dir_all("public")?
+            public_disk().put("big.pdf", "x")?
+            write_big("files/big one.zip")?
+            write_big("public/big.bin")?
+            write_big("storage/app/public/big.pdf")?
+            let options = ServerOptions { port: 0, log_requests: false }
+            provide { BigFiles } {
+                provide { StreamingFiles(options), http.WorkerLane.None, http.PipeLane.None, http.SseHub.None } {
+                    let got = stream_call("/file/big%20one.zip")
+                    assert got.status == 200
+                    assert got.body.len() == BIG
+                    assert cycles(got.body.view_of(), 0)
+                    assert answered_header(got, "Content-Type") == "application/zip"
+                    assert answered_header(got, "Content-Disposition") == "attachment; filename=\"big one.zip\""
+                    assert answered_header(got, "Cache-Control") == "private, no-store"
+                    assert answered_header(got, "x-marrow-file") == ""
+                    assert !answered_header(got, "ETag").is_empty()
+
+                    let rest = stream_call("/file/big%20one.zip", "bytes=10-")
+                    assert rest.status == 206
+                    assert rest.body.len() == BIG - 10 && cycles(rest.body.view_of(), 10)
+                    assert answered_header(rest, "Content-Range") == "bytes 10-${BIG - 1}/$BIG"
+
+                    let shown = stream_call("/storage/big.pdf")
+                    assert shown.status == 200 && shown.body.len() == BIG
+                    assert answered_header(shown, "Content-Type") == "application/pdf"
+                    assert answered_header(shown, "Content-Security-Policy") == "default-src 'none'; sandbox; frame-ancestors 'none'"
+                    assert answered_header(shown, "X-Content-Type-Options") == "nosniff"
+
+                    let asset = stream_call("/big.bin")
+                    assert asset.status == 200 && asset.body.len() == BIG
+                    assert answered_header(asset, "Cache-Control") == "public, max-age=0, must-revalidate"
+
+                    let head = http.call_exchange(http.TestReq.head("/file/big%20one.zip"))
+                    assert head.status == 200 && head.body.len() == 0
+                    assert answered_header(head, "Content-Length") == "$BIG"
+
+                    assert stream_call("/file/nothing").status == 404
+                }
+            }
+        }
+    }
+}
+
+test "a large download is logged with the status sent" {
+    assert file_status(http.Response.text(501, "x").with_header("x-marrow-file", "206 files /a")) == .Some(206)
+    assert file_status(http.Response.text(501, "x")) is .None
+}
+
+test "a file replaced during its download ends the connection" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write_atomic("a.txt", "first")?
+            let flights = FileFlights.new()
+            defer { FileFlights.close(move flights) }
+            let conn = http.ConnId { slot: 1, gen: 1 }
+            let version = version_of(std.sys.Fs.stat("a.txt")?)
+            let flight = FileFlight { conn, name: "a.txt", at: 0, end: 5, version }
+            flights.open.with { mut held => held.insert(conn.slot, flight.clone()) }
+            std.sys.Fs.write_atomic("a.txt", "other")?
+            let out = std.bytes.Bytes.new()
+            assert flights.pull(conn, mut out) == http.PullStep.Abort
+            assert out.len() == 0
+        }
+    }
+}
+
+test "the broadcasting server streams a large file too" {
+    provide { std.sys.Host, sql.sqlite.Memory, Channels.Refuse } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("files")?
+            write_big("files/big.zip")?
+            let options = ServerOptions { port: 0, log_requests: false }
+            let places = std.sync.Mutex.new(StreamPlaces {})
+            let arrivals = std.sync.Mutex.new(Vec.new<Arrival>())
+            provide { BigFiles } {
+                provide { Streams.Here(places, 1), Broadcasting(testing_config(), places, arrivals, 1, 1, options), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                    let got = stream_call("/file/big.zip")
+                    assert got.status == 200
+                    assert got.body.len() == BIG && cycles(got.body.view_of(), 0)
+                }
+            }
+            let _ = std.sync.Mutex.into_inner(move arrivals)
+            let _ = std.sync.Mutex.into_inner(move places)
+        }
+    }
+}

@@ -423,6 +423,8 @@ marrow.download_file(req, "storage/reports", name, "Report.pdf")  // a file on d
 
 Check first that the visitor may have the file. `download_file`'s path may come from a visitor: `..`, a leading `/`, a backslash, control characters, names starting with a dot and symbolic links all answer 404. The download name is safe in the header whatever it holds. Downloads are `private, no-store`.
 
+A file, or a range of one, over 16 MiB is streamed 64 KiB at a time by `marrow.serve` and `marrow.serve_broadcasting`, without `Content-Length`; this also holds for `response` and `public/`. A file replaced or removed during its download ends the connection, so the browser sees it failed. Under any other server such a file is a 501 that says so.
+
 ## File storage
 
 `marrow.disk("storage/app")` is a folder of the app's own files. Paths are relative; `..`, `.`, empty segments, absolute paths, backslashes and symbolic links are refused with `BadPath`, for a source and a destination alike. There is no cloud driver.
