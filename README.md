@@ -80,6 +80,8 @@ Apps made before roles existed need `marrow.role_migrations(n)` in their migrati
 
 For a generated upload, use a [`file` or `image` column](#file-and-image-columns). By hand, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. Pass `true` as the last argument of `marrow.resources` to accept larger requests.
 
+**What a handler may do** is what `needs` and `fails` say on it and on `answer` and `dispatch` in `routes/web.blood`: a new app's allow the database, the clock, files and randomness (`store_upload`). `marrow.send_mail` also needs `std.sys.Env`, so send mail from a [job](#generators) (`marrow.dispatch`) or add it up to the `App.Web` layer and the tests that provide it. Apps made earlier copy the two signatures from `starter/routes/web.blood` and the `IoError` and `Errno` arms from `starter/app.blood`.
+
 [PARITY.md](PARITY.md) lists what Laravel Rust has and Marrow does not.
 
 ## PostgreSQL
@@ -1446,7 +1448,7 @@ fn record_background(job: marrow.Job) needs { sql.Db, std.sys.Stdio, std.sys.Clo
 }
 ```
 
-The jobs stay in the table until they run. Blood cannot hand `std.sys.Env` to a thread, so a handler run here cannot read settings (`queue_encrypter` among them); a job's `timeout` is not enforced, and mail is not queued there. `marrow.refuse_background` fails a mail, notification or encrypted job on that queue at once, saying why, instead of letting it use up its tries.
+The jobs stay in the table until they run. A thread cannot share `std.sys.Env`, so a handler run here reads a copy of the settings taken when the server started; a job's `timeout` is not enforced. `marrow.refuse_background` fails a mail, notification or encrypted job on that queue at once, saying why, instead of letting it use up its tries.
 
 There is one database: no Redis or SQS driver, and no connection chosen by name.
 
@@ -2017,6 +2019,7 @@ Run in the app's folder. None overwrites a file, and a name is lowercase letters
 
 | Command | Makes |
 |---|---|
+| `marrow make:job send_report` | `jobs/send_report.blood` and its line in `jobs/handle.blood`; a job may read the database, send mail (`marrow.user_by_id(record.user_id)` gives the owner's address) and use files |
 | `marrow make:mail welcome` | `mail/welcome.blood`: `mail.welcome(address)` returns a `marrow.Mail` |
 | `marrow make:policy reports.view` | an ability in `policies/`, defined in `http/abilities.blood` |
 | `marrow make:middleware business_hours` | `http/middleware/business_hours.blood` and its branch in `app.blood` |
