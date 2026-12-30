@@ -1154,7 +1154,7 @@ let signed: Option<http.Response> = match marrow.refuse_breached(req, mut sessio
 }
 ```
 
-Both need `http.Client`, as `examples/flight-search` wires it: add it to the `needs` of the app's layer and the functions under it, provide `http.Client.Reactor(http.ClientReactorConfig {})` beside `App.Web(config)` in `serve_app`, and add `http.HostLookup` to `serve_app`'s `needs`. A request may then wait up to 30 seconds on the service. Every test that provides `App.Web` then provides `http.Client.Stub` too.
+Both need `http.Client`. A new app has it already; an older one adds it to the `needs` of its layer and the functions under it, provides `http.Client.Reactor(http.ClientReactorConfig {})` beside `App.Web(config)` in `serve_app`, adds `http.HostLookup` to `serve_app`'s `needs` and provides `http.Client.Stub` in every test that provides `App.Web`. A request may wait up to 30 seconds on the service.
 
 ### A second sign-in guard
 
@@ -1181,7 +1181,7 @@ let who = admins().user(req, session)?    // Option<marrow.GuardUser>
 let cleared = admins().sign_out(req, mut session)?   // send as Set-Cookie
 ```
 
-`attempt` fails only with `sql.Error` and `std.os.Errno`; `create` and `set_password` also with `std.crypto.Argon2Error`. A guard's sign-in is never a user's: `current_user`, "auth", "admin" and policies do not see it, and a user's session does not pass `gate`. It works on web routes only, not under `/api/` nor on routes exempt from CSRF checks. It ends after 2 hours unused or 90 days, and with `sign_out`, `set_password` or `disable`. Signing out of one leaves the other. The guard has no built-in pages, registration, password reset, "remember me" or two-factor step: an admin who needs a second factor should stay a user with a role.
+`attempt` fails only with `sql.Error` and `std.os.Errno`; `create` and `set_password` also with `std.crypto.Argon2Error`. A guard's sign-in is never a user's: `current_user`, "auth", "admin" and policies do not see it, and a user's session does not pass `gate`. It works on web routes only, not under `/api/` nor on routes exempt from CSRF checks. It ends after 2 hours unused or 90 days, and with `sign_out`, `set_password` or `disable`. Signing out of one leaves the other. With `require_sign_in`, list the guard's paths as open, `r.require_sign_in(["/admin", "/admin/*"])`, or they ask for a user's sign-in first; each then needs its own "auth:admin". The guard has no built-in pages, registration, password reset, "remember me" or two-factor step: an admin who needs a second factor should stay a user with a role.
 
 ### Debug page
 
