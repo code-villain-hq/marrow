@@ -87,7 +87,8 @@ pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sy
         // is gone when the request ends.
         // `marrow.QueryLog` does nothing until `LOG_QUERIES`,
         // `LOG_SLOW_QUERIES_MS` or `TRACE_FILE` asks for it.
-        let response = provide { marrow.Logger(config.log, context.clone()), marrow.Context.Logged, marrow.Context.Live(""), marrow.QueryLog(config.log, context), errors.Reporter } {
+        // `marrow.ReadOnce` asks for the signed-in user once a request.
+        let response = provide { marrow.Logger(config.log, context.clone()), marrow.Context.Logged, marrow.Context.Live(""), marrow.QueryLog(config.log, context), marrow.ReadOnce, errors.Reporter } {
             through_global(mut req, config, pages, table)
         }
         // The Vite dev server, while it runs and `APP_DEBUG` is on.
@@ -2429,7 +2430,7 @@ fn too_many_attempts(session: Session) -> http.Response {
 pub fn current_user(session: Session) -> Option<User> needs { sql.Db } fails { sql.Error } {
     let id = session.user_id()
     if id == 0 || !sign_in_stands(session)? { return .None }
-    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE id = $id AND session_version >= 0".query_opt<Account>()? {
+    match sql"/* marrow:once user */ SELECT id, name, email, password, role, session_version FROM users WHERE id = $id AND session_version >= 0".query_opt<Account>()? {
         // A password reset raises the counter, which ends older sessions.
         .Some(a) => if a.session_version == session.version() { .Some(a.user()) } else { .None }
         .None => .None
@@ -3756,6 +3757,172 @@ pub fn qr_svg(text: str, label: str) -> html.Html {
         """
 }
 "## },
+        File { path: "vendor/marrow/auth/read_once.blood", text: r##"namespace marrow
+
+// The signed-in visitor is asked for by each middleware, policy and handler
+// that needs to know. Under `ReadOnce` the database is asked once a request.
+//
+// Only statements that start with one of these comments are answered again from
+// memory. Anything that may write forgets what was kept, so a change of email,
+// password or second factor, a sign-out or a disabled account is seen by the
+// next question of the same request.
+
+/// Every mark below starts with this.
+const MARKED: str = "/* marrow:"
+/// The account of `current_user`.
+const USER_LOOKUP: str = "/* marrow:once user */"
+/// The record `sign_in_stands` asks for.
+const SIGN_IN_LOOKUP: str = "/* marrow:once sign-in */"
+/// The lookup of a bearer token, whose first columns are those of `USER_LOOKUP`.
+const TOKEN_LOOKUP: str = "/* marrow:token */"
+/// A write of marrow's own that changes no account and no sign-in.
+const KEEPS: str = "/* marrow:keeps */"
+const ACCOUNT_COLUMNS: u64 = 6
+
+struct Answer {
+    mark: str
+    params: Vec<sql.Val>
+    out: sql.BatchOut
+}
+
+struct Answers {
+    kept: Vec<Answer> = []
+    /// Counts the writes, so an answer read while one ran is not kept.
+    writes: u64 = 0
+    /// A transaction has written, so ending one forgets too.
+    wrote_inside: bool = false
+}
+
+fn forget_answers(held: std.sync.Mutex<Answers>) {
+    held.with { mut h =>
+        h.kept = []
+        h.writes += 1
+    }
+}
+
+/// Forgets for a write made in a transaction, which others see at its commit.
+fn forget_inside(held: std.sync.Mutex<Answers>) {
+    forget_answers(held)
+    held.with { mut h => h.wrote_inside = true }
+}
+
+fn end_transaction(held: std.sync.Mutex<Answers>) {
+    let wrote = held.with { h => h.wrote_inside }
+    if wrote { forget_answers(held) }
+}
+
+fn kept_answer(held: std.sync.Mutex<Answers>, mark: str, params: [sql.Val]) -> (Option<sql.BatchOut>, u64) {
+    held.with { h =>
+        let found: Option<sql.BatchOut> = .None
+        for answer in h.kept {
+            if answer.mark != mark || answer.params.len() != params.len() { continue }
+            let same = true
+            for i in 0..params.len() {
+                if answer.params[i] != params[i] { same = false }
+            }
+            if same { found = .Some(answer.out.clone()) }
+        }
+        (found, h.writes)
+    }
+}
+
+fn keep_answer(held: std.sync.Mutex<Answers>, writes: u64, mark: str, params: [sql.Val], out: sql.BatchOut) {
+    let copy: Vec<sql.Val> = []
+    for i in 0..params.len() { copy.push(params[i].clone()) }
+    let answer = Answer { mark: mark.clone(), params: copy, out: out.clone() }
+    held.with { mut h =>
+        if h.writes == writes { h.kept.push(answer.clone()) }
+    }
+}
+
+/// The account a token lookup found, kept as the answer to `USER_LOOKUP`.
+fn keep_token_account(held: std.sync.Mutex<Answers>, writes: u64, out: sql.BatchOut) {
+    let .Rows { rows } = out else { return }
+    if rows.items.len() != 1 || rows.columns.len() < ACCOUNT_COLUMNS { return }
+    let columns: Vec<str> = []
+    let vals: Vec<sql.Val> = []
+    for i in 0..ACCOUNT_COLUMNS {
+        columns.push(rows.columns[i].clone())
+        vals.push(rows.items[0].vals[i].clone())
+    }
+    let params: Vec<sql.Val> = [vals[0].clone()]
+    let items: Vec<sql.Record> = [sql.Record { vals }]
+    keep_answer(held, writes, USER_LOOKUP, params.view_of(), sql.BatchOut.Rows { rows: sql.Rows { columns, items } })
+}
+
+/// Whether a statement leaves accounts and sign-ins as they are. Only a
+/// `SELECT` and marrow's marked writes are taken to.
+fn keeps_accounts(s: str) -> bool {
+    s.starts_with("SELECT ") || s.starts_with(MARKED)
+}
+
+/// The `sql.Db` in scope, asked once for who is signed in: the account and the
+/// record of its sign-in, or the account of a bearer token. Provide it for one
+/// request and no longer, after `QueryLog` where there is one:
+///
+///     provide { marrow.QueryLog(config.log, context), marrow.ReadOnce } { .. }
+///
+/// What another request changes is seen from the next request on. Inside a
+/// transaction nothing is answered from memory, and every statement but a
+/// `SELECT` forgets what was kept. A `SELECT` that calls a database function of
+/// yours which writes to `users` or `user_sessions` is not noticed.
+pub layer ReadOnce: sql.Db needs { sql.Db } {
+    let held: std.sync.Mutex<Answers> = std.sync.Mutex.new(Answers {})
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let token = s.starts_with(TOKEN_LOOKUP)
+        if tx is .Auto && (token || s.starts_with(USER_LOOKUP) || s.starts_with(SIGN_IN_LOOKUP)) {
+            let mark = if s.starts_with(USER_LOOKUP) { USER_LOOKUP } else { SIGN_IN_LOOKUP }
+            let (found, writes) = kept_answer(held, mark, params)
+            if !token && found is .Some(out) { return out.clone() }
+            let out = sql.Db.run(tx, kind, s, params, stmt_id)?
+            if token {
+                keep_token_account(held, writes, out)
+            } else {
+                keep_answer(held, writes, mark, params, out)
+            }
+            return out
+        }
+        if keeps_accounts(s) { return sql.Db.run(tx, kind, s, params, stmt_id)? }
+        if tx is .Auto { forget_answers(held) } else { forget_inside(held) }
+        defer forget_answers(held)
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        if tx is .Auto { forget_answers(held) } else { forget_inside(held) }
+        defer forget_answers(held)
+        sql.Db.run_batch(tx, ops)?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        forget_inside(held)
+        defer forget_answers(held)
+        sql.Db.exec_script(s)?
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        end_transaction(held)
+        defer end_transaction(held)
+        sql.Db.commit(tx_id)?
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        end_transaction(held)
+        defer end_transaction(held)
+        sql.Db.rollback(tx_id)?
+    }
+
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        end_transaction(held)
+        sql.Db.run_savepoint(tx_id, op, seq)?
+    }
+}
+"## },
         File { path: "vendor/marrow/auth/registration.blood", text: r##"namespace marrow
 
 /// A field the register page asks for besides name, email and password, listed
@@ -3869,7 +4036,7 @@ pub fn sign_in_stands(session: Session) -> bool needs { sql.Db } fails { sql.Err
     if sid.is_empty() { return true }
     let user = session.user_id()
     let oldest = session.seen - SIGN_IN_SECONDS
-    sql"SELECT COUNT(*) FROM user_sessions WHERE sid = $sid AND user_id = $user AND created >= $oldest".scalar<i64>()? > 0
+    sql"/* marrow:once sign-in */ SELECT COUNT(*) FROM user_sessions WHERE sid = $sid AND user_id = $user AND created >= $oldest".scalar<i64>()? > 0
 }
 
 @derive(sql.Row)
@@ -4324,6 +4491,8 @@ pub struct BearerRow {
 struct Bearer {
     user: User
     scopes: str
+    /// The account's session counter.
+    version: i64
     token: i64
     /// Whether `last_used_at` is old enough to write again.
     stale: bool
@@ -4335,17 +4504,17 @@ fn bearer(req: http.Request) -> Option<Bearer> needs { sql.Db, std.sys.Clock } f
     let token: view str = header[7..]
     let hash = token_digest(token.to_owned())
     let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let row = match sql"SELECT users.id, users.name, users.email, users.password, users.role, users.session_version, api_tokens.id AS token_id, api_tokens.scopes, api_tokens.last_used_at FROM users JOIN api_tokens ON api_tokens.user_id = users.id WHERE api_tokens.hash = $hash AND (api_tokens.expires = 0 OR api_tokens.expires > $now) AND users.session_version >= 0".query_opt<BearerRow>()? {
+    let row = match sql"/* marrow:token */ SELECT users.id, users.name, users.email, users.password, users.role, users.session_version, api_tokens.id AS token_id, api_tokens.scopes, api_tokens.last_used_at FROM users JOIN api_tokens ON api_tokens.user_id = users.id WHERE api_tokens.hash = $hash AND (api_tokens.expires = 0 OR api_tokens.expires > $now) AND users.session_version >= 0".query_opt<BearerRow>()? {
         .Some(found) => found
         .None => return .None
     }
     let user = User { id: row.id, name: row.name.clone(), email: row.email.clone(), role: row.role.clone() }
-    .Some(Bearer { user, scopes: row.scopes.clone(), token: row.token_id, stale: row.last_used_at <= now - LAST_USED_SECONDS })
+    .Some(Bearer { user, scopes: row.scopes.clone(), version: row.session_version, token: row.token_id, stale: row.last_used_at <= now - LAST_USED_SECONDS })
 }
 
 fn note_use(token: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let _ = sql"UPDATE api_tokens SET last_used_at = $now WHERE id = $token".exec()?
+    let _ = sql"/* marrow:keeps */ UPDATE api_tokens SET last_used_at = $now WHERE id = $token".exec()?
 }
 
 /// The user a request's `Authorization: Bearer` token belongs to, whatever its
@@ -6388,8 +6557,8 @@ pub fn too_many(key: str, max: i64, seconds: i64) -> bool needs { sql.Db, std.sy
 fn count_use(key: str, max: i64, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let since = now - seconds
-    let _ = sql"DELETE FROM rate_hits WHERE key = $key AND at <= $since".exec()?
-    sql"INSERT INTO rate_hits(key, at) SELECT $key, $now WHERE (SELECT COUNT(*) FROM rate_hits WHERE key = $key) < $max".exec()? == 0
+    let _ = sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE key = $key AND at <= $since".exec()?
+    sql"/* marrow:keeps */ INSERT INTO rate_hits(key, at) SELECT $key, $now WHERE (SELECT COUNT(*) FROM rate_hits WHERE key = $key) < $max".exec()? == 0
 }
 
 /// How many more uses `too_many` would allow now, without counting one.
@@ -6403,15 +6572,15 @@ pub fn limit_remaining(key: str, max: i64, seconds: i64) -> i64 needs { sql.Db, 
 /// Never build `key` from a visitor's input alone: that would let them reset
 /// any limit.
 pub fn clear_limit(key: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM rate_hits WHERE key = $key".exec()?
+    let _ = sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE key = $key".exec()?
 }
 
 /// Removes the newest use of `key`, and only that one: earlier ones stay.
 fn take_back(key: str) needs { sql.Db } fails { sql.Error } {
     let delete = if on_postgres() {
-        sql"DELETE FROM rate_hits WHERE ctid = (SELECT ctid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)"
+        sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE ctid = (SELECT ctid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)"
     } else {
-        sql"DELETE FROM rate_hits WHERE rowid = (SELECT rowid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)"
+        sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE rowid = (SELECT rowid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)"
     }
     let _ = delete.exec()?
 }
@@ -6553,7 +6722,7 @@ fn client_limited(req: http.Request, config: SessionConfig, action: str, max: i6
     }
     // Addresses come and go, so their old rows are removed here for all of them.
     let since = std.sys.Clock.wall().ns / 1_000_000_000 - 60
-    let _ = sql"DELETE FROM rate_hits WHERE substr(key, 1, 7) = 'client:' AND at <= $since".exec()?
+    let _ = sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE substr(key, 1, 7) = 'client:' AND at <= $since".exec()?
     too_many("client:$action:$address", max, 60)?
 }
 
@@ -19814,7 +19983,7 @@ fn token_middleware(req: http.Request, mut session: Session) -> Option<http.Resp
             e => std.sys.Stdio.eprintln("could not note a token's use: $e")
         }
     }
-    session.adopt(found.user, found.scopes)?
+    session.adopt_token(found.user.id, found.version, found.scopes)
     .None
 }
 
@@ -25557,6 +25726,12 @@ fn Session.adopt(mut s: Session, user: User, scopes: str) needs { sql.Db } fails
     s.scopes = .Some(scopes.clone())
 }
 
+/// `adopt` for a token, whose lookup has read the session counter already.
+fn Session.adopt_token(mut s: Session, user: i64, version: i64, scopes: str) {
+    s.data = SessionData { token: "", expires: 0, user, version }
+    s.scopes = .Some(scopes.clone())
+}
+
 /// Whether this request may act in `scope`. A token may only in the scopes it
 /// was given; someone signed in by a browser session may in every one, and a
 /// guest in none.
@@ -26077,7 +26252,7 @@ fn throttle_middleware(req: http.Request, name: str, mut session: Session) -> Op
     // Addresses come and go, so their old rows are removed here for all of them.
     if who.starts_with("ip:") {
         let since = std.sys.Clock.wall().ns / 1_000_000_000 - MAX_THROTTLE_MINUTES * 60
-        let _ = sql"DELETE FROM rate_hits WHERE substr(key, 1, 9) = 'throttle:' AND instr(key, '|ip:') > 0 AND at <= $since".exec()?
+        let _ = sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE substr(key, 1, 9) = 'throttle:' AND instr(key, '|ip:') > 0 AND at <= $since".exec()?
     }
     limit_request(req, name, "throttle:$max,$minutes,$bucket|$who", max, minutes * 60, mut session)?
 }
@@ -26136,7 +26311,7 @@ pub fn named_throttle(req: http.Request, name: str, limits: Vec<Limit>, mut sess
     }
     // Keys and addresses come and go, so their old rows are removed here.
     let since = std.sys.Clock.wall().ns / 1_000_000_000 - MAX_THROTTLE_MINUTES * 60
-    let _ = sql"DELETE FROM rate_hits WHERE substr(key, 1, 15) = 'throttle:named|' AND at <= $since".exec()?
+    let _ = sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE substr(key, 1, 15) = 'throttle:named|' AND at <= $since".exec()?
     let client = throttle_client(req, session)?
     let counted: Vec<str> = []
     let tightest = RouteCount { name: name.clone(), limit: 0, remaining: std.i64.MAX }

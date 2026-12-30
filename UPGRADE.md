@@ -218,6 +218,16 @@ blood run -- migrate:status
 
 A request without an `X-Request-Id` gets a new one. To stop `App.Web` drawing random bytes for each, add `let ids: marrow.RequestIds = marrow.RequestIds.new()` to its state in `app.blood` and call `ids.log_context(req)` in place of `marrow.log_context(req)`, as `starter/app.blood` does.
 
+### Read the signed-in user once a request
+
+`current_user` is asked by each middleware, policy and handler that needs it, and reads the database each time. To read once, add `marrow.ReadOnce` to the `provide` around `through_global` in `handle` of `app.blood`, right after `marrow.QueryLog(..)`:
+
+```blood
+provide { marrow.Logger(config.log, context.clone()), marrow.Context.Logged, marrow.Context.Live(""), marrow.QueryLog(config.log, context), marrow.ReadOnce, errors.Reporter } {
+```
+
+An app whose `handle` provides nothing wraps its body in `provide { marrow.ReadOnce } { .. }`, as `blog/app.blood` does. Provide it for one request only: around the server or a long-running job it would not see what other processes change.
+
 ### Build the route table once
 
 An app made earlier builds and behaves as before with a newer `vendor/marrow/`. It calls `table()` several times in each request; a new app builds it once, when `App.Web` is provided, which saves some CPU. To do the same, make these edits together, as `starter/` has them:
