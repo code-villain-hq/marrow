@@ -47,8 +47,8 @@ Then run `blood pkg lock`. Without these, `blood check` stops at "`tls` exceeds 
 
 | File | Change |
 | --- | --- |
-| `http/middleware/app.blood` | add `std.sys.Clock` to the `needs` of `run` |
-| `routes/web.blood` | add `std.sys.Clock` to the `needs` of `dispatch` |
+| `http/middleware/app.blood` | add `std.sys.Clock` to the `needs` of `run`, if it is not there |
+| `routes/web.blood` | add `std.sys.Clock` to the `needs` of `dispatch`, if it is not there |
 | `main.blood` | `marrow.deliver_job(job, mail_port()?, ..)` becomes `marrow.deliver_job(job, marrow.mail_config()?)` |
 | `main.blood` | every `sql.migrate(database.migrations())` becomes `marrow.migrate(database.migrations())` |
 
@@ -82,7 +82,7 @@ all.append_move(marrow.job_context_migrations(32))
 all.append_move(marrow.locale_migrations(33))
 ```
 
-`blood run -- migrate:status` lists any that are still missing from the file. If one is, the app builds and pages work, but API requests and the queue fail with `Error.Usage`.
+`blood run -- migrate:status` lists any that are still missing from the file. If one is, the app builds and pages work, but API requests and the queue fail with `Error.Usage`. A line added later, even after the others have run, is run by the next `migrate`.
 
 ## 6. Check, migrate, start
 
@@ -93,7 +93,7 @@ blood run -- migrate
 blood run -- migrate:status
 ```
 
-`migrate` reports 13 migrations. Then start the server and workers again.
+`migrate` reports how many migrations were missing: 13 for an app made by the first Marrow. Then start the server and workers again.
 
 `migrate:rollback` undoes the highest version, which is one of **your** tables, not the upgrade, and deletes its rows. To go back, restore the backup and the old `vendor/marrow/`.
 
@@ -101,7 +101,7 @@ blood run -- migrate:status
 
 - Add `// marrow:api` to `routes/api.blood`, on its own line above the final `fail marrow.Abort`, before using `make:resource ... api`.
 - Without public pages (no `// marrow:pages` in `routes/web.blood`), new resources are built without them.
-- A new resource that `references` one made before the upgrade has a factory test that fails, because the older model has no `factory` to make the parent with. Add a `factory` to the older model, copied from a new one, or edit the test.
+- A new resource that `references` one made before the upgrade has a factory test that fails (two if the new resource has file columns), because the older model has no `factory` to make the parent with. Add a `factory` to the older model, copied from a new one, or edit the test.
 
 ## Optional
 
