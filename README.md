@@ -833,6 +833,8 @@ errors.contains("tags", tags, ["public"])               // `doesnt_contain`
 errors.allowed_keys(form, "prefs", ["theme", "size"])   // `required_keys`
 ```
 
+In `exists` and `unique`, text that a number or UUID column cannot read, such as `seven`, matches no row, on PostgreSQL as on SQLite.
+
 `PasswordRule` asks for 8 to 200 characters unless told otherwise, and can ask for `letters`, `mixed_case`, `numbers` and `symbols`; there is no breached-password lookup. Set `SessionConfig { .., passwords: .. }` for what the register, reset and account pages ask. `current_password` shares the limit of five wrong tries a minute with the account pages. `unique` is for your own handlers: keep the unique index, and ask inside the transaction that writes.
 
 What one request can send is limited. A form or JSON body is read for at most 10,000 fields (a form request answers 413 for more; `params` drops the rest), a JSON field's full name may be 512 bytes (422) and all names together a megabyte (413), and a derived list with more than `max` items is refused without building them.
@@ -1252,6 +1254,7 @@ let _ = marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabl
 
 - Narrow: `where_eq`, `where_in`, and `filter` with any `sql` condition (`sql.gt`, `sql.like`, `sql.is_null`, `sql.or_all`, `sql"..."`). Typed column names work: `.filter(sql.eq(models.Post.c().title, "Hello"))`.
 - Group and combine: `or_where`, `or_where_eq`, `where_group` (below).
+- A value its column cannot hold, such as `seven` for a number, matches no row, on PostgreSQL as on SQLite, and writes nothing. That covers the values given to `where_eq`, `or_where_eq`, `where_in`, `where_key` and `where_pivot`, and to the `exists` and `unique` rules. What you write yourself (`sql"..."`, `sql.eq`, `sql.gt` and the like in `filter`, `having` or `where_pivot`'s `filter_pivot`) is sent as it is, and PostgreSQL fails the query, so check such a value first. On PostgreSQL, `marrow.Postgres` reads a table's column types once and keeps them until it runs a `CREATE`, `ALTER` or `DROP` itself: restart the app after another process changes a column's type.
 - Sort and cut: `order_by`, `order_by_desc`, `latest`, `take`, `skip`.
 - Run: `all`, `first`, `count`, `exists`, `sum`, `min`, `max`, `avg`. Aggregates ignore `take` and `skip`; all but `count` and `exists` are `.None` over no values.
 - `marrow.upsert` needs a unique index or primary key on the columns it matches, and every required column in the row.
