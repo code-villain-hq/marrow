@@ -275,6 +275,19 @@ std.sys.Stdio.eprintln(migrations.create_gadgets().up)
 
 Remove the line, and replace that migration's `up: marrow.create_table(..)...build()` with the printed text as a string, exactly: `up: r#"CREATE TABLE ..."#`.
 
+## Console and settings fixes
+
+Copying `vendor/marrow/` gives some of these. The rest are in `main.blood`, which is yours: copy them from `starter/main.blood`.
+
+- **A mistyped command** such as `migrate:statsu` applied pending migrations and exited 0. In `main.blood`, add `UnknownCommand`, `listed` and `unknown`, use them in the last branch of `console` before `migrate_from_schema`, and add the error to the `fails` of `console`, `observed_console` and `main`. **Each command of your own then needs its line in `commands.list()`**, as `make:command` writes.
+- **A bad `days` in `token:create`** (`30d`, `-1`) made a token with full access that never expired. Copy `token_days`, `BadArgument` and the `token:create` branch. Then look for such tokens: `SELECT id, user_id, name FROM api_tokens WHERE expires = 0`. An unknown email or a missing name now also fails, in `user:admin`, `user:role`, `token:*` and `feature:*`.
+- **`APP_HTTPS=1` or `yes` left the session cookie without `Secure`**, and `APP_TRUST_PROXY=1` left proxy trust off. Copy `flag` and use it for `APP_HTTPS`, `APP_TRUST_PROXY` and `LOG_REQUESTS`; a value that is no yes or no now stops the app. Check what yours are set to: a `1` that did nothing starts to count.
+- **A database error in one scheduled task** ended the whole `schedule:run`. Copy `run_schedule` and `scheduled_failed`.
+- **`--help` after one of your own commands** now prints its line from `commands.list()` and does not run it. If a command writes its own help with `marrow.signature`, name it: `marrow.help_for(std.os.args(), commands.list(), ["report:send"])`.
+- A task whose `cron` or window cannot be read is now named on stderr by `schedule:run`.
+- `.gitignore`: add `/app` and `/dist/`, and `.env` and `*.db*` if you started from `blog/`.
+- An app copied from `blog/`: add `hashing: marrow.hash_cost()` to the `SessionConfig`, or `ARGON_MEMORY` and `ARGON_TIME` are ignored.
+
 ## Negative numbers in typed input
 
 An `i64` field of a `@derive(marrow.Input)` struct now takes negative numbers; before, it refused them unless the field said otherwise. Add `@marrow.Input(min: 0)` to a field that must not be negative, such as a quantity or an amount, and check command arguments read the same way. A field with a `min` of its own is unchanged, and one with only a `max` now needs `min: 0` as well.
