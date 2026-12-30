@@ -105,6 +105,8 @@ blood run -- migrate:status
 
 ## Optional
 
+A request without an `X-Request-Id` gets a new one. To stop `App.Web` drawing random bytes for each, add `let ids: marrow.RequestIds = marrow.RequestIds.new()` to its state in `app.blood` and call `ids.log_context(req)` in place of `marrow.log_context(req)`, as `starter/app.blood` does.
+
 To let handlers and jobs do what a new app's can, copy the `needs` and `fails` of `dispatch` and `answer` from `starter/routes/web.blood`, the `IoError` and `Errno` arms from `starter/app.blood`, and the signature of `handle` from `starter/jobs/handle.blood`. An app with a background worker also needs `work_with`, `work_background` and `record_background` from `starter/main.blood`.
 
 For syslog sending (`LOG_SYSLOG_ADDR`), trace export (`OTEL_EXPORTER_OTLP_ENDPOINT`) and spans for jobs and commands, copy from `starter/main.blood`: `observed_console` and the two calls to it in `main`; the `shipper` thread, `std.sys.Dns` and `std.sys.TlsRoots` in `serve_app`; `work_with`, `work_background`, `record_background` and `report_keys`; and `work` and `run_job`. Without them nothing is sent and jobs and commands get no span.
