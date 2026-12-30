@@ -1,0 +1,118 @@
+namespace app
+
+/// Ada (1) owns board 1, Bob (2) is nobody to it, Root (3) is an admin.
+fn fixtures() needs { sql.Db } fails { sql.Error } {
+    let _ = marrow.migrate(database.migrations())?
+    let _ = sql"INSERT INTO users(id, name, email, password, role) VALUES(1, 'Ada', 'ada@example.test', '', 'user'), (2, 'Bob', 'bob@example.test', '', 'user'), (3, 'Root', 'root@example.test', '', 'admin')".exec()?
+    let board = services.create_board(1, "Plan <b>")?
+    assert board == 1
+    services.add_card(1, "Write the announcement")?
+    services.add_card(1, "Pick a date")?
+}
+
+fn lane_of(card: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT lane_id FROM cards WHERE id = $card".scalar<i64>()?
+}
+
+test "a board is its owner's until it is shared" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        fixtures()?
+        let page = marrow.body_text(http.call(.Get, "/boards/1", marrow.acting_as(1)))
+        assert page.contains("Write the announcement")
+        assert page.contains("Plan &lt;b&gt;")
+        for user in [2i64, 3] {
+            let who = marrow.acting_as(user)
+            for path in ["/boards/1", "/boards/1/find", "/cards/1"] {
+                assert http.call(.Get, path, who).status == 404
+            }
+            assert http.call(.Post, "/cards/1", who, "_token=t&title=x").status == 404
+            assert http.call(.Post, "/cards/1/move", who, "_token=t&lane_id=2").status == 404
+            assert http.call(.Post, "/cards/1/delete", who, "_token=t").status == 404
+            assert http.call(.Post, "/lanes/1/delete", who, "_token=t").status == 404
+            assert http.call(.Post, "/boards/1/cards", who, "_token=t&lane_id=1&title=x").status == 404
+            assert http.call(.Post, "/boards/1/delete", who, "_token=t").status == 404
+            assert !marrow.body_text(http.call(.Get, "/boards", who)).contains("Plan")
+        }
+        let shared = http.call(.Post, "/boards/1/members", marrow.acting_as(1), "_token=t&email=bob%40example.test")
+        assert shared.status == 303
+        assert http.call(.Get, "/boards/1", marrow.acting_as(2)).status == 200
+        assert http.call(.Get, "/cards/1", marrow.acting_as(2)).status == 200
+        // Sharing gives the work, not the board.
+        for path in ["/boards/1/delete", "/boards/1/rename", "/boards/1/members"] {
+            assert http.call(.Post, path, marrow.acting_as(2), "_token=t&name=x&email=root%40example.test").status == 403
+        }
+        assert http.call(.Post, "/boards/1/members/2/delete", marrow.acting_as(1), "_token=t").status == 303
+        assert http.call(.Get, "/boards/1", marrow.acting_as(2)).status == 404
+    }
+}
+
+test "cards are added, ordered and moved between lanes of their own board" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        fixtures()?
+        let ada = marrow.acting_as(1)
+        assert http.call(.Post, "/boards/1/cards", ada, "_token=t&lane_id=1&title=Third").status == 303
+        services.move_card(3, 1, 0)?
+        let order: Vec<str> = []
+        for card in services.cards(1)? { order.push(card.title.clone()) }
+        assert std.text.join(order, ",") == "Third,Write the announcement,Pick a date"
+
+        assert http.call(.Post, "/cards/1/move", ada, "_token=t&lane_id=2").status == 303
+        assert lane_of(1)? == 2
+        // A lane of another board is no place for it.
+        let other = services.create_board(2, "Bob's")?
+        let theirs = services.lanes(other)?[0].id
+        services.share(other, 1)?
+        assert http.call(.Post, "/cards/1/move", ada, "_token=t&lane_id=$theirs").status == 404
+        assert http.call(.Post, "/boards/1/cards", ada, "_token=t&lane_id=$theirs&title=x").status == 404
+        assert lane_of(1)? == 2
+    }
+}
+
+test "a script gets a status alone, and a change is broadcast to the board" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        fixtures()?
+        let script = marrow.client().acting_as(1).header("x-requested-with", "XMLHttpRequest")
+        assert script.clone().field("title", "Renamed").post("/cards/1").response.status == 204
+        assert marrow.database_has("broadcasts", [("channel", sql.text("private-board.1"))])?
+        assert script.clone().field("title", "  ").post("/cards/1").response.status == 422
+        let fragment = script.clone().get("/boards/1")
+        assert marrow.body_text(fragment.response).contains("id=\"board\"") && !marrow.body_text(fragment.response).contains("<html")
+    }
+}
+
+test "a file is attached, served to those who see the card, and removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        fixtures()?
+        let ada = marrow.client().acting_as(1)
+        let sent = ada.clone().attach("file", "notes.txt", std.bytes.of_str("hello").view_of()).post("/cards/1/attachments")
+        assert sent.response.status == 303
+        let got = http.call(.Get, "/attachments/1", marrow.acting_as(1))
+        assert got.status == 200 && marrow.body_text(got) == "hello"
+        assert got.header("Content-Disposition") is .Some(name) && name.contains("notes.txt")
+        assert http.call(.Get, "/attachments/1", marrow.acting_as(2)).status == 404
+        assert http.call(.Post, "/attachments/1/delete", marrow.acting_as(2), "_token=t").status == 404
+        assert ada.clone().attach("file", "run.exe", std.bytes.of_str("MZ").view_of()).post("/cards/1/attachments").response.status == 303
+        assert marrow.database_count("attachments")? == 1
+        assert ada.clone().post("/attachments/1/delete").response.status == 303
+        assert marrow.database_count("attachments")? == 0
+    }
+}
+
+test "the finder matches every word, without regard to case" {
+    let cards: Vec<ui.Found> = []
+    cards.push(ui.Found { id: 1, lane: "To do", title: "Pick a Date", body: "for the launch" })
+    let state = ui.Finder { board: 1, query: "date LAUNCH", cards }
+    assert ui.matches(state).len() == 1
+    state.query = "date cake"
+    assert ui.matches(state).len() == 0
+}
+
+test "without a script, the next page says what happened" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        fixtures()?
+        let ada = marrow.client().acting_as(1).follow_redirects()
+        let _ = ada.clone().field("title", "").post("/cards/1").assert_see("Give the card a title")
+        let _ = ada.clone().field("title", "Renamed").post("/cards/1").assert_see("Card saved.")
+        let _ = ada.clone().field("lane_id", "1").field("title", "Third").post("/boards/1/cards").assert_see("Card added.").assert_see("Sign out")
+    }
+}

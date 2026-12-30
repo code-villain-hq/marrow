@@ -1,0 +1,890 @@
+namespace app
+
+/// A destructive command was given without its confirmation flag.
+@derive(Copy, Show)
+pub struct Unconfirmed {}
+
+/// `db:seed` was given a name no seeder has.
+@derive(Copy, Show)
+pub struct UnknownSeeder {}
+
+/// A command that no branch of `console` and no `commands.list()` names.
+@derive(Copy, Show)
+pub struct UnknownCommand {}
+
+/// A command was given an argument it cannot use, or named no account.
+@derive(Copy, Show)
+pub struct BadArgument {}
+
+/// A `workflow:` command found no run it applies to, or no workflow tables.
+@derive(Copy, Show)
+pub struct UnknownRun {}
+
+/// A scheduled task failed, so `schedule:run` or `schedule:task` did too.
+@derive(Copy, Show)
+pub struct TaskFailed {}
+
+/// `queue:retry` or `queue:forget` was given an id no failed job has, or
+/// `queue:retry-batch` a batch whose jobs it could not retry.
+@derive(Copy, Show)
+pub struct UnknownJob {}
+
+/// `marrow.flag_setting`, saying which setting is wrong.
+fn flag(name: str, fallback: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { marrow.BadSetting } {
+    try { marrow.flag_setting(name, fallback)? } catch {
+        marrow.BadSetting { name, reason } => {
+            std.sys.Stdio.eprintln("$name $reason")
+            fail marrow.BadSetting { name, reason }
+        }
+    }
+}
+
+/// `APP_PORT`, saying what is wrong with it.
+fn app_port() -> i64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { marrow.BadSetting } {
+    try { marrow.number_setting("APP_PORT", 3000, 1, 65535)? } catch {
+        marrow.BadSetting { name, reason } => {
+            std.sys.Stdio.eprintln("$name $reason")
+            fail marrow.BadSetting { name, reason }
+        }
+    }
+}
+
+/// The days `token:create` was asked for: 0, which never expires, only when
+/// left out or written as 0. `.None` for anything but 0 to 3650.
+fn token_days(given: Option<str>) -> Option<i64> {
+    let .Some(text) = given else { return .Some(0) }
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    let .Some(days) = parsed else { return .None }
+    if days >= 0 && days <= 3650 { .Some(days) } else { .None }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BuildRefused, marrow.BadSetting, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument, marrow.CommandFailed, std.crypto.Argon2Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited, http.Client.Live, marrow.Events.Live, marrow.DotEnv } {
+        let command = std.os.args().get_cloned(0) ?? "serve"
+        // `help <command>`, and `--help` after a built-in: nothing is run.
+        if marrow.help_for(std.os.args(), commands.list()) is .Some(text) {
+            std.sys.Stdio.write_out(std.bytes.of_str(text))?
+            return
+        }
+        // `embed` compiles public/ and lang/ into the next build; a built
+        // program writes them out before doing anything else.
+        if command == "embed" {
+            let clear = (std.os.args().get_cloned(1) ?? "") == "--clear"
+            for file in marrow.embed_assets(clear)? { std.sys.Stdio.eprintln("embedded $file") }
+            return
+        }
+        let _ = marrow.unpack(embedded.files())?
+        try {
+            marrow.check_env_file()?
+            bootstrap.register()?
+        } catch {
+            marrow.BadSetting { name, reason } => {
+                std.sys.Stdio.eprintln("$name $reason")
+                fail marrow.BadSetting { name, reason }
+            }
+        }
+        let port = app_port()?
+        // The cookie is only sent over HTTPS when APP_HTTPS says so or, when it
+        // is unset, when APP_URL is an https:// address.
+        let secure = flag("APP_HTTPS", marrow.served_over_https())?
+        // These two need no database.
+        if command == "list" || command == "--help" || command == "-h" {
+            std.sys.Stdio.write_out(std.bytes.of_str(marrow.command_list(commands.list())))?
+            return
+        }
+        // Writes `APP_KEY` to `.env`; `--show` only prints one.
+        if command == "key:generate" {
+            if !marrow.key_command(std.os.args())? { fail Unconfirmed {} }
+            return
+        }
+        if command == "lang:publish" {
+            marrow.lang_publish(std.os.args())?
+            return
+        }
+        if command == "event:list" {
+            std.sys.Stdio.write_out(std.bytes.of_str(marrow.event_list(events.list(), std.os.args())))?
+            return
+        }
+        // The database is opened by each `schedule:run` it starts.
+        if command == "schedule:work" {
+            marrow.work_schedule()?
+            return
+        }
+        // At deploy time, before there is a database.
+        if command == "build" {
+            build(std.os.args().contains("--require-database"), std.os.args().contains("--fast"))?
+            return
+        }
+        if command == "route:list" {
+            std.sys.Stdio.write_out(marrow.route_list(routes.table(), std.os.args()))?
+            return
+        }
+        // Typed functions for the named routes, in routes/urls.blood.
+        if command == "route:urls" {
+            marrow.write_url_functions(routes.table())?
+            return
+        }
+        if command == "serve" {
+            marrow.require_mail_settings()?
+            let config = marrow.SessionConfig { key: marrow.serving_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, production: marrow.in_production(), url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, print_mail: marrow.developing(), trust_proxy: flag("APP_TRUST_PROXY", false)?, forwarded: marrow.trusted_forwarded(), log_requests: flag("LOG_REQUESTS", true)?, token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost(), build: marrow.serving_identity(), page_cache: cache_limits(), environment: std.sys.Env.vars() }
+            for file in config.languages.broken() { std.sys.Stdio.eprintln("$file cannot be read as texts: nothing is read from it") }
+            let options = marrow.server_options(port.to_u16())?
+            // `DB_CONNECTION=pgsql` and `DB_URL` pick PostgreSQL. Its pool holds
+            // up to ten connections.
+            if marrow.postgres_url()? is .Some(url) {
+                let pool = sql.pg.Pool.open_url(url)?
+                defer sql.pg.Pool.close(move pool)
+                provide { sql.pg.Pooled(pool), marrow.Postgres } {
+                    let _ = marrow.migrate_from_schema(database.migrations())?
+                    serve_app(config, options)?
+                }
+                return
+            }
+            marrow.note_new_database(marrow.setting("DB_PATH", "app.db"))
+            let path = marrow.setting("DB_PATH", "app.db")
+            // Asked before anything opens the file, which would make it.
+            let created = !std.sys.Fs.exists(path)?
+            // Servers started together on a new file can lock each other out
+            // while it is switched to WAL, so the first open is tried again.
+            let tries: u64 = 0
+            if marrow.needs_wal_switch(path) {
+                while marrow.start_again(try { provide { sql.sqlite.Open(path, .{}) } {} }, mut tries)? {}
+            }
+            // Readers can only be opened once the database file is there, so a
+            // new one is migrated first, on a pool of its own. Otherwise the
+            // serving pool migrates: closing a pool costs a disk flush.
+            if created {
+                provide { sql.sqlite.Open(path, .{}) } {
+                    let _ = marrow.migrate_from_schema(database.migrations())?
+                }
+            }
+            // One pool for all the threads: a single writer, so writes queue
+            // rather than fail as busy, and readers beside it.
+            provide { sql.sqlite.Open(path, .{ readers: options.readers }) } {
+                if !created {
+                    let _ = marrow.migrate_from_schema(database.migrations())?
+                }
+                serve_app(config, options)?
+            }
+            return
+        }
+        if marrow.postgres_url()? is .Some(url) {
+            let pool = open_pool(url, marrow.lanes_asked(std.os.args()))?
+            defer sql.pg.Pool.close(move pool)
+            provide { sql.pg.Pooled(pool), marrow.Postgres, marrow.AllowHosts(marrow.allowed_hosts()?) } { run_console(command)? }
+            return
+        }
+        marrow.note_new_database(marrow.setting("DB_PATH", "app.db"))
+        provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{ busy_ms: busy_wait(command) }), marrow.AllowHosts(marrow.allowed_hosts()?) } { run_console(command)? }
+    }
+}
+
+/// `PAGE_CACHE_PAGES` and `PAGE_CACHE_BYTES`, when set.
+fn cache_limits() -> marrow.CacheLimits needs { std.sys.Env, std.sys.Fs } {
+    let defaults = marrow.CacheLimits {}
+    marrow.CacheLimits { pages: std.num.parse_u64(marrow.setting("PAGE_CACHE_PAGES", "")) ?? defaults.pages, bytes: std.num.parse_u64(marrow.setting("PAGE_CACHE_BYTES", "")) ?? defaults.bytes }
+}
+
+/// `./app build`: compiles islands and renders the fixed pages, then, when the
+/// database is there and migrated, the data pages. Without one they are built
+/// when `serve` starts; `--require-database` fails instead. `--fast` compiles
+/// islands without the size optimisation.
+fn build(require_database: bool, fast: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, std.os.Errno, marrow.BuildRefused, marrow.BadDatabase } {
+    for file in marrow.build_islands(fast)? { std.sys.Stdio.eprintln("built $file") }
+    let identity = marrow.build_identity()
+    for file in marrow.prebuild(routes.table(), routes.fixed_pages, identity)? { std.sys.Stdio.eprintln("built $file") }
+    let later = marrow.data_routes(routes.table())
+    if later.is_empty() { return }
+    let why = "there is no database"
+    if marrow.postgres_url()? is .Some(url) {
+        why = build_on_postgres(url)?
+    } else if std.sys.Fs.exists(marrow.setting("DB_PATH", "app.db"))? {
+        // Never made here: a build must not create the database.
+        provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } { why = build_data()? }
+    }
+    if why.is_empty() { return }
+    for name in later { std.sys.Stdio.eprintln("put off $name: $why") }
+    if require_database { fail marrow.BuildRefused { reason: "data pages were not built: $why" } }
+}
+
+fn build_on_postgres(url: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Poll, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, marrow.BuildRefused } {
+    let pool = try { sql.pg.Pool.open_url(url)? } catch {
+        _ => { return "the database cannot be reached" }
+    }
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool), marrow.Postgres } { build_data()? }
+}
+
+/// The data pages, on the database provided. Returns why none were built, or
+/// nothing.
+fn build_data() -> str needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error, std.sys.IoError, marrow.BuildRefused } {
+    if marrow.pending_migrations(database.migrations())? > 0 { return "the database has migrations to run" }
+    bootstrap.boot()?
+    marrow.check_page_reads(routes.table())?
+    provide { App.Pages } {
+        for address in marrow.prebuild_data(routes.table())? { std.sys.Stdio.eprintln("built $address") }
+    }
+    ""
+}
+
+/// Serves the web application on the database already provided.
+fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs { sql.Db, http.Client, http.HostLookup, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError, http.RouteConflict, sql.Error, marrow.BuildRefused, marrow.BadSetting } {
+    bootstrap.boot()?
+    // A page that names a table that is not there would never be kept right:
+    // refuse to start.
+    marrow.check_page_reads(routes.table())?
+    // Outgoing requests go to public HTTPS addresses, and to the origins
+    // `HTTP_ALLOW` lists. Read before the signal watcher: it can fail.
+    let allowed = marrow.allowed_hosts()?
+    // Watched before "warmed" is said and before any thread starts, so that a
+    // SIGTERM from then on lets the server drain.
+    let signals = marrow.stop_signals()?
+    let log = config.log.clone()
+    provide { marrow.AllowHosts(allowed), App.Web(config) } {
+        // Which other sites' scripts may call `/api/`: see README, "CORS".
+        provide { marrow.CrossOrigin(marrow.Cors {}) } {
+            // Build the public pages now, so nobody waits for it.
+            let warmed = marrow.warm(routes.table())
+            std.sys.Stdio.eprintln("warmed $warmed page(s)")
+            // Only `APP_URL`'s host is answered: see README, "Trusted hosts".
+            // `ASSET_URL` puts pages' styles, scripts and images on another host.
+            provide { marrow.AssetHost(marrow.setting("ASSET_URL", "")), marrow.TrustHosts(marrow.app_hosts()) } {
+                // Jobs of `marrow.BACKGROUND_QUEUE` run on a thread here.
+                let stop = std.sync.Atomic.new<bool>(false)
+                // A thread cannot share `std.sys.Env`, so it gets a copy.
+                let vars = std.sys.Env.vars()
+                scope {
+                    let worker = fork { work_with(vars, stop, log.clone()) }
+                    // Sends syslog lines and spans; ends at once without either.
+                    let shipper = fork { marrow.ship_telemetry(log, stop) }
+                    defer {
+                        stop.store(true, std.sync.Ordering.SeqCst)
+                        std.tasks.Task.join_ok(move worker)
+                        std.tasks.Task.join_ok(move shipper)
+                    }
+                    provide { services.BoardChannels } { marrow.serve_broadcasting(options, config, .Some(signals))? }
+                }
+            }
+        }
+    }
+}
+
+/// The background worker, reading a thread's own copy of the settings.
+fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    match try std.sys.EnvMap.from(vars) {
+        .Ok(settings) => provide { std.sys.Env.Fixed(settings) } { work_background(stop, log) }
+        .Err(_) => std.sys.Stdio.eprintln("the settings could not be copied: background jobs stay queued")
+    }
+}
+
+/// A job run here reads the settings as they were when the server started. Mail,
+/// notification and encrypted jobs are refused here, and a job's `timeout` is
+/// not enforced.
+fn work_background(stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    // The thread's own reading of `.env`, taken as it starts.
+    provide { marrow.DotEnv } {
+        while marrow.next_background_job(stop) is .Some(job) {
+            // A run a panic cut short, which ends the server: reported once.
+            let told: Option<()> = try report_lost(log)
+            if told is .None { std.sys.Stdio.eprintln("lost background jobs could not be read") }
+            let recorded: Option<()> = try record_background(job, log)
+            if recorded is .None {
+                provide { marrow.Logger(log, marrow.LogContext {}), errors.Reporter } {
+                    marrow.report_error(report_keys(), "background job ${job.id} could not be recorded")
+                }
+            }
+        }
+    }
+}
+
+fn report_lost(log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    for event in marrow.unrun_failures()? {
+        provide { marrow.Logger(log, marrow.LogContext { id: "job-${event.id}" }), errors.Reporter } {
+            marrow.report_error(report_keys(), "job ${event.id} failed: ${event.error}")
+        }
+        jobs.processed(event)
+    }
+}
+
+fn record_background(job: marrow.Job, log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { sql.Error } {
+    // What the job logs, and what stops it, names it.
+    let carried = marrow.job_context(job.id)
+    let run = marrow.begin_job_run(job)
+    provide { marrow.Logger(log, run.context.clone()), marrow.Context.Logged, marrow.Context.Live(carried), marrow.QueryLog(log, run.context.clone()), errors.Reporter } {
+        jobs.processing(job)
+        let done = match marrow.refuse_background(job)? {
+            .Some(failed) => failed
+            .None => marrow.settle_job(job, marrow.keep_reserved(job, { => jobs.handle(job) }))?
+        }
+        marrow.end_job_run(log, report_keys(), run, done)
+        jobs.processed(done)
+    }
+}
+
+/// The keys a reported error is scrubbed of.
+fn report_keys() -> marrow.SessionConfig needs { std.sys.Env, std.sys.Fs } {
+    marrow.SessionConfig { key: marrow.setting("APP_KEY", ""), previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")) }
+}
+
+/// A command of your own that fails with `marrow.CommandFailed` exits with its
+/// status, once its log lines and span are written.
+fn run_console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument, std.crypto.Argon2Error } {
+    try { observed_console(command)? } catch {
+        marrow.CommandFailed { why, code } => marrow.exit_failed(why, code)
+        // Each has said what was wrong: an internal name after it adds nothing.
+        UnknownCommand {} => marrow.exit_failed("", 1)
+        BadArgument {} => marrow.exit_failed("", 1)
+        _ => ?
+    }
+}
+
+/// A command with its own log lines, query log and span.
+fn observed_console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument, marrow.CommandFailed , std.crypto.Argon2Error } {
+    let log = marrow.log_options()?
+    // `queue:work` and the like trace and log each job instead.
+    let own = log.for_command(command)
+    let run = marrow.begin_command(command)
+    provide { marrow.Logger(own, run.context.clone()), marrow.QueryLog(own, run.context.clone()) } {
+        errdefer {
+            marrow.end_command(own, run, true)
+            marrow.export_telemetry(log)
+        }
+        console(command)?
+        marrow.end_command(own, run, false)
+        marrow.export_telemetry(log)
+    }
+}
+
+/// Every command but `serve` and `build`.
+fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.Log, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument, marrow.CommandFailed, std.crypto.Argon2Error } {
+    if command == "migrate" {
+        let count = marrow.migrate_from_schema(database.migrations())?
+        std.sys.Stdio.eprintln("applied $count migration(s)")
+    } else if command == "schema:dump" || command == "schema:load" {
+        if !marrow.schema_command(std.os.args())? { fail TaskFailed {} }
+    } else if command == "migrate:status" {
+        for line in marrow.migration_status(database.migrations())? { std.sys.Stdio.eprintln(line) }
+    } else if command == "migrate:fresh" {
+        // Deleting everything takes an explicit flag.
+        let flag = std.os.args().get_cloned(1) ?? ""
+        if flag != "--force" {
+            std.sys.Stdio.eprintln("migrate:fresh deletes every table and all the data in it. Run `migrate:fresh --force` if you mean it.")
+            fail Unconfirmed {}
+        }
+        let count = marrow.fresh_from_schema(database.migrations())?
+        std.sys.Stdio.eprintln("dropped every table and applied $count migration(s)")
+    } else if command == "user:admin" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        let email = std.os.args().get_cloned(1) ?? ""
+        if marrow.set_role(email, "admin")? {
+            std.sys.Stdio.eprintln("$email is now an admin")
+        } else {
+            std.sys.Stdio.eprintln("no account has the email `$email`")
+            fail BadArgument {}
+        }
+    } else if command == "user:role" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        let email = std.os.args().get_cloned(1) ?? ""
+        let role = std.os.args().get_cloned(2) ?? ""
+        let own = abilities.roles()
+        if marrow.set_role(email, role, own.view_of())? {
+            std.sys.Stdio.eprintln("$email now has the role $role")
+        } else {
+            std.sys.Stdio.eprintln("nothing changed: no account has the email `$email`, or `$role` is not user, admin or one of those in http/abilities.blood")
+            fail BadArgument {}
+        }
+    } else if command == "token:create" || command == "token:revoke" {
+        // Read first: a bad one must not turn into a token that never expires.
+        let .Some(days) = token_days(std.os.args().get_cloned(3)) else {
+            std.sys.Stdio.eprintln("days must be a whole number from 0, for no end, to 3650\nusage: token:create <email> <name> [days] [scopes]")
+            fail BadArgument {}
+        }
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        let email = std.os.args().get_cloned(1) ?? ""
+        match marrow.user_by_email(email)? {
+            .None => {
+                std.sys.Stdio.eprintln("no account has the email `$email`")
+                fail BadArgument {}
+            }
+            .Some(user) => {
+                if command == "token:revoke" {
+                    marrow.revoke_tokens(user.id)?
+                    std.sys.Stdio.eprintln("removed the API tokens of $email")
+                } else {
+                    let label = std.os.args().get_cloned(2) ?? "token"
+                    // Several scopes go in one argument: "posts.read posts.write".
+                    let scopes = std.os.args().get_cloned(4) ?? "*"
+                    std.sys.Stdio.eprintln("token, shown only now:")
+                    std.sys.Stdio.write_out("${marrow.create_token(user.id, label, days, scopes)?}\n")?
+                }
+            }
+        }
+    } else if command == "token:prune" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        let count = marrow.prune_tokens()?
+        std.sys.Stdio.eprintln("removed $count expired API token(s)")
+    } else if command == "uploads:prune" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        marrow.uploads_command(std.os.args())?
+    } else if command == "cache:clear" || command == "cache:prune" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        marrow.cache_command(std.os.args())?
+    } else if command == "db:seed" {
+        // Made up data: in production it is asked about first.
+        if !marrow.confirm_to_proceed(std.os.args()) { fail Unconfirmed {} }
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        // `db:seed [name] [--force]`.
+        let only = ""
+        for arg in std.os.args() {
+            if arg != "db:seed" && arg != "--force" { only = arg.clone() }
+        }
+        let chosen: Vec<str> = []
+        for name in database.seeders() {
+            if only.is_empty() || name == only { chosen.push(name.clone()) }
+        }
+        if !only.is_empty() && chosen.is_empty() {
+            std.sys.Stdio.eprintln("no seeder is named `$only`")
+            fail UnknownSeeder {}
+        }
+        // All of the sample data, or none of it.
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                for name in chosen { database.seed(name)? }
+            }
+        })?
+        for name in chosen { std.sys.Stdio.eprintln("seeded $name") }
+    } else if command == "queue:work" || command == "queue:drain" {
+        // Before a job is reserved, which would use up one of its tries.
+        marrow.require_mail_settings()?
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        // `--connection=NAME` and `--concurrency=N` too.
+        let worker = marrow.worker(std.os.args(), true)?
+        queue_process(worker.connection.clone(), mut worker, 0)?
+    } else if command == "queue:restart" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        marrow.restart_workers()?
+        std.sys.Stdio.eprintln("every worker will stop after the job it has in hand")
+    } else if command == "queue:pause" || command == "queue:continue" || command == "queue:clear" || command == "queue:retry-batch" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        if !on_queue_database()? {
+            if command == "queue:clear" { fail Unconfirmed {} }
+            fail UnknownJob {}
+        }
+    } else if command == "schedule:clear-cache" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        marrow.clear_schedule_locks(scheduled.tasks())?
+    } else if command == "schedule:interrupt" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        marrow.interrupt_schedule()?
+        std.sys.Stdio.eprintln("interrupt signal sent")
+    } else if command == "queue:run" {
+        // Started by a worker, for one job it has reserved. A stop sent to all
+        // of the worker's processes, as systemd may, lets the job finish.
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer marrow.close_signals(move signals)
+        let id = std.num.parse_i64(std.os.args().get_cloned(1) ?? "")?
+        let worker = marrow.run_worker(std.os.args())?
+        queue_process(worker.connection.clone(), mut worker, id)?
+    } else if command == "schedule:run" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        run_schedule()?
+    } else if command == "schedule:list" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        std.sys.Stdio.write_out(std.bytes.of_str(marrow.schedule_list(scheduled.tasks())?))?
+    } else if command == "schedule:test" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        test_schedule()?
+    } else if command == "model:prune" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        prune_models()?
+    } else if command == "schedule:task" {
+        // Started by `schedule:run`, for one task whose output it keeps.
+        if scheduled.run_task(std.os.args().get_cloned(1) ?? "")? is .Some(reason) {
+            std.sys.Stdio.eprintln(reason)
+            fail TaskFailed {}
+        }
+    } else if command == "workflow:list" || command == "workflow:show" || command == "workflow:cancel" || command == "workflow:retry" || command == "workflow:signal" || command == "workflow:recover" || command == "workflow:prune" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        if !marrow.workflow_command(std.os.args())? { fail UnknownRun {} }
+    } else if command == "migrate:rollback" || command == "migrate:reset" || command == "migrate:refresh" {
+        // Refused without `--force` for what deletes more than one migration.
+        if !marrow.migration_command(std.os.args(), database.migrations())? { fail Unconfirmed {} }
+    } else if command == "queue:failed" || command == "queue:retry" || command == "queue:forget" || command == "queue:flush" || command == "queue:prune-failed" || command == "queue:prune-batches" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        if !on_queue_database()? {
+            if command == "queue:flush" { fail Unconfirmed {} }
+            fail UnknownJob {}
+        }
+    } else if command == "feature:on" || command == "feature:off" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        let flag = std.os.args().get_cloned(1) ?? ""
+        if flag.is_empty() {
+            std.sys.Stdio.eprintln("usage: $command <name>")
+            fail BadArgument {}
+        } else {
+            marrow.set_feature(flag, command == "feature:on")?
+            std.sys.Stdio.eprintln("$command $flag")
+        }
+    } else if command == "feature:purge" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        let flag = std.os.args().get_cloned(1) ?? ""
+        if flag.is_empty() {
+            std.sys.Stdio.eprintln("usage: $command <name>")
+            fail BadArgument {}
+        } else {
+            marrow.purge_feature(flag)?
+            std.sys.Stdio.eprintln("purged $flag")
+        }
+    } else {
+        // Refused before migrating: a mistyped `migrate:status` changes nothing.
+        if !listed(command) { unknown(command)? }
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        if !commands.run(command)? { unknown(command)? }
+    }
+}
+
+/// Whether `commands.list()` names `command`.
+fn listed(command: str) -> bool {
+    for one in commands.list() {
+        if one.0 == command { return true }
+    }
+    false
+}
+
+fn unknown(command: str) needs { std.sys.Stdio } fails { UnknownCommand } {
+    std.sys.Stdio.eprintln(marrow.unknown_command(command, commands.list()))
+    fail UnknownCommand {}
+}
+
+/// Runs the tasks due this minute, and their repeats until it ends. One that
+/// fails does not stop the rest.
+fn run_schedule() needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } fails { sql.Error, std.os.Errno, TaskFailed } {
+    bootstrap.boot()?
+    let failed = false
+    let run = marrow.schedule_run(scheduled.tasks())
+    while run.next_due() is .Some(task) {
+        if scheduled_failed(mut run, task) { failed = true }
+    }
+    if failed { fail TaskFailed {} }
+}
+
+/// `schedule:test`: the task named by `--name`, or the one picked, due or not.
+fn test_schedule() needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } fails { sql.Error, std.os.Errno, TaskFailed, BadArgument } {
+    bootstrap.boot()?
+    let names: Vec<str> = []
+    for task in scheduled.tasks() { names.push(task.name.clone()) }
+    let given = std.os.args().get_cloned(1) ?? ""
+    let name = if given.starts_with("--name=") {
+        let named: view str = given[7..]
+        named.to_owned()
+    } else if given.is_empty() && !names.is_empty() {
+        marrow.choice("Which task would you like to run?", names, "")
+    } else {
+        given.clone()
+    }
+    let .Some(found) = marrow.schedule_test(scheduled.tasks(), name) else {
+        std.sys.Stdio.eprintln("no scheduled task is named `$name`")
+        fail BadArgument {}
+    }
+    let run = found
+    if run.next_due() is .Some(task) {
+        if scheduled_failed(mut run, task, false) { fail TaskFailed {} }
+    }
+}
+
+/// `model:prune`, over the models of console/pruning.blood.
+fn prune_models() needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, BadArgument } {
+    bootstrap.boot()?
+    let choice = marrow.prune_choice(std.os.args(), pruning.models())
+    if !choice.problem.is_empty() {
+        std.sys.Stdio.eprintln(choice.problem)
+        fail BadArgument {}
+    }
+    if choice.models.is_empty() { std.sys.Stdio.eprintln("no prunable models: list them in console/pruning.blood") }
+    for name in choice.models {
+        if !choice.pretend {
+            let gone = pruning.prune(name)?
+            std.sys.Stdio.eprintln("$gone $name record(s) pruned")
+            continue
+        }
+        let found: i64 = 0
+        if pruning.prunable(name) is .Some(q) { found = q.count()? }
+        std.sys.Stdio.eprintln("$found $name record(s) would be pruned")
+    }
+}
+
+/// A `queue:` command on the failed or waiting jobs, on the database in use or
+/// on the connection it names (see `marrow.queue_connection`).
+fn on_queue_database() -> bool needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { sql.Error, std.Malformed, marrow.BadDatabase } {
+    let target = marrow.queue_connection(std.os.args())
+    if target.connection.is_empty() { return operate(target.args.clone())? }
+    let other = marrow.named_connection(target.connection)?
+    if other.postgres {
+        let pool = open_pool(other.target, 1)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), marrow.Postgres } { return operate(target.args.clone())? }
+    }
+    provide { sql.sqlite.Open(other.target, .{ busy_ms: marrow.WORKER_BUSY_MS }) } { return operate(target.args.clone())? }
+}
+
+fn operate(args: Vec<str>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.Malformed } {
+    let command = args.get_cloned(0) ?? ""
+    if command == "queue:pause" || command == "queue:continue" || command == "queue:clear" || command == "queue:retry-batch" { return marrow.queue_command(args)? }
+    marrow.failed_command(args.clone())?
+}
+
+/// Runs one due task and says whether it failed. A database error is reported
+/// and counted against this task only, so the others still run.
+fn scheduled_failed(mut run: marrow.ScheduleRun, task: marrow.Task, ask: bool = true) -> bool needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } {
+    try {
+        // `schedule:test` runs the task whether it is wanted or not.
+        if ask && !scheduled.wanted(task.name)? { return false }
+        let .Some(started) = run.start(task)? else { return false }
+        let error: Option<str> = if scheduled.before(task.name) is .Some(reason) {
+            .Some(reason.clone())
+        } else if task.runs_itself() {
+            marrow.run_declared(task)
+        } else {
+            try { scheduled.run_task(task.name)? } catch { e => .Some("$e") }
+        }
+        // `after` hears of the task even when its end cannot be recorded.
+        let result = try { run.finish(started, error)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("task ${task.name} failed: could not record the run: $e")
+                marrow.TaskResult { name: task.name.clone(), error: .Some("could not record the run: $e"), output: "" }
+            }
+        }
+        let failed = result.failed()
+        scheduled.after(result)
+        failed
+    } catch {
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("task ${task.name} failed: no random bytes")
+            true
+        }
+        e => {
+            std.sys.Stdio.eprintln("task ${task.name} failed: $e")
+            true
+        }
+    }
+}
+
+/// A PostgreSQL pool with room for `lanes` jobs at once.
+fn open_pool(url: str, lanes: i64) -> sql.pg.Pool fails { sql.Error } {
+    let server = try { pg.Config.from_url(url)? } catch { _ => fail sql.Error.Usage }
+    let config = sql.pg.PoolConfig.from_pg(server)
+    config.max_size = marrow.lane_pool_size(lanes)
+    sql.pg.Pool.open(config)?
+}
+
+/// How long a command waits for another's write to SQLite, in milliseconds.
+fn busy_wait(command: str) -> u64 {
+    if command.starts_with("queue:") { marrow.WORKER_BUSY_MS } else { sql.sqlite.DEFAULT_BUSY_TIMEOUT_MS }
+}
+
+/// `queue:work`, or with `id` above 0 the one job of `queue:run`. The queue is
+/// that of the database in use, or of the connection named (see README, "More
+/// than one database"); jobs run on the database in use either way.
+fn queue_process(connection: str, mut worker: marrow.Worker, id: i64) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, TaskFailed, marrow.BadDatabase } {
+    provide { marrow.Connections.None } {
+        // "" is the database in use here.
+        provide { marrow.Connections.Hold("") } {
+            if connection.is_empty() {
+                queued(mut worker, id)?
+                return
+            }
+            let other = marrow.named_connection(connection)?
+            if other.postgres {
+                let pool = open_pool(other.target, worker.concurrency)?
+                defer sql.pg.Pool.close(move pool)
+                provide { sql.pg.Pooled(pool), marrow.Postgres } { beside(connection, mut worker, id)? }
+            } else {
+                provide { sql.sqlite.Open(other.target, .{ busy_ms: marrow.WORKER_BUSY_MS }) } { beside(connection, mut worker, id)? }
+            }
+        }
+    }
+}
+
+/// Holds the queue's database, just opened, and goes back to the app's own.
+fn beside(connection: str, mut worker: marrow.Worker, id: i64) needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, TaskFailed } {
+    provide { marrow.Connections.Hold(connection) } {
+        provide { marrow.On("") } { queued(mut worker, id)? }
+    }
+}
+
+fn queued(mut worker: marrow.Worker, id: i64) needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, TaskFailed } {
+    if id == 0 {
+        work(mut worker)?
+        return
+    }
+    let found: Option<marrow.Job> = .None
+    provide { marrow.On(worker.connection) } { found = marrow.reserved_job(id)? }
+    if found is .Some(job) {
+        job.connection = worker.connection.clone()
+        run_job(job)?
+    }
+}
+
+/// Works the queue until it is told to stop. SIGINT (Ctrl+C) and SIGTERM let
+/// the jobs in hand finish first.
+fn work(mut worker: marrow.Worker) needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, TaskFailed } {
+    bootstrap.boot()?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer marrow.close_signals(move signals)
+    let restarts = marrow.restart_signal()?
+    let log = marrow.log_options()?
+    if worker.concurrency > 1 {
+        work_lanes(worker, signals, restarts, log)?
+        return
+    }
+    loop {
+        // Before a job is reserved, so that sending takes none of its reservation.
+        marrow.export_telemetry(log)
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { break }
+        if worker.is_spent() || marrow.restart_signal()? != restarts { break }
+        if work_next(worker, log)? {
+            worker.taken += 1
+            continue()
+        }
+        if worker.stop_when_empty { break }
+        if std.sys.Signals.wait(signals, .Some(worker.idle_ns()))? is .Some(_) { break }
+    }
+}
+
+/// Takes the next job that is ready and runs it; `false` when none is.
+fn work_next(worker: marrow.Worker, log: marrow.LogOptions) -> bool needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+    let next: Option<marrow.Job> = .None
+    // Runs that failed without answering: a lost worker, a timeout.
+    let lost: Vec<marrow.JobEvent> = []
+    provide { marrow.On(worker.connection) } {
+        next = marrow.reserve_from(worker.queues.clone())?
+        // Not worth the job just reserved: what is not read now is read next time.
+        match try marrow.unrun_failures() {
+            .Ok(found) => lost = found
+            .Err(_) => {}
+        }
+    }
+    for event in lost {
+        provide { marrow.Logger(log, marrow.LogContext { id: "job-${event.id}" }), errors.Reporter } {
+            marrow.report_error(report_keys(), "job ${event.id} failed: ${event.error}")
+        }
+        jobs.processed(event)
+    }
+    let .Some(job) = next else { return false }
+    job.connection = worker.connection.clone()
+    // A job with a timeout runs as `queue:run`, so it can be killed.
+    let timeout = worker.timeout_of(job)
+    if timeout > 0 {
+        provide { marrow.On(worker.connection) } { marrow.run_isolated(job, timeout)? }
+    } else {
+        run_job(job)?
+    }
+    true
+}
+
+/// `--concurrency`: a lane for each job that may run at once, each on a thread
+/// with its own copy of the settings, while this one waits for a signal.
+fn work_lanes(worker: marrow.Worker, signals: std.sys.SignalWatcher, restarts: str, log: marrow.LogOptions) needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, TaskFailed } {
+    let lanes = marrow.Lanes.new(worker)
+    defer marrow.Lanes.close(move lanes)
+    let failed = std.sync.Atomic.new<bool>(false)
+    let vars = std.sys.Env.vars()
+    scope {
+        // Whatever ends this block, the lanes end too.
+        defer lanes.stop()
+        let tasks = Vec.new_linear()
+        for _ in 0..worker.concurrency {
+            tasks.push_linear(fork { lane_with(vars, worker, lanes, restarts, log, failed) })
+        }
+        while !lanes.all_left() {
+            let waited = try std.sys.Signals.wait(signals, .Some(100_000_000))
+            // With no signals to wait for, the lanes are stopped and joined.
+            if waited is .Ok(.None) { continue() }
+            lanes.stop()
+            if waited is .Err(_) {
+                failed.store(true, std.sync.Ordering.SeqCst)
+                break
+            }
+        }
+        std.Vec.drain_with(move tasks, { move task => std.tasks.Task.join_ok(move task) })
+    }
+    if failed.load(std.sync.Ordering.SeqCst) { fail TaskFailed {} }
+}
+
+/// One lane. An error it cannot go on from stops the others after their jobs.
+fn lane_with(vars: Vec<(str, str)>, worker: marrow.Worker, lanes: marrow.Lanes, restarts: str, log: marrow.LogOptions, failed: std.sync.Atomic<bool>) needs { sql.Db, marrow.Connections, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } {
+    defer lanes.leave()
+    let went: Option<()> = .None
+    match try std.sys.EnvMap.from(vars) {
+        .Ok(settings) => provide { std.sys.Env.Fixed(settings) } { went = try lane(worker, lanes, restarts, log) }
+        .Err(_) => std.sys.Stdio.eprintln("the settings could not be copied")
+    }
+    if went is .None {
+        std.sys.Stdio.eprintln("the worker stops: a lane could not reserve or settle a job")
+        failed.store(true, std.sync.Ordering.SeqCst)
+        lanes.stop()
+    }
+}
+
+fn lane(worker: marrow.Worker, lanes: marrow.Lanes, restarts: str, log: marrow.LogOptions) needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+    // Said once, however long it lasts.
+    let said = false
+    while !lanes.stopped() {
+        marrow.export_telemetry(log)
+        // `max_time`; `max_jobs` is counted by the lanes together.
+        if worker.is_spent() || !lanes.claim() { break }
+        let restarted = false
+        let ran = false
+        // Another job's write, or a pool with no connection free, which pass.
+        let blocked = false
+        try {
+            restarted = marrow.restart_signal()? != restarts
+            if !restarted { ran = work_next(worker, log)? }
+        } catch {
+            sql.Error.Busy => blocked = true
+            sql.Error.Timeout => blocked = true
+            _ => ?
+        }
+        if ran {
+            lanes.ran()
+            continue()
+        }
+        lanes.put_back()
+        if restarted { break }
+        if blocked {
+            if !said { std.sys.Stdio.eprintln("the database is busy: a lane waits for it") }
+            said = true
+            lanes.wait(1_000_000_000)
+            continue()
+        }
+        // A job another lane still runs may queue more.
+        if worker.stop_when_empty && !lanes.busy() { break }
+        lanes.wait(if worker.stop_when_empty { 100_000_000 } else { worker.idle_ns() })
+    }
+}
+
+/// Runs a reserved job and records how it ended.
+fn run_job(job: marrow.Job) needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+    // What the job logs, and what stops it, names it.
+    let log = marrow.log_options()?
+    // The context the job was queued with: see `marrow.dispatch_in_context`.
+    let carried = ""
+    provide { marrow.On(job.connection) } { carried = marrow.job_context(job.id) }
+    let run = marrow.begin_job_run(job)
+    provide { marrow.Logger(log, run.context.clone()), marrow.Context.Logged, marrow.Context.Live(carried), marrow.QueryLog(log, run.context.clone()), errors.Reporter } {
+        jobs.processing(job)
+        // Kept reserved while it runs, however long that is, on the queue's
+        // database. The closures are written outside, so they keep the app's.
+        let outcome = if job.name == marrow.MAIL_JOB {
+            let config = marrow.mail_config()?
+            marrow.keep_reserved_on(job, { => marrow.deliver_job(job, config) })
+        } else if job.name == marrow.NOTIFICATION_JOB {
+            marrow.keep_reserved_on(job, { => try marrow.deliver_notification(job) })?
+        } else {
+            marrow.keep_reserved_on(job, { => jobs.handle(job) })
+        }
+        let done = marrow.settle_queued(job, outcome)?
+        marrow.end_job_run(log, report_keys(), run, done)
+        jobs.processed(done)
+    }
+}

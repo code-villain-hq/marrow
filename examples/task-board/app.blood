@@ -1,0 +1,203 @@
+namespace app
+
+/// Where the public pages come from: see routes/web.blood.
+layer App.Pages: marrow.Pages needs { sql.Db } {
+    fn fixed(visit: marrow.Visit) -> Option<marrow.PublicPage> { routes.fixed_pages(visit) }
+
+    fn data(visit: marrow.Visit) -> Option<marrow.PublicPage> fails { sql.Error } { routes.data_pages(visit)? }
+
+    fn part(visit: marrow.Visit) -> Option<html.Html> fails { sql.Error } { routes.shared_parts(visit)? }
+
+    fn personal(visit: marrow.Visit, viewer: marrow.Viewer) -> Option<html.Html> fails { sql.Error } { routes.personal_parts(visit, viewer)? }
+
+    fn paths(route: u32) -> Vec<Vec<str>> fails { sql.Error } { routes.page_paths(route)? }
+}
+
+/// The application: sessions, CSRF protection and security headers around
+/// sign-in and the web routes.
+// Nothing here needs `http.Client`: with it, `marrow.serve_broadcasting` does
+// not compile (Marrow fault, see README). The app makes no outgoing requests.
+pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    // With the pages `./app build` rendered, those still current.
+    let pages: marrow.PageCache = marrow.PageCache.for_server(config)
+    defer { marrow.PageCache.close(move pages) }
+    // Built once: routes/web.blood lists the same routes for every request.
+    let table: marrow.Routes = routes.table()
+
+    // The environment handlers see (`marrow.send_mail` needs it): the copy in
+    // `config.environment`, which main.blood fills. Empty in a test, whatever
+    // the machine has set. `.env` is still read, as `marrow.setting` does.
+    let env: std.sys.EnvMap = environment(config)
+    // What handles requests gets the config without that copy, so that only
+    // code that `needs` `std.sys.Env` reads it.
+    let bare: marrow.SessionConfig = without_environment(config)
+
+    // New request IDs, for a request that arrived without one.
+    let ids: marrow.RequestIds = marrow.RequestIds.new()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.web(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        // Every line `std.Log` writes while handling names the request.
+        let context = ids.log_context(req)
+        let id = context.id.clone()
+        // What a handler adds to `marrow.Context` is on its later lines, and
+        // is gone when the request ends.
+        // `marrow.QueryLog` does nothing until `LOG_QUERIES`,
+        // `LOG_SLOW_QUERIES_MS` or `TRACE_FILE` asks for it.
+        // `marrow.ReadOnce` asks for the signed-in user once a request.
+        let response = provide { marrow.Logger(config.log, context.clone()), marrow.Context.Logged, marrow.Context.Live(""), marrow.QueryLog(config.log, context), marrow.ReadOnce, errors.Reporter, std.sys.Env.Fixed(env.clone()) } {
+            through_global(mut req, bare, pages, table)
+        }
+        // The Vite dev server, while it runs and `APP_DEBUG` is on.
+        marrow.allow_vite(config.debug && !config.secure, response).with_header(marrow.REQUEST_ID, id)
+    }
+}
+
+fn environment(config: marrow.SessionConfig) -> std.sys.EnvMap {
+    std.sys.EnvMap.from(config.environment) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+}
+
+fn without_environment(config: marrow.SessionConfig) -> marrow.SessionConfig {
+    let bare = config.clone()
+    bare.environment = []
+    // The account menu links to API tokens only if a route takes one.
+    bare.for_routes(routes.table())
+}
+
+/// `answer` inside the global middleware of http/middleware.
+fn through_global(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache, table: marrow.Routes) -> http.Response needs { sql.Db, std.Log, marrow.Context, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } {
+    let names = middleware.global()
+    let passed: u64 = 0
+    let refused: Option<http.Response> = .None
+    for name in names {
+        refused = middleware.run_global(name, req)
+        if refused is .Some(_) { break }
+        passed += 1
+    }
+    let response = match refused {
+        .Some(refusal) => marrow.secure(refusal)
+        // `r.require_sign_in()` in routes/web.blood closes the app to guests.
+        .None => match marrow.sign_in_wall(req, config, table) {
+            .Some(guest) => marrow.secure(errors.respond(req, config, guest))
+            .None => marrow.behind_wall(table, answer(mut req, config, pages, table))
+        }
+    }
+    let public = marrow.is_public(response)
+    while passed > 0 {
+        passed -= 1
+        response = middleware.after_global(names[passed], req, response)
+    }
+    marrow.after_global(public, response)
+}
+
+fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache, table: marrow.Routes) -> http.Response needs { sql.Db, std.Log, marrow.Context, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } {
+    // The API has no session or cookie: it signs in by token alone.
+    let requested = std.text.from_utf8_slice(req.path()) ?? "/"
+    if requested.starts_with("/api/") {
+        // A path nothing matched may have a fallback declared under /api.
+        let _ = table.fall_back(mut req)
+        // Signing an app in (`POST /api/tokens`) comes first: it has no
+        // token yet.
+        let answer = match marrow.precognition_refusal(req, table) {
+            .Some(refused) => refused
+            .None => {
+                let signing: Vec<marrow.AuthEvent> = []
+                let signed = marrow.auth_api_reported(req, config, mut signing)
+                events.heard(config, signing)
+                match signed {
+                    .Some(found) => found
+                    .None => api.handle(mut req, config, table)
+                }
+            }
+        }
+        return marrow.secure(table.cached(req, answer))
+    }
+    // A form may ask for PUT, PATCH or DELETE with a `_method` field.
+    marrow.spoof_method(mut req, table)
+    // The CSRF token, for an island that writes: see public/islands.js.
+    if requested == "/_token" && req.method() == .Get {
+        let token = try { marrow.token_response(req, config)? } catch {
+            std.os.Errno { .. } => {
+                marrow.report_error(config, "no random bytes")
+                marrow.failed(req, config, "no random bytes")
+            }
+        }
+        return marrow.secure(token)
+    }
+    // The account menu, which `marrow.js` puts into a shared page.
+    if requested == "/_account" && req.method() == .Get {
+        let menu = try { marrow.account_fragment(req, config)? } catch {
+            std.os.Errno { .. } => {
+                marrow.report_error(config, "no random bytes")
+                marrow.failed(req, config, "no random bytes")
+            }
+            e => {
+                marrow.report_error(config, "$e")
+                marrow.failed(req, config, "$e")
+            }
+        }
+        return marrow.secure(menu)
+    }
+    if http.unmatched_response(req) is .Some(answer) {
+        // Anything no route claims may be a file in public/.
+        if answer.status == 404 && (req.method() == .Get || req.method() == .Head) {
+            let file = marrow.public_file(req)
+            if file.status != 404 { return marrow.secure(errors.respond(req, config, pages.asset_response(req, file))) }
+        }
+        // Not a file either: a fallback route takes it from here, with its
+        // session and middleware like any route. Otherwise it is a 404.
+        if !table.fall_back(mut req) { return marrow.secure(pages.stamped(errors.respond(req, config, answer))) }
+    }
+    // Only a `precognitive` route may be asked what it would say.
+    if marrow.precognition_refusal(req, table) is .Some(refused) { return marrow.secure(refused) }
+    if table.visit(req) is .Some(visit) {
+        let answer = provide { App.Pages } {
+            try { marrow.public_response(req, table, visit, pages, config)? } catch {
+                e => {
+                    marrow.report_error(config, "$e")
+                    marrow.failed(req, config, "$e")
+                }
+            }
+        }
+        // `public_response` has finished its own page: only an error page is new.
+        let shown = errors.respond(req, config, answer)
+        let done = if shown.status >= 400 { pages.stamped(shown) } else { shown }
+        return marrow.secure(marrow.hinted(req, table, done))
+    }
+    // A route that opted out of CSRF has no session: its cookie is neither
+    // read nor written, so a forged request cannot act for anyone.
+    let exempt = table.csrf_exempt(req.route_id())
+    let session = try { marrow.route_session(req, config, exempt)? } catch {
+        e => {
+            marrow.report_error(config, "no random bytes for a session: $e")
+            return marrow.secure(errors.respond(req, config, marrow.server_error()))
+        }
+    }
+    if !exempt && !session.allows(req) { return marrow.secure(errors.respond(req, config, marrow.forbidden())) }
+    let signed = marrow.auth_reported(req, mut session, config)
+    events.heard(config, session.auth_events())
+    let response = match signed {
+        .Some(answer) => answer
+        .None => try { routes.dispatch(mut req, mut session, table)? } catch {
+            marrow.Abort { status, message, errors, failure } => session.failed_page(req, status, message, errors, failure)
+            std.sys.IoError { path, kind } => {
+                marrow.report_error(config, "file error: $kind at $path")
+                marrow.failed(req, config, "file error: $kind at $path")
+            }
+            std.os.Errno { .. } => {
+                marrow.report_error(config, "no random bytes")
+                marrow.failed(req, config, "no random bytes")
+            }
+            e => {
+                marrow.report_error(config, "$e")
+                marrow.failed(req, config, "$e")
+            }
+        }
+    }
+    if exempt { return marrow.secure(table.cached(req, marrow.hinted(req, table, pages.stamped(errors.respond(req, config, response))))) }
+    let saved = session.save(marrow.hinted(req, table, pages.stamped(errors.respond(req, config, response))), config)
+    marrow.secure(table.cached(req, saved))
+}
