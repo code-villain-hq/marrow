@@ -33,6 +33,81 @@ fn check_body_depth(body: [u8]) fails { Abort } {
     }
 }
 
+/// Whether the bytes hold a NUL, as it is or written `%00`.
+fn writes_nul(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 { return true }
+        if bytes[i] == '%' && i + 2 < bytes.len() && bytes[i + 1] == '0' && bytes[i + 2] == '0' { return true }
+    }
+    false
+}
+
+/// The 400 for a request with a NUL character in its path, query string, form
+/// or JSON body, which PostgreSQL would answer with a 500. As `params` does, a
+/// form field loses those at its ends first, and a password may hold one. An
+/// uploaded file's bytes may too, and so may a body of a route that takes no
+/// CSRF token: a webhook or an upload reads its bytes itself.
+fn input_refusal(req: http.Request, routes: Routes) -> Option<http.Response> {
+    let exempt = routes.csrf_exempt(req.route_id())
+    if !writes_nul(req.path()) && !writes_nul(req.query()) && (exempt || !body_holds_nul(req)) { return .None }
+    let message = "The request holds a NUL character."
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    .Some(if path.starts_with("/api/") { api_error(400, message) } else { http.Response.text(400, message) })
+}
+
+fn body_holds_nul(req: http.Request) -> bool {
+    let body = req.body_bytes()
+    if body.len() == 0 { return false }
+    let kind = req.header("content-type") ?? ""
+    let boundary = boundary_of(kind)
+    if !boundary.is_empty() {
+        for part in parts(body, boundary) {
+            if part.filename.contains("\0") || part.name.contains("\0") { return true }
+            if !part.filename.is_empty() { continue }
+            if holds_nul(part.name, tidy(part.name, std.text.from_utf8_slice(body[part.from..part.to]) ?? "")) { return true }
+        }
+        return false
+    }
+    let text = std.text.from_utf8_slice(body) ?? return false
+    // JSON can only write one as `\u0000`, whatever the request says it is.
+    // One nested too deeply is for its reader to refuse.
+    if text.contains("\\u0000") {
+        try {
+            check_body_depth(body)?
+            if json_holds_nul(std.json.Value.parse_bytes(body)?) { return true }
+        } catch {
+            std.json.Bad { .. } => {}
+            Abort { .. } => {}
+        }
+    }
+    let form = kind.is_empty() || std.text.ascii_lower_str(kind).starts_with("application/x-www-form-urlencoded")
+    if !form || !writes_nul(body) { return false }
+    for pair in http.Form.parse(text) {
+        if holds_nul(pair.0, tidy(pair.0, pair.1)) { return true }
+    }
+    false
+}
+
+fn json_holds_nul(value: std.json.Value) -> bool {
+    match value {
+        .Str { value: text } => text.contains("\0")
+        .List { items } => {
+            for i in 0..items.len() {
+                if json_holds_nul(items[i]) { return true }
+            }
+            false
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i].contains("\0") { return true }
+                if !keeps_spaces(keys[i]) && json_holds_nul(values[i]) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 /// The query string's values, trimmed as form fields are. It reads nothing from the body.
 pub fn query_params(req: http.Request) -> Params {
     let text = std.text.from_utf8_slice(req.query()) ?? ""
