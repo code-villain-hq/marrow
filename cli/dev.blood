@@ -76,7 +76,7 @@ pub fn dev() needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals
     let running = std.Vec.new_linear<Running>()
     // However this ends, nothing it started is left behind.
     defer {
-        stop_all(mut running)
+        stop_all(mut running, STOP_NS)
         discard(move running)
     }
     std.sys.Stdio.eprintln("dev: building; Ctrl+C stops")
@@ -93,7 +93,7 @@ pub fn dev() needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals
             // Ctrl+C reaches the build too: do not start what was asked to stop.
             if std.sys.Signals.try_recv(signals)? is .Some(_) { break }
             if ready {
-                stop_all(mut running)
+                stop_all(mut running, STOP_NS)
                 std.sys.Fs.rename("$DEV_DIR/next", "$DEV_DIR/app")?
                 running.push_linear(start("server", "serve")?)
                 running.push_linear(start("queue worker", "queue:work")?)
@@ -186,17 +186,67 @@ fn discard(move running: Vec<Running>) needs { std.sys.Process } {
     }
 }
 
-/// Asks each process to end, waits for it, and kills one that does not.
-fn stop_all(mut running: Vec<Running>) needs { std.sys.Process } {
+/// Asks each process to end, waits `grace` for it, and kills one that does not,
+/// with every process below it: a job with a timeout runs as `queue:run`, which
+/// would go on without the worker that times it.
+fn stop_all(mut running: Vec<Running>, grace: u64) needs { std.sys.Process, std.sys.Stdio } {
     loop {
         let process = try { running.pop_linear()? } catch { std.NotFound { .. } => break }
-        let Running { name: _, child } = move process
+        let Running { name, child } = move process
+        let pid = child.pid().to_u64()
         // Not yet waited for, so the id is still this process.
-        let asked: Option<()> = try std.sys.Process.kill(child.pid().to_u64(), 15)
-        if asked is .Some(_) {
-            let _: Option<Option<std.sys.Exit>> = try child.wait_within(STOP_NS)
+        let asked: Option<()> = try std.sys.Process.kill(pid, 15)
+        let ended: bool = if asked is .Some(_) {
+            let status: Option<Option<std.sys.Exit>> = try child.wait_within(grace)
+            status is .Some(.Some(_))
+        } else {
+            false
+        }
+        // Listed while their parents live: afterwards they belong to nobody.
+        let below: Vec<u64> = []
+        if !ended {
+            match descendants(pid) {
+                .Some(found) => below = found
+                .None => std.sys.Stdio.eprintln("dev: `ps` failed, so what the $name started may still be running")
+            }
         }
         // Kills what is still running, and frees the handle either way.
         child.abort()
+        // After the worker, so that it records nothing about its job's end.
+        for started in below {
+            let _: Option<()> = try std.sys.Process.kill(started, 9)
+        }
     }
+}
+
+/// The processes started by `root`, by those, and so on. `.None` when the system
+/// does not list its processes.
+fn descendants(root: u64) -> Option<Vec<u64>> needs { std.sys.Process } {
+    let ps = std.sys.command("ps")
+    std.sys.arg(mut ps, "-A")
+    std.sys.arg(mut ps, "-o")
+    std.sys.arg(mut ps, "pid=,ppid=")
+    ps.stdout = .Capture
+    let listed: Option<std.sys.Output> = try std.sys.Process.run_status(ps)
+    let .Some(output) = listed else { return .None }
+    if !(output.status is .Code { code: 0 }) { return .None }
+    let pairs: Vec<(u64, u64)> = []
+    for line in output.stdout.split("\n") {
+        let words: Vec<u64> = []
+        for word in line.split(" ") {
+            if !word.is_empty() { words.push((std.num.parse_i64(word.clone()) ?? 0).to_u64()) }
+        }
+        if words.len() == 2 { pairs.push((words[0], words[1])) }
+    }
+    let found: Vec<u64> = []
+    let parent = root
+    loop (next: u64 = 0) {
+        for pair in pairs {
+            if pair.1 == parent && pair.0 > 1 { found.push(pair.0) }
+        }
+        if next >= found.len() { break }
+        parent = found[next]
+        continue(next + 1)
+    }
+    .Some(found)
 }

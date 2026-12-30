@@ -65,7 +65,7 @@ In the app's folder, after `blood pkg lock`:
 marrow dev
 ```
 
-It runs the server and `queue:work`, and watches the `.blood` files, `lang/*.json` and `package.lock` (not hidden folders, `public/`, `storage/`, `dist/` or `target/`). After a change it runs `blood check`, then `blood build --dev`, then `migrate` with the new build, and only then restarts both. If one of the three fails, its message is shown and the last good build keeps serving. An error in a test file fails the check too. Ctrl+C stops everything it started.
+It runs the server and `queue:work`, and watches the `.blood` files, `lang/*.json` and `package.lock` (not hidden folders, `public/`, `storage/`, `dist/` or `target/`). After a change it runs `blood check`, then `blood build --dev`, then `migrate` with the new build, and only then restarts both. If one of the three fails, its message is shown and the last good build keeps serving. An error in a test file fails the check too. Ctrl+C stops everything it started. A server or worker still running 10 seconds after being asked to stop is killed, with what it started, such as a job with its own timeout in its `queue:run` process.
 
 Set `APP_KEY` to stay signed in across restarts, and restart `marrow dev` after changing `.env`. Files in `public/` are read as they are. Islands still need `./app build`, the scheduler `blood run -- schedule:work`, and the browser a reload by hand.
 
@@ -812,7 +812,7 @@ The field types are:
 | `str`, `i64` | `unique: "table.column"`, or `"table"` for the column of the field's name |
 | `str`, `i64`, `Vec<str>` | `exists: "table.column"`, or `"table"` by its `id`; on a list, of every item |
 
-`unique` and `exists` need the database, which `from_params` does not use: it notes what to look up, and `validated`, `validated_with` or `errors.check_database()?` does the looking. Until then `errors.is_empty()` is false. A blank value, or one already wrong, is not looked up. To let an edited record keep its value, call `errors.ignore("email", user.id)` in the closure of `validated_with`, with the id of a record you loaded. A condition (`unique_where`) is written there as a call. As with the calls, two requests can both pass before either writes: keep the unique index. Each item of a list with `exists` is one query, so give the list a `max`.
+`unique` and `exists` need the database, which `from_params` does not use: it notes what to look up, and `validated`, `validated_with` or `errors.check_database()?` does the looking. Until then `errors.is_empty()` is false, so after `from_params` of your own call `check_database` before any check that waits for `is_empty`. In a form request's `rules` and in the closure of `validated_with`, which run before the lookups, `is_empty` speaks of the other rules' errors only, and the input is still refused if a lookup then fails. A blank value, or one already wrong, is not looked up. To let an edited record keep its value, call `errors.ignore("email", user.id)` in the closure of `validated_with`, with the id of a record you loaded. A condition (`unique_where`) is written there as a call. As with the calls, two requests can both pass before either writes: keep the unique index. Each item of a list with `exists` is one query, so give the list a `max`.
 
 Other rules are written as calls on `errors`: the `required_*`, `prohibited*`, `present` and `missing` families, the rules against today, `timezone`, `password`, `current_password`, `date_format`, `decimal` and rules of your own.
 
