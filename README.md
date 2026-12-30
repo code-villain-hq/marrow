@@ -151,7 +151,7 @@ Ids are `base` to `base + 9`, writes get `auth`, and `only`/`except` work. The h
 
 ### Precognition
 
-To validate a form while it is being filled in, mark its route with `r.precognitive("signup.store")` and read its input with `marrow.validated` or `validated_with`. A POST, PUT or PATCH with `Precognition: true` (and the CSRF token) then gets 204 with `Precognition-Success: true`, or a 422 of the errors, and the handler goes no further. `Precognition-Validate-Only: email,items.*.name` limits the answer to those fields. A route that is not marked answers such a request 400. **A marked handler that validates some other way would act on it.** `marrow.is_precognitive(req)` lets rules skip costly work. Apps made earlier copy the two `precognition_refusal` calls from `starter/app.blood`.
+To validate a form while it is being filled in, mark its route with `r.precognitive("signup.store")` and read its input with `marrow.validated` or `validated_with` (the `store` and `update` handlers of `make:resource` already stop before saving or storing a file). A POST, PUT or PATCH with `Precognition: true` (and the CSRF token) then gets 204 with `Precognition-Success: true`, or a 422 of the errors, and the handler goes no further. `Precognition-Validate-Only: email,items.*.name` limits the answer to those fields. A route that is not marked answers such a request 400. **A marked hand-written handler that validates some other way would act on it**, unless it returns `marrow.precognition_answer` first. `marrow.is_precognitive(req)` lets rules skip costly work. Apps made earlier copy the two `precognition_refusal` calls from `starter/app.blood`.
 
 ### Middleware parameters and after-middleware
 
