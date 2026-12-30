@@ -29,3 +29,76 @@ test "dispatch_or_run queues, or runs at once on the sync connection" {
         }
     }
 }
+
+/// A handler that does what the job's payload says.
+fn sync_job(job: Job) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error } {
+    if job.payload == "id" { return .Some("${job.id}") }
+    if job.payload == "fail" { fail_job_now(job, "no such report")? }
+    if job.payload == "fail and break" {
+        fail_job_now(job, "gone")?
+        return .Some("broke")
+    }
+    if job.payload == "release" { release_job(job, 30)? }
+    if job.payload == "delete" { delete_job(job)? }
+    if job.payload == "overlap" { return through(job, [without_overlapping("report")], || .Some("ran"))? }
+    if job.payload == "nest" {
+        fail_job_now(job, "outer")?
+        assert sync_reason("nothing")? == ""
+    }
+    .None
+}
+
+/// Why a sync run of `sync_job` failed; "" when it did not.
+fn sync_reason(payload: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error } {
+    try {
+        dispatch_or_run<sql.Error>("report", payload, { job => sync_job(job)? })?
+        ""
+    } catch {
+        SyncJobFailed { reason, .. } => reason.clone()
+        _ => ?
+    }
+}
+
+fn connection_asked() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM cache WHERE substr(key, 1, 11) = 'marrow_job:' AND key <> 'marrow_job:sync_id'".scalar<i64>()?
+}
+
+test "a sync job that asks to be failed is SyncJobFailed and leaves no request" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("QUEUE_CONNECTION", "sync")])?) } {
+        let _ = migrate(queue_tables())?
+        assert sync_reason("fail")? == "no such report"
+        // It wins over the error the handler returns.
+        assert sync_reason("fail and break")? == "gone"
+        assert connection_asked()? == 0
+    }
+}
+
+test "a sync job released, deleted or stopped by middleware is a successful dispatch" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("QUEUE_CONNECTION", "sync")])?) } {
+        let _ = migrate(queue_tables())?
+        assert sync_reason("release")? == ""
+        assert sync_reason("delete")? == ""
+        assert take_lock("job:report", "another", 60)?
+        assert sync_reason("overlap")? == ""
+        assert connection_asked()? == 0
+        assert connection_waiting()? == 0
+    }
+}
+
+test "each sync run has its own negative id" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("QUEUE_CONNECTION", "sync")])?) } {
+        let _ = migrate(queue_tables())?
+        let first = sync_reason("id")?
+        let second = sync_reason("id")?
+        assert first.starts_with("-") && second.starts_with("-")
+        assert first != second
+        // So a run inside another takes none of the outer run's requests.
+        assert sync_reason("nest")? == "outer"
+    }
+}
+
+test "a sync job runs without the cache table" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("QUEUE_CONNECTION", "sync")])?) } {
+        assert sync_reason("nothing")? == ""
+    }
+}
