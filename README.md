@@ -843,7 +843,9 @@ marrow.island_with("counter", state, ui.counter(state), .{ load: .Visible })   /
 
 **`wasm-ld`.** Building an island needs it; an app without `islands/` does not. It comes with LLVM (`brew install lld`, `apt install lld`), and rustup ships one at `~/.rustup/toolchains/<host>/lib/rustlib/<target>/bin/gcc-ld/wasm-ld`. When it is not on `PATH`, set `BLOOD_WASM_LD` to it. Marrow downloads nothing. A build that is refused says why on stderr, such as an island that did not compile.
 
-**Options** of `island_with`: `load` (`.Load`, `.Idle` or `.Visible`), `subscribe` and `events` (broadcasting), `resync`, `tick_ms`.
+**Options** of `island_with`: `load` (`.Load`, `.Idle` or `.Visible`), `subscribe` and `events` (broadcasting), `resync`, `tick_ms`. `resync` is a path the loader fetches each time the stream opens, the first time too, so that nothing sent while it was closed is missed. Its answer can arrive after newer events, so number your changes. [examples/emoji-grid](examples/emoji-grid) is a whole app built this way: a grid everyone shares and sees change live.
+
+An app's `public/islands.js` is written once. Copies made before `resync` was fetched on the first open keep the old behaviour: delete the file and write it again with `make:island` (or copy the one in the example) if you have not changed it.
 
 **What the island exports.** `island_mount(island, props) -> handle`; `island_event(island, handle, msg, value)` for a click, typing, a change or a form submit on an element with `data-msg="n"` (`value` is the control's value, the form's fields, or `data-arg`); and, when wanted, `island_receive(island, handle, name, data)` for everything that arrives from outside:
 

@@ -1,0 +1,80 @@
+namespace emoji_grid
+
+/// Changes one visitor may make, and all visitors together, in `WINDOW`
+/// seconds. A visitor who drops the cookie gets a new allowance, which is what
+/// the second bound is for.
+const EACH: i64 = 20
+const EVERYONE: i64 = 300
+const WINDOW: i64 = 10
+
+@derive(sql.Row)
+struct Stored {
+    pos: i64
+    emoji: i64
+    rev: i64
+}
+
+/// Every cell that was ever set.
+pub fn snapshot() -> grid_ui.Snapshot needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT pos, emoji, rev FROM cells ORDER BY pos".query_as<Stored>()?
+    let cells: Vec<grid_ui.Cell> = []
+    for row in rows { cells.push(grid_ui.Cell { pos: row.pos.to_u64(), e: row.emoji.to_u64(), r: row.rev }) }
+    grid_ui.Snapshot { cells }
+}
+
+/// Puts emoji `e` in cell `pos` and tells every open page, both or neither.
+pub fn set_cell(pos: u64, e: u64) -> grid_ui.Cell needs { sql.Db, std.sys.Clock } fails { sql.Error, marrow.BroadcastRefused } {
+    sql.tx_write(|mut tx: sql.Tx| -> grid_ui.Cell {
+        provide { sql.InTx(tx.id()) } {
+            let at = pos.to_i64()
+            let emoji = e.to_i64()
+            let rev = sql"SELECT COALESCE(MAX(rev), 0) + 1 FROM cells".scalar<i64>()?
+            let _ = sql"INSERT INTO cells(pos, emoji, rev) VALUES($at, $emoji, $rev) ON CONFLICT(pos) DO UPDATE SET emoji = excluded.emoji, rev = excluded.rev".exec()?
+            let cell = grid_ui.Cell { pos, e, r: rev }
+            marrow.broadcast("grid", "cell", std.json.encode(cell))?
+            cell
+        }
+    })?
+}
+
+/// `GET /grid`.
+pub fn show_grid() -> http.Response needs { sql.Db } fails { sql.Error } {
+    json(200, std.json.encode(snapshot()?))
+}
+
+/// `POST /cells` with `pos` and `e`, form encoded.
+pub fn store_cell(req: http.Request, session: marrow.Session) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, marrow.BroadcastRefused } {
+    let fields = marrow.params(req)
+    let pos: Option<u64> = try std.num.parse_u64(fields.text("pos"))
+    let e: Option<u64> = try std.num.parse_u64(fields.text("e"))
+    let .Some(at) = pos else { return json(422, "{}") }
+    let .Some(emoji) = e else { return json(422, "{}") }
+    if at >= grid_ui.CELLS || emoji > grid_ui.palette().len() { return json(422, "{}") }
+    // A short prefix of the session's CSRF token tells visitors apart without
+    // keeping the token itself.
+    let token = session.token()
+    let who = token[0..std.num.min(token.len(), 16)].clone()
+    if marrow.too_many("cells:$who", EACH, WINDOW)? || marrow.too_many("cells", EVERYONE, WINDOW)? {
+        return json(429, "{}").with_header("Retry-After", "$WINDOW")
+    }
+    json(200, std.json.encode(set_cell(at, emoji)?))
+}
+
+fn json(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_header("Content-Type", "application/json").with_header("Cache-Control", "no-store")
+}
+
+/// `GET /`: the grid as it is now, which the island then keeps up to date.
+pub fn home() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let saved = snapshot()?
+    let fallback = grid_ui.board(grid_ui.grid(grid_ui.Snapshot { cells: saved.cells.clone() }))
+    let live = marrow.island_with("grid", saved, fallback, .{ subscribe: "grid", events: ["cell"], resync: "/grid" })
+    let body = html"""
+        <main>
+        <h1>Emoji grid</h1>
+        <p>Pick an emoji, then click a cell. Everyone here sees it. This needs JavaScript.</p>
+        $live
+        </main>
+        """
+    marrow.page(200, "Emoji grid", body)
+}

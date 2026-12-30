@@ -48,7 +48,7 @@ The behaviour was compared from Laravel's documentation, much of it from page su
 | Head metadata | Partial | title, description, canonical, Open Graph, Twitter cards, robots and JSON-LD on `Meta` and `PublicPage`; preload hints are added by themselves; title template, icon and feed links; no site-wide defaults or resolving of relative image paths |
 | Cache headers middleware | Done | `cache_headers` per route with ETag; stricter than Laravel: never for a request with a session cookie or token; kept responses `Vary` on `Accept-Language` |
 | Prerendering, page cache and parts (not in Laravel Rust) | Partial | fixed and data pages rendered at `build`, rebuilt when their tables change; shared, personal and lazy parts; no background re-rendering, one cache per process |
-| Islands (not in Laravel Rust) | Partial | `marrow make:island`, Blood compiled to WebAssembly; one view for server and browser; sends requests and hears broadcasts; patches by position, and none starts inside a lazy part |
+| Islands (not in Laravel Rust) | Partial | `marrow make:island`, Blood compiled to WebAssembly; one view for server and browser; sends requests and hears broadcasts, fetching its `resync` path whenever the stream opens (examples/emoji-grid); patches by position, and none starts inside a lazy part |
 | Inertia | No | skipped: needs your decision on a JavaScript framework and build tool |
 
 ## Digging deeper
