@@ -501,6 +501,7 @@ Both are opt-in: an app keeps working as it is, and its `main.blood` goes on ref
 
 - For `marrow.set_input` and `marrow.set_header` in route middleware: give `run` in `http/middleware/app.blood`, `dispatch` in `routes/web.blood` and `handle` and `dispatch` in `routes/api.blood` `mut req: http.Request`, pass `mut req` to them (in `app.blood` too), and copy the `marrow.received` and `marrow.restore` lines at the top of each `dispatch` from `starter/`.
 - For `queue:work --concurrency` and `--connection`: copy `queue_process`, `beside`, `queued`, `work`, `work_next`, `work_lanes`, `lane_with`, `lane` and `run_job`, and the `queue:work` and `queue:run` branches, from `starter/main.blood`. Add `marrow.Connections` where `blood check` asks and `crypto.Crypto` to `run_console`, `observed_console` and `console`.
+- For a worker that waits out a busy database: copy `open_pool`, `busy_wait`, `work_next`, `lane`, the `open_url` and `sqlite.Open` calls in `main` and `queue_process` from `starter/main.blood`; add `Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }` to `package.blood`, remove the `Grant` with `via: ["sql.pg", "pg"]` from `workspace.blood`, and run `blood pkg lock`.
 
 ## A group's `/` route
 

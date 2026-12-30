@@ -836,13 +836,13 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
             return
         }
         if marrow.postgres_url()? is .Some(url) {
-            let pool = sql.pg.Pool.open_url(url)?
+            let pool = open_pool(url, marrow.lanes_asked(std.os.args()))?
             defer sql.pg.Pool.close(move pool)
             provide { sql.pg.Pooled(pool), marrow.Postgres } { run_console(command)? }
             return
         }
         marrow.note_new_database(marrow.setting("DB_PATH", "app.db"))
-        provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{}) } { run_console(command)? }
+        provide { sql.sqlite.Open(marrow.setting("DB_PATH", "app.db"), .{ busy_ms: busy_wait(command) }) } { run_console(command)? }
     }
 }
 
@@ -1258,6 +1258,19 @@ fn scheduled_failed(mut run: marrow.ScheduleRun, task: marrow.Task) -> bool need
     }
 }
 
+/// A PostgreSQL pool with room for `lanes` jobs at once.
+fn open_pool(url: str, lanes: i64) -> sql.pg.Pool fails { sql.Error } {
+    let server = try { pg.Config.from_url(url)? } catch { _ => fail sql.Error.Usage }
+    let config = sql.pg.PoolConfig.from_pg(server)
+    config.max_size = marrow.lane_pool_size(lanes)
+    sql.pg.Pool.open(config)?
+}
+
+/// How long a command waits for another's write to SQLite, in milliseconds.
+fn busy_wait(command: str) -> u64 {
+    if command.starts_with("queue:") { marrow.WORKER_BUSY_MS } else { sql.sqlite.DEFAULT_BUSY_TIMEOUT_MS }
+}
+
 /// `queue:work`, or with `id` above 0 the one job of `queue:run`. The queue is
 /// that of the database in use, or of the connection named (see README, "More
 /// than one database"); jobs run on the database in use either way.
@@ -1271,11 +1284,11 @@ fn queue_process(connection: str, mut worker: marrow.Worker, id: i64) needs { sq
             }
             let other = marrow.named_connection(connection)?
             if other.postgres {
-                let pool = sql.pg.Pool.open_url(other.target)?
+                let pool = open_pool(other.target, worker.concurrency)?
                 defer sql.pg.Pool.close(move pool)
                 provide { sql.pg.Pooled(pool), marrow.Postgres } { beside(connection, mut worker, id)? }
             } else {
-                provide { sql.sqlite.Open(other.target, .{}) } { beside(connection, mut worker, id)? }
+                provide { sql.sqlite.Open(other.target, .{ busy_ms: marrow.WORKER_BUSY_MS }) } { beside(connection, mut worker, id)? }
             }
         }
     }
@@ -1334,7 +1347,11 @@ fn work_next(worker: marrow.Worker, log: marrow.LogOptions) -> bool needs { sql.
     let lost: Vec<marrow.JobEvent> = []
     provide { marrow.On(worker.connection) } {
         next = marrow.reserve_from(worker.queues.clone())?
-        lost = marrow.unrun_failures()?
+        // Not worth the job just reserved: what is not read now is read next time.
+        match try marrow.unrun_failures() {
+            .Ok(found) => lost = found
+            .Err(_) => {}
+        }
     }
     for event in lost {
         provide { marrow.Logger(log, marrow.LogContext { id: "job-${event.id}" }), errors.Reporter } {
@@ -1399,15 +1416,36 @@ fn lane_with(vars: Vec<(str, str)>, worker: marrow.Worker, lanes: marrow.Lanes, 
 }
 
 fn lane(worker: marrow.Worker, lanes: marrow.Lanes, restarts: str, log: marrow.LogOptions) needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+    // Said once, however long it lasts.
+    let said = false
     while !lanes.stopped() {
         marrow.export_telemetry(log)
         // `max_time`; `max_jobs` is counted by the lanes together.
-        if worker.is_spent() || marrow.restart_signal()? != restarts || !lanes.claim() { break }
-        if work_next(worker, log)? {
+        if worker.is_spent() || !lanes.claim() { break }
+        let restarted = false
+        let ran = false
+        // Another job's write, or a pool with no connection free, which pass.
+        let blocked = false
+        try {
+            restarted = marrow.restart_signal()? != restarts
+            if !restarted { ran = work_next(worker, log)? }
+        } catch {
+            sql.Error.Busy => blocked = true
+            sql.Error.Timeout => blocked = true
+            _ => ?
+        }
+        if ran {
             lanes.ran()
             continue()
         }
         lanes.put_back()
+        if restarted { break }
+        if blocked {
+            if !said { std.sys.Stdio.eprintln("the database is busy: a lane waits for it") }
+            said = true
+            lanes.wait(1_000_000_000)
+            continue()
+        }
         // A job another lane still runs may queue more.
         if worker.stop_when_empty && !lanes.busy() { break }
         lanes.wait(if worker.stop_when_empty { 100_000_000 } else { worker.idle_ns() })
@@ -1450,6 +1488,7 @@ fn run_job(job: marrow.Job) needs { sql.Db, marrow.Connections, std.sys.Env, std
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "html", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "crypto", source: .Blood }
@@ -1981,7 +2020,6 @@ test "the home page is served from memory, with each visitor's own menu and mess
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
         Grant { source: .Blood, via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }
-        Grant { source: .Blood, via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
     ]
 }
 "## },
@@ -4909,11 +4947,11 @@ fn token_sign_in(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEv
     // Shares the sign-in page's limits, so this is no second place to guess.
     let field = sign_in_field(config)
     if client_limited(req, config, "login", CLIENT_LOGINS)? {
-        let login = try { read_token_request(req.body_bytes(), field)?.email } catch { std.json.Bad { .. } => "(unreadable)" }
+        let login = try { read_token_request(json_bytes(req), field)?.email } catch { std.json.Bad { .. } => "(unreadable)" }
         heard.push(AuthEvent.LoginThrottled { login })
         return api_error(429, "too many attempts")
     }
-    let input = try { read_token_request(req.body_bytes(), field)? } catch {
+    let input = try { read_token_request(json_bytes(req), field)? } catch {
         std.json.Bad { .. } => return api_error(400, "send JSON with $field, password and device_name")
     }
     let errors = Errors.new()
@@ -24371,7 +24409,7 @@ struct Read<T> {
 
 priv fn read_request<T: Input + FormRequest>(req: http.Request, session: Session) -> Read<T> needs { sql.Db } fails { sql.Error, Abort } {
     if !FormRequest.authorize<T>(current_user(session)?) { fail Abort { status: 403 } }
-    let input = if (req.header("content-type") ?? "").contains("json") { nested_json_params(req)? } else { params(req) }
+    let input = if body_kind_of(req) is .Json { nested_json_params(req)? } else { params(req) }
     if input.pairs.len() > MAX_PAIRS { fail Abort { status: 413 } }
     let errors = Errors.new()
     FormRequest.prepare<T>(mut errors)
@@ -24430,8 +24468,8 @@ fn kept_fields(p: Params, hidden: Vec<str>) -> Vec<str> {
 /// as in `json_params`. A key with `[` or `]`, a name over 512 bytes, or more than
 /// 16 levels, is a 422. More than 10,000 fields, or a megabyte of names, is a 413.
 pub fn nested_json_params(req: http.Request) -> Params fails { Abort } {
-    check_body_depth(req.body_bytes())?
-    let value = try { std.json.Value.parse_bytes(req.body_bytes())? } catch {
+    check_body_depth(json_bytes(req))?
+    let value = try { std.json.Value.parse_bytes(json_bytes(req))? } catch {
         std.json.Bad { .. } => fail Abort { status: 400, message: "The body is not valid JSON." }
     }
     let out = Flat { pairs: [], name_bytes: 0 }
@@ -24873,8 +24911,8 @@ pub fn Params.all(p: Params, key: str) -> Vec<str> {
 /// is not optional keeps the empty text. One nested more than 64 levels deep
 /// is a 422, as it is for `json_params` and a form request.
 pub fn json_body<T: std.Json>(req: http.Request) -> T fails { Abort } {
-    check_body_depth(req.body_bytes())?
-    let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    check_body_depth(json_bytes(req))?
+    let text = std.text.from_utf8_slice(json_bytes(req)) ?? ""
     if nulled<T>(text) is .Some(found) { return found }
     try { std.json.decode<T>(text)? } catch {
         std.json.Bad { field, expected, .. } => {
@@ -24900,8 +24938,8 @@ pub fn json_params(req: http.Request) -> Params fails { Abort } { json_params_wi
 /// is given as its text, with every digit of its numbers. `null` and `""` still
 /// read as a field left empty.
 pub fn json_params_with(req: http.Request, documents: [str]) -> Params fails { Abort } {
-    check_body_depth(req.body_bytes())?
-    let value = try { std.json.Value.parse_bytes(req.body_bytes())? } catch {
+    check_body_depth(json_bytes(req))?
+    let value = try { std.json.Value.parse_bytes(json_bytes(req))? } catch {
         std.json.Bad { .. } => fail Abort { status: 400, message: "The body is not valid JSON." }
     }
     let pairs: Vec<(str, str)> = []
@@ -25942,27 +25980,60 @@ fn tidy(name: str, value: str) -> str {
     if keeps_spaces(name) { value.clone() } else { trim_input(value) }
 }
 
+/// How a request's body is read. Every reader of input, and `set_input`, asks
+/// this, so that no header can make them read different things.
+enum BodyKind {
+    /// `multipart/form-data`, with its boundary.
+    Multipart(str)
+    Json
+    /// Everything else, as `application/x-www-form-urlencoded`.
+    Form
+}
+
+/// The kind of a body sent with the `Content-Type` `kind`. One that starts as a
+/// JSON object or list is JSON whatever it says it is, as `curl -d` sends it.
+fn body_kind(kind: str, body: [u8]) -> BodyKind {
+    let boundary = boundary_of(kind)
+    if !boundary.is_empty() { return .Multipart(boundary) }
+    let media = std.text.ascii_lower_str((kind.split(";").get_cloned(0) ?? "").trim())
+    if media.ends_with("/json") || media.ends_with("+json") { return .Json }
+    // Past a byte-order mark and the space JSON allows.
+    let at: u64 = if body.len() >= 3 && body[0] == 0xef && body[1] == 0xbb && body[2] == 0xbf { 3 } else { 0 }
+    while at < body.len() && (body[at] == ' ' || body[at] == '\t' || body[at] == '\r' || body[at] == '\n') { at += 1 }
+    if at < body.len() && (body[at] == '{' || body[at] == '[') { .Json } else { .Form }
+}
+
+fn body_kind_of(req: http.Request) -> BodyKind { body_kind(req.header("content-type") ?? "", req.body_bytes()) }
+
+/// The body as JSON readers see it: nothing of a multipart one.
+fn json_bytes(req: http.Request) -> [u8] from { req } {
+    if boundary_of(req.header("content-type") ?? "").is_empty() { req.body_bytes() } else { b"" }
+}
+
 /// Reads a form body, trimming every field but `password`,
-/// `password_confirmation` and `current_password`, in a group too. A body that is not UTF-8 reads as an empty form.
+/// `password_confirmation` and `current_password`, in a group too. A body that is
+/// not UTF-8 reads as an empty form, as does a JSON one (see `json_params`).
 /// Fields after the first 10,000 are dropped (a form request answers 413).
 pub fn params(req: http.Request) -> Params {
-    let boundary = boundary_of(req.header("content-type") ?? "")
-    if !boundary.is_empty() {
-        let raw = req.body_bytes()
-        let pairs: Vec<(str, str)> = []
-        for part in parts(raw, boundary) {
-            if !part.filename.is_empty() { continue }
-            // One more than the limit, so that a form request can tell.
-            if pairs.len() > MAX_PAIRS { break }
-            add_field(mut pairs, part.name, std.text.from_utf8_slice(raw[part.from..part.to]) ?? "")
-        }
-        return Params { pairs }
-    }
-    let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
     let pairs: Vec<(str, str)> = []
-    for pair in http.Form.parse(body) {
-        if pairs.len() > MAX_PAIRS { break }
-        add_field(mut pairs, pair.0, pair.1)
+    match body_kind_of(req) {
+        .Multipart(boundary) => {
+            let raw = req.body_bytes()
+            for part in parts(raw, boundary) {
+                if !part.filename.is_empty() { continue }
+                // One more than the limit, so that a form request can tell.
+                if pairs.len() > MAX_PAIRS { break }
+                add_field(mut pairs, part.name, std.text.from_utf8_slice(raw[part.from..part.to]) ?? "")
+            }
+        }
+        .Form => {
+            let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            for pair in http.Form.parse(body) {
+                if pairs.len() > MAX_PAIRS { break }
+                add_field(mut pairs, pair.0, pair.1)
+            }
+        }
+        .Json => {}
     }
     Params { pairs }
 }
@@ -27471,78 +27542,94 @@ fn header_is(line: [u8], name: str) -> bool {
 /// Sets the input `field`, as `params`, `query_params`, `json_params` and form
 /// requests read it: in the form or JSON body and in the query where it was
 /// sent, and otherwise in the query of a GET or HEAD and the body of anything
-/// else. A list sent as `field[]` or `field[0]` becomes the one value.
+/// else. A list or group sent as `field[..]` becomes the one value.
+///
+/// A body that is changed is written anew from what was read of it,
+/// so nothing those readers did not see is left in it. A signature over the body
+/// no longer fits.
 pub fn set_input(mut req: http.Request, field: str, value: str) { write_input(mut req, field, .Some(value.clone())) }
 
-/// Removes the input `field` from the body and the query. An uploaded file of
-/// that name is left.
+/// Removes the input `field`, and every `field[..]`, from the body and the query.
+/// An uploaded file of that name is left. A JSON body that cannot be read is
+/// replaced by one that no reader accepts.
 pub fn remove_input(mut req: http.Request, field: str) { write_input(mut req, field, .None) }
 
 fn write_input(mut req: http.Request, field: str, value: Option<str>) {
     let query = std.text.from_utf8_slice(req.query()) ?? ""
-    let in_query = encoded_has(query, field)
+    let sent = http.Form.parse(query)
+    let in_query = names_field(sent, field)
     let kind = req.header("content-type") ?? ""
-    let boundary = boundary_of(kind)
     let reads = req.method() == .Get || req.method() == .Head
-    let body_taken = false
-    if !boundary.is_empty() {
-        body_taken = write_multipart(mut req, boundary, field, value, !reads && !in_query)
-    } else if kind.contains("json") && !req.body_bytes().is_empty() {
-        body_taken = write_json(mut req, field, value, !in_query)
-    } else {
-        let form = kind.starts_with("application/x-www-form-urlencoded")
-        let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
-        let add = !reads && !in_query && (form || body.is_empty())
-        if (form && encoded_has(body, field)) || add {
-            if value.is_some() && !form { set_header(mut req, "Content-Type", "application/x-www-form-urlencoded") }
-            write_body(mut req, encoded_with(body, field, value, add))
-            body_taken = true
+    let add = !reads && !in_query
+    let body_taken = match body_kind(kind, req.body_bytes()) {
+        .Multipart(boundary) => write_multipart(mut req, boundary, field, value, add)
+        .Json => if !req.body_bytes().is_empty() {
+            write_json(mut req, field, value, !in_query)
+        } else if add && value is .Some(text) {
+            write_body(mut req, "{${quoted_json(field)}:${quoted_json(text)}}")
+            true
+        } else {
+            false
         }
+        .Form => write_form(mut req, kind, field, value, add)
     }
     if in_query || (value.is_some() && !body_taken) {
-        write_query(mut req, encoded_with(query, field, value, !in_query))
+        write_query(mut req, encoded(replaced(sent, field, value, !in_query)))
     }
 }
 
-fn pair_name(pair: str) -> str {
-    let parsed = http.Form.parse(pair)
-    for found in parsed { return found.0.clone() }
-    ""
+/// Whether a reader of `field` may take the pair called `name`: `field` itself,
+/// a list `field[]` or `field[0]`, or a group `field[key]`.
+fn covers(name: str, field: str) -> bool {
+    name == field || (name.len() > field.len() && name.starts_with(field) && name.byte(field.len()) == '[')
 }
 
-fn encoded_has(encoded: str, field: str) -> bool {
-    for pair in encoded.split("&") {
-        if !pair.is_empty() && item_of(pair_name(pair), field) { return true }
+fn names_field(pairs: Vec<(str, str)>, field: str) -> bool {
+    for pair in pairs {
+        if covers(pair.0, field) { return true }
     }
     false
 }
 
-/// The query or form body with `field` replaced by the one value, where it
-/// first stood, or at the end with `add`; every other pair as it was sent.
-fn encoded_with(encoded: str, field: str, value: Option<str>, add: bool) -> str {
-    let out: Vec<str> = []
+/// The pairs with `field` replaced by the one value, where it first stood, or at
+/// the end with `add`.
+fn replaced(pairs: Vec<(str, str)>, field: str, value: Option<str>, add: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
     let placed = false
-    for pair in encoded.split("&") {
-        if pair.is_empty() { continue() }
-        if !item_of(pair_name(pair), field) {
-            out.push(pair.clone())
+    for pair in pairs {
+        if !covers(pair.0, field) {
+            out.push((pair.0.clone(), pair.1.clone()))
             continue()
         }
         if !placed && value is .Some(text) {
-            out.push(encoded_pair(field, text))
+            out.push((field.clone(), text.clone()))
             placed = true
         }
     }
-    if !placed && add && value is .Some(text) { out.push(encoded_pair(field, text)) }
-    std.text.join(out, "&")
+    if !placed && add && value is .Some(text) { out.push((field.clone(), text.clone())) }
+    out
 }
 
-fn encoded_pair(name: str, value: str) -> str {
+fn encoded(pairs: Vec<(str, str)>) -> str {
     let out = ""
-    std.url.encode_form(mut out, name)
-    out.push("=")
-    std.url.encode_form(mut out, value)
+    for i in 0..pairs.len() {
+        if i > 0 { out.push("&") }
+        std.url.encode_form(mut out, pairs[i].0)
+        out.push("=")
+        std.url.encode_form(mut out, pairs[i].1)
+    }
     out
+}
+
+fn write_form(mut req: http.Request, kind: str, field: str, value: Option<str>, add: bool) -> bool {
+    let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    let form = std.text.ascii_lower_str(kind).starts_with("application/x-www-form-urlencoded")
+    let pairs = http.Form.parse(body)
+    let adds = add && (form || body.is_empty())
+    if !names_field(pairs, field) && !(adds && value.is_some()) { return false }
+    if value.is_some() && !form { set_header(mut req, "Content-Type", "application/x-www-form-urlencoded") }
+    write_body(mut req, encoded(replaced(pairs, field, value, adds)))
+    true
 }
 
 fn write_query(mut req: http.Request, query: str) {
@@ -27566,107 +27653,168 @@ fn write_body_bytes(mut req: http.Request, body: [u8]) {
     req.head.content_length = body.len()
 }
 
-/// A JSON object with the field set or removed; numbers keep every digit.
-/// A body that is not an object is left for the handler to refuse.
-fn write_json(mut req: http.Request, field: str, value: Option<str>, add: bool) -> bool {
-    let parsed: Option<std.json.Value> = try std.json.Value.parse_bytes(req.body_bytes())
-    let .Some(object) = parsed else { return false }
-    let .Object { keys, values } = object else { return false }
-    let out = std.bytes.Bytes.new()
-    out.push_str("{")
-    let written: u64 = 0
-    let found = false
-    for i in 0..keys.len() {
-        let kept: Option<str> = if keys[i] != field {
-            .Some(std.json.Value.encode(values[i].clone()))
-        } else {
-            found = true
-            match value {
-                .Some(text) => .Some(quoted_json(text))
-                .None => .None
+/// What `edit_json` is doing to a document, and whether it met the field.
+struct InputEdit {
+    field: str
+    value: Option<str>
+    found: bool = false
+    placed: bool = false
+}
+
+/// The value to stand where the field stood, the first time only.
+fn InputEdit.take(mut e: InputEdit) -> Option<std.json.Value> {
+    e.found = true
+    if e.placed { return .None }
+    let .Some(text) = e.value else { return .None }
+    let made = text.clone()
+    e.placed = true
+    .Some(std.json.Value.Str { value: made })
+}
+
+/// The document without the field, at any depth, under the names
+/// `nested_json_params` gives: `user[role]`, `tags[0]`. An item taken from a
+/// list leaves `null`, so that the others keep their places.
+fn edit_json(move value: std.json.Value, prefix: Option<str>, mut edit: InputEdit) -> std.json.Value {
+    match move value {
+        .Object { keys, values } => {
+            let names = std.buf.new<str>()
+            let kept = std.buf.new<std.json.Value>()
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let name = match prefix {
+                    .Some(above) => "$above[$key]"
+                    .None => key.clone()
+                }
+                let child = std.mem.replace(mut values[i], .Null)
+                if !covers(name, edit.field) {
+                    names.push(key)
+                    kept.push(edit_json(move child, .Some(name), mut edit))
+                } else if edit.take() is .Some(made) {
+                    // A key such as `role[]` at the top becomes `role`.
+                    names.push(if prefix.is_none() { edit.field.clone() } else { key })
+                    kept.push(made)
+                }
             }
+            .Object { keys: names, values: kept }
         }
-        let .Some(encoded) = kept else { continue() }
-        if written > 0 { out.push_str(",") }
-        out.push_str(quoted_json(keys[i]))
-        out.push_str(":")
-        out.push_str(encoded)
-        written += 1
+        .List { items } => {
+            for i in 0..items.len() {
+                let name = match prefix {
+                    .Some(above) => "$above[$i]"
+                    .None => "[$i]"
+                }
+                let child = std.mem.replace(mut items[i], .Null)
+                items[i] = if !covers(name, edit.field) {
+                    edit_json(move child, .Some(name), mut edit)
+                } else {
+                    edit.take() ?? .Null
+                }
+            }
+            .List { items }
+        }
+        other => other
     }
-    let added = !found && add && value.is_some()
-    if added && value is .Some(text) {
-        if written > 0 { out.push_str(",") }
-        out.push_str(quoted_json(field))
-        out.push_str(":")
-        out.push_str(quoted_json(text))
+}
+
+/// A JSON body with the field set or removed, written anew; numbers keep every
+/// digit. One that cannot be read becomes one that no reader accepts, since some
+/// readers stop before its end.
+fn write_json(mut req: http.Request, field: str, value: Option<str>, add: bool) -> bool {
+    let deep = try {
+        check_body_depth(req.body_bytes())?
+        false
+    } catch { Abort {} => true }
+    if deep {
+        // Refused as the original was.
+        let open = ""
+        for _ in 0u64..=MAX_BODY_DEPTH { open.push("[") }
+        write_body(mut req, open)
+        return true
     }
-    out.push_str("}")
-    if found || added { write_body_bytes(mut req, out.view_of()) }
-    found || added
+    let parsed: Option<std.json.Value> = try std.json.Value.parse_bytes(req.body_bytes())
+    let .Some(document) = parsed else {
+        write_body(mut req, "{")
+        return true
+    }
+    let is_object = if document is .Object { .. } { true } else { false }
+    let edit = InputEdit { field: field.clone(), value: value.clone() }
+    let made = edit_json(move document, .None, mut edit)
+    let added = is_object && !edit.found && add && value.is_some()
+    let whole = match move made {
+        .Object { keys, values } => {
+            if added && value is .Some(text) {
+                keys.push(field.clone())
+                values.push(std.json.Value.Str { value: text.clone() })
+            }
+            std.json.Value.Object { keys, values }
+        }
+        other => other
+    }
+    write_body(mut req, std.json.Value.encode(whole))
+    edit.found || added
 }
 
 fn quoted_json(text: str) -> str { std.json.encode<str>(text.clone()) }
 
-/// A multipart body without the field's text parts, and with the new value
-/// where the first stood, or before the end with `add`.
+/// A multipart body written anew from its parts, without the field's text parts
+/// and with the new value where the first stood, or at the end with `add`. Its
+/// boundary is one that nothing in it holds, so a value cannot add a part.
 fn write_multipart(mut req: http.Request, boundary: str, field: str, value: Option<str>, add: bool) -> bool {
     let body: [u8] = req.body_bytes()
-    let mark: str = "--$boundary"
+    let used = Set.new<str>()
+    note_boundaries(body, mut used)
+    if value is .Some(text) { note_boundaries(std.bytes.of_str(text).view_of(), mut used) }
+    let n: u64 = 0
+    while used.contains("$n") { n += 1 }
+    let fresh = "marrow-$n-end"
     let out = std.bytes.Bytes.new()
-    let copied: u64 = 0
+    let name = field.replace("\"", "").replace("\r", "").replace("\n", "")
     let found = false
-    let end: u64 = 0
     for part in parts(body, boundary) {
-        end = part.to + 2
-        if !part.filename.is_empty() || !item_of(part.name, field) { continue() }
-        let start = last_delimiter(body, mark, part.from)
-        out.push_bytes(body[copied..start])
-        copied = part.to + 2
-        if !found && value is .Some(text) { push_part(mut out, mark, field, text) }
+        if !part.filename.is_empty() || !covers(part.name, field) {
+            push_part(mut out, fresh, part.name, part.filename, body[part.from..part.to])
+            continue()
+        }
+        if !found && value is .Some(text) { push_part(mut out, fresh, name, "", std.bytes.of_str(text).view_of()) }
         found = true
     }
     let added = !found && add && value.is_some()
-    if !found && !added { return false }
-    if added && value is .Some(text) {
-        out.push_bytes(body[copied..end])
-        copied = end
-        push_part(mut out, mark, field, text)
-    }
-    out.push_bytes(body[copied..body.len()])
-    if end == 0 {
-        // No part to stand before: the body is made anew.
-        out.clear()
-        if value is .Some(text) { push_part(mut out, mark, field, text) }
-        out.push_str(mark)
-        out.push_str("--\r\n")
-    }
+    if added && value is .Some(text) { push_part(mut out, fresh, name, "", std.bytes.of_str(text).view_of()) }
+    out.push_str("--$fresh--\r\n")
+    set_header(mut req, "Content-Type", "multipart/form-data; boundary=$fresh")
     write_body_bytes(mut req, out.view_of())
-    true
+    found || added
 }
 
-fn push_part(mut out: std.bytes.Bytes, mark: str, field: str, value: str) {
-    out.push_str(mark)
-    out.push_str("\r\nContent-Disposition: form-data; name=\"")
-    out.push_str(field.replace("\"", "").replace("\r", "").replace("\n", ""))
-    out.push_str("\"\r\n\r\n")
-    out.push_str(value)
-    out.push_str("\r\n")
-}
-
-/// Where `needle` last starts in `hay` before `before`, or 0.
-fn last_delimiter(hay: [u8], needle: str, before: u64) -> u64 {
-    let wanted: [u8] = needle
-    if wanted.len() > before { return 0 }
-    let at = before - wanted.len()
-    loop {
-        let same = for i in 0..wanted.len() {
-            if hay[at + i] != wanted[i] { break false }
+/// The digits that follow each `--marrow-`.
+fn note_boundaries(bytes: [u8], mut used: Set<str>) {
+    let mark: [u8] = "--marrow-"
+    if bytes.len() < mark.len() { return }
+    for at in 0..bytes.len() - mark.len() + 1 {
+        let same = for i in 0..mark.len() {
+            if bytes[at + i] != mark[i] { break false }
         } else {
             true
         }
-        if same || at == 0 { return at }
-        at -= 1
+        if !same { continue() }
+        let digits = ""
+        let from = at + mark.len()
+        while from < bytes.len() && digits.len() < 20 && bytes[from] >= '0' && bytes[from] <= '9' {
+            digits.push(DIGITS[(bytes[from] - '0').to_u64()])
+            from += 1
+        }
+        let _ = used.insert(digits)
     }
+}
+
+const DIGITS: [str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+fn push_part(mut out: std.bytes.Bytes, boundary: str, name: str, filename: str, content: [u8]) {
+    out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"")
+    if !filename.is_empty() { out.push_str("; filename=\"$filename\"") }
+    out.push_str("\r\n\r\n")
+    out.push_bytes(content)
+    out.push_str("\r\n")
 }
 "## },
         File { path: "vendor/marrow/http/route_list.blood", text: r##"namespace marrow
@@ -28581,6 +28729,12 @@ pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inne
     let prefix = encode_literal(base)
     // Added last, so that a name still finds the form without the `/` first.
     let closing: Vec<Route> = []
+    // Past every one here, so that no two closing forms share an id, those of
+    // groups inside `inner` included.
+    let next = CLOSING_IDS
+    for route in r.list {
+        if is_closing(route.id) && route.id >= next { next = route.id + 1 }
+    }
     for route in inner.list {
         let chain: Vec<str> = []
         for m in middleware { chain.push(m.clone()) }
@@ -28597,9 +28751,13 @@ pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inne
             let chain: Vec<str> = []
             for one in middleware { chain.push(one.clone()) }
             for one in route.middleware { chain.push(one.clone()) }
-            closing.push(Route { method: route.method, pattern: "$prefix/", id: CLOSING_IDS + (r.list.len() + closing.len()).to_u32(), name: "$name${route.name}", middleware: chain, uploads: route.uploads, max_body: route.max_body, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone(), target: route.target.clone(), status: route.status, fallback: route.fallback, cache: route.cache, declared: if route.declared.is_empty() { "" } else { "$base${route.declared}" }, alias_of: .Some(route.alias_of ?? route.id), resource: if route.resource.is_empty() { "" } else { "$name${route.resource}" }, any_method: route.any_method, constraints, precognitive: route.precognitive })
+            closing.push(Route { method: route.method, pattern: "$prefix/", id: next, name: "$name${route.name}", middleware: chain, uploads: route.uploads, max_body: route.max_body, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone(), target: route.target.clone(), status: route.status, fallback: route.fallback, cache: route.cache, declared: if route.declared.is_empty() { "" } else { "$base${route.declared}" }, alias_of: .Some(route.alias_of ?? route.id), resource: if route.resource.is_empty() { "" } else { "$name${route.resource}" }, any_method: route.any_method, constraints, precognitive: route.precognitive })
+            next += 1
         }
-        r.list.push(Route { method: route.method, pattern, id: route.id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, max_body: route.max_body, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone(), target: route.target.clone(), status: route.status, fallback: route.fallback, cache: route.cache, declared: if route.declared.is_empty() { "" } else { "$base${route.declared}" }, alias_of: route.alias_of, resource: if route.resource.is_empty() { "" } else { "$name${route.resource}" }, any_method: route.any_method, constraints, precognitive: route.precognitive })
+        // A closing form made by a group inside takes an id of this list's.
+        let id = if is_closing(route.id) { next } else { route.id }
+        if is_closing(route.id) { next += 1 }
+        r.list.push(Route { method: route.method, pattern, id, name: "$name${route.name}", middleware: chain, uploads: route.uploads, max_body: route.max_body, csrf_exempt: route.csrf_exempt, kind: route.kind, vary: route.vary.clone(), target: route.target.clone(), status: route.status, fallback: route.fallback, cache: route.cache, declared: if route.declared.is_empty() { "" } else { "$base${route.declared}" }, alias_of: route.alias_of, resource: if route.resource.is_empty() { "" } else { "$name${route.resource}" }, any_method: route.any_method, constraints, precognitive: route.precognitive })
     }
     r.list.append_move(closing)
 }
@@ -31596,7 +31754,7 @@ fn quoted(headers: str, key: str) -> str {
 
 /// The boundary of a multipart content type, empty for any other type.
 pub fn boundary_of(content_type: str) -> str {
-    if !content_type.starts_with("multipart/form-data") { return "" }
+    if !std.text.ascii_lower_str(content_type).starts_with("multipart/form-data") { return "" }
     for parameter in content_type.split(";") {
         let written = parameter.trim()
         if !std.text.ascii_lower_str(written).starts_with("boundary=") { continue }
@@ -35058,15 +35216,34 @@ pub fn settle_job(job: Job, error: Option<str>) -> JobEvent needs { sql.Db, std.
 
 /// `settle_job` on the connection the job came from, for a worker whose handler
 /// ran on the default database: what the handler asked there, with
-/// `release_job` and the like, is taken across first.
+/// `release_job` and the like, is taken across first. A database that is busy,
+/// or whose pool is, is tried again: a run that is not recorded is taken for
+/// lost, and runs again with a try less.
 pub fn settle_queued(job: Job, error: Option<str>) -> JobEvent needs { sql.Db, Connections, std.sys.Clock } fails { sql.Error } {
+    let tried: u64 = 1
+    loop {
+        // Each of them has waited for the database already.
+        try { return settle_once(job, error)? } catch {
+            sql.Error.Busy => if tried >= SETTLE_TRIES { fail sql.Error.Busy }
+            sql.Error.Timeout => if tried >= SETTLE_TRIES { fail sql.Error.Timeout }
+            _ => ?
+        }
+        tried += 1
+    }
+}
+
+const SETTLE_TRIES: u64 = 10
+
+fn settle_once(job: Job, error: Option<str>) -> JobEvent needs { sql.Db, Connections, std.sys.Clock } fails { sql.Error } {
     if job.connection.is_empty() { return settle_job(job, error)? }
-    let asked = cache_pull(request_key(job))?
+    let asked = cache_get(request_key(job))?
     let done: Option<JobEvent> = .None
     provide { On(job.connection) } {
         if asked is .Some(request) { ask_queue(job, request)? }
         done = .Some(settle_job(job, error)?)
     }
+    // Forgotten only now, so that a try that failed finds it again.
+    cache_forget(request_key(job))?
     // Set above: a failure there has left already.
     done ?? fail sql.Error.Usage
 }
@@ -35083,7 +35260,7 @@ fn settle(job: Job, error: Option<str>) -> Settled needs { sql.Db, std.sys.Clock
     let batch = job.batch
     let name = job.name.clone()
     let queue = job.queue.clone()
-    let asked = cache_pull(request_key(job))? ?? ""
+    let asked = cache_get(request_key(job))? ?? ""
     let why = ""
     let fresh = false
     let outcome: JobOutcome = if asked.starts_with("fail:") {
@@ -35122,6 +35299,8 @@ fn settle(job: Job, error: Option<str>) -> Settled needs { sql.Db, std.sys.Clock
         if asked == "delete" || asked == "skip" { .Deleted } else { .Succeeded }
     }
     if batch != 0 { stamp_batch(batch)? }
+    // Forgotten only now, so that a try that failed finds it again.
+    cache_forget(request_key(job))?
     Settled { event: JobEvent { id, name, queue, attempt, outcome, error: why }, fresh }
 }
 
@@ -36308,6 +36487,21 @@ fn kept_queue(id: i64) -> str needs { sql.Db } fails { sql.Error } {
     sql"SELECT queue FROM jobs WHERE id = $id".scalar_opt<str>()? ?? "default"
 }
 
+/// `begin_job` for a job just reserved. If the database fails it, the job is
+/// given back with its try, as it has not run.
+fn begin_or_give_back(move job: Job) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = job.id
+    let attempts = job.attempts
+    try { return begin_job(move job)? } catch {
+        e => {
+            let now = std.sys.Clock.wall().ns / 1_000_000_000
+            // Best effort: a reservation not given back ends by itself.
+            let _ = try sql"UPDATE jobs SET attempts = attempts - 1, available = $now WHERE id = $id AND attempts = $attempts AND available <> 0".exec()
+            fail e
+        }
+    }
+}
+
 /// Takes the oldest job that is ready, hiding it from other workers. Like
 /// `reserve_from`, it passes over paused queues (`pause_queue`).
 pub fn reserve_job() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -36315,7 +36509,7 @@ pub fn reserve_job() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.
         let .Some(job) = next_ready()? else { return .None }
         let found = job.clone()
         found.queue = kept_queue(job.id)?
-        if begin_job(move found)? is .Some(ready) { return .Some(ready) }
+        if begin_or_give_back(move found)? is .Some(ready) { return .Some(ready) }
     }
 }
 
@@ -36357,7 +36551,7 @@ fn next_ready_outside(held: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Clo
 pub fn reserve_from(queues: Vec<str>) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     loop {
         let .Some(job) = next_ready_from(queues)? else { return .None }
-        if begin_job(move job)? is .Some(ready) { return .Some(ready) }
+        if begin_or_give_back(move job)? is .Some(ready) { return .Some(ready) }
     }
 }
 
@@ -36748,6 +36942,29 @@ pub fn worker(args: Vec<str>, pooled: bool = false) -> Worker needs { std.sys.Cl
 
 /// The most jobs one worker runs at once.
 const MAX_CONCURRENCY: i64 = 64
+
+/// How long a worker on SQLite waits for another job's write before it gives
+/// up, in milliseconds. A web request gives up after 5 seconds; nothing waits
+/// for a job, so its writes queue for longer.
+pub const WORKER_BUSY_MS: u64 = 60_000
+
+/// The PostgreSQL connections to allow a worker of `lanes` jobs: each may hold
+/// one and ask for a second. Ten at least, as a web server's pool has, and 90
+/// at most, under PostgreSQL's usual limit of 100.
+pub fn lane_pool_size(lanes: i64) -> u64 { std.num.clamp(lanes, 4, 44).to_u64() * 2 + 2 }
+
+/// The `--concurrency` that `args` ask for, or 1, for opening the database
+/// before `worker` reads and checks them.
+pub fn lanes_asked(args: Vec<str>) -> i64 {
+    let asked: i64 = 1
+    for arg in args {
+        if !arg.starts_with("--concurrency=") { continue() }
+        let value: view str = arg["--concurrency=".len()..]
+        let number = std.num.parse_i64(value.to_owned()) ?? continue()
+        asked = std.num.clamp(number, 1, MAX_CONCURRENCY)
+    }
+    asked
+}
 
 /// Takes `name` as the connection to work. "database" and "default" are the
 /// default database, however it is written; one connection can be named.
