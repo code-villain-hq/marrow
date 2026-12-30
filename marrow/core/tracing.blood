@@ -114,11 +114,12 @@ pub fn write_span(path: str, line: str) needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-/// The server span of a finished request. The path has no query string.
+/// The server span of a finished request. The path has no query string, and
+/// what is long enough to be a token in it is blanked, as in a syslog line.
 fn write_request_span(log: LogOptions, span: TraceRef, method: str, path: str, route: str, status: u16, began: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if !span.sampled { return }
     let name = if route.is_empty() { method.clone() } else { "$method $route" }
-    let attributes: Vec<(str, str)> = [("http.request.method", method.clone()), ("url.path", path.clone()), ("http.response.status_code", "$status")]
+    let attributes: Vec<(str, str)> = [("http.request.method", method.clone()), ("url.path", without_tokens(path)), ("http.response.status_code", "$status")]
     if !route.is_empty() { attributes.push(("http.route", route.clone())) }
     write_span(log.trace, span_line(log.service, span.trace_id, span.span_id, span.parent_id, name, SPAN_SERVER, began, std.sys.Clock.wall().ns, attributes, status >= 500))
 }
@@ -196,6 +197,13 @@ const MAX_UNSENT_FILES: u64 = 20
 /// taken too: an outage keeps about `MAX_UNSENT_FILES` times this.
 const UNSENT_FILE_BYTES: u64 = 1_000_000
 const EXPORT_SUFFIX: str = ".sending"
+/// A file an exporter has taken, under a name of its own.
+const CLAIM_SUFFIX: str = ".claimed"
+/// A claim this old was left by a process that ended: the file is taken over.
+const CLAIM_STALE_NS: i64 = 60_000_000_000
+/// How long one `export_telemetry` goes on starting requests. One in hand has
+/// its own 2 s, so a call ends within about 5 s; the rest waits on disk.
+const EXPORT_BUDGET_NS: u64 = 3_000_000_000
 
 /// Several span lines as one export request.
 fn export_body(lines: [str]) -> str {
@@ -243,33 +251,88 @@ fn post_spans(log: LogOptions, body: str) -> Exported needs { std.sys.Net, std.s
     }
 }
 
+/// A file this exporter has taken, and the name it goes back under unsent.
+struct Claim {
+    file: str
+    back: str
+}
+
+/// Part `i` of a file name split at its dots, or empty.
+fn name_part(name: str, i: u64) -> str { name.split(".").get_cloned(i) ?? "" }
+
+/// Renames, and says whether it did: another process may have been first.
+fn renamed(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(from, to)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// What tells this exporter's claims from another's.
+fn claim_token() -> str needs { std.sys.Random, std.sys.Clock } {
+    try { std.text.to_hex(std.sys.Random.bytes(8)?) } catch {
+        _ => "${std.sys.Clock.now()}"
+    }
+}
+
 /// Takes what is in `path` under a new name, so that what is written meanwhile
-/// waits its turn, and answers every file taken and not yet sent, oldest first.
-/// While some are unsent, `path` is left until it has grown to
+/// waits its turn, then claims every file not yet sent, oldest first: each is
+/// renamed to a name only this caller has, so two exporters never send the
+/// same one. While some are unsent, `path` is left until it has grown to
 /// `UNSENT_FILE_BYTES`. Only the newest `MAX_UNSENT_FILES` are kept.
-fn claim_files(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+fn claim_files(path: str) -> Vec<Claim> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let parent = if std.path.parent_view(path) is .Some(found) { found.to_owned() } else { "" }
     let dir = if parent.is_empty() { "." } else { parent }
     if !std.sys.Fs.exists(dir)? { return [] }
     let prefix = "${std.path.file_name(path) ?? ""}."
-    let names: Vec<str> = []
+    let now: i64 = std.sys.Clock.wall().ns
+    // Each as the time it was taken from `path`, then its name now.
+    let free: Vec<(str, str)> = []
+    let held = false
     for entry in std.sys.Fs.list(dir)? {
         let name = entry.name.clone()
-        if name.starts_with(prefix) && name.ends_with(EXPORT_SUFFIX) { names.push(name) }
+        if !name.starts_with(prefix) { continue }
+        let rest: view str = name[prefix.len()..]
+        let own = rest.to_owned()
+        if name.ends_with(EXPORT_SUFFIX) {
+            free.push((name_part(own, 0), name))
+        } else if name.ends_with(CLAIM_SUFFIX) {
+            let taken: i64 = try { std.num.parse_i64(name_part(own, 1))? } catch {
+                std.Overflow { .. } => 0
+                std.Malformed { .. } => 0
+            }
+            if now - taken >= CLAIM_STALE_NS { free.push((name_part(own, 0), name)) } else { held = true }
+        }
     }
-    if std.sys.Fs.exists(path)? && (names.is_empty() || std.sys.Fs.stat(path)?.len >= UNSENT_FILE_BYTES) {
-        let name = "$prefix${std.sys.Clock.wall().ns}$EXPORT_SUFFIX"
-        std.sys.Fs.rename(path, "$dir/$name")?
-        names.push(name)
+    if std.sys.Fs.exists(path)? && ((free.is_empty() && !held) || std.sys.Fs.stat(path)?.len >= UNSENT_FILE_BYTES) {
+        if renamed(path, "$dir/$prefix$now$EXPORT_SUFFIX") { free.push(("$now", "$prefix$now$EXPORT_SUFFIX")) }
     }
-    names.sort()
-    let files: Vec<str> = []
-    let dropped = if names.len() > MAX_UNSENT_FILES { names.len() - MAX_UNSENT_FILES } else { 0 }
-    for i in 0..names.len() {
-        let file = "$dir/${names[i]}"
-        if i < dropped { std.sys.Fs.remove(file)? } else { files.push(file) }
+    let order: Vec<str> = []
+    for found in free { order.push("${found.0} ${found.1}") }
+    order.sort()
+    let token = claim_token()
+    let claims: Vec<Claim> = []
+    let dropped = if order.len() > MAX_UNSENT_FILES { order.len() - MAX_UNSENT_FILES } else { 0 }
+    for i in 0..order.len() {
+        let parts = order[i].split(" ")
+        let stamp = parts[0].clone()
+        let name: view str = order[i][stamp.len() + 1..]
+        let file = "$dir/$prefix$stamp.$now.$token$CLAIM_SUFFIX"
+        if !renamed("$dir/${name.to_owned()}", file) { continue }
+        if i < dropped {
+            std.sys.Fs.remove(file)?
+        } else {
+            claims.push(Claim { file, back: "$dir/$prefix$stamp$EXPORT_SUFFIX" })
+        }
     }
-    files
+    claims
+}
+
+/// Gives back what was claimed and not sent, for the next call.
+fn release_claims(claims: Vec<Claim>) needs { std.sys.Fs } {
+    for claim in claims { let _ = renamed(claim.file, claim.back) }
 }
 
 /// The lines of a file, the empty ones left out.
@@ -281,63 +344,94 @@ fn file_lines(file: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoErro
     lines
 }
 
-/// Posts the spans written so far to the collector. Does nothing without an
-/// endpoint. What cannot be sent stays on disk for the next call.
-fn export_spans(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
+/// Posts the spans written so far to the collector, starting nothing after
+/// `until` (by the monotonic clock). Does nothing without an endpoint. What is
+/// not sent stays on disk for the next call.
+fn export_spans(log: LogOptions, until: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
     if log.trace_url.is_empty() || log.trace.is_empty() { return }
+    let claims: Vec<Claim> = []
     try {
-        for file in claim_files(log.trace)? {
-            let lines = file_lines(file)?
+        claims = claim_files(log.trace)?
+        let stopped = false
+        for claim in claims {
+            if stopped { break }
+            let lines = file_lines(claim.file)?
             let at: u64 = 0
             while at < lines.len() {
+                if std.sys.Clock.now() >= until {
+                    stopped = true
+                    break
+                }
                 let batch: Vec<str> = []
-                while at < lines.len() && batch.len() < EXPORT_BATCH {
-                    batch.push(lines[at].clone())
-                    at += 1
+                let next = at
+                while next < lines.len() && batch.len() < EXPORT_BATCH {
+                    batch.push(lines[next].clone())
+                    next += 1
                 }
                 match post_spans(log, export_body(batch.view_of())) {
                     .Sent => {}
                     .Refused => { std.sys.Stdio.eprintln("the trace collector refused ${batch.len()} span(s)") }
                     .Unsent => {
                         std.sys.Stdio.eprintln("cannot reach the trace collector")
-                        return
+                        stopped = true
+                        break
                     }
                 }
+                at = next
             }
-            std.sys.Fs.remove(file)?
+            if at >= lines.len() {
+                std.sys.Fs.remove(claim.file)?
+            } else if at > 0 {
+                // Only what is left, so that a slow collector gets further each time.
+                let rest: Vec<str> = []
+                for i in at..lines.len() { rest.push(lines[i].clone()) }
+                std.sys.Fs.write_atomic(claim.file, "${std.text.join(rest, "\n")}\n")?
+            }
         }
     } catch {
-        // Another process exporting the same file may have taken it first.
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot export the trace file ${log.trace}") }
         std.Malformed { .. } => { std.sys.Stdio.eprintln("cannot export the trace file ${log.trace}") }
     }
+    // Those sent are gone, so only the rest are given back.
+    release_claims(claims)
 }
 
-/// Sends the syslog lines kept so far, a datagram each. UDP says nothing of a
-/// server that is not there: those lines are lost, as with any syslog client.
-fn export_syslog(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+/// Sends the syslog lines kept so far, a datagram each, starting no file after
+/// `until`. UDP says nothing of a server that is not there: those lines are
+/// lost, as with any syslog client.
+fn export_syslog(log: LogOptions, until: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
     if log.syslog_to.is_empty() { return }
+    let claims: Vec<Claim> = []
     try {
         let server = std.sys.SocketAddr.parse(log.syslog_to)?
-        for file in claim_files(log.syslog_spool())? {
+        claims = claim_files(log.syslog_spool())?
+        for claim in claims {
+            if std.sys.Clock.now() >= until { break }
             let fd = std.sys.Net.socket(server.family(), .Datagram)?
             defer std.sys.Net.close_quiet(move fd)
-            for line in file_lines(file)? {
+            for line in file_lines(claim.file)? {
                 let _ = std.sys.Net.send_to(fd, server, std.bytes.of_str(line).view_of())?
             }
-            std.sys.Fs.remove(file)?
+            std.sys.Fs.remove(claim.file)?
         }
     } catch {
         std.Malformed { .. } => { std.sys.Stdio.eprintln("LOG_SYSLOG_ADDR is not ip:port") }
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot send to the syslog server") }
     }
+    release_claims(claims)
 }
 
 /// Sends what is waiting for the network: syslog lines and spans. Does nothing
-/// without `LOG_SYSLOG_ADDR` or a collector.
+/// without `LOG_SYSLOG_ADDR` or a collector. A call ends within about 5 s and
+/// leaves the rest for the next one.
 pub fn export_telemetry(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
-    export_syslog(log)
-    export_spans(log)
+    export_within(log, EXPORT_BUDGET_NS)
+}
+
+fn export_within(log: LogOptions, budget_ns: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
+    let until = std.sys.Clock.now() + budget_ns
+    export_syslog(log, until)
+    export_spans(log, until)
 }
 
 /// How long the exporting thread waits between looks, and how many looks pass

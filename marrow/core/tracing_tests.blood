@@ -123,3 +123,85 @@ test "spans wait in the file until the collector takes them" {
         assert std.sys.Fs.list(std.test.TempDir.path(dir))?.len() == 0
     }
 }
+
+test "a token in a path is blanked in the span" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null } {
+        let log = LogOptions { stderr: false, trace: "traces/spans.jsonl" }
+        provide { Traced(log) } {
+            provide { RequestLog(true, log, false) } {
+                let _ = http.call(.Get, "/posts/0123456789abcdef0123456789abcdef", "x-request-id: r1\r\n")
+            }
+        }
+        let spans = std.sys.Fs.read_text("traces/spans.jsonl")?
+        assert spans.contains("/posts/[redacted]") && !spans.contains("0123456789abcdef0123456789abcdef")
+    }
+}
+
+test "an export past its time starts nothing and keeps what is left" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("marrow-trace")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.test.TempDir.join(dir, "spans.jsonl")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let log = LogOptions { trace: file.clone(), trace_url: "http://127.0.0.1:$port/v1/traces" }
+        for i in 0..150 { write_span(file, span_line("s", "t", "i", "", "span $i.", 1, 1, 2, [], false)) }
+        // No time at all: nothing is sent.
+        export_within(log, 0)
+        let kept = std.sys.Fs.list(std.test.TempDir.path(dir))?
+        assert kept.len() == 1 && kept[0].name.ends_with(".sending")
+        // The collector answers the first batch after the time is up, so the
+        // second waits, and only it.
+        let heard: str = scope {
+            let server = fork { slow_collector(listener, 300_000_000) }
+            export_within(log, 100_000_000)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert heard.contains("span 0.")
+        let left = std.sys.Fs.list(std.test.TempDir.path(dir))?
+        assert left.len() == 1 && left[0].name.ends_with(".sending")
+        let rest = std.sys.Fs.read_text(std.test.TempDir.join(dir, left[0].name)?)?
+        assert !rest.contains("span 99.") && rest.contains("span 100.") && rest.contains("span 149.")
+    }
+}
+
+/// `fake_collector` that takes `ns` to say yes.
+fn slow_collector(listener: std.os.Fd, ns: i64) -> str needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let heard = std.bytes.Bytes.new()
+        while std.sys.Net.recv(peer, mut heard)? > 0 {
+            if std.text.from_utf8_lossy(heard.view_of()).contains("]}]}]}") { break }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns })
+        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").view_of())?
+        std.text.from_utf8_lossy(heard.view_of())
+    } catch {
+        std.sys.IoError { .. } => "nothing"
+    }
+}
+
+fn claim_twice() needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("t")?
+        std.sys.write_text("t/spans.jsonl", "one\n")?
+        let first = claim_files("t/spans.jsonl")?
+        assert first.len() == 1 && first[0].file.ends_with(".claimed")
+        // Another caller gets nothing, and leaves what was written meanwhile.
+        std.sys.write_text("t/spans.jsonl", "two\n")?
+        assert claim_files("t/spans.jsonl")?.len() == 0
+        assert std.sys.Fs.exists("t/spans.jsonl")?
+        std.sys.Clock.Test.advance(std.time.millis(61_000))
+        let later = claim_files("t/spans.jsonl")?
+        assert later.len() == 1 && later[0].file != first[0].file && later[0].back == first[0].back
+        release_claims(later)
+        let again = claim_files("t/spans.jsonl")?
+        assert again.len() == 1 && std.sys.Fs.read_text(again[0].file)? == "one\n"
+    }
+}
+
+test "a file another exporter holds is left to it, until its claim is stale" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } { claim_twice()? }
+}

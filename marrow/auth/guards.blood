@@ -8,6 +8,9 @@ namespace marrow
 const STATEFUL: str = "stateful"
 /// Lets in an email and password sent with the request, and signs nobody in.
 const BASIC: str = "auth.basic"
+/// Refusals a minute by `request_guard` from one client address, when a
+/// trusted proxy names it.
+const CLIENT_WRONG_KEYS: i64 = 20
 
 fn api_path(req: http.Request) -> bool {
     (std.text.from_utf8_slice(req.path()) ?? "").starts_with("/api/")
@@ -57,14 +60,16 @@ pub enum OnceSignIn {
 /// without signing anyone in. Limited as the sign-in page is, per address. An
 /// account with two-factor sign-in is always refused, as a password alone does
 /// not sign it in. `cost` is the app's `SessionConfig.hashing`, so that an
-/// address with no account takes as long to refuse as one with.
-pub fn once(email: str, password: str, cost: HashCost) -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+/// address with no account takes as long to refuse as one with. With
+/// `SessionConfig.login_field`, give its column as `login_field`, and `email`
+/// holds that name.
+pub fn once(email: str, password: str, cost: HashCost, login_field: str = "") -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
     let heard: Vec<AuthEvent> = []
-    once_heard(email, password, cost, mut heard)?
+    once_heard(email, password, cost, mut heard, login_field)?
 }
 
-fn once_heard(email: str, password: str, cost: HashCost, mut heard: Vec<AuthEvent>) -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
-    match verify_credentials(email, password, false, cost, false, mut heard)? {
+fn once_heard(email: str, password: str, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "") -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    match verify_credentials(email, password, false, cost, false, mut heard, column)? {
         .Limited => .Limited
         .Wrong => .Refused
         .Right(account) => if two_factor_enabled(account.id)? { .Refused } else { .Right(account.user()) }
@@ -119,7 +124,7 @@ fn basic_middleware(req: http.Request, mut session: Session) -> Option<http.Resp
         session.events.push(AuthEvent.LoginThrottled { login: given.email.clone() })
         return .Some(too_many_basic())
     }
-    let found = try { once_heard(given.email, given.password, links.hashing, mut session.events)? } catch {
+    let found = try { once_heard(given.email, given.password, links.hashing, mut session.events, links.login_column)? } catch {
         std.crypto.Argon2Error.InvalidParallelism | std.crypto.Argon2Error.InvalidIterations | std.crypto.Argon2Error.MemoryTooSmall | std.crypto.Argon2Error.PasswordTooLong | std.crypto.Argon2Error.SaltTooShort | std.crypto.Argon2Error.SaltTooLong | std.crypto.Argon2Error.SecretTooLong | std.crypto.Argon2Error.AssociatedDataTooLong | std.crypto.Argon2Error.TagTooShort | std.crypto.Argon2Error.TagTooLong => return .Some(server_error())
         _ => ?
     }
@@ -152,18 +157,39 @@ fn too_many_basic() -> http.Response {
 /// Only for routes under `/api/`, so nobody is left signed in, and refused to a
 /// page of another site. The request has the `scopes` given, separated by
 /// spaces, and none unless you give some. An account makes 60 requests a minute,
-/// counted with its token requests. Wrong credentials are not limited here:
-/// make keys long and random, and keep their SHA-256 digest, not the key.
+/// counted with its token requests.
+///
+/// Right keys use none of the limit below, however many arrive at once.
+///
+/// Behind a trusted proxy (`SessionConfig.trust_proxy`), an address that was
+/// refused 20 times a minute gets a 429 for every request to a guard, right key
+/// or not, so that guessing stops paying. Without one, visitors cannot be told
+/// apart and nothing limits wrong keys: make keys long and random, and keep
+/// their SHA-256 digest, not the key.
 pub fn request_guard(req: http.Request, name: str, found: Option<User>, mut session: Session, scopes: str = "") -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if !api_path(req) {
         std.sys.Stdio.eprintln("a request guard only works on routes under /api/")
         return .Some(server_error())
     }
     if another_site(req) { return .Some(api_error(403, "Forbidden")) }
-    let .Some(user) = found else { return .Some(api_error(401, "unauthenticated")) }
+    let .Some(links) = session.links else { return .Some(server_error()) }
+    let config = SessionConfig { key: "", trust_proxy: links.trust_proxy }
+    // The key has been judged already, so only a wrong one needs counting:
+    // counting a right one until it is judged would refuse a busy client.
     // An account that has since been deleted signs nobody in.
+    let account: Option<User> = match found {
+        .Some(user) => {
+            let id = user.id
+            if sql"SELECT COUNT(*) FROM users WHERE id = $id".scalar<i64>()? == 0 { .None } else { .Some(user.clone()) }
+        }
+        .None => .None
+    }
+    let .Some(user) = account else {
+        if client_limited(req, config, "guard", CLIENT_WRONG_KEYS)? { return .Some(too_many_basic()) }
+        return .Some(api_error(401, "unauthenticated"))
+    }
+    if client_spent(req, config, "guard", CLIENT_WRONG_KEYS)? { return .Some(too_many_basic()) }
     let id = user.id
-    if sql"SELECT COUNT(*) FROM users WHERE id = $id".scalar<i64>()? == 0 { return .Some(api_error(401, "unauthenticated")) }
     let key = "api:$id"
     if limit_request(req, name, key, API_PER_MINUTE, 60, mut session)? is .Some(refused) { return .Some(refused) }
     session.adopt(user, scopes)?

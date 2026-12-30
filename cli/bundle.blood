@@ -1034,6 +1034,8 @@ fn work(mut worker: marrow.Worker) needs { sql.Db, std.sys.Env, std.sys.Fs, std.
     let restarts = marrow.restart_signal()?
     let log = marrow.log_options()?
     loop {
+        // Before a job is reserved, so that sending takes none of its reservation.
+        marrow.export_telemetry(log)
         if std.sys.Signals.try_recv(signals)? is .Some(_) { break }
         if worker.is_spent() || marrow.restart_signal()? != restarts { break }
         let next = marrow.reserve_from(worker.queues.clone())?
@@ -1044,7 +1046,6 @@ fn work(mut worker: marrow.Worker) needs { sql.Db, std.sys.Env, std.sys.Fs, std.
             }
             jobs.processed(event)
         }
-        marrow.export_telemetry(log)
         if next is .Some(job) {
             // A job with a timeout runs as `queue:run`, so it can be killed.
             let timeout = worker.timeout_of(job)
@@ -1650,8 +1651,8 @@ pub fn Gate.middleware(g: Gate, req: http.Request, names: [str], mut session: Se
     .None
 }
 
-/// Laravel's `can:update,post`: the record that the path's `{..}` number `param`
-/// names (the first is 0, as for `req.param`) is looked up, and `policy`, after `before` and before `after`, decides about
+/// Laravel's `can:update,post`: the record whose id the path's `{..}` number
+/// `param` holds (the first is 0, as for `req.param`) is looked up, and `policy`, after `before` and before `after`, decides about
 /// it under the name `ability`. A guest is refused as by "auth" before anything
 /// is looked up, and a record that is not there, or an id that is no number, is
 /// a 404. In the application's middleware, above its "can" branch:
@@ -1668,11 +1669,41 @@ pub fn Gate.middleware(g: Gate, req: http.Request, names: [str], mut session: Se
 ///             .None => .None
 ///         }
 ///     }
+///
+/// The part is read as an id. Where it holds a column instead, as in a resource
+/// made with `route_key=`, use `Gate.key_middleware`: a key of digits would
+/// otherwise have the record with that id checked, and another one changed.
 pub fn Gate.model_middleware<E>(g: Gate, req: http.Request, ability: str, param: u64, mut session: Session, policy: (i64, Option<User>) -> Option<Access> fails E) -> Option<http.Response> needs { sql.Db } fails { sql.Error, E } {
     let user = current_user(session)?
     if user is .None { return access_middleware(req, .Allow, mut session)? }
-    let decided: Option<Access> = match route_number(req, param) {
-        .Some(id) => policy(id, user)?
+    g.record_access<E>(req, ability, route_number(req, param), user, mut session, policy)?
+}
+
+/// `model_middleware` for a route whose `{..}` names the record by something
+/// other than its id: `id_for` turns that text into the id, or `.None`, a 404.
+/// It must find the record the handler finds.
+///
+///     return abilities.gate().key_middleware<sql.Error>(req, "posts.update", 0, mut session, post_id, post_changes)?
+///
+/// with, for `route_key=slug`,
+///
+///     fn post_id(key: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+///         match models.Post.find_by_slug(key)? {
+///             .Some(post) => .Some(post.id)
+///             .None => .None
+///         }
+///     }
+pub fn Gate.key_middleware<E>(g: Gate, req: http.Request, ability: str, param: u64, mut session: Session, id_for: str -> Option<i64> fails E, policy: (i64, Option<User>) -> Option<Access> fails E) -> Option<http.Response> needs { sql.Db } fails { sql.Error, E } {
+    let user = current_user(session)?
+    if user is .None { return access_middleware(req, .Allow, mut session)? }
+    let id: Option<i64> = if req.param(param) is .Some(key) { id_for(key)? } else { .None }
+    g.record_access<E>(req, ability, id, user, mut session, policy)?
+}
+
+/// Asks `policy` about record `id` for a signed-in `user`.
+fn Gate.record_access<E>(g: Gate, req: http.Request, ability: str, id: Option<i64>, user: Option<User>, mut session: Session, policy: (i64, Option<User>) -> Option<Access> fails E) -> Option<http.Response> needs { sql.Db } fails { sql.Error, E } {
+    let decided: Option<Access> = match id {
+        .Some(found) => policy(found, user)?
         .None => .None
     }
     let access = match decided {
@@ -2241,7 +2272,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         if client_limited(req, config, "register", CLIENT_REGISTERS)? { return .Some(too_many_attempts(session)) }
         return .Some(register(req, mut session, config)?)
     }
-    if route == AUTH + 2 { return .Some(login_form(mut session)) }
+    if route == AUTH + 2 { return .Some(login_form(mut session, config)) }
     if route == AUTH + 3 {
         if client_limited(req, config, "login", CLIENT_LOGINS)? {
             session.events.push(AuthEvent.LoginThrottled { login: params(req).text("email").clone() })
@@ -2373,23 +2404,31 @@ fn register_form(mut session: Session, config: SessionConfig) -> http.Response {
     let confirmation = password_field("password_confirmation", session.t("Confirm password"))
     let more: Vec<html.Html> = []
     for field in config.register_fields { more.push(text_field(field.name, session.t(field.label), old.text(field.name, ""))) }
+    let username: Vec<html.Html> = []
+    if config.login_field is .Some(field) { username.push(text_field(field.name, session.t(field.label), old.text(field.name, ""))) }
     let title = session.t("Register")
     let other = session.t("Sign in instead")
     let body = html"""
-        <h1>$title</h1>$errors<form method="post" action="/register">$csrf$name$email$more$password$confirmation<button>$title</button></form>
+        <h1>$title</h1>$errors<form method="post" action="/register">$csrf$name$email$username$more$password$confirmation<button>$title</button></form>
         <p><a href="/login">$other</a></p>
         """
     session.screen(200, "Register", shown, body, old.errors)
 }
 
-fn login_form(mut session: Session) -> http.Response {
+fn login_form(mut session: Session, config: SessionConfig) -> http.Response {
     let old = session.old("/login")
     let said = session.take_notice()
     let flash = notice(said)
     let errors = error_list(old.errors)
     let csrf = csrf_field(session.token())
-    let shown = ScreenData.Login { email: old.text("email", "") }
-    let email = text_field("email", session.t("Email"), old.text("email", ""))
+    let column = sign_in_field(config)
+    let label = match config.login_field {
+        .Some(field) => field.label.clone()
+        .None => "Email"
+    }
+    // A page of your own reads what was typed as `email`, whichever it was.
+    let shown = ScreenData.Login { email: old.text(column, "") }
+    let email = text_field(column, session.t(label), old.text(column, ""))
     let password = password_field("password", session.t("Password"))
     let remember = check_field("remember", session.t("Remember me"))
     let title = session.t("Sign in")
@@ -2409,6 +2448,17 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
             return server_error()
         }
     }
+    if config.login_field is .Some(field) {
+        let listed = config.register_fields
+        let twice = false
+        for other in listed {
+            if other.name == field.name { twice = true }
+        }
+        if twice || !register_column(field.name) {
+            std.sys.Stdio.eprintln("`${field.name}` cannot be the sign-in field")
+            return server_error()
+        }
+    }
     let form = params(req)
     let name = form.text("name")
     let email = normalize_email(form.text("email"))
@@ -2422,14 +2472,25 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
     errors.confirmed("password", password, form.text("password_confirmation"))
     // Only the fields the app listed are read: a form cannot set any other column.
     let kept: Vec<str> = ["name", "email"]
+    let username = ""
+    if config.login_field is .Some(field) {
+        username = normalize_email(form.text(field.name))
+        errors.presence(field.name, username)
+        errors.max_length(field.name, username, field.max)
+        if !username.is_empty() && !valid_username(username) { errors.add(field.name, "may only have letters, digits, dots, dashes and underscores") }
+        kept.push(field.name.clone())
+    }
     for field in config.register_fields {
         let value = form.text(field.name).trim()
         if field.required { errors.presence(field.name, value) }
         errors.max_length(field.name, value, field.max)
         kept.push(field.name.clone())
     }
-    if errors.is_empty() && stored_email(email)? is .Some {
-        errors.add("email", "is already registered")
+    if errors.is_empty() {
+        if stored_email(email)? is .Some { errors.add("email", "is already registered") }
+        if config.login_field is .Some(field) {
+            if account_by_login(field.name, username)? is .Some { errors.add(field.name, "is already registered") }
+        }
     }
     if !errors.is_empty() { return back(req, mut session, "/register", kept.view_of(), errors) }
     let hashed = hash_password(password, config.hashing)?
@@ -2441,10 +2502,24 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
         let value = form.text(field.name).trim()
         values.push(sql"$value")
     }
+    if config.login_field is .Some(field) {
+        columns.push(sql.ident(field.name))
+        values.push(sql"$username")
+    }
     let into = sql.join_queries(columns, ", ")
     let bound = sql.join_queries(values, ", ")
-    if sql"INSERT INTO users($into) VALUES($bound) ON CONFLICT(email) DO NOTHING".exec()? == 0 {
-        errors.add("email", "is already registered")
+    // With a sign-in field, its unique index can refuse the row too.
+    let insert = if config.login_field is .Some {
+        sql"INSERT INTO users($into) VALUES($bound) ON CONFLICT DO NOTHING"
+    } else {
+        sql"INSERT INTO users($into) VALUES($bound) ON CONFLICT(email) DO NOTHING"
+    }
+    if insert.exec()? == 0 {
+        let taken = match config.login_field {
+            .Some(field) => if stored_email(email)? is .Some { "email" } else { field.name.clone() }
+            .None => "email"
+        }
+        errors.add(taken, "is already registered")
         return back(req, mut session, "/register", kept.view_of(), errors)
     }
     let id = sql"SELECT id FROM users WHERE email = $email".scalar<i64>()?
@@ -2456,15 +2531,22 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
     redirect(session.take_intended("/"))
 }
 
-fn login(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+fn login(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    if config.login_field is .Some(field) {
+        if !register_column(field.name) {
+            std.sys.Stdio.eprintln("`${field.name}` cannot be the sign-in field")
+            return server_error()
+        }
+    }
     let form = params(req)
     let remember = form.text("remember") == "on"
-    match check_password(form.text("email"), form.text("password"), remember, config.hashing, mut session.events)? {
+    let column = sign_in_field(config)
+    match check_password(form.text(column), form.text("password"), remember, config.hashing, mut session.events, login_column(config))? {
         .Limited => too_many_attempts(session)
         .Wrong => {
             let errors = Errors.new()
-            errors.add("email", "and password do not match")
-            back(req, mut session, "/login", ["email"], errors)
+            errors.add(column, "and password do not match")
+            back(req, mut session, "/login", [column], errors)
         }
         .Right(found) => {
             if two_factor_enabled(found.id)? {
@@ -2490,8 +2572,8 @@ enum Attempt {
 
 /// Checks a password, for the sign-in page and for API token sign-in alike, so
 /// both count against the same limit. A right one replaces a weaker hash.
-fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut heard: Vec<AuthEvent>) -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
-    let found = verify_credentials(typed, password, remember, cost, true, mut heard)?
+fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "") -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let found = verify_credentials(typed, password, remember, cost, true, mut heard, column)?
     if found is .Right(account) {
         if needs_rehash(account.password, cost) { rehash_password(account.id, password, account.password, cost)? }
     }
@@ -2502,8 +2584,19 @@ fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut
 /// a right password; without it only this try is taken back. "auth.basic" sends
 /// the password with every request, and must not clear the count of someone
 /// else's guesses each time.
-priv fn verify_credentials(typed: str, password: str, remember: bool, cost: HashCost, forget: bool, mut heard: Vec<AuthEvent>) -> Attempt needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
-    let email = normalize_email(typed)
+priv fn verify_credentials(typed: str, password: str, remember: bool, cost: HashCost, forget: bool, mut heard: Vec<AuthEvent>, column: str = "") -> Attempt needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    let plain = normalize_email(typed)
+    // What the tries are counted under: the account's address, whatever names
+    // it was asked by, so that no second name buys more guesses.
+    let email = if column.is_empty() {
+        plain.clone()
+    } else {
+        match account_by_login(column, plain)? {
+            .Some(found) => normalize_email(found.email)
+            // Holds a space, so it is no account's address.
+            .None => "no account $plain"
+        }
+    }
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let since = now - WINDOW_SECONDS
     sql"DELETE FROM login_attempts WHERE at < $since".exec()?
@@ -2514,8 +2607,12 @@ priv fn verify_credentials(typed: str, password: str, remember: bool, cost: Hash
         return .Limited
     }
     heard.push(AuthEvent.AttemptingLogin { login: typed.clone(), remember })
-    let known = stored_email(typed)? ?? ""
-    let account = sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $known".query_opt<Account>()?
+    let account = if column.is_empty() {
+        let known = stored_email(typed)? ?? ""
+        sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $known".query_opt<Account>()?
+    } else {
+        account_by_login(column, plain)?
+    }
     let stored = match account {
         .Some(found) => found.password.clone()
         .None => absent_hash(cost)
@@ -2837,6 +2934,31 @@ pub fn back(req: http.Request, mut session: Session, form: str, fields: [str], e
     let list = error_list(said)
     session.screen(422, "Invalid", ScreenData.Invalid, list, said)
 }
+
+/// The column accounts sign in by besides the default, or "" for the email.
+fn login_column(config: SessionConfig) -> str {
+    match config.login_field {
+        .Some(field) => field.name.clone()
+        .None => ""
+    }
+}
+
+/// The name of the sign-in form's field.
+fn sign_in_field(config: SessionConfig) -> str {
+    match config.login_field {
+        .Some(field) => field.name.clone()
+        .None => "email"
+    }
+}
+
+/// The account whose `column` holds `name`, which the caller has trimmed and
+/// lowercased. Nothing but a valid username is looked up, so an empty one or
+/// an address never matches.
+fn account_by_login(column: str, name: str) -> Option<Account> needs { sql.Db } fails { sql.Error } {
+    if !register_column(column) || !valid_username(name) { return .None }
+    let field = sql.ident(column)
+    sql"SELECT id, name, email, password, role, session_version FROM users WHERE $field = $name ORDER BY id LIMIT 1".query_opt<Account>()?
+}
 "## },
         File { path: "vendor/marrow/auth/confirm.blood", text: r##"namespace marrow
 
@@ -2963,6 +3085,9 @@ pub fn deliver_event<T: std.Json>(event: T, listeners: Vec<Listener>, run: (str,
 const STATEFUL: str = "stateful"
 /// Lets in an email and password sent with the request, and signs nobody in.
 const BASIC: str = "auth.basic"
+/// Refusals a minute by `request_guard` from one client address, when a
+/// trusted proxy names it.
+const CLIENT_WRONG_KEYS: i64 = 20
 
 fn api_path(req: http.Request) -> bool {
     (std.text.from_utf8_slice(req.path()) ?? "").starts_with("/api/")
@@ -3012,14 +3137,16 @@ pub enum OnceSignIn {
 /// without signing anyone in. Limited as the sign-in page is, per address. An
 /// account with two-factor sign-in is always refused, as a password alone does
 /// not sign it in. `cost` is the app's `SessionConfig.hashing`, so that an
-/// address with no account takes as long to refuse as one with.
-pub fn once(email: str, password: str, cost: HashCost) -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+/// address with no account takes as long to refuse as one with. With
+/// `SessionConfig.login_field`, give its column as `login_field`, and `email`
+/// holds that name.
+pub fn once(email: str, password: str, cost: HashCost, login_field: str = "") -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
     let heard: Vec<AuthEvent> = []
-    once_heard(email, password, cost, mut heard)?
+    once_heard(email, password, cost, mut heard, login_field)?
 }
 
-fn once_heard(email: str, password: str, cost: HashCost, mut heard: Vec<AuthEvent>) -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
-    match verify_credentials(email, password, false, cost, false, mut heard)? {
+fn once_heard(email: str, password: str, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "") -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    match verify_credentials(email, password, false, cost, false, mut heard, column)? {
         .Limited => .Limited
         .Wrong => .Refused
         .Right(account) => if two_factor_enabled(account.id)? { .Refused } else { .Right(account.user()) }
@@ -3074,7 +3201,7 @@ fn basic_middleware(req: http.Request, mut session: Session) -> Option<http.Resp
         session.events.push(AuthEvent.LoginThrottled { login: given.email.clone() })
         return .Some(too_many_basic())
     }
-    let found = try { once_heard(given.email, given.password, links.hashing, mut session.events)? } catch {
+    let found = try { once_heard(given.email, given.password, links.hashing, mut session.events, links.login_column)? } catch {
         std.crypto.Argon2Error.InvalidParallelism | std.crypto.Argon2Error.InvalidIterations | std.crypto.Argon2Error.MemoryTooSmall | std.crypto.Argon2Error.PasswordTooLong | std.crypto.Argon2Error.SaltTooShort | std.crypto.Argon2Error.SaltTooLong | std.crypto.Argon2Error.SecretTooLong | std.crypto.Argon2Error.AssociatedDataTooLong | std.crypto.Argon2Error.TagTooShort | std.crypto.Argon2Error.TagTooLong => return .Some(server_error())
         _ => ?
     }
@@ -3107,18 +3234,39 @@ fn too_many_basic() -> http.Response {
 /// Only for routes under `/api/`, so nobody is left signed in, and refused to a
 /// page of another site. The request has the `scopes` given, separated by
 /// spaces, and none unless you give some. An account makes 60 requests a minute,
-/// counted with its token requests. Wrong credentials are not limited here:
-/// make keys long and random, and keep their SHA-256 digest, not the key.
+/// counted with its token requests.
+///
+/// Right keys use none of the limit below, however many arrive at once.
+///
+/// Behind a trusted proxy (`SessionConfig.trust_proxy`), an address that was
+/// refused 20 times a minute gets a 429 for every request to a guard, right key
+/// or not, so that guessing stops paying. Without one, visitors cannot be told
+/// apart and nothing limits wrong keys: make keys long and random, and keep
+/// their SHA-256 digest, not the key.
 pub fn request_guard(req: http.Request, name: str, found: Option<User>, mut session: Session, scopes: str = "") -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if !api_path(req) {
         std.sys.Stdio.eprintln("a request guard only works on routes under /api/")
         return .Some(server_error())
     }
     if another_site(req) { return .Some(api_error(403, "Forbidden")) }
-    let .Some(user) = found else { return .Some(api_error(401, "unauthenticated")) }
+    let .Some(links) = session.links else { return .Some(server_error()) }
+    let config = SessionConfig { key: "", trust_proxy: links.trust_proxy }
+    // The key has been judged already, so only a wrong one needs counting:
+    // counting a right one until it is judged would refuse a busy client.
     // An account that has since been deleted signs nobody in.
+    let account: Option<User> = match found {
+        .Some(user) => {
+            let id = user.id
+            if sql"SELECT COUNT(*) FROM users WHERE id = $id".scalar<i64>()? == 0 { .None } else { .Some(user.clone()) }
+        }
+        .None => .None
+    }
+    let .Some(user) = account else {
+        if client_limited(req, config, "guard", CLIENT_WRONG_KEYS)? { return .Some(too_many_basic()) }
+        return .Some(api_error(401, "unauthenticated"))
+    }
+    if client_spent(req, config, "guard", CLIENT_WRONG_KEYS)? { return .Some(too_many_basic()) }
     let id = user.id
-    if sql"SELECT COUNT(*) FROM users WHERE id = $id".scalar<i64>()? == 0 { return .Some(api_error(401, "unauthenticated")) }
     let key = "api:$id"
     if limit_request(req, name, key, API_PER_MINUTE, 60, mut session)? is .Some(refused) { return .Some(refused) }
     session.adopt(user, scopes)?
@@ -3492,6 +3640,30 @@ fn register_column(name: str) -> bool {
     }
     true
 }
+
+/// Lowercase letters, digits, `.`, `-` and `_`. Without `@`, so that no
+/// username reads as an address.
+fn valid_username(name: str) -> bool {
+    if name.is_empty() { return false }
+    for c in name.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+/// The column and unique index for signing in by a username, listed in
+/// `SessionConfig.login_field`. Uses versions `first` and `first + 1`. Accounts
+/// made before have none, and cannot sign in with a password until you give
+/// them one, in lowercase.
+///
+///     config.login_field = .Some(marrow.RegisterField { name: "username", label: "Username", max: 40 })
+pub fn username_migrations(first: i64, column: str = "username") -> Vec<sql.Migration> {
+    if !register_column(column) { return [] }
+    [
+        sql.Migration { version: first, name: "add_user_$column", up: "ALTER TABLE users ADD COLUMN $column TEXT" },
+        sql.Migration { version: first + 1, name: "unique_user_$column", up: "CREATE UNIQUE INDEX users_${column}_unique ON users($column)" },
+    ]
+}
 "## },
         File { path: "vendor/marrow/auth/sign_ins.blood", text: r##"namespace marrow
 
@@ -3727,7 +3899,7 @@ struct TokenRequest {
     expires_in_days: Option<i64>
 }
 
-fn read_token_request(body: [u8]) -> TokenRequest fails { std.json.Bad } {
+fn read_token_request(body: [u8], field: str) -> TokenRequest fails { std.json.Bad } {
     let json = std.json.Cursor.new(body)
     let scopes: Option<Vec<str>> = .None
     if json.opt_field("scopes")? is .Some(found) {
@@ -3742,7 +3914,7 @@ fn read_token_request(body: [u8]) -> TokenRequest fails { std.json.Bad } {
         expires_in_days = .Some(value.as_i64()?)
     }
     TokenRequest {
-        email: json.str_or("email", "")?,
+        email: json.str_or(field, "")?,
         password: json.str_or("password", "")?,
         device_name: json.str_or("device_name", "")?,
         code: json.str_or("code", "")?,
@@ -3801,16 +3973,17 @@ fn revoke_current(req: http.Request) -> http.Response needs { sql.Db, std.sys.Cl
 
 fn token_sign_in(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEvent>) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError } {
     // Shares the sign-in page's limits, so this is no second place to guess.
+    let field = sign_in_field(config)
     if client_limited(req, config, "login", CLIENT_LOGINS)? {
-        let login = try { read_token_request(req.body_bytes())?.email } catch { std.json.Bad { .. } => "(unreadable)" }
+        let login = try { read_token_request(req.body_bytes(), field)?.email } catch { std.json.Bad { .. } => "(unreadable)" }
         heard.push(AuthEvent.LoginThrottled { login })
         return api_error(429, "too many attempts")
     }
-    let input = try { read_token_request(req.body_bytes())? } catch {
-        std.json.Bad { .. } => return api_error(400, "send JSON with email, password and device_name")
+    let input = try { read_token_request(req.body_bytes(), field)? } catch {
+        std.json.Bad { .. } => return api_error(400, "send JSON with $field, password and device_name")
     }
     let errors = Errors.new()
-    errors.presence("email", input.email)
+    errors.presence(field, input.email)
     errors.presence("password", input.password)
     errors.presence("device_name", input.device_name)
     errors.max_length("device_name", input.device_name, MAX_TOKEN_NAME)
@@ -3830,10 +4003,10 @@ fn token_sign_in(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEv
         days = asked
     }
     if !errors.is_empty() { return invalid(errors) }
-    let account = match check_password(input.email, input.password, false, config.hashing, mut heard)? {
+    let account = match check_password(input.email, input.password, false, config.hashing, mut heard, login_column(config))? {
         .Limited => return api_error(429, "too many attempts")
         .Wrong => {
-            errors.add("email", "and password do not match")
+            errors.add(field, "and password do not match")
             return invalid(errors)
         }
         .Right(found) => found
@@ -6121,6 +6294,13 @@ fn client_limited(req: http.Request, config: SessionConfig, action: str, max: i6
     let since = std.sys.Clock.wall().ns / 1_000_000_000 - 60
     let _ = sql"DELETE FROM rate_hits WHERE substr(key, 1, 7) = 'client:' AND at <= $since".exec()?
     too_many("client:$action:$address", max, 60)?
+}
+
+/// Whether `client_limited` would refuse this visitor now, counting nothing.
+fn client_spent(req: http.Request, config: SessionConfig, action: str, max: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !config.trust_proxy { return false }
+    let .Some(address) = forwarded_for(req) else { return false }
+    limit_remaining("client:$action:$address", max, 60)? == 0
 }
 
 /// Takes back the try `client_limited` just counted, for one that turned out
@@ -9179,6 +9359,9 @@ const EMBEDDED_SOURCE: str = "embedded/files.blood"
 /// What `unpack` wrote last, so a newer binary replaces those files and leaves
 /// ones that were changed by hand.
 const UNPACKED: str = "storage/embedded.txt"
+/// The first line of `UNPACKED`. A record without it was written by a Marrow
+/// that also listed files it had only found, identical to its own.
+const UNPACKED_FORMAT: str = "v2\n"
 
 /// Whether a file or folder may be embedded. Hidden names and environment files
 /// (`.env`, `.env.*`, `*.env`), which hold secrets, never are.
@@ -9274,16 +9457,53 @@ pub fn embed_assets(clear: bool = false) -> Vec<str> needs { std.sys.Fs, std.sys
     written
 }
 
-/// The hash `unpack` recorded for `path`, or empty.
-fn unpacked_hash(manifest: str, path: str) -> str {
-    for line in manifest.lines() {
-        // A 16 character hash, a space, the path.
-        if line.len() > 17 && line.ends_with(" $path") && line.len() == path.len() + 17 {
-            let hash: view str = line[0..16]
-            return hash.to_owned()
+/// A line of the record: a 16 character hash, a space, the path. A `?` in
+/// place of the space marks a file that may not be the binary's own: a newer
+/// one may replace it, and never removes it.
+fn unpacked_line(line: str) -> Option<UnpackedLine> {
+    if line.len() <= 17 || (line.byte(16) != ' ' && line.byte(16) != '?') { return .None }
+    let hash: view str = line[0..16]
+    let path: view str = line[17..]
+    .Some(UnpackedLine { hash: hash.to_owned(), path: path.to_owned(), own: line.byte(16) == ' ' })
+}
+
+struct UnpackedLine {
+    hash: str
+    path: str
+    own: bool
+}
+
+fn UnpackedLine.line(r: UnpackedLine) -> str {
+    let mark = if r.own { " " } else { "?" }
+    "${r.hash}$mark${r.path}\n"
+}
+
+/// The record at `UNPACKED` in this version's form: every entry of an earlier
+/// one is marked `?`.
+fn read_unpacked() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(UNPACKED)? { return "" }
+    let read: Option<str> = try std.sys.Fs.read_text(UNPACKED)
+    let text = read ?? ""
+    if text.starts_with(UNPACKED_FORMAT) { return text }
+    let record = UNPACKED_FORMAT.clone()
+    for line in text.lines() {
+        if unpacked_line(line) is .Some(found) {
+            record.push(UnpackedLine { hash: found.hash, path: found.path, own: false }.line())
         }
     }
-    ""
+    record
+}
+
+/// The entries for `path`. There is more than one only when writing was cut
+/// short.
+fn unpacked_entries(record: str, path: str) -> Vec<UnpackedLine> {
+    let all: Vec<UnpackedLine> = []
+    for line in record.lines() {
+        if unpacked_line(line) is .Some(found) {
+            if found.path == path { all.push(found) }
+        }
+    }
+    all
 }
 
 /// Whether `path` is a file reached through no link below its first folder.
@@ -9311,13 +9531,11 @@ fn remove_dropped(manifest: str, files: Vec<(str, str)>) needs { std.sys.Fs } fa
     let carried: Set<str> = Set.new()
     for file in files { let _ = carried.insert(file.0.clone()) }
     for line in manifest.lines() {
-        // A 16 character hash, a space, the path.
-        if line.len() <= 17 || line.byte(16) != ' ' { continue }
-        let hash: view str = line[0..16]
-        let rest: view str = line[17..]
-        let path = rest.to_owned()
+        let .Some(entry) = unpacked_line(line) else { continue }
+        if !entry.own { continue }
+        let path = entry.path.clone()
         if carried.contains(path) || !unpackable(path) || !plain_file(path) { continue }
-        if fingerprint(std.sys.Fs.read(path)?.view_of()) != hash.to_owned() { continue }
+        if fingerprint(std.sys.Fs.read(path)?.view_of()) != entry.hash { continue }
         std.sys.Fs.remove(path)?
         // A file may take a folder's name in the newer binary.
         let folder = folder_of(path)
@@ -9334,40 +9552,58 @@ fn remove_dropped(manifest: str, files: Vec<(str, str)>) needs { std.sys.Fs } fa
 /// write, is left alone. Does nothing when nothing is embedded.
 pub fn unpack(files: Vec<(str, str)>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     if files.is_empty() { return 0 }
-    let manifest = ""
-    if std.sys.Fs.exists(UNPACKED)? {
-        let text: Option<str> = try std.sys.Fs.read_text(UNPACKED)
-        manifest = text ?? ""
-    }
     for file in files {
         if !unpackable(file.0) { fail std.Malformed { at: 0 } }
     }
+    let manifest = read_unpacked()?
     remove_dropped(manifest, files)?
-    let kept = ""
-    let count: u64 = 0
+    let kept = UNPACKED_FORMAT.clone()
+    let writes: Vec<(str, Vec<u8>)> = []
+    let intended = ""
     for file in files {
         let path = file.0.clone()
         let bytes = std.enc.base64_decode_vec(std.bytes.of_str(file.1), .Standard)?
         let wanted = fingerprint(bytes.view_of())
-        let before = unpacked_hash(manifest, path)
+        let before = unpacked_entries(manifest, path)
+        let own = UnpackedLine { hash: wanted.clone(), path: path.clone(), own: true }
         if std.sys.Fs.exists(path)? {
             let current = fingerprint(std.sys.Fs.read(path)?.view_of())
-            if current != wanted && current != before {
-                // Someone else's: remembered as it was, so it stays theirs.
-                if !before.is_empty() { kept.push("$before $path\n") }
-                continue
+            let match_own: Option<bool> = .None
+            for entry in before {
+                if entry.hash == current && (match_own is .None || entry.own) { match_own = .Some(entry.own) }
             }
             if current == wanted {
-                kept.push("$wanted $path\n")
+                // Found, not written: listed only if it was already.
+                if !before.is_empty() {
+                    own.own = match_own ?? before[0].own
+                    kept.push(own.line())
+                }
+                continue
+            }
+            if match_own is .None {
+                // Someone else's: remembered as it was, so it stays theirs.
+                for entry in before { kept.push(entry.line()) }
                 continue
             }
         }
-        std.sys.Fs.make_dir_all(folder_of(path))?
-        std.sys.Fs.write_atomic(path, bytes.view_of())?
-        kept.push("$wanted $path\n")
+        intended.push(own.line())
+        kept.push(own.line())
+        writes.push((path, bytes))
+    }
+    // Listed before they are written, so that a program stopped in between
+    // still knows them as its own.
+    if !writes.is_empty() {
+        std.sys.Fs.make_dir_all("storage")?
+        let early = if manifest.is_empty() { UNPACKED_FORMAT.clone() } else { manifest.clone() }
+        std.sys.Fs.write_atomic(UNPACKED, "$early$intended")?
+    }
+    let count: u64 = 0
+    for write in writes {
+        std.sys.Fs.make_dir_all(folder_of(write.0))?
+        std.sys.Fs.write_atomic(write.0, write.1.view_of())?
         count += 1
     }
-    if kept != manifest {
+    if !writes.is_empty() || kept != manifest {
         std.sys.Fs.make_dir_all("storage")?
         std.sys.Fs.write_atomic(UNPACKED, kept)?
     }
@@ -11954,11 +12190,12 @@ pub fn write_span(path: str, line: str) needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-/// The server span of a finished request. The path has no query string.
+/// The server span of a finished request. The path has no query string, and
+/// what is long enough to be a token in it is blanked, as in a syslog line.
 fn write_request_span(log: LogOptions, span: TraceRef, method: str, path: str, route: str, status: u16, began: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if !span.sampled { return }
     let name = if route.is_empty() { method.clone() } else { "$method $route" }
-    let attributes: Vec<(str, str)> = [("http.request.method", method.clone()), ("url.path", path.clone()), ("http.response.status_code", "$status")]
+    let attributes: Vec<(str, str)> = [("http.request.method", method.clone()), ("url.path", without_tokens(path)), ("http.response.status_code", "$status")]
     if !route.is_empty() { attributes.push(("http.route", route.clone())) }
     write_span(log.trace, span_line(log.service, span.trace_id, span.span_id, span.parent_id, name, SPAN_SERVER, began, std.sys.Clock.wall().ns, attributes, status >= 500))
 }
@@ -12036,6 +12273,13 @@ const MAX_UNSENT_FILES: u64 = 20
 /// taken too: an outage keeps about `MAX_UNSENT_FILES` times this.
 const UNSENT_FILE_BYTES: u64 = 1_000_000
 const EXPORT_SUFFIX: str = ".sending"
+/// A file an exporter has taken, under a name of its own.
+const CLAIM_SUFFIX: str = ".claimed"
+/// A claim this old was left by a process that ended: the file is taken over.
+const CLAIM_STALE_NS: i64 = 60_000_000_000
+/// How long one `export_telemetry` goes on starting requests. One in hand has
+/// its own 2 s, so a call ends within about 5 s; the rest waits on disk.
+const EXPORT_BUDGET_NS: u64 = 3_000_000_000
 
 /// Several span lines as one export request.
 fn export_body(lines: [str]) -> str {
@@ -12083,33 +12327,88 @@ fn post_spans(log: LogOptions, body: str) -> Exported needs { std.sys.Net, std.s
     }
 }
 
+/// A file this exporter has taken, and the name it goes back under unsent.
+struct Claim {
+    file: str
+    back: str
+}
+
+/// Part `i` of a file name split at its dots, or empty.
+fn name_part(name: str, i: u64) -> str { name.split(".").get_cloned(i) ?? "" }
+
+/// Renames, and says whether it did: another process may have been first.
+fn renamed(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(from, to)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// What tells this exporter's claims from another's.
+fn claim_token() -> str needs { std.sys.Random, std.sys.Clock } {
+    try { std.text.to_hex(std.sys.Random.bytes(8)?) } catch {
+        _ => "${std.sys.Clock.now()}"
+    }
+}
+
 /// Takes what is in `path` under a new name, so that what is written meanwhile
-/// waits its turn, and answers every file taken and not yet sent, oldest first.
-/// While some are unsent, `path` is left until it has grown to
+/// waits its turn, then claims every file not yet sent, oldest first: each is
+/// renamed to a name only this caller has, so two exporters never send the
+/// same one. While some are unsent, `path` is left until it has grown to
 /// `UNSENT_FILE_BYTES`. Only the newest `MAX_UNSENT_FILES` are kept.
-fn claim_files(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+fn claim_files(path: str) -> Vec<Claim> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let parent = if std.path.parent_view(path) is .Some(found) { found.to_owned() } else { "" }
     let dir = if parent.is_empty() { "." } else { parent }
     if !std.sys.Fs.exists(dir)? { return [] }
     let prefix = "${std.path.file_name(path) ?? ""}."
-    let names: Vec<str> = []
+    let now: i64 = std.sys.Clock.wall().ns
+    // Each as the time it was taken from `path`, then its name now.
+    let free: Vec<(str, str)> = []
+    let held = false
     for entry in std.sys.Fs.list(dir)? {
         let name = entry.name.clone()
-        if name.starts_with(prefix) && name.ends_with(EXPORT_SUFFIX) { names.push(name) }
+        if !name.starts_with(prefix) { continue }
+        let rest: view str = name[prefix.len()..]
+        let own = rest.to_owned()
+        if name.ends_with(EXPORT_SUFFIX) {
+            free.push((name_part(own, 0), name))
+        } else if name.ends_with(CLAIM_SUFFIX) {
+            let taken: i64 = try { std.num.parse_i64(name_part(own, 1))? } catch {
+                std.Overflow { .. } => 0
+                std.Malformed { .. } => 0
+            }
+            if now - taken >= CLAIM_STALE_NS { free.push((name_part(own, 0), name)) } else { held = true }
+        }
     }
-    if std.sys.Fs.exists(path)? && (names.is_empty() || std.sys.Fs.stat(path)?.len >= UNSENT_FILE_BYTES) {
-        let name = "$prefix${std.sys.Clock.wall().ns}$EXPORT_SUFFIX"
-        std.sys.Fs.rename(path, "$dir/$name")?
-        names.push(name)
+    if std.sys.Fs.exists(path)? && ((free.is_empty() && !held) || std.sys.Fs.stat(path)?.len >= UNSENT_FILE_BYTES) {
+        if renamed(path, "$dir/$prefix$now$EXPORT_SUFFIX") { free.push(("$now", "$prefix$now$EXPORT_SUFFIX")) }
     }
-    names.sort()
-    let files: Vec<str> = []
-    let dropped = if names.len() > MAX_UNSENT_FILES { names.len() - MAX_UNSENT_FILES } else { 0 }
-    for i in 0..names.len() {
-        let file = "$dir/${names[i]}"
-        if i < dropped { std.sys.Fs.remove(file)? } else { files.push(file) }
+    let order: Vec<str> = []
+    for found in free { order.push("${found.0} ${found.1}") }
+    order.sort()
+    let token = claim_token()
+    let claims: Vec<Claim> = []
+    let dropped = if order.len() > MAX_UNSENT_FILES { order.len() - MAX_UNSENT_FILES } else { 0 }
+    for i in 0..order.len() {
+        let parts = order[i].split(" ")
+        let stamp = parts[0].clone()
+        let name: view str = order[i][stamp.len() + 1..]
+        let file = "$dir/$prefix$stamp.$now.$token$CLAIM_SUFFIX"
+        if !renamed("$dir/${name.to_owned()}", file) { continue }
+        if i < dropped {
+            std.sys.Fs.remove(file)?
+        } else {
+            claims.push(Claim { file, back: "$dir/$prefix$stamp$EXPORT_SUFFIX" })
+        }
     }
-    files
+    claims
+}
+
+/// Gives back what was claimed and not sent, for the next call.
+fn release_claims(claims: Vec<Claim>) needs { std.sys.Fs } {
+    for claim in claims { let _ = renamed(claim.file, claim.back) }
 }
 
 /// The lines of a file, the empty ones left out.
@@ -12121,63 +12420,94 @@ fn file_lines(file: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoErro
     lines
 }
 
-/// Posts the spans written so far to the collector. Does nothing without an
-/// endpoint. What cannot be sent stays on disk for the next call.
-fn export_spans(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
+/// Posts the spans written so far to the collector, starting nothing after
+/// `until` (by the monotonic clock). Does nothing without an endpoint. What is
+/// not sent stays on disk for the next call.
+fn export_spans(log: LogOptions, until: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
     if log.trace_url.is_empty() || log.trace.is_empty() { return }
+    let claims: Vec<Claim> = []
     try {
-        for file in claim_files(log.trace)? {
-            let lines = file_lines(file)?
+        claims = claim_files(log.trace)?
+        let stopped = false
+        for claim in claims {
+            if stopped { break }
+            let lines = file_lines(claim.file)?
             let at: u64 = 0
             while at < lines.len() {
+                if std.sys.Clock.now() >= until {
+                    stopped = true
+                    break
+                }
                 let batch: Vec<str> = []
-                while at < lines.len() && batch.len() < EXPORT_BATCH {
-                    batch.push(lines[at].clone())
-                    at += 1
+                let next = at
+                while next < lines.len() && batch.len() < EXPORT_BATCH {
+                    batch.push(lines[next].clone())
+                    next += 1
                 }
                 match post_spans(log, export_body(batch.view_of())) {
                     .Sent => {}
                     .Refused => { std.sys.Stdio.eprintln("the trace collector refused ${batch.len()} span(s)") }
                     .Unsent => {
                         std.sys.Stdio.eprintln("cannot reach the trace collector")
-                        return
+                        stopped = true
+                        break
                     }
                 }
+                at = next
             }
-            std.sys.Fs.remove(file)?
+            if at >= lines.len() {
+                std.sys.Fs.remove(claim.file)?
+            } else if at > 0 {
+                // Only what is left, so that a slow collector gets further each time.
+                let rest: Vec<str> = []
+                for i in at..lines.len() { rest.push(lines[i].clone()) }
+                std.sys.Fs.write_atomic(claim.file, "${std.text.join(rest, "\n")}\n")?
+            }
         }
     } catch {
-        // Another process exporting the same file may have taken it first.
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot export the trace file ${log.trace}") }
         std.Malformed { .. } => { std.sys.Stdio.eprintln("cannot export the trace file ${log.trace}") }
     }
+    // Those sent are gone, so only the rest are given back.
+    release_claims(claims)
 }
 
-/// Sends the syslog lines kept so far, a datagram each. UDP says nothing of a
-/// server that is not there: those lines are lost, as with any syslog client.
-fn export_syslog(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+/// Sends the syslog lines kept so far, a datagram each, starting no file after
+/// `until`. UDP says nothing of a server that is not there: those lines are
+/// lost, as with any syslog client.
+fn export_syslog(log: LogOptions, until: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
     if log.syslog_to.is_empty() { return }
+    let claims: Vec<Claim> = []
     try {
         let server = std.sys.SocketAddr.parse(log.syslog_to)?
-        for file in claim_files(log.syslog_spool())? {
+        claims = claim_files(log.syslog_spool())?
+        for claim in claims {
+            if std.sys.Clock.now() >= until { break }
             let fd = std.sys.Net.socket(server.family(), .Datagram)?
             defer std.sys.Net.close_quiet(move fd)
-            for line in file_lines(file)? {
+            for line in file_lines(claim.file)? {
                 let _ = std.sys.Net.send_to(fd, server, std.bytes.of_str(line).view_of())?
             }
-            std.sys.Fs.remove(file)?
+            std.sys.Fs.remove(claim.file)?
         }
     } catch {
         std.Malformed { .. } => { std.sys.Stdio.eprintln("LOG_SYSLOG_ADDR is not ip:port") }
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot send to the syslog server") }
     }
+    release_claims(claims)
 }
 
 /// Sends what is waiting for the network: syslog lines and spans. Does nothing
-/// without `LOG_SYSLOG_ADDR` or a collector.
+/// without `LOG_SYSLOG_ADDR` or a collector. A call ends within about 5 s and
+/// leaves the rest for the next one.
 pub fn export_telemetry(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
-    export_syslog(log)
-    export_spans(log)
+    export_within(log, EXPORT_BUDGET_NS)
+}
+
+fn export_within(log: LogOptions, budget_ns: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
+    let until = std.sys.Clock.now() + budget_ns
+    export_syslog(log, until)
+    export_spans(log, until)
 }
 
 /// How long the exporting thread waits between looks, and how many looks pass
@@ -18710,7 +19040,8 @@ fn is_marrows(name: str) -> bool {
         "add_job_options", "create_job_batches", "add_job_queue", "add_job_timeout", "add_job_context", "add_job_failed_at",
         "add_job_limits", "add_batch_times",
     ]
-    names.contains(name)
+    // `username_migrations` names its two after the app's column.
+    names.contains(name) || name.starts_with("add_user_") || name.starts_with("unique_user_")
 }
 
 fn ran_after(done: Vec<Applied>, version: i64) -> bool {
@@ -24298,6 +24629,11 @@ pub struct SessionConfig {
     /// More fields of the register page, saved to columns of `users` that your
     /// own migration adds.
     pub register_fields: Vec<RegisterField> = []
+    /// Sign in by this column of `users` in place of the email: the sign-in
+    /// page, `POST /api/tokens` and "auth.basic". Registration asks for it,
+    /// and its column must be unique: see `marrow.username_migrations`. Mail,
+    /// verification and password reset still go by the email.
+    pub login_field: Option<RegisterField> = .None
     /// What new API tokens start with, so a secret scanner can recognize them.
     /// Letters, digits and `-._~+/`; anything else means "mt_".
     pub token_prefix: str = "mt_"
@@ -24431,7 +24767,7 @@ pub fn token_session(user: User, scopes: str = "") -> Session needs { sql.Db } f
 
 /// Lets the "signed" middleware check this request's URL.
 fn Session.trust_links(mut s: Session, config: SessionConfig) {
-    s.links = .Some(Links { key: config.key.clone(), previous: config.previous_keys.clone(), url: config.url.clone(), trust_proxy: config.trust_proxy, hashing: HashCost { mem_kib: config.hashing.mem_kib, rounds: config.hashing.rounds } })
+    s.links = .Some(Links { key: config.key.clone(), previous: config.previous_keys.clone(), url: config.url.clone(), trust_proxy: config.trust_proxy, hashing: HashCost { mem_kib: config.hashing.mem_kib, rounds: config.hashing.rounds }, login_column: login_column(config) })
 }
 
 /// Signs this request in as `token`, a `token_session`, holds.
@@ -25911,6 +26247,8 @@ struct Links {
     trust_proxy: bool
     /// What "auth.basic" checks an unknown address's password at.
     hashing: HashCost
+    /// What "auth.basic" signs in by, or "" for the email.
+    login_column: str
 }
 
 /// `path` with `query` added to its query string, percent-encoded.
