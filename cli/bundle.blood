@@ -494,9 +494,9 @@ pub fn dispatch(event: Event) needs { marrow.Events, sql.Db, std.sys.Clock, std.
     marrow.emit(event, listeners(event), { name, heard => listen(name, heard)? })?
 }
 
-/// `dispatch` inside `marrow.transaction`, so that a listener named with
-/// `marrow.after_commit_listener` waits for the commit. Give the transaction's
-/// `run` payloads named `marrow.LISTENER_JOB` to `run_held`.
+/// `dispatch` inside `marrow.transaction`: listeners wait for the commit,
+/// except those named with `marrow.at_dispatch_listener`. Give the
+/// transaction's `run` payloads named `marrow.LISTENER_JOB` to `run_held`.
 pub fn dispatch_in(mut work: marrow.Work, event: Event) needs { marrow.Events, sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
     marrow.emit_in(mut work, event, listeners(event), { name, heard => listen(name, heard)? })?
 }
@@ -11969,21 +11969,23 @@ pub struct Listener {
     pub name: str
     /// `.Some` leaves the listener to the queue worker.
     pub queued: Option<JobOptions> = .None
-    /// Waits for the transaction around the dispatch to commit. A queued
-    /// listener always does.
-    pub after_commit: bool = false
-}
-
-/// A listener that runs as the event is dispatched.
-pub fn listener(name: str) -> Listener {
-    Listener { name: name.clone() }
+    /// Runs at the dispatch even inside a transaction. A queued listener
+    /// ignores this and always waits for the commit.
+    pub at_dispatch: bool = false
 }
 
 /// A listener that runs as the event is dispatched, or, inside a transaction,
 /// once it has committed: see `emit_in`. It never hears an event whose
 /// transaction rolls back.
-pub fn after_commit_listener(name: str) -> Listener {
-    Listener { name: name.clone(), after_commit: true }
+pub fn listener(name: str) -> Listener {
+    Listener { name: name.clone() }
+}
+
+/// A listener that runs as the event is dispatched, inside the transaction
+/// around the dispatch if there is one: its writes roll back with it, but
+/// anything else it does is not undone.
+pub fn at_dispatch_listener(name: str) -> Listener {
+    Listener { name: name.clone(), at_dispatch: true }
 }
 
 /// A listener that `queue:work` runs later, with its own delay, tries, backoff
@@ -12088,15 +12090,15 @@ pub fn faked_events(name: str = "") -> Vec<FakedEvent> needs { Events } {
 /// Dispatches an event. Its listeners are taken in order: `run` is called for
 /// each one that is not queued, and a job is queued for each one that is. The
 /// first failure stops the rest. Inside a transaction, queued listeners are
-/// seen by workers only once it commits and are dropped if it rolls back; the
-/// others run at once, inside it. It cannot hold an `after_commit_listener`
-/// back, so inside a transaction an event that has one fails with
+/// seen by workers only once it commits and are dropped if it rolls back, and
+/// `at_dispatch_listener`s run at once, inside it. It cannot hold the other
+/// listeners back, so inside a transaction an event that has one fails with
 /// `sql.Error.Transaction` before any listener runs: use `emit_in` there.
 pub fn emit<T: std.Json>(event: T, listeners: Vec<Listener>, run: (str, T) -> () fails E) needs { Events, sql.Db, std.sys.Clock } fails { sql.Error, E } {
     let payload = std.json.encode(event)
     if Events.take(event_name(payload), payload) { return }
     for listener in listeners {
-        if listener.after_commit && listener.queued.is_none() && in_transaction()? { fail sql.Error.Transaction }
+        if !listener.at_dispatch && listener.queued.is_none() && in_transaction()? { fail sql.Error.Transaction }
     }
     for listener in listeners {
         match listener.queued {
@@ -12110,9 +12112,9 @@ pub fn emit<T: std.Json>(event: T, listeners: Vec<Listener>, run: (str, T) -> ()
 }
 
 /// `emit` inside `marrow.transaction`, under `provide { sql.InTx(work.tx) }`.
-/// An `after_commit_listener` is named to `work.after_commit` as
-/// `LISTENER_JOB`, so the transaction's `run` must give that payload to
-/// `run_held_listener`. The other listeners are as `emit` has them. A rollback,
+/// Each `listener` is named to `work.after_commit` as `LISTENER_JOB`, so the
+/// transaction's `run` must give that payload to `run_held_listener`, or the
+/// listener is not run. The other listeners are as `emit` has them. A rollback,
 /// of the transaction or of the `nested` part that dispatched, forgets the
 /// held ones.
 pub fn emit_in<T: std.Json>(mut work: Work, event: T, listeners: Vec<Listener>, run: (str, T) -> () fails E) needs { Events, sql.Db, std.sys.Clock } fails { sql.Error, E } {
@@ -12121,11 +12123,11 @@ pub fn emit_in<T: std.Json>(mut work: Work, event: T, listeners: Vec<Listener>, 
     for listener in listeners {
         match listener.queued {
             .None => {
-                if listener.after_commit {
+                if listener.at_dispatch {
+                    run(listener.name, event)?
+                } else {
                     let held = ListenerJob { listener: listener.name.clone(), event: payload.clone() }
                     work.after_commit(LISTENER_JOB, std.json.encode(held))
-                } else {
-                    run(listener.name, event)?
                 }
             }
             .Some(options) => {
