@@ -617,6 +617,21 @@ pub fn Select.order_by_desc(move q: Select, column: str) -> Select {
     next
 }
 
+/// Sorts by an expression of your own, after any sort already given. Its values
+/// are bound, but names and keywords are written as given.
+///
+///     q.order_by_raw(sql.frag("length(title) DESC"))
+pub fn Select.order_by_raw(move q: Select, expression: sql.Query) -> Select {
+    let next = q
+    next.orders.push(expression.clone())
+    next
+}
+
+/// Sorts in a new random order each time: Laravel's `inRandomOrder`.
+pub fn Select.in_random_order(move q: Select) -> Select {
+    q.order_by_raw(sql.frag("RANDOM()"))
+}
+
 /// Newest first: by `column`, or by the key (`id`) when none is named. It sorts
 /// after any sort already given.
 ///
@@ -1051,42 +1066,52 @@ pub fn next_id(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
 }
 
 /// Inserts a row, or updates the one that already has the same values in
-/// `unique_by`, which needs a unique index or primary key. With no other
-/// column to change, the existing row is left alone. Returns how many rows
-/// were written. A row that is changed in a table with a text `updated_at`
-/// gets the time, unless `row` gives one.
+/// `unique_by`, which needs a unique index or primary key. The row that is there
+/// takes the columns named in `update`; with none named, every column of `row`
+/// outside `unique_by`, and with no such column it is left alone. Returns how
+/// many rows were written. A row that is changed in a table with a text
+/// `updated_at` gets the time, unless that column is one of those taken.
 ///
 ///     marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabled", sql.int(1))])?
-pub fn upsert(table: str, unique_by: [str], row: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
-    let names: Vec<sql.Query> = []
-    let values: Vec<sql.Query> = []
+pub fn upsert(table: str, unique_by: [str], row: [(str, sql.Val)], update: [str] = []) -> i64 needs { sql.Db } fails { sql.Error } {
+    upsert_all(table, unique_by, [row.to_vec()], update)?
+}
+
+/// `upsert` for many rows in one statement. Every row names the same columns, in
+/// any order, and `update` names only columns they give. PostgreSQL refuses two
+/// rows with the same `unique_by` values.
+///
+///     marrow.upsert_all("fares", ["from_city", "to_city"], rows, ["price"])?
+pub fn upsert_all(table: str, unique_by: [str], rows: [Vec<(str, sql.Val)>], update: [str] = []) -> i64 needs { sql.Db } fails { sql.Error } {
+    if rows.is_empty() { return 0 }
+    let (columns, insert) = inserting(table, rows)?
+    let taken: Vec<str> = []
+    if update.is_empty() {
+        for column in columns {
+            let is_key = false
+            for key in unique_by {
+                if key == column { is_key = true }
+            }
+            if !is_key { taken.push(column.clone()) }
+        }
+    } else {
+        for column in update {
+            let given = false
+            for other in columns {
+                if other == column { given = true }
+            }
+            if !given { fail sql.Error.Usage }
+            taken.push(column.clone())
+        }
+    }
     let changes: Vec<sql.Query> = []
+    for column in taken {
+        let name = sql.ident(column)
+        changes.push(sql"$name = excluded.$name")
+    }
+    if !changes.is_empty() && stamps(table, taken)? { changes.push(sql.frag("updated_at = CURRENT_TIMESTAMP")) }
     let keys: Vec<sql.Query> = []
     for key in unique_by { keys.push(sql.ident(key)) }
-    for pair in row {
-        let (column, value) = pair
-        names.push(sql.ident(column))
-        values.push(sql.bind(value.clone()))
-        let is_key = false
-        for key in unique_by {
-            if key == column { is_key = true }
-        }
-        if !is_key {
-            let name = sql.ident(column)
-            changes.push(sql"$name = excluded.$name")
-        }
-    }
-    if !changes.is_empty() {
-        let given: Vec<str> = []
-        for pair in row {
-            let (column, _) = pair
-            given.push(column.clone())
-        }
-        if stamps(table, given)? { changes.push(sql.frag("updated_at = CURRENT_TIMESTAMP")) }
-    }
-    let target = sql.ident(table)
-    let columns = sql.join_queries(names, ", ")
-    let bound = sql.join_queries(values, ", ")
     let conflict = sql.join_queries(keys, ", ")
     let action = if changes.is_empty() {
         sql"DO NOTHING"
@@ -1094,7 +1119,42 @@ pub fn upsert(table: str, unique_by: [str], row: [(str, sql.Val)]) -> i64 needs 
         let assigned = sql.join_queries(changes, ", ")
         sql"DO UPDATE SET $assigned"
     }
-    sql"INSERT INTO $target($columns) VALUES($bound) ON CONFLICT($conflict) $action".exec()?
+    sql"$insert ON CONFLICT($conflict) $action".exec()?
+}
+
+/// The columns that `rows` name, and the `INSERT` of them all. Every row names
+/// the same columns, in any order.
+fn inserting(table: str, rows: [Vec<(str, sql.Val)>]) -> (Vec<str>, sql.Query) fails { sql.Error } {
+    let columns: Vec<str> = []
+    for pair in rows[0] {
+        let (column, _) = pair
+        columns.push(column.clone())
+    }
+    if columns.is_empty() { fail sql.Error.Usage }
+    let tuples: Vec<sql.Query> = []
+    for row in rows {
+        if row.len() != columns.len() { fail sql.Error.Usage }
+        let values: Vec<sql.Query> = []
+        for column in columns {
+            let found = false
+            for pair in row {
+                let (name, value) = pair
+                if !found && name == column {
+                    values.push(sql.bind(value.clone()))
+                    found = true
+                }
+            }
+            if !found { fail sql.Error.Usage }
+        }
+        let bound = sql.join_queries(values, ", ")
+        tuples.push(sql"($bound)")
+    }
+    let names: Vec<sql.Query> = []
+    for column in columns { names.push(sql.ident(column)) }
+    let target = sql.ident(table)
+    let listed = sql.join_queries(names, ", ")
+    let every = sql.join_queries(tuples, ", ")
+    (columns, sql"INSERT INTO $target($listed) VALUES $every")
 }
 
 /// Whether a write of the columns `given` should set `updated_at` as well.
@@ -1125,36 +1185,8 @@ fn holds_text_time(type_name: str) -> bool needs { sql.Db } {
 ///     marrow.insert_or_ignore("tags", [[("name", sql.text("news"))], [("name", sql.text("tips"))]])?
 pub fn insert_or_ignore(table: str, rows: [Vec<(str, sql.Val)>]) -> i64 needs { sql.Db } fails { sql.Error } {
     if rows.is_empty() { return 0 }
-    let columns: Vec<str> = []
-    for pair in rows[0] {
-        let (column, _) = pair
-        columns.push(column.clone())
-    }
-    if columns.is_empty() { fail sql.Error.Usage }
-    let tuples: Vec<sql.Query> = []
-    for row in rows {
-        if row.len() != columns.len() { fail sql.Error.Usage }
-        let values: Vec<sql.Query> = []
-        for column in columns {
-            let found = false
-            for pair in row {
-                let (name, value) = pair
-                if !found && name == column {
-                    values.push(sql.bind(value.clone()))
-                    found = true
-                }
-            }
-            if !found { fail sql.Error.Usage }
-        }
-        let bound = sql.join_queries(values, ", ")
-        tuples.push(sql"($bound)")
-    }
-    let names: Vec<sql.Query> = []
-    for column in columns { names.push(sql.ident(column)) }
-    let target = sql.ident(table)
-    let listed = sql.join_queries(names, ", ")
-    let every = sql.join_queries(tuples, ", ")
-    sql"INSERT INTO $target($listed) VALUES $every ON CONFLICT DO NOTHING".exec()?
+    let (_, insert) = inserting(table, rows)?
+    sql"$insert ON CONFLICT DO NOTHING".exec()?
 }
 
 @derive(Copy, sql.Row)

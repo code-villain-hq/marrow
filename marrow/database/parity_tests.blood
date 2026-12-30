@@ -1,0 +1,126 @@
+namespace marrow
+
+// Many-row upserts, sorts by an expression or at random, references to keys
+// that are not a numbered `id`, and derived models with a text key.
+
+@derive(sql.Row)
+struct Fare {
+    from_city: str
+    to_city: str
+    price: i64
+    note: str
+}
+
+/// A key of text, such as a UUID.
+@derive(sql.Row, Model)
+struct Voucher {
+    id: str
+    code: str
+    updated_at: str
+}
+
+fn fare(from_city: str, to_city: str, price: i64, note: str) -> Vec<(str, sql.Val)> {
+    [("from_city", sql.text(from_city)), ("to_city", sql.text(to_city)), ("price", sql.int(price)), ("note", sql.text(note))]
+}
+
+fn fares() -> str needs { sql.Db } fails { sql.Error } {
+    let out = ""
+    for row in query("fares").order_by("from_city").all<Fare>()? { out.push("${row.from_city}-${row.to_city} ${row.price} ${row.note};") }
+    out
+}
+
+fn check_upsert_all() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE fares(from_city TEXT NOT NULL, to_city TEXT NOT NULL, price INTEGER NOT NULL, note TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT 'then', UNIQUE(from_city, to_city))")?
+    assert upsert_all("fares", ["from_city", "to_city"], [fare("a", "b", 1, "old"), fare("c", "d", 2, "old")])? == 2
+    // Only the named column is taken from the new row; the other one stays.
+    assert upsert_all("fares", ["from_city", "to_city"], [fare("a", "b", 9, "new"), fare("e", "f", 3, "new")], ["price"])? == 2
+    assert fares()? == "a-b 9 old;c-d 2 old;e-f 3 new;"
+    assert sql"SELECT updated_at FROM fares WHERE from_city = 'a'".scalar<str>()? != "then"
+    assert sql"SELECT updated_at FROM fares WHERE from_city = 'c'".scalar<str>()? == "then"
+    // Columns may come in another order; no rows write nothing.
+    let turned: Vec<(str, sql.Val)> = [("note", sql.text("n")), ("price", sql.int(4)), ("to_city", sql.text("d")), ("from_city", sql.text("c"))]
+    assert upsert_all("fares", ["from_city", "to_city"], [turned])? == 1
+    assert upsert_all("fares", ["from_city", "to_city"], [])? == 0
+    assert fares()? == "a-b 9 old;c-d 4 n;e-f 3 new;"
+    assert upsert("fares", ["from_city", "to_city"], fare("c", "d", 5, "z"), ["note"])? == 1
+    assert fares()? == "a-b 9 old;c-d 4 z;e-f 3 new;"
+    // A column that no row gives cannot be copied, and rows name one set.
+    assert (try upsert_all("fares", ["from_city", "to_city"], [fare("a", "b", 1, "x")], ["updated_on"])).is_err()
+    assert (try upsert_all("fares", ["from_city", "to_city"], [fare("a", "b", 1, "x"), [("from_city", sql.text("q"))]])).is_err()
+    assert fares()? == "a-b 9 old;c-d 4 z;e-f 3 new;"
+}
+
+fn check_orders() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE words(id INTEGER PRIMARY KEY, word TEXT NOT NULL); INSERT INTO words(id, word) VALUES(1, 'ccc'), (2, 'a'), (3, 'bb')")?
+    assert query("words").order_by_raw(sql.frag("length(word)")).pluck<i64>("id")? == [2i64, 3, 1]
+    let wanted = 3i64
+    assert query("words").order_by_raw(sql"CASE WHEN id = $wanted THEN 0 ELSE 1 END").order_by("id").pluck<i64>("id")? == [3i64, 1, 2]
+    let shuffled = query("words").in_random_order().pluck<i64>("id")?
+    assert shuffled.len() == 3 && shuffled.contains(1) && shuffled.contains(2) && shuffled.contains(3)
+    assert query("words").in_random_order().count()? == 3
+}
+
+fn check_text_references() needs { sql.Db } fails { sql.Error } {
+    let up: Vec<str> = [
+        create_table("shops").uuid("id").primary("id").string("slug").unique("slug").build(),
+        create_table("stock").id().references_uuid("shop_id", "shops").references_text("shop_slug", "shops", "slug").nullable().build(),
+        create_table("shelves").id().string("slug").foreign("slug", "shops", "slug").cascade_on_delete().build(),
+    ]
+    let _ = migrate([sql.Migration { version: 1, name: "shops", up: std.text.join(up, "; ") }])?
+    let id = "0190b5f4-7c2e-7d31-9a4b-2f6c1e8d9a10"
+    let _ = sql"INSERT INTO shops(id, slug) VALUES($id, 'north')".exec()?
+    let _ = sql"INSERT INTO stock(id, shop_id, shop_slug) VALUES(1, $id, 'north')".exec()?
+    let _ = sql"INSERT INTO shelves(id, slug) VALUES(1, 'north')".exec()?
+    assert (try sql"INSERT INTO shelves(id, slug) VALUES(2, 'south')".exec()).is_err()
+    let _ = sql"DELETE FROM shops WHERE slug = 'north'".exec()?
+    assert sql"SELECT COUNT(*) FROM stock".scalar<i64>()? == 0
+    assert sql"SELECT COUNT(*) FROM shelves".scalar<i64>()? == 0
+}
+
+fn check_text_models() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE vouchers(id TEXT PRIMARY KEY, code TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT 'then')")?
+    assert Voucher.find("none")? is .None
+    let made = Voucher.create(Voucher { id: "", code: "one", updated_at: "" })?
+    assert made.id.len() == 36 && made.code == "one"
+    let named = Voucher.create(Voucher { id: "spring", code: "two", updated_at: "" })?
+    assert named.id == "spring"
+    made.code = "three"
+    assert Voucher.update(made)? == 1
+    assert Voucher.find(made.id)? is .Some(found) && found.code == "three" && found.updated_at != "then"
+    assert Voucher.all()?.len() == 2
+    assert_model_exists("vouchers", "spring")?
+    assert_model_missing("vouchers", "summer")?
+    assert Voucher.delete("spring")? == 1
+    assert_model_missing("vouchers", "spring")?
+    assert Voucher.all()?.len() == 1
+}
+
+fn check_parity() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    check_upsert_all()?
+    check_orders()?
+    check_text_models()?
+}
+
+test "upsert, sorts and text keys on SQLite" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } { check_parity()? }
+}
+
+test "references to text keys on SQLite" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } { check_text_references()? }
+}
+
+test "upsert, sorts, references and text keys on PostgreSQL" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_parity_gaps_database")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres } {
+            check_parity()?
+            check_text_references()?
+            drop_schema("marrow_t_parity_gaps_database")?
+        }
+    } }
+}
