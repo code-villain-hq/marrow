@@ -722,7 +722,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         }
         if command == "serve" {
             marrow.require_mail_settings()?
-            let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", log_requests: marrow.setting("LOG_REQUESTS", "true") == "true", token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost() }
+            let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", forwarded: marrow.trusted_forwarded(), log_requests: marrow.setting("LOG_REQUESTS", "true") == "true", token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost() }
             for file in config.languages.broken() { std.sys.Stdio.eprintln("$file is not a JSON object of texts: nothing is read from it") }
             let options = marrow.server_options(port.to_u16())?
             // `DB_CONNECTION=pgsql` and `DB_URL` pick PostgreSQL. Its pool holds
@@ -3010,7 +3010,7 @@ fn confirm_middleware(req: http.Request, name: str, mut session: Session) -> Opt
     if session.password_confirmed(std.sys.Clock.wall().ns / 1_000_000_000, within) { return .None }
     if wants_json(req) { return .Some(api_error(423, "password confirmation required")) }
     // A form's submission cannot be replayed, so it goes back to the form.
-    let back_to = if req.method() == .Get { current_path(req) } else { referer_path(req) ?? "" }
+    let back_to = if req.method() == .Get { current_path(req) } else { referer_path(req, session.forwarded()) ?? "" }
     session.intend(back_to)
     .Some(redirect("/confirm-password"))
 }
@@ -3181,8 +3181,8 @@ fn api_path(req: http.Request) -> bool {
 
 /// Whether a browser says a page of another site made this request. Such a
 /// request carries what the browser remembers, so none of it is trusted.
-fn another_site(req: http.Request) -> bool {
-    (req.header("sec-fetch-site") ?? "") == "cross-site" || cross_site(req)
+fn another_site(req: http.Request, trust: Forwarded) -> bool {
+    (req.header("sec-fetch-site") ?? "") == "cross-site" || cross_site(req, trust)
 }
 
 /// As Laravel's `statefulApi` with `auth:sanctum`. A request with an
@@ -3194,9 +3194,9 @@ fn stateful_middleware(req: http.Request, mut session: Session) -> Option<http.R
         std.sys.Stdio.eprintln("the stateful middleware only works on routes under /api/")
         return .Some(server_error())
     }
-    if another_site(req) { return .Some(api_error(401, "unauthenticated")) }
+    if another_site(req, session.forwarded()) { return .Some(api_error(401, "unauthenticated")) }
     let .Some(links) = session.links else { return .Some(server_error()) }
-    let config = SessionConfig { key: links.key.clone(), previous_keys: links.previous.clone() }
+    let config = SessionConfig { key: links.key.clone(), previous_keys: links.previous.clone(), forwarded: session.forwarded() }
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let .Some(cookie) = Session.load(req, config, now) else { return .Some(api_error(401, "unauthenticated")) }
     // Checked before anything of it is taken: a sign-in that was ended, or
@@ -3279,7 +3279,7 @@ fn basic_middleware(req: http.Request, mut session: Session) -> Option<http.Resp
         return .Some(server_error())
     }
     // A browser sends a password it has remembered to any page's form.
-    if another_site(req) { return .Some(api_error(403, "Forbidden")) }
+    if another_site(req, session.forwarded()) { return .Some(api_error(403, "Forbidden")) }
     let .Some(given) = basic_credentials(req) else { return .Some(basic_challenge()) }
     let .Some(links) = session.links else { return .Some(server_error()) }
     let config = SessionConfig { key: "", trust_proxy: links.trust_proxy }
@@ -3334,7 +3334,7 @@ pub fn request_guard(req: http.Request, name: str, found: Option<User>, mut sess
         std.sys.Stdio.eprintln("a request guard only works on routes under /api/")
         return .Some(server_error())
     }
-    if another_site(req) { return .Some(api_error(403, "Forbidden")) }
+    if another_site(req, session.forwarded()) { return .Some(api_error(403, "Forbidden")) }
     let .Some(links) = session.links else { return .Some(server_error()) }
     let config = SessionConfig { key: "", trust_proxy: links.trust_proxy }
     // The key has been judged already, so only a wrong one needs counting:
@@ -5929,7 +5929,7 @@ fn other_origin(req: http.Request, config: SessionConfig) -> bool {
     if !site.is_empty() && site != "same-origin" && site != "none" { return true }
     let origin = req.header("origin") ?? ""
     if origin.is_empty() { return false }
-    let host = req.header("host") ?? ""
+    let host = request_host(req, config.forwarded)
     // The scheme is that of the address the app is configured to have.
     let scheme = if std.text.ascii_lower_str(config.url).starts_with("https://") { "https" } else { "http" }
     origin != "$scheme://$host"
@@ -22898,14 +22898,16 @@ pub fn server_error() -> http.Response {
 ///
 /// Refuse these before changing anything. It is a same-origin check, not a
 /// token: clients that send neither header, such as curl, are let through.
-pub fn cross_site(req: http.Request) -> bool {
+/// Behind a proxy that sends its own `Host`, pass `marrow.trusted_forwarded()`:
+/// `Origin` is then compared with the host the proxy names.
+pub fn cross_site(req: http.Request, trust: Forwarded = Forwarded {}) -> bool {
     let method = req.method()
     if method == .Get || method == .Head || method == .Options { return false }
     let site = req.header("sec-fetch-site") ?? ""
     if !site.is_empty() && site != "same-origin" && site != "none" { return true }
     let origin = req.header("origin") ?? ""
     if origin.is_empty() { return false }
-    let host = req.header("host") ?? ""
+    let host = request_host(req, trust)
     origin != "http://$host" && origin != "https://$host"
 }
 
@@ -22981,9 +22983,10 @@ pub fn current_path(req: http.Request) -> str {
 }
 
 /// The path of the request's `Referer`, when that names a page on this site.
-pub fn referer_path(req: http.Request) -> Option<str> {
+/// `trust` is as for `cross_site`.
+pub fn referer_path(req: http.Request, trust: Forwarded = Forwarded {}) -> Option<str> {
     let from = req.header("referer") ?? ""
-    let host = req.header("host") ?? ""
+    let host = request_host(req, trust)
     if !host.is_empty() {
         for origin in ["http://$host", "https://$host"] {
             if !from.starts_with(origin) { continue }
@@ -22996,9 +22999,10 @@ pub fn referer_path(req: http.Request) -> Option<str> {
 }
 
 /// Sends the browser back to the page it came from, when its `Referer` names a
-/// page on this site, and to `fallback` otherwise.
-pub fn redirect_back(req: http.Request, fallback: str) -> http.Response {
-    redirect(referer_path(req) ?? fallback.clone())
+/// page on this site, and to `fallback` otherwise. `trust` is as for
+/// `cross_site`.
+pub fn redirect_back(req: http.Request, fallback: str, trust: Forwarded = Forwarded {}) -> http.Response {
+    redirect(referer_path(req, trust) ?? fallback.clone())
 }
 "## },
         File { path: "vendor/marrow/http/route_list.blood", text: r##"namespace marrow
@@ -24708,6 +24712,10 @@ pub struct SessionConfig {
     /// Every request arrives through a proxy of yours that sets
     /// `X-Forwarded-For`: limit sign-in, register and forgot by that address.
     pub trust_proxy: bool = false
+    /// Which `X-Forwarded-*` headers to believe, from
+    /// `marrow.trusted_forwarded()`. With `host`, the CSRF and same-origin
+    /// checks compare with the host your proxy names instead of `Host`.
+    pub forwarded: Forwarded = Forwarded {}
     /// The scopes an API token can be limited to. With none, every token has
     /// full access.
     pub token_scopes: Vec<str> = []
@@ -24781,6 +24789,8 @@ pub struct Session {
     priv data: SessionData
     /// Whether the browser already holds this session in a cookie.
     priv stored: bool = false
+    /// `SessionConfig.forwarded.host`. Never saved.
+    priv forwarded_host: bool = false
     /// The scopes of the API token that signed this request in. `.None` for a
     /// session that no token made. Never saved.
     priv scopes: Option<str> = .None
@@ -24857,6 +24867,7 @@ pub fn token_session(user: User, scopes: str = "") -> Session needs { sql.Db } f
 
 /// Lets the "signed" middleware check this request's URL.
 fn Session.trust_links(mut s: Session, config: SessionConfig) {
+    s.forwarded_host = config.forwarded.host
     s.links = .Some(Links { key: config.key.clone(), previous: config.previous_keys.clone(), url: config.url.clone(), trust_proxy: config.trust_proxy, hashing: HashCost { mem_kib: config.hashing.mem_kib, rounds: config.hashing.rounds }, login_column: login_column(config) })
 }
 
@@ -24884,7 +24895,7 @@ pub fn Session.load(req: http.Request, config: SessionConfig, now: i64) -> Optio
     let payload = session_payload(config, signed)
     let data = try { std.json.decode<SessionData>(payload)? } catch { std.json.Bad { .. } => return .None }
     if data.expires < now { return .None }
-    .Some(Session { data, stored: true })
+    .Some(Session { data, stored: true, forwarded_host: config.forwarded.host })
 }
 
 /// What a session cookie holds, or "" when no listed key made it.
@@ -24911,6 +24922,7 @@ pub fn Session.open(req: http.Request, config: SessionConfig) -> Session needs {
         }
         .None => Session.new(random_hex(32)?, now)
     }
+    session.forwarded_host = config.forwarded.host
     session.known = config.languages.names()
     session.phrases = config.languages.pick(req, session.data.locale)
     session.local_debug = may_debug(req, config)
@@ -25036,6 +25048,9 @@ pub fn Session.regenerate(mut s: Session) needs { std.sys.Random } fails { std.o
     if !s.data.token.is_empty() { s.data.token = random_hex(32)? }
 }
 
+/// Which forwarded headers the same-origin checks of this request believe.
+fn Session.forwarded(s: Session) -> Forwarded { Forwarded { host: s.forwarded_host } }
+
 /// Whether this request may change data: reads always, writes only with the
 /// session's token in the `_token` field or the `X-CSRF-Token` header. An
 /// `OPTIONS` request that carries a session or `Authorization` counts as a
@@ -25043,7 +25058,7 @@ pub fn Session.regenerate(mut s: Session) needs { std.sys.Random } fails { std.o
 pub fn Session.allows(s: Session, req: http.Request) -> bool {
     let method = req.method()
     if method == .Get || method == .Head || (method == .Options && !has_identity(req)) { return true }
-    if cross_site(req) { return false }
+    if cross_site(req, s.forwarded()) { return false }
     let header = req.header("x-csrf-token") ?? ""
     let sent = if header.is_empty() { params(req).text("_token") } else { header }
     !s.data.token.is_empty() && std.crypto.ct_eq(sent, s.data.token)
