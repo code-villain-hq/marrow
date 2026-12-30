@@ -847,6 +847,21 @@ errors.contains("tags", tags, ["public"])               // `doesnt_contain`
 errors.allowed_keys(form, "prefs", ["theme", "size"])   // `required_keys`
 ```
 
+These follow Laravel Rust in behaviour and message ("The pin field must have at least 4 digits."):
+
+```blood
+errors.ascii("handle", handle)                          // `ulid`, `base64`, `hex_color`
+errors.ipv4("address", address)                         // `ipv6`, `mac_address`
+errors.min_digits("pin", pin, 4)                        // `max_digits`
+errors.datetime("at", at)                               // RFC 3339, with its offset
+errors.after_today("day", day)                          // `today_or_after`, `before_today`, `today_or_before`
+errors.filled(form, "nickname")                         // sent, so not empty
+errors.min_kilobytes("cv", file, 1)                     // `max_kilobytes`
+errors.uuid("key", key, 7)                               // version 7 only
+```
+
+Unlike the other rules, the new text and date rules **pass a blank value**, as Laravel's do: add `presence` to require the field. Dates are `YYYY-MM-DD` or RFC 3339, and "today" is the day in UTC.
+
 In `exists` and `unique`, text that a number or UUID column cannot read, such as `seven`, matches no row, on PostgreSQL as on SQLite.
 
 `PasswordRule` asks for 8 to 200 characters unless told otherwise, and can ask for `letters`, `mixed_case`, `numbers` and `symbols`; there is no breached-password lookup. Set `SessionConfig { .., passwords: .. }` for what the register, reset and account pages ask. `current_password` shares the limit of five wrong tries a minute with the account pages. `unique` is for your own handlers: keep the unique index, and ask inside the transaction that writes.
@@ -873,7 +888,7 @@ A rule used in many places implements `marrow.ValidationRule` (`name`, and `chec
 
 A custom message may use `*` for any index, as `items.*.name.presence`.
 
-Lengths count characters, not bytes, and letters may be of any language. Rules reject an empty value, so wrap an optional field in `if !value.is_empty()`. Replace a message before the rules run: `errors.message("title.presence", "Give it a title")` for one field, or `errors.message("presence", ":field is needed")` for every field. A message that starts with a capital or the field's name is shown on its own, and any other follows the name.
+Lengths count characters, not bytes, and letters may be of any language. Unless said otherwise above, rules reject an empty value, so wrap an optional field in `if !value.is_empty()`. Replace a message before the rules run: `errors.message("title.presence", "Give it a title")` for one field, or `errors.message("presence", ":field is needed")` for every field. A message that starts with a capital or the field's name is shown on its own, and any other follows the name.
 
 `regex` uses Blood's `regex` package, which never backtracks, so a submitted value cannot stall it. A match anywhere counts: anchor with `^` and `$`, and write the pattern as a raw string (`r"..."`). The syntax is close to Rust's `regex` crate, which Laravel Rust uses: classes, Unicode properties, groups, repeats, `\b` and the flags `(?i)`, `(?m)`, `(?s)`, `(?x)`. Backreferences, lookbehind, `(?=...)`, atomic groups and unknown escapes are refused; `(?!X)` over one character is accepted. A refused pattern rejects every value with "cannot be checked: unsupported pattern" and the reason, so try each pattern in a test.
 
