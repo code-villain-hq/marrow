@@ -32,6 +32,15 @@ Then, anywhere:
 marrow new shop
 ```
 
+In the new folder, lock its packages once, then test and run it:
+
+```bash
+cd shop
+blood pkg lock
+blood test
+blood run
+```
+
 [UPGRADE.md](UPGRADE.md) takes an app made by an earlier Marrow to this one.
 
 It creates a standalone app with a home page, sign-in, a health check at `/up`, sessions, CSRF protection, tests, and its own copy of the framework in `vendor/marrow/`. Later framework changes do not reach existing apps.
@@ -63,6 +72,7 @@ The blog listens on http://localhost:3000 and keeps its data in `blog.db` in the
 ## In an app
 
 ```bash
+blood test                       # every test; one of them: see Testing
 blood run                        # serve
 blood run -- migrate             # also: migrate:status, migrate:rollback [--step=N]
 blood run -- db:seed             # or db:seed posts, one seeder; --force in production
@@ -1037,6 +1047,8 @@ Apps made earlier add `http/abilities.blood` as in `starter/`, and the `can:` br
 
 **Shared pages and policies.** A generated model also has `open()`, true at first: every guest may see every record, so its list and record pages are built once and shared. **When `can_view` refuses anyone, make `open()` return false.** The pages are then built for each visitor, sent `private, no-store`, and filtered by `can_view`; the list is filtered before it is split into pages, which reads every matching record, so for large tables put the rule into the model's `count` and `page` too. If you forget, nothing leaks into a shared page, because a shared page is built as a guest and leaves out what a guest may not see; but its owner cannot see it there either, and the page count still includes it.
 
+**A parent's page is shared by the parent's `open()`, not the child's.** While it is shared, its child list is the guest's, so children only their owner may see are missing there, even for the owner, and the list can look empty. Make the parent's `open()` return false too.
+
 `can_view` also filters what other resources show of the record: the children on a parent's page, parent names in lists and reference drop-downs. Not covered: `make:pivot` accessors, your own queries, and "is already taken" on a unique column, which tells that a value exists. Pages you make public yourself with `public_live` are yours to check; a route with middleware is never public.
 
 Resources made earlier have `can_change` returning `bool` and keep working. Adding policies to one means editing it by hand, as a fresh resource shows; a child generated later filters it only if the parent has `can_view` (and then needs `open` and `visible` too).
@@ -1454,6 +1466,10 @@ marrow.query("posts").select(["user_id"]).select_count("total").select_sum("view
 - `blood run -- migrate:fresh --force` **drops every table and view, with all their data**, and runs every migration again. Without `--force` it refuses and exits with a failure. Apps made earlier copy that branch, and `Unconfirmed`, from `starter/main.blood`.
 - `marrow make:migration <name> [column...]` adds a numbered file to `database/migrations/` and lists it. `create_tags name:string:unique` makes a table; `add_slug_to_posts slug:string:nullable:unique` adds columns, each of which must be nullable or have a default. Without columns, any other name gives a blank file whose line in `database/migrations.blood` is commented out until you have written it. It does not change your models: add the fields yourself.
 - `queue:failed` lists jobs that used up their tries. `queue:retry` queues all of them again, `queue:retry 4 9` those two. `queue:forget 4` deletes one for good and `queue:flush` all of them; `queue:flush --hours=48` only those that failed at least 48 hours ago, and `queue:prune-failed` (for cron) those older than a day, or `--hours=N`. A job on its last try that a worker still has is left out of all of these. Going by age needs `all.append_move(marrow.failed_time_migrations(n))` (one version); jobs that failed before it count as old. Apps made earlier copy the failed-jobs branch of `starter/main.blood`.
+
+### Dispatching a job
+
+Call `marrow.dispatch("report", payload, delay)?` from a handler, after the write it follows, and add `std.sys.Clock` to that handler's `needs`. To queue it only if the write commits, dispatch inside [`marrow.transaction`](#deadlock-retries-nesting-and-work-after-the-commit). A generated model hook such as `created` cannot dispatch as it stands: `dispatch` needs the clock, so the hook's `needs` would have to be added to `create` and every generated signature that calls it.
 
 ### The worker
 
@@ -1955,6 +1971,8 @@ let result = marrow.Process.new("git", ["log", "-1"]).in_dir(repo).timeout(30).r
 
 ## Testing requests, responses, jobs and mail
 
+**One test.** A failure ends with a `rerun:` line naming the test in full, quoted: `blood test 'app.a visitor can register, sign out and sign in again' --engine native`. Copy the whole name, namespace and all. `blood test -k 'register'` runs every test whose name contains the text.
+
 `marrow.tested(response)` wraps what `http.call` returned. Its assertions chain, and a failure says what was expected and what the response held instead: the status, `Location`, session errors and the start of the body.
 
 ```blood
@@ -2008,12 +2026,22 @@ There are no view-data assertions: a handler calls a typed view function and the
 
 ### One job, commands and notifications
 
+A test that runs a job provides what `jobs.handle` needs: `std.sys.Env.Test`, `std.sys.MemFs`, `std.sys.Clock.Fixed`, `std.sys.Stdio.Capture` and `sql.sqlite.Memory`, and migrates first:
+
 ```blood
-marrow.dispatch("report", "7", 0)?
-let job = marrow.take_job("report")?          // ignores its delay
-let outcome = jobs.handle(job)
-marrow.record_job(job, outcome)?.assert_succeeded()
+test "the report job runs" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+        let _ = marrow.migrate(database.migrations())?
+        marrow.dispatch("report", "7", 0)?
+        let job = marrow.take_job("report")?          // ignores its delay
+        let outcome = jobs.handle(job)
+        marrow.record_job(job, outcome)?.assert_succeeded()
+    }
+}
 ```
+
+A job that needs more (`std.sys.Random`, an HTTP client) needs that provided too.
+
 
 `marrow.run_job("report", { job => jobs.handle(job) })?` does all three. `take_job` counts a try and `record_job` finishes or fails the job as a worker does; then `assert_succeeded`, `assert_released` or `assert_failed("reason")`. `marrow.test_job(name, payload, attempt)` makes a job to hand straight to a handler.
 
