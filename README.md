@@ -1180,6 +1180,8 @@ match admins().attempt(req, mut session, email, password)? {
     .Limited => ..                        // too many tries
 }
 if name == "auth:admin" { return admins().gate(req, session)? }
+// In `names` of the same file, so the route table takes the name.
+names.push("auth:admin")
 let who = admins().user(req, session)?    // Option<marrow.GuardUser>
 let cleared = admins().sign_out(req, mut session)?   // send as Set-Cookie
 ```

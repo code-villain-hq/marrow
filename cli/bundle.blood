@@ -68,7 +68,7 @@ Other commands: `marrow migrate:status`, `migrate:rollback [--step=N]`, `migrate
 
 Add a resource with `marrow make:resource comment author:string body:text rating:integer`. Use `post:references` to point at another resource, add `cursor` to page its list by cursor and `soft_deletes` to keep deleted rows. Models have `factory(count, user_id)` for tests and seeders.
 
-Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS` (unset, on when `APP_URL` starts with `https://`), `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `DB_PATH`, `HTTP_ALLOW` (your own services that handlers may call, such as `http://127.0.0.1:4100`; other outgoing requests go to public HTTPS only). SQLite is used unless `DB_CONNECTION=pgsql` and `DB_URL=postgres://user:password@host:5432/database` are set. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`marrow user:admin <email>`). Each generated model has a policy (`can_view`, `can_create`, `can_change`, `can_delete`); before `can_view` refuses anyone, make the model's `open()` return false so its pages are no longer shared.
+Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS` (unset, on when `APP_URL` starts with `https://`), `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `HSTS_MAX_AGE` (off unless set), `DB_PATH`, `HTTP_ALLOW` (your own services that handlers may call, such as `http://127.0.0.1:4100`; other outgoing requests go to public HTTPS only). SQLite is used unless `DB_CONNECTION=pgsql` and `DB_URL=postgres://user:password@host:5432/database` are set. Guests can read resources; signing in (`/register`) is needed to change them, and only a record's owner or an admin can change it (`marrow user:admin <email>`). Each generated model has a policy (`can_view`, `can_create`, `can_change`, `can_delete`); before `can_view` refuses anyone, make the model's `open()` return false so its pages are no longer shared.
 "## },
         File { path: "app.blood", text: r##"namespace app
 
@@ -310,7 +310,7 @@ pub fn answer(req: http.Request, mut session: marrow.Session) -> Option<http.Res
 }
 
 /// A package's console command. `false` for a name no package has.
-pub fn run(name: str) -> bool needs { sql.Db, std.sys.Stdio } fails { sql.Error, marrow.CommandFailed } {
+pub fn run(name: str) -> bool needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.CommandFailed } {
     false
 }
 
@@ -366,7 +366,7 @@ pub fn list() -> Vec<(str, str)> {
 /// that asks with `marrow.secret` or `marrow.autocomplete` needs `std.sys.Tty`,
 /// and `marrow.output` needs `std.sys.Env`, here and on `console` in main.blood.
 /// To exit with a status other than 0, `fail marrow.CommandFailed { why: ".." }`.
-pub fn run(name: str) -> bool needs { sql.Db, std.sys.Stdio } fails { sql.Error, marrow.CommandFailed } {
+pub fn run(name: str) -> bool needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio } fails { sql.Error, http.ClientError, marrow.CommandFailed } {
     if name == "users:count" {
         let count = sql"SELECT COUNT(*) FROM users".scalar<i64>()?
         std.sys.Stdio.eprintln("$count user(s)")
@@ -413,7 +413,7 @@ pub fn tasks() -> Vec<marrow.Task> {
 }
 
 /// Runs one task. `.None` means it worked; `.Some` says why it did not.
-pub fn run_task(name: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn run_task(name: str) -> Option<str> needs { sql.Db, http.Client, std.sys.Clock } fails { sql.Error, http.ClientError } {
     if name == "hourly-check" {
         marrow.dispatch("log", "hourly check", 0)?
         return .None
@@ -538,8 +538,25 @@ pub fn list() -> Vec<(str, Vec<marrow.Listener>)> {
     all
 }
 
-/// Runs one listener. Add what listeners need to these rows and to `run_queued`.
-fn listen(name: str, event: Event) needs { std.sys.Stdio } fails { marrow.Abort } {
+/// Runs one listener. A request it does not catch fails it: the address is
+/// printed without its query, and no visitor is shown it.
+fn listen(name: str, event: Event) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { marrow.Abort } {
+    try { listener_rows(name, event)? } catch {
+        http.ClientError.Request { url, kind, .. } => {
+            std.sys.Stdio.eprintln("listener $name: request to ${marrow.without_query(url)} failed: $kind")
+            marrow.abort(500, "a listener could not reach another service")?
+        }
+        http.ClientError.Response { url, status, .. } => {
+            std.sys.Stdio.eprintln("listener $name: request to ${marrow.without_query(url)} failed: status $status")
+            marrow.abort(500, "a listener could not reach another service")?
+        }
+        _ => ?
+    }
+}
+
+/// The listeners by name. Add what they need here and to `listen`, `dispatch`,
+/// `heard` and `run_queued`.
+fn listener_rows(name: str, event: Event) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { marrow.Abort, http.ClientError } {
     if name == "log" && event is .Noted { message } {
         std.sys.Stdio.eprintln(message)
         return
@@ -548,25 +565,25 @@ fn listen(name: str, event: Event) needs { std.sys.Stdio } fails { marrow.Abort 
     marrow.abort(500, "no listener is named $name")?
 }
 
-pub fn dispatch(event: Event) needs { marrow.Events, sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
+pub fn dispatch(event: Event) needs { marrow.Events, sql.Db, http.Client, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
     marrow.emit(event, listeners(event), { name, heard => listen(name, heard)? })?
 }
 
 /// `dispatch` inside `marrow.transaction`: listeners wait for the commit,
 /// except those named with `marrow.at_dispatch_listener`. Give the
 /// transaction's `run` payloads named `marrow.LISTENER_JOB` to `run_held`.
-pub fn dispatch_in(mut work: marrow.Work, event: Event) needs { marrow.Events, sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
+pub fn dispatch_in(mut work: marrow.Work, event: Event) needs { marrow.Events, sql.Db, http.Client, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
     marrow.emit_in(mut work, event, listeners(event), { name, heard => listen(name, heard)? })?
 }
 
-pub fn run_held(payload: str) needs { std.sys.Stdio } fails { std.json.Bad, marrow.Abort } {
+pub fn run_held(payload: str) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { std.json.Bad, marrow.Abort } {
     marrow.run_held_listener(payload, { name, heard: Event => listen(name, heard)? })?
 }
 
 /// Gives what happened at sign-in to its listeners. A listener that fails is
 /// reported and does not change the answer. Fakes of `marrow.Events` leave
 /// these alone, so a test sees what the listeners do.
-pub fn heard(config: marrow.SessionConfig, happened: Vec<marrow.AuthEvent>) needs { marrow.ErrorReporter, sql.Db, std.sys.Clock, std.sys.Stdio } {
+pub fn heard(config: marrow.SessionConfig, happened: Vec<marrow.AuthEvent>) needs { marrow.ErrorReporter, sql.Db, http.Client, std.sys.Clock, std.sys.Stdio } {
     for one in happened {
         let event = Event.Auth(one.clone())
         try { marrow.deliver_event(event, listeners(event), { name, heard => listen(name, heard)? })? } catch {
@@ -577,7 +594,7 @@ pub fn heard(config: marrow.SessionConfig, happened: Vec<marrow.AuthEvent>) need
 }
 
 /// Runs a queued listener for `jobs.handle`.
-pub fn run_queued(job: marrow.Job) -> Option<str> needs { std.sys.Stdio } {
+pub fn run_queued(job: marrow.Job) -> Option<str> needs { http.Client, std.sys.Clock, std.sys.Stdio } {
     try {
         marrow.run_listener(job, { name, heard: Event => listen(name, heard)? })?
         .None
@@ -693,6 +710,15 @@ pub fn run(name: str, mut req: http.Request, mut session: marrow.Session) -> Opt
     marrow.route_middleware(req, name, mut session)?
 }
 
+/// The names of your own that `run` handles, one with parameters by what comes
+/// before its `:`. A route asking for a name that is neither here nor built in
+/// is refused at start and in tests, so a typo does not wait for a request.
+pub fn names() -> Vec<str> {
+    let names: Vec<str> = []
+    // marrow:middleware-names
+    names
+}
+
 /// Runs after the handler, for each middleware of the route that let the
 /// request through, last first. Return the response, changed or not. A name
 /// that only does something here still needs a branch in `run` that returns
@@ -723,8 +749,23 @@ pub fn after_global(name: str, req: http.Request, move response: http.Response) 
         File { path: "jobs/handle.blood", text: r##"namespace jobs
 
 /// Runs one queued job. `.None` means it worked; `.Some` says why it did not.
-/// A job may read the database, send mail and use files.
-pub fn handle(job: marrow.Job) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+/// A job may read the database, send mail, call other services and use files.
+pub fn handle(job: marrow.Job) -> Option<str> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    // A request a job did not catch is recorded without the query of its
+    // address, where keys tend to be. Any other failure is recorded as it is.
+    try {
+        try { run_named(job)? } catch {
+            http.ClientError.Request { url, kind, .. } => .Some("request to ${marrow.without_query(url)} failed: $kind")
+            http.ClientError.Response { url, status, .. } => .Some("request to ${marrow.without_query(url)} failed: status $status")
+            _ => ?
+        }
+    } catch {
+        e => .Some("$e")
+    }
+}
+
+/// The jobs by name.
+fn run_named(job: marrow.Job) -> Option<str> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error, http.ClientError } {
     if job.name == marrow.LISTENER_JOB { return events.run_queued(job) }
     if job.name == "log" {
         std.sys.Stdio.eprintln(job.payload)
@@ -983,6 +1024,8 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
     // Outgoing requests go to public HTTPS addresses, and to the origins
     // `HTTP_ALLOW` lists. Read before the signal watcher: it can fail.
     let allowed = marrow.allowed_hosts()?
+    // `Strict-Transport-Security`, off unless `HSTS_MAX_AGE` is set.
+    let hsts = marrow.hsts_setting()?
     // Watched before "warmed" is said and before any thread starts, so that a
     // SIGTERM from then on lets the server drain.
     let signals = marrow.stop_signals()?
@@ -995,7 +1038,7 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
             std.sys.Stdio.eprintln("warmed $warmed page(s)")
             // Only `APP_URL`'s host is answered: see README, "Trusted hosts".
             // `ASSET_URL` puts pages' styles, scripts and images on another host.
-            provide { marrow.AssetHost(marrow.setting("ASSET_URL", "")), marrow.TrustHosts(marrow.app_hosts()) } {
+            provide { marrow.AssetHost(marrow.setting("ASSET_URL", "")), marrow.TrustHosts(marrow.app_hosts()), marrow.Hsts(hsts) } {
                 // Jobs of `marrow.BACKGROUND_QUEUE` run on a thread here.
                 let stop = std.sync.Atomic.new<bool>(false)
                 // A thread cannot share `std.sys.Env`, so it gets a copy.
@@ -1017,7 +1060,7 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
 }
 
 /// The background worker, reading a thread's own copy of the settings.
-fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     match try std.sys.EnvMap.from(vars) {
         .Ok(settings) => provide { std.sys.Env.Fixed(settings) } { work_background(stop, log) }
         .Err(_) => std.sys.Stdio.eprintln("the settings could not be copied: background jobs stay queued")
@@ -1027,7 +1070,7 @@ fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>, log: marrow.Log
 /// A job run here reads the settings as they were when the server started. Mail,
 /// notification and encrypted jobs are refused here, and a job's `timeout` is
 /// not enforced.
-fn work_background(stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+fn work_background(stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     // The thread's own reading of `.env`, taken as it starts.
     provide { marrow.DotEnv } {
         while marrow.next_background_job(stop) is .Some(job) {
@@ -1053,7 +1096,7 @@ fn report_lost(log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, 
     }
 }
 
-fn record_background(job: marrow.Job, log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { sql.Error } {
+fn record_background(job: marrow.Job, log: marrow.LogOptions) needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { sql.Error } {
     // What the job logs, and what stops it, names it.
     let carried = marrow.job_context(job.id)
     let run = marrow.begin_job_run(job)
@@ -1075,7 +1118,7 @@ fn report_keys() -> marrow.SessionConfig needs { std.sys.Env, std.sys.Fs } {
 
 /// A command of your own that fails with `marrow.CommandFailed` exits with its
 /// status, once its log lines and span are written.
-fn run_console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument } {
+fn run_console(command: str) needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument } {
     try { observed_console(command)? } catch {
         marrow.CommandFailed { why, code } => marrow.exit_failed(why, code)
         // Each has said what was wrong: an internal name after it adds nothing.
@@ -1086,7 +1129,7 @@ fn run_console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.St
 }
 
 /// A command with its own log lines, query log and span.
-fn observed_console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument, marrow.CommandFailed } {
+fn observed_console(command: str) needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument, marrow.CommandFailed } {
     let log = marrow.log_options()?
     // `queue:work` and the like trace and log each job instead.
     let own = log.for_command(command)
@@ -1103,7 +1146,7 @@ fn observed_console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.s
 }
 
 /// Every command but `serve` and `build`.
-fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.Log, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument, marrow.CommandFailed } {
+fn console(command: str) needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.Log, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument, marrow.CommandFailed } {
     if command == "migrate" {
         let count = marrow.migrate_from_schema(database.migrations())?
         std.sys.Stdio.eprintln("applied $count migration(s)")
@@ -1246,7 +1289,7 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         prune_models()?
     } else if command == "schedule:task" {
         // Started by `schedule:run`, for one task whose output it keeps.
-        if scheduled.run_task(std.os.args().get_cloned(1) ?? "")? is .Some(reason) {
+        if run_one_task(std.os.args().get_cloned(1) ?? "")? is .Some(reason) {
             std.sys.Stdio.eprintln(reason)
             fail TaskFailed {}
         }
@@ -1286,7 +1329,26 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         // Refused before migrating: a mistyped `migrate:status` changes nothing.
         if !listed(command) { unknown(command)? }
         let _ = marrow.migrate_from_schema(database.migrations())?
-        if !commands.run(command)? { unknown(command)? }
+        if !run_own(command)? { unknown(command)? }
+    }
+}
+
+/// A command of your own. A request it does not catch ends it, said without the
+/// query of the address, where keys tend to be.
+fn run_own(command: str) -> bool needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.CommandFailed } {
+    try { commands.run(command)? } catch {
+        http.ClientError.Request { url, kind, .. } => fail marrow.CommandFailed { why: "request to ${marrow.without_query(url)} failed: $kind" }
+        http.ClientError.Response { url, status, .. } => fail marrow.CommandFailed { why: "request to ${marrow.without_query(url)} failed: status $status" }
+        _ => ?
+    }
+}
+
+/// `scheduled.run_task`, with a request it did not catch as its reason.
+fn run_one_task(name: str) -> Option<str> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    try { scheduled.run_task(name)? } catch {
+        http.ClientError.Request { url, kind, .. } => .Some("request to ${marrow.without_query(url)} failed: $kind")
+        http.ClientError.Response { url, status, .. } => .Some("request to ${marrow.without_query(url)} failed: status $status")
+        _ => ?
     }
 }
 
@@ -1305,7 +1367,7 @@ fn unknown(command: str) needs { std.sys.Stdio } fails { UnknownCommand } {
 
 /// Runs the tasks due this minute, and their repeats until it ends. One that
 /// fails does not stop the rest.
-fn run_schedule() needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } fails { sql.Error, std.os.Errno, TaskFailed } {
+fn run_schedule() needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } fails { sql.Error, std.os.Errno, TaskFailed } {
     bootstrap.boot()?
     let failed = false
     let run = marrow.schedule_run(scheduled.tasks())
@@ -1316,7 +1378,7 @@ fn run_schedule() needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sy
 }
 
 /// `schedule:test`: the task named by `--name`, or the one picked, due or not.
-fn test_schedule() needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } fails { sql.Error, std.os.Errno, TaskFailed, BadArgument } {
+fn test_schedule() needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } fails { sql.Error, std.os.Errno, TaskFailed, BadArgument } {
     bootstrap.boot()?
     let names: Vec<str> = []
     for task in scheduled.tasks() { names.push(task.name.clone()) }
@@ -1382,7 +1444,7 @@ fn operate(args: Vec<str>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Env, s
 
 /// Runs one due task and says whether it failed. A database error is reported
 /// and counted against this task only, so the others still run.
-fn scheduled_failed(mut run: marrow.ScheduleRun, task: marrow.Task, ask: bool = true) -> bool needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } {
+fn scheduled_failed(mut run: marrow.ScheduleRun, task: marrow.Task, ask: bool = true) -> bool needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.sys.Poll } {
     try {
         // `schedule:test` runs the task whether it is wanted or not.
         if ask && !scheduled.wanted(task.name)? { return false }
@@ -1392,7 +1454,7 @@ fn scheduled_failed(mut run: marrow.ScheduleRun, task: marrow.Task, ask: bool = 
         } else if task.runs_itself() {
             marrow.run_declared(task)
         } else {
-            try { scheduled.run_task(task.name)? } catch { e => .Some("$e") }
+            try { run_one_task(task.name)? } catch { e => .Some("$e") }
         }
         // `after` hears of the task even when its end cannot be recorded.
         let result = try { run.finish(started, error)? } catch {
@@ -1432,7 +1494,7 @@ fn busy_wait(command: str) -> u64 {
 /// `queue:work`, or with `id` above 0 the one job of `queue:run`. The queue is
 /// that of the database in use, or of the connection named (see README, "More
 /// than one database"); jobs run on the database in use either way.
-fn queue_process(connection: str, mut worker: marrow.Worker, id: i64) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, TaskFailed, marrow.BadDatabase } {
+fn queue_process(connection: str, mut worker: marrow.Worker, id: i64) needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, TaskFailed, marrow.BadDatabase } {
     provide { marrow.Connections.None } {
         // "" is the database in use here.
         provide { marrow.Connections.Hold("") } {
@@ -1453,13 +1515,13 @@ fn queue_process(connection: str, mut worker: marrow.Worker, id: i64) needs { sq
 }
 
 /// Holds the queue's database, just opened, and goes back to the app's own.
-fn beside(connection: str, mut worker: marrow.Worker, id: i64) needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, TaskFailed } {
+fn beside(connection: str, mut worker: marrow.Worker, id: i64) needs { sql.Db, http.Client, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, TaskFailed } {
     provide { marrow.Connections.Hold(connection) } {
         provide { marrow.On("") } { queued(mut worker, id)? }
     }
 }
 
-fn queued(mut worker: marrow.Worker, id: i64) needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, TaskFailed } {
+fn queued(mut worker: marrow.Worker, id: i64) needs { sql.Db, http.Client, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, TaskFailed } {
     if id == 0 {
         work(mut worker)?
         return
@@ -1474,7 +1536,7 @@ fn queued(mut worker: marrow.Worker, id: i64) needs { sql.Db, marrow.Connections
 
 /// Works the queue until it is told to stop. SIGINT (Ctrl+C) and SIGTERM let
 /// the jobs in hand finish first.
-fn work(mut worker: marrow.Worker) needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, TaskFailed } {
+fn work(mut worker: marrow.Worker) needs { sql.Db, http.Client, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, TaskFailed } {
     bootstrap.boot()?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer marrow.close_signals(move signals)
@@ -1499,7 +1561,7 @@ fn work(mut worker: marrow.Worker) needs { sql.Db, marrow.Connections, std.sys.E
 }
 
 /// Takes the next job that is ready and runs it; `false` when none is.
-fn work_next(worker: marrow.Worker, log: marrow.LogOptions) -> bool needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+fn work_next(worker: marrow.Worker, log: marrow.LogOptions) -> bool needs { sql.Db, http.Client, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
     let next: Option<marrow.Job> = .None
     // Runs that failed without answering: a lost worker, a timeout.
     let lost: Vec<marrow.JobEvent> = []
@@ -1531,7 +1593,7 @@ fn work_next(worker: marrow.Worker, log: marrow.LogOptions) -> bool needs { sql.
 
 /// `--concurrency`: a lane for each job that may run at once, each on a thread
 /// with its own copy of the settings, while this one waits for a signal.
-fn work_lanes(worker: marrow.Worker, signals: std.sys.SignalWatcher, restarts: str, log: marrow.LogOptions) needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, TaskFailed } {
+fn work_lanes(worker: marrow.Worker, signals: std.sys.SignalWatcher, restarts: str, log: marrow.LogOptions) needs { sql.Db, http.Client, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, TaskFailed } {
     let lanes = marrow.Lanes.new(worker)
     defer marrow.Lanes.close(move lanes)
     let failed = std.sync.Atomic.new<bool>(false)
@@ -1559,7 +1621,7 @@ fn work_lanes(worker: marrow.Worker, signals: std.sys.SignalWatcher, restarts: s
 }
 
 /// One lane. An error it cannot go on from stops the others after their jobs.
-fn lane_with(vars: Vec<(str, str)>, worker: marrow.Worker, lanes: marrow.Lanes, restarts: str, log: marrow.LogOptions, failed: std.sync.Atomic<bool>) needs { sql.Db, marrow.Connections, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } {
+fn lane_with(vars: Vec<(str, str)>, worker: marrow.Worker, lanes: marrow.Lanes, restarts: str, log: marrow.LogOptions, failed: std.sync.Atomic<bool>) needs { sql.Db, http.Client, marrow.Connections, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } {
     defer lanes.leave()
     let went: Option<()> = .None
     match try std.sys.EnvMap.from(vars) {
@@ -1573,7 +1635,7 @@ fn lane_with(vars: Vec<(str, str)>, worker: marrow.Worker, lanes: marrow.Lanes, 
     }
 }
 
-fn lane(worker: marrow.Worker, lanes: marrow.Lanes, restarts: str, log: marrow.LogOptions) needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+fn lane(worker: marrow.Worker, lanes: marrow.Lanes, restarts: str, log: marrow.LogOptions) needs { sql.Db, http.Client, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
     // Said once, however long it lasts.
     let said = false
     while !lanes.stopped() {
@@ -1611,7 +1673,7 @@ fn lane(worker: marrow.Worker, lanes: marrow.Lanes, restarts: str, log: marrow.L
 }
 
 /// Runs a reserved job and records how it ended.
-fn run_job(job: marrow.Job) needs { sql.Db, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
+fn run_job(job: marrow.Job) needs { sql.Db, http.Client, marrow.Connections, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow } {
     // What the job logs, and what stops it, names it.
     let log = marrow.log_options()?
     // The context the job was queued with: see `marrow.dispatch_in_context`.
@@ -1856,6 +1918,7 @@ pub fn table() -> marrow.Routes {
     r.fixed_page("about")
     // marrow:routes
     marrow.mount_packages(mut r, bootstrap.packages())
+    r.own_middleware(middleware.names())
     r
 }
 
@@ -2003,6 +2066,11 @@ test "a guest of a closed app gets only what is open" {
         }
     }
 }
+
+/// A mistyped route name, resource or middleware refuses the whole table.
+test "the route table is served" {
+    assert marrow.route_problem(routes.table()) == ""
+}
 "## },
         File { path: "tests/assets_tests.blood", text: r##"namespace app
 
@@ -2057,7 +2125,7 @@ test "a visitor registers, and follows the redirect home signed in" {
 }
 
 test "a command writes what it found" {
-    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Fixed, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let _ = marrow.migrate(database.migrations())?
         assert commands.run("users:count")?
         marrow.assert_error_output("0 user(s)")
@@ -2085,7 +2153,7 @@ test "token:create takes whole days, and never expiring only when asked for" {
 
 test "a scheduled task whose database call fails is counted, and does not end the run" {
     // No tables, so taking the overlap lock fails.
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Net.Live, std.sys.Dns.Live, tls.Unaudited, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Net.Live, std.sys.Dns.Live, tls.Unaudited, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let tasks: Vec<marrow.Task> = [marrow.Task { name: "locked", cron: "* * * * *", overlap: 60 }]
         let run = marrow.schedule_run(tasks)
         assert run.next_due() is .Some(task) && scheduled_failed(mut run, task)
@@ -2097,7 +2165,7 @@ test "a scheduled task whose database call fails is counted, and does not end th
         File { path: "tests/events_tests.blood", text: r##"namespace app
 
 test "a dispatched event can be faked" {
-    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed, sql.sqlite.Memory, marrow.Events.Fake } {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Events.Fake } {
         events.dispatch(events.Event.Noted { message: "hello" })?
         assert marrow.faked_events("Noted").len() == 1
     }
@@ -2553,13 +2621,22 @@ pub fn owner_access(user: Option<User>, owner: i64) -> Access {
         File { path: "vendor/marrow/auth/account.blood", text: r##"namespace marrow
 
 /// The signed-in user's own settings.
-fn account_page(user: User, session: Session, said: str, found: Errors) -> http.Response {
+fn account_page(user: User, session: Session, said: str, found: Errors, config: SessionConfig) -> http.Response needs { sql.Db } fails { sql.Error } {
     let csrf = csrf_field(session.token())
     let note = notice(said)
     let told = session.translated(found)
     let errors = error_list(told)
     let name = text_field("name", session.t("Name"), user.name)
     let email = text_field("email", session.t("Email"), user.email)
+    let more: Vec<html.Html> = []
+    let own: Vec<ShownField> = []
+    if profile_fields(config) is .Some(fields) {
+        for field in fields {
+            let value = account_value(user.id, field.name)?
+            more.push(text_field(field.name, session.t(field.label), value))
+            own.push(ShownField { name: field.name.clone(), label: session.t(field.label), value: value.clone() })
+        }
+    }
     let confirm = password_field("current_password", session.t("Current password (needed to change the email)"))
     let current = password_field("current_password", session.t("Current password"))
     let password = password_field("password", session.t("New password"))
@@ -2570,12 +2647,12 @@ fn account_page(user: User, session: Session, said: str, found: Errors) -> http.
     let remove = session.t("Delete account")
     let home = session.t("Home")
     let body = html"""
-        $note<h1>$title</h1>$errors<form method="post" action="/account/profile">$csrf$name$email$confirm<button>$save</button></form>
+        $note<h1>$title</h1>$errors<form method="post" action="/account/profile">$csrf$name$email$more$confirm<button>$save</button></form>
         <h2>$change</h2><form method="post" action="/account/password">$csrf$current$password$repeated<button>$change</button></form>
         <p><a href="/account/delete">$remove</a></p><p><a href="/">$home</a></p>
         """
     let shown = ScreenData.Account { name: user.name.clone(), email: user.email.clone() }
-    session.screen(200, "Your account", shown, body, told, said)
+    session.screen(200, "Your account", shown, body, told, said, "", "", own)
 }
 
 fn delete_account_page(session: Session) -> http.Response {
@@ -2679,6 +2756,19 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
     errors.max_length("name", name, 100)
     errors.email("email", email)
     errors.max_length("email", email, 200)
+    let .Some(fields) = profile_fields(config) else {
+        std.sys.Stdio.eprintln("a field in `register_fields` cannot be changed on /account")
+        return server_error()
+    }
+    let own: Vec<(str, str)> = []
+    for field in fields {
+        // One a page of your own left out stays as it is.
+        if !form.has(field.name) && !field.required { continue }
+        let value = form.text(field.name).trim()
+        if field.required { errors.presence(field.name, value) }
+        errors.max_length(field.name, value, field.max)
+        own.push((field.name.clone(), value.clone()))
+    }
     let moved = email != user.email
     if moved && two_factor_enabled(id)? { errors.add("email", EMAIL_LOCKED) }
     if moved && errors.is_empty() {
@@ -2698,13 +2788,17 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
         take_back(refusals)?
         errors.add("email", "was changed too often: try again in an hour")
     }
-    if !errors.is_empty() { return account_page(user, session, "", errors) }
+    if !errors.is_empty() { return account_page(user, session, "", errors, config)? }
     let version = session.version()
-    if !change_profile(user, version, name, email, config, session.locale())? {
+    if !change_profile(user, version, name, email, config, session.locale(), own.view_of())? {
         if moved { take_back(changes)? }
         if !version_stands(id, version)? { return to_login(req, mut session) }
-        errors.add("email", if two_factor_enabled(id)? { EMAIL_LOCKED } else { "is already registered" })
-        return account_page(user, session, "", errors)
+        let taken = taken_fields(own.view_of(), id)?
+        for field in taken { errors.add(field, "is already registered") }
+        if moved || errors.is_empty() {
+            errors.add("email", if two_factor_enabled(id)? { EMAIL_LOCKED } else { "is already registered" })
+        }
+        return account_page(user, session, "", errors, config)?
     }
     if moved { take_back(refusals)? }
     session.flash("Saved.")
@@ -2716,17 +2810,35 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
 /// sign-in is on or the account's session counter is no longer `version`, the
 /// one the request was signed in with. All are checked under the write lock, so
 /// no other request can change them before the address is written.
-fn change_profile(user: User, version: i64, name: str, email: str, config: SessionConfig, locale: str = "") -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+fn change_profile(user: User, version: i64, name: str, email: str, config: SessionConfig, locale: str = "", own: [(str, str)] = []) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     // PostgreSQL lets two transactions look at once; the unique index then
     // refuses the second, which saves nothing.
     try {
         sql.tx_write(|mut tx: sql.Tx| -> bool {
-            provide { sql.InTx(tx.id()) } { save_profile(user, version, name, email, config, locale)? }
+            provide { sql.InTx(tx.id()) } {
+                let saved = save_profile(user, version, name, email, config, locale)?
+                if saved { save_fields(user.id, own)? }
+                saved
+            }
         })?
     } catch {
         sql.Error.UniqueViolation => false
         e => fail e
     }
+}
+
+/// Writes the account's fields of your own, in the transaction that has just
+/// written its row.
+fn save_fields(id: i64, own: [(str, str)]) needs { sql.Db } fails { sql.Error } {
+    if own.is_empty() { return }
+    let sets: Vec<sql.Query> = []
+    for pair in own {
+        let field = sql.ident(pair.0)
+        let value = pair.1
+        sets.push(sql"$field = $value")
+    }
+    let assigned = sql.join_queries(sets, ", ")
+    let _ = sql"UPDATE users SET $assigned WHERE id = $id".exec()?
 }
 
 /// The writes of a profile change.
@@ -2763,7 +2875,7 @@ fn update_password(req: http.Request, mut session: Session, user: User, config: 
             .None => return too_many_attempts(session)
         }
     }
-    if !errors.is_empty() { return account_page(user, session, "", errors) }
+    if !errors.is_empty() { return account_page(user, session, "", errors, config)? }
     let hashed = hash_password(password, config.hashing)?
     let email = user.email
     let held = session.version()
@@ -3193,7 +3305,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
             .None => return .Some(to_login(req, mut session))
         }
         if route == AUTH + 20 { let said = session.take_notice()
-            return .Some(account_page(user, session, said, Errors.new())) }
+            return .Some(account_page(user, session, said, Errors.new(), config)?) }
         // Each attempt may guess the password, so they are limited.
         let id = user.id
         if too_many("account:$id", 5, 60)? { return .Some(too_many_attempts(session)) }
@@ -3287,16 +3399,26 @@ fn register_form(mut session: Session, config: SessionConfig) -> http.Response {
     let password = password_field("password", session.t("Password"))
     let confirmation = password_field("password_confirmation", session.t("Confirm password"))
     let more: Vec<html.Html> = []
-    for field in config.register_fields { more.push(text_field(field.name, session.t(field.label), old.text(field.name, ""))) }
+    let own: Vec<ShownField> = []
+    for field in config.register_fields {
+        if !field.register { continue }
+        let value = old.text(field.name, "")
+        more.push(text_field(field.name, session.t(field.label), value))
+        own.push(ShownField { name: field.name.clone(), label: session.t(field.label), value: value.clone() })
+    }
     let username: Vec<html.Html> = []
-    if config.login_field is .Some(field) { username.push(text_field(field.name, session.t(field.label), old.text(field.name, ""))) }
+    if config.login_field is .Some(field) {
+        let value = old.text(field.name, "")
+        username.push(text_field(field.name, session.t(field.label), value))
+        own.push(ShownField { name: field.name.clone(), label: session.t(field.label), value: value.clone() })
+    }
     let title = session.t("Register")
     let other = session.t("Sign in instead")
     let body = html"""
         <h1>$title</h1>$errors<form method="post" action="/register">$csrf$name$email$username$more$password$confirmation<button>$title</button></form>
         <p><a href="/login">$other</a></p>
         """
-    session.screen(200, "Register", shown, body, old.errors)
+    session.screen(200, "Register", shown, body, old.errors, "", "", "", own)
 }
 
 fn login_form(mut session: Session, config: SessionConfig) -> http.Response {
@@ -3364,8 +3486,11 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
         if !username.is_empty() && !valid_username(username) { errors.add(field.name, "may only have letters, digits, dots, dashes and underscores") }
         kept.push(field.name.clone())
     }
+    let own: Vec<(str, str)> = []
     for field in config.register_fields {
+        if !field.register { continue }
         let value = form.text(field.name).trim()
+        own.push((field.name.clone(), value.clone()))
         if field.required { errors.presence(field.name, value) }
         errors.max_length(field.name, value, field.max)
         kept.push(field.name.clone())
@@ -3382,6 +3507,7 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
     let columns: Vec<sql.Query> = [sql.ident("name"), sql.ident("email"), sql.ident("password")]
     let values: Vec<sql.Query> = [sql"$name", sql"$email", sql"$hashed"]
     for field in config.register_fields {
+        if !field.register { continue }
         columns.push(sql.ident(field.name))
         let value = form.text(field.name).trim()
         values.push(sql"$value")
@@ -3392,18 +3518,22 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
     }
     let into = sql.join_queries(columns, ", ")
     let bound = sql.join_queries(values, ", ")
-    // With a sign-in field, its unique index can refuse the row too.
-    let insert = if config.login_field is .Some {
+    // With a sign-in field or one of your own, its unique index can refuse the
+    // row too.
+    let insert = if config.login_field is .Some || !own.is_empty() {
         sql"INSERT INTO users($into) VALUES($bound) ON CONFLICT DO NOTHING"
     } else {
         sql"INSERT INTO users($into) VALUES($bound) ON CONFLICT(email) DO NOTHING"
     }
     if insert.exec()? == 0 {
-        let taken = match config.login_field {
-            .Some(field) => if stored_email(email)? is .Some { "email" } else { field.name.clone() }
-            .None => "email"
+        if stored_email(email)? is .Some {
+            errors.add("email", "is already registered")
+        } else {
+            if config.login_field is .Some(field) { own.push((field.name.clone(), username.clone())) }
+            let taken = taken_fields(own.view_of(), 0)?
+            for name in taken { errors.add(name, "is already registered") }
+            if errors.is_empty() { errors.add("email", "is already registered") }
         }
-        errors.add(taken, "is already registered")
         return back(req, mut session, "/register", kept.view_of(), errors)
     }
     let id = sql"SELECT id FROM users WHERE email = $email".scalar<i64>()?
@@ -3918,6 +4048,119 @@ fn account_by_login(column: str, name: str) -> Option<Account> needs { sql.Db } 
     if !register_column(column) || !valid_username(name) { return .None }
     let field = sql.ident(column)
     sql"SELECT id, name, email, password, role, session_version FROM users WHERE $field = $name ORDER BY id LIMIT 1".query_opt<Account>()?
+}
+"## },
+        File { path: "vendor/marrow/auth/breached.blood", text: r##"namespace marrow
+
+// Laravel's `Password::uncompromised`: whether a password is in a known data
+// leak, asked of Have I Been Pwned's range API, which needs no key. Only the
+// first five characters of the password's SHA-1 leave the server; the answer is
+// every digest that starts so, and the comparison happens here.
+
+const RANGE_URL: str = "https://api.pwnedpasswords.com/range/"
+const RANGE_SECONDS: i64 = 30
+
+/// Whether `password` has been seen in leaks no more than `threshold` times.
+/// As Laravel, it lets the password through when the service cannot be asked
+/// or does not answer with success, and writes a line saying so.
+pub fn uncompromised(password: str, threshold: i64 = 0, seconds: i64 = 30) -> bool needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    if password.is_empty() { return false }
+    let secret: [u8] = password
+    let tag = std.crypto.sha1(secret)
+    let digest = std.enc.hex_str(tag[0..20])
+    let prefix: view str = digest[0..5]
+    let start = prefix.to_owned()
+    let rest: view str = digest[5..]
+    let suffix = rest.to_owned()
+    let answer: Option<str> = try {
+        let response = Http.new().with_header("Add-Padding", "true").timeout(seconds).get("$RANGE_URL$start")?
+        if response.is_ok() { .Some(std.text.from_utf8_slice(response.body.view_of()) ?? "") } else { .None }
+    } catch {
+        http.ClientError.Request { .. } => .None
+        _ => .None
+    }
+    let .Some(body) = answer else {
+        std.sys.Stdio.eprintln("the breached-password service could not be asked: the password was let through")
+        return true
+    }
+    for line in body.split("\n") {
+        let parts = line.trim().split(":")
+        if parts.len() != 2 || std.text.ascii_lower_str(parts[0]) != suffix { continue }
+        // A padding line counts 0.
+        if (std.num.parse_i64(parts[1]) ?? 0) > threshold { return false }
+    }
+    true
+}
+
+/// Rejects a password found in leaks more than `threshold` times, recorded as
+/// `uncompromised`. It asks nothing when `field` has an error already, so call
+/// it after the other rules.
+///
+///     errors.password("password", password, config.passwords)
+///     errors.uncompromised("password", password)
+pub fn Errors.uncompromised(mut e: Errors, field: str, value: str, threshold: i64 = 0) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let name = e.full_name(field)
+    if e.skips(name) || value.is_empty() { return }
+    for found in e.list {
+        if found.field == name { return }
+    }
+    if !uncompromised(value, threshold) {
+        e.reject(field, "uncompromised", "has appeared in a data leak, choose a different one")
+    }
+}
+
+/// `Errors.uncompromised` for the built-in register, reset and account pages:
+/// call it before `auth`, and answer with what it gives. `.None` leaves the
+/// request to `auth`, which then applies every other rule.
+///
+///     let signed: Option<http.Response> = match marrow.refuse_breached(req, mut session, config) {
+///         .Some(refused) => .Some(refused)
+///         .None => marrow.auth_reported(req, mut session, config)
+///     }
+pub fn refuse_breached(req: http.Request, mut session: Session, config: SessionConfig, threshold: i64 = 0) -> Option<http.Response> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio } {
+    let route = req.route_id()
+    if route != AUTH + 1 && route != AUTH + 8 && route != AUTH + 22 { return .None }
+    let user: Option<User> = if route == AUTH + 22 {
+        let found = try { current_user(session)? } catch {
+            e => {
+                log_failure(config, "${failed_path(req)} failed: $e")
+                return .Some(server_error())
+            }
+        }
+        // `auth` sends a guest to sign in.
+        if found is .None { return .None }
+        found
+    } else {
+        .None
+    }
+    let form = params(req)
+    let password = form.text("password")
+    let errors = Errors.new()
+    errors.password("password", password, config.passwords)
+    // What the other rules refuse is not asked about.
+    if !errors.is_empty() { return .None }
+    errors.uncompromised("password", password, threshold)
+    if errors.is_empty() { return .None }
+    if route == AUTH + 22 {
+        let .Some(signed) = user else { return .None }
+        if wants_json(req) { return .Some(invalid(session.translated(errors))) }
+        let page = try { account_page(signed, session, "", errors, config)? } catch {
+            e => {
+                log_failure(config, "${failed_path(req)} failed: $e")
+                server_error()
+            }
+        }
+        return .Some(page)
+    }
+    if route == AUTH + 8 {
+        return .Some(back(req, mut session, reset_path(form.text("token"), form.text("email")), [], errors))
+    }
+    let kept: Vec<str> = ["name", "email"]
+    if config.login_field is .Some(field) { kept.push(field.name.clone()) }
+    for field in config.register_fields {
+        if field.register { kept.push(field.name.clone()) }
+    }
+    .Some(back(req, mut session, "/register", kept.view_of(), errors))
 }
 "## },
         File { path: "vendor/marrow/auth/confirm.blood", text: r##"namespace marrow
@@ -4854,17 +5097,23 @@ pub layer ReadOnce: sql.Db needs { sql.Db } {
 "## },
         File { path: "vendor/marrow/auth/registration.blood", text: r##"namespace marrow
 
-/// A field the register page asks for besides name, email and password, listed
-/// in `SessionConfig.register_fields`. It is saved to the column of `users`
-/// named `name`, which a migration of yours adds:
+/// A field of your own on the account, listed in
+/// `SessionConfig.register_fields`. It is saved to the column of `users` named
+/// `name`, a text column a migration of yours adds. The register page asks for
+/// it unless `register` is false, and with `profile` the signed-in user can
+/// change it on `/account`:
 ///
-///     marrow.RegisterField { name: "company", label: "Company" }
+///     marrow.RegisterField { name: "company", label: "Company", profile: true }
 pub struct RegisterField {
     /// Lowercase letters, digits and `_`, and none of the columns Marrow keeps.
     pub name: str
     pub label: str
     pub required: bool = true
     pub max: u64 = 200
+    /// Asked for on the register page. Without it, give the column a default.
+    pub register: bool = true
+    /// Shown and changed on `/account`.
+    pub profile: bool = false
 }
 
 /// Whether a registration field may be written. What decides who someone is or
@@ -4903,6 +5152,302 @@ pub fn username_migrations(first: i64, column: str = "username") -> Vec<sql.Migr
         sql.Migration { version: first, name: "add_user_$column", up: "ALTER TABLE users ADD COLUMN $column TEXT" },
         sql.Migration { version: first + 1, name: "unique_user_$column", up: "CREATE UNIQUE INDEX users_${column}_unique ON users($column)" },
     ]
+}
+
+/// The fields of `config` that `/account` shows and saves, or `.None` when one
+/// of them may not be written.
+fn profile_fields(config: SessionConfig) -> Option<Vec<RegisterField>> {
+    let shown: Vec<RegisterField> = []
+    for field in config.register_fields {
+        if !field.profile { continue }
+        if !register_column(field.name) { return .None }
+        if config.login_field is .Some(login) {
+            if login.name == field.name { return .None }
+        }
+        shown.push(field.clone())
+    }
+    .Some(shown)
+}
+
+/// What the account's row holds in `column`, as text.
+fn account_value(id: i64, column: str) -> str needs { sql.Db } fails { sql.Error } {
+    let field = sql.ident(column)
+    let found = sql"SELECT COALESCE(CAST($field AS TEXT), '') FROM users WHERE id = $id".scalar_opt<str>()?
+    found ?? ""
+}
+
+/// The columns of `values` whose value an account other than `id` holds: which
+/// of them a unique index of yours refused.
+fn taken_fields(values: [(str, str)], id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let taken: Vec<str> = []
+    for pair in values {
+        let field = sql.ident(pair.0)
+        let value = pair.1
+        if sql"SELECT COUNT(*) FROM users WHERE $field = $value AND id != $id".scalar<i64>()? > 0 { taken.push(pair.0.clone()) }
+    }
+    taken
+}
+"## },
+        File { path: "vendor/marrow/auth/second_guard.blood", text: r##"namespace marrow
+
+// A second kind of sign-in, as a Laravel guard with its own provider: admins
+// kept apart from users, staff, partners. It has its own table of accounts, its
+// own cookie and its own record of sign-ins, so neither sign-in can ever pass
+// for the other: `current_user`, "auth" and every policy know nothing of it,
+// and `Guard.user` reads nothing of the web session's sign-in.
+
+const GUARD_LABEL: str = "marrow/guard-cookie/v1"
+/// A sign-in unused this long has ended.
+const GUARD_IDLE_SECONDS: i64 = 7200
+
+/// Which accounts a second sign-in is for.
+///
+///     pub fn admins() -> marrow.Guard { marrow.Guard.new("admin", "admins", "/admin/login") }
+pub struct Guard {
+    /// Lowercase letters, digits and `_`. It names the cookie.
+    priv name: str
+    /// The accounts' table, never `users`.
+    priv table: str
+    /// Where `gate` sends those not signed in.
+    priv login: str
+}
+
+pub fn Guard.new(name: str, table: str, login: str = "/login") -> Guard {
+    Guard { name: name.clone(), table: table.clone(), login: login.clone() }
+}
+
+/// An account of a guard. Deliberately not a `User`, so no policy takes it for
+/// the user with its number.
+pub struct GuardUser {
+    pub id: i64
+    pub name: str
+    pub email: str
+}
+
+/// What `Guard.attempt` found.
+pub enum GuardAttempt {
+    /// Too many tries in the last minute.
+    Limited
+    Wrong
+    /// Signed in once `cookie` is sent, as a `Set-Cookie` header.
+    Right { user: GuardUser, cookie: str }
+}
+
+@derive(sql.Row)
+struct GuardAccount {
+    id: i64
+    name: str
+    email: str
+    password: str
+    session_version: i64
+}
+
+@derive(std.Json)
+struct GuardCookie {
+    guard: str
+    sid: str
+    account: i64
+    version: i64
+}
+
+/// The tables every guard shares, as migration `version` and `version + 1`.
+pub fn second_guard_migrations(first: i64) -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: first, name: "create_guard_sessions", up: "CREATE TABLE guard_sessions(sid TEXT PRIMARY KEY, guard TEXT NOT NULL, account_id INTEGER NOT NULL, created INTEGER NOT NULL, seen INTEGER NOT NULL)" },
+        sql.Migration { version: first + 1, name: "create_guard_attempts", up: "CREATE TABLE guard_attempts(guard TEXT NOT NULL, email TEXT NOT NULL, source TEXT NOT NULL, at INTEGER NOT NULL)" },
+    ]
+}
+
+/// The guard's table of accounts, as migration `version`. More columns come
+/// from migrations of your own.
+pub fn Guard.migration(g: Guard, version: i64) -> sql.Migration {
+    let table = g.table.clone()
+    sql.Migration { version, name: "create_$table", up: "CREATE TABLE $table(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, session_version INTEGER NOT NULL DEFAULT 0)" }
+}
+
+/// Whether the guard's names are ones it may be used with.
+fn Guard.usable(g: Guard) -> bool {
+    has_match(g.name, "^[a-z][a-z0-9_]{0,30}$") && has_match(g.table, "^[a-z_][a-z0-9_]{0,60}$") && g.table != "users"
+}
+
+fn Guard.cookie_name(g: Guard) -> str { "marrow_guard_${g.name}" }
+
+/// Adds an account, for a seeder or a console command, and gives its id. The
+/// email is kept lowercase. The password is not checked against any rule.
+pub fn Guard.create(g: Guard, name: str, email: str, password: str, cost: HashCost = HashCost {}) -> Option<i64> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let address = normalize_email(email)
+    if !g.usable() || !storable_email(address) || password.is_empty() { return .None }
+    let table = sql.ident(g.table)
+    let hashed = hash_password(password, cost)?
+    if sql"INSERT INTO $table(name, email, password) VALUES($name, $address, $hashed) ON CONFLICT(email) DO NOTHING".exec()? == 0 { return .None }
+    .Some(sql"SELECT id FROM $table WHERE email = $address".scalar<i64>()?)
+}
+
+/// Changes an account's password, which ends its sign-ins.
+pub fn Guard.set_password(g: Guard, id: i64, password: str, cost: HashCost = HashCost {}) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    if !g.usable() || password.is_empty() { return false }
+    let table = sql.ident(g.table)
+    let hashed = hash_password(password, cost)?
+    if sql"UPDATE $table SET password = $hashed, session_version = session_version + 1 WHERE id = $id AND session_version >= 0".exec()? == 0 { return false }
+    g.forget_sign_ins(id)?
+    true
+}
+
+/// Ends an account's sign-ins and refuses new ones, keeping its row.
+pub fn Guard.disable(g: Guard, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if !g.usable() { return false }
+    let table = sql.ident(g.table)
+    if sql"UPDATE $table SET session_version = -1 WHERE id = $id".exec()? == 0 { return false }
+    g.forget_sign_ins(id)?
+    true
+}
+
+fn Guard.forget_sign_ins(g: Guard, id: i64) needs { sql.Db } fails { sql.Error } {
+    let guard = g.name.clone()
+    let _ = sql"DELETE FROM guard_sessions WHERE guard = $guard AND account_id = $id".exec()?
+}
+
+/// Checks an email and password against the guard's accounts, from a POST of
+/// your own sign-in page. Limited as the users' page is, five tries a minute for
+/// an account. `session` is the request's web session, whose CSRF token changes
+/// on a sign-in; nobody is signed in as a user. A route exempt from CSRF checks
+/// signs nobody in.
+pub fn Guard.attempt(g: Guard, req: http.Request, mut session: Session, email: str, password: str) -> GuardAttempt needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno } {
+    try { g.check_attempt(req, mut session, email, password)? } catch {
+        std.crypto.Argon2Error.InvalidParallelism | std.crypto.Argon2Error.InvalidIterations | std.crypto.Argon2Error.MemoryTooSmall | std.crypto.Argon2Error.PasswordTooLong | std.crypto.Argon2Error.SaltTooShort | std.crypto.Argon2Error.SaltTooLong | std.crypto.Argon2Error.SecretTooLong | std.crypto.Argon2Error.AssociatedDataTooLong | std.crypto.Argon2Error.TagTooShort | std.crypto.Argon2Error.TagTooLong => {
+            std.sys.Stdio.eprintln("the guard `${g.name}` could not check a password (check the Argon2 settings)")
+            .Wrong
+        }
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => {
+            std.sys.Stdio.eprintln("the guard `${g.name}` could not seal its cookie")
+            .Wrong
+        }
+        e => fail e
+    }
+}
+
+fn Guard.check_attempt(g: Guard, req: http.Request, mut session: Session, email: str, password: str) -> GuardAttempt needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError } {
+    let .Some(links) = session.links else { return .Wrong }
+    if !g.usable() {
+        std.sys.Stdio.eprintln("the guard `${g.name}` has a name or table it cannot use")
+        return .Wrong
+    }
+    if req.method() != .Post || session.token().is_empty() || api_path(req) || !session.allows(req) { return .Wrong }
+    let config = SessionConfig { key: "", trust_proxy: links.trust_proxy }
+    if client_limited(req, config, "guard-login:${g.name}", CLIENT_LOGINS)? { return .Limited }
+    let address = normalize_email(email)
+    if !storable_email(address) || password.is_empty() { return .Wrong }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let source = client_network(req, config)
+    if !g.take_attempt(address, source, now)? { return .Limited }
+    let table = sql.ident(g.table)
+    let found = sql"SELECT id, name, email, password, session_version FROM $table WHERE email = $address AND session_version >= 0".query_opt<GuardAccount>()?
+    let cost = HashCost { mem_kib: links.hashing.mem_kib, rounds: links.hashing.rounds }
+    let stored = match found {
+        .Some(account) => checkable(account.password, cost)
+        .None => absent_hash(cost)
+    }
+    if !verify_evenly(password, stored, cost)? { return .Wrong }
+    let .Some(account) = found else { return .Wrong }
+    let guard = g.name.clone()
+    let _ = sql"DELETE FROM guard_attempts WHERE guard = $guard AND email = $address".exec()?
+    if needs_rehash(account.password, cost) {
+        let hashed = hash_password(password, cost)?
+        let id = account.id
+        let old = account.password.clone()
+        let _ = sql"UPDATE $table SET password = $hashed WHERE id = $id AND password = $old".exec()?
+    }
+    // A sign-in this browser already held for the guard ends.
+    g.end(req, session)?
+    let sid = random_hex(16)?
+    let id = account.id
+    let oldest = now - SIGN_IN_SECONDS
+    let _ = sql"DELETE FROM guard_sessions WHERE guard = $guard AND account_id = $id AND created < $oldest".exec()?
+    let _ = sql"INSERT INTO guard_sessions(sid, guard, account_id, created, seen) VALUES($sid, $guard, $id, $now, $now)".exec()?
+    let kept = GuardCookie { guard: g.name.clone(), sid: sid.clone(), account: id, version: account.session_version }
+    let name = g.cookie_name()
+    let sealed = seal_value(GUARD_LABEL, links.key, name, std.json.encode(kept))?
+    let .Some(cookie) = http.Cookie.format(name, sealed, http.CookieOptions { secure: links.secure }) else { return .Wrong }
+    session.regenerate()?
+    .Right { user: GuardUser { id, name: account.name.clone(), email: account.email.clone() }, cookie }
+}
+
+/// Records one try unless the limit is reached, as the users' sign-in does.
+fn Guard.take_attempt(g: Guard, email: str, source: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let since = now - WINDOW_SECONDS
+    let _ = sql"DELETE FROM guard_attempts WHERE at < $since".exec()?
+    let guard = g.name.clone()
+    let add = sql"INSERT INTO guard_attempts(guard, email, source, at) SELECT $guard, $email, $source, $now WHERE (SELECT COUNT(*) FROM guard_attempts WHERE guard = $guard AND email = $email AND source = $source) < $MAX_ATTEMPTS"
+    if !on_postgres() { return add.exec()? == 1 }
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            lock_for_transaction("guard:$guard:$email")?
+            add.exec()? == 1
+        }
+    })?
+}
+
+/// The request's sign-in for this guard, before the server's record is asked.
+fn Guard.held(g: Guard, req: http.Request, session: Session) -> Option<GuardCookie> {
+    let .Some(links) = session.links else { return .None }
+    // A throwaway session, of a route exempt from CSRF checks or of a token,
+    // has no token: nothing a browser sends by itself is trusted there.
+    if !g.usable() || session.token().is_empty() || api_path(req) { return .None }
+    let name = g.cookie_name()
+    let sent = http.Cookie.get(req.header("cookie") ?? "", name) ?? ""
+    let .Some(plain) = open_with_keys(GUARD_LABEL, links.key, links.previous, name, sent) else { return .None }
+    let kept = try { std.json.decode<GuardCookie>(plain)? } catch { std.json.Bad { .. } => return .None }
+    if kept.guard != g.name { return .None }
+    .Some(kept)
+}
+
+/// The account signed in to this guard, or `.None`.
+pub fn Guard.user(g: Guard, req: http.Request, session: Session) -> Option<GuardUser> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(kept) = g.held(req, session) else { return .None }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let sid = kept.sid.clone()
+    let id = kept.account
+    let guard = g.name.clone()
+    let oldest = now - SIGN_IN_SECONDS
+    let idle = now - GUARD_IDLE_SECONDS
+    if sql"SELECT COUNT(*) FROM guard_sessions WHERE sid = $sid AND guard = $guard AND account_id = $id AND created >= $oldest AND seen >= $idle".scalar<i64>()? == 0 { return .None }
+    let table = sql.ident(g.table)
+    let version = kept.version
+    let found = sql"SELECT id, name, email, password, session_version FROM $table WHERE id = $id AND session_version = $version AND session_version >= 0".query_opt<GuardAccount>()?
+    let .Some(account) = found else { return .None }
+    // Written at most once a minute.
+    let stale = now - 60
+    let _ = sql"UPDATE guard_sessions SET seen = $now WHERE sid = $sid AND seen < $stale".exec()?
+    .Some(GuardUser { id: account.id, name: account.name.clone(), email: account.email.clone() })
+}
+
+/// Middleware for the guard's pages: a redirect to its sign-in page for anyone
+/// not signed in to it, a signed-in user included.
+///
+///     if name == "auth:admin" { return admins().gate(req, session)? }
+pub fn Guard.gate(g: Guard, req: http.Request, session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if g.user(req, session)? is .Some(_) { return .None }
+    .Some(redirect(g.login))
+}
+
+fn Guard.end(g: Guard, req: http.Request, session: Session) needs { sql.Db } fails { sql.Error } {
+    let .Some(kept) = g.held(req, session) else { return }
+    let sid = kept.sid.clone()
+    let guard = g.name.clone()
+    let _ = sql"DELETE FROM guard_sessions WHERE sid = $sid AND guard = $guard".exec()?
+}
+
+/// Ends this browser's sign-in to the guard and gives the `Set-Cookie` value
+/// that removes its cookie. The users' sign-in stays, and signing a user out
+/// leaves this one: they are separate.
+pub fn Guard.sign_out(g: Guard, req: http.Request, mut session: Session) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    g.end(req, session)?
+    session.regenerate()?
+    let secure = match session.links {
+        .Some(links) => links.secure
+        .None => true
+    }
+    http.Cookie.format(g.cookie_name(), "", http.CookieOptions { secure, max_age: .Some(0) }) ?? ""
 }
 "## },
         File { path: "vendor/marrow/auth/sign_ins.blood", text: r##"namespace marrow
@@ -12864,9 +13409,14 @@ struct StoredHash {
     rounds: u32
     salt: str
     tag: str
+    /// Above 1 only in an imported hash.
+    lanes: u32 = 1
+    /// An imported "$argon2id$.." hash, whose salt and tag are base64.
+    imported: bool = false
 }
 
 fn read_hash(stored: str) -> Option<StoredHash> {
+    if stored.starts_with("$$argon2id$$") { return read_imported(stored) }
     if stored.len() > 140 || !stored.starts_with("argon2id:") { return .None }
     let parts: Vec<str> = []
     for part in stored.split(":") { parts.push(part.clone()) }
@@ -12881,10 +13431,49 @@ fn read_hash(stored: str) -> Option<StoredHash> {
     .Some(StoredHash { mem: mem.to_u32(), rounds: rounds.to_u32(), salt, tag })
 }
 
+/// The most lanes an imported hash may ask for.
+const MAX_LANES: i64 = 16
+
+/// A "$argon2id$v=19$m=..,t=..,p=..$salt$tag" hash, as PHP's `password_hash`
+/// and so Laravel write it. It is only ever read: a right password then has it
+/// replaced, as `needs_rehash` says.
+fn read_imported(stored: str) -> Option<StoredHash> {
+    if stored.len() > 200 { return .None }
+    let parts = stored.split("$$")
+    if parts.len() != 6 || parts[2] != "v=19" { return .None }
+    let costs = parts[3].split(",")
+    if costs.len() != 3 || !costs[0].starts_with("m=") || !costs[1].starts_with("t=") || !costs[2].starts_with("p=") { return .None }
+    let mem = std.num.parse_i64(costs[0].split("=")[1]) ?? 0
+    let rounds = std.num.parse_i64(costs[1].split("=")[1]) ?? 0
+    let lanes = std.num.parse_i64(costs[2].split("=")[1]) ?? 0
+    if mem < 8 || mem > MAX_MEM_KIB || rounds < 1 || rounds > MAX_ROUNDS || lanes < 1 || lanes > MAX_LANES || mem < lanes * 8 { return .None }
+    let salt = parts[4].clone()
+    let tag = parts[5].clone()
+    let salt_bytes = unpadded(salt)
+    let tag_bytes = unpadded(tag)
+    if salt_bytes.len() < 8 || salt_bytes.len() > 64 || tag_bytes.len() < 16 || tag_bytes.len() > 64 { return .None }
+    .Some(StoredHash { mem: mem.to_u32(), rounds: rounds.to_u32(), salt, tag, lanes: lanes.to_u32(), imported: true })
+}
+
+/// The bytes of base64 without padding, or none when it is not that.
+fn unpadded(text: str) -> Vec<u8> {
+    let padded = text.clone()
+    while padded.len() % 4 != 0 { padded.push("=") }
+    try { std.enc.base64_decode_vec(padded, .Standard)? } catch { std.Malformed { .. } => Vec.new() }
+}
+
+fn imported_matches(password: str, found: StoredHash) -> bool fails { std.crypto.Argon2Error } {
+    let secret: [u8] = password
+    let salt = unpadded(found.salt)
+    let wanted = unpadded(found.tag)
+    let tag = std.crypto.argon2id(secret, salt.view_of(), found.mem, found.rounds, found.lanes, wanted.len())?
+    std.crypto.ct_eq(std.enc.hex_str(tag.view_of()), std.enc.hex_str(wanted.view_of()))
+}
+
 /// Whether `password` is the one `stored` was made from.
 pub fn verify_password(password: str, stored: str) -> bool fails { std.crypto.Argon2Error } {
     match read_hash(stored) {
-        .Some(found) => std.crypto.ct_eq(digest(password, found.salt, found.mem, found.rounds)?, found.tag)
+        .Some(found) => if found.imported { imported_matches(password, found)? } else { std.crypto.ct_eq(digest(password, found.salt, found.mem, found.rounds)?, found.tag) }
         .None => false
     }
 }
@@ -12894,7 +13483,7 @@ pub fn verify_password(password: str, stored: str) -> bool fails { std.crypto.Ar
 /// that can be read.
 pub fn needs_rehash(stored: str, cost: HashCost = HashCost {}) -> bool {
     match read_hash(stored) {
-        .Some(found) => found.mem != cost.memory() || found.rounds != cost.passes()
+        .Some(found) => found.imported || found.mem != cost.memory() || found.rounds != cost.passes()
         .None => true
     }
 }
@@ -12972,6 +13561,18 @@ test "a new hash costs 64 MiB and 4 passes, and an older one is replaced" {
         assert checkable(old, HashCost {}) == old && checkable("", HashCost {}) == absent_hash(HashCost {})
         assert needs_rehash("not a hash") && !verify_password("secret", "argon2id:9999999999:2:00:00")?
     }
+}
+
+@tag("slow")
+test "an argon2id hash from PHP or Laravel is checked, then replaced" {
+    // The reference implementation's own vector, for "password" and "somesalt".
+    let made = "$$argon2id$$v=19$$m=65536,t=2,p=1$$c29tZXNhbHQ$$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc"
+    assert verify_password("password", made)? && !verify_password("Password", made)?
+    assert needs_rehash(made) && needs_rehash(made, HashCost { mem_kib: 65536, rounds: 2 })
+    assert read_hash("$$argon2id$$v=19$$m=9999999999,t=2,p=1$$c29tZXNhbHQ$$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc") is .None
+    assert read_hash("$$argon2id$$v=19$$m=65536,t=2,p=99$$c29tZXNhbHQ$$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc") is .None
+    assert read_hash("$$argon2id$$v=19$$m=65536,t=2,p=1$$c29tZXNhbHQ$$") is .None
+    assert read_hash("$$2y$$12$$abcdefghijklmnopqrstuv") is .None
 }
 "## },
         File { path: "vendor/marrow/core/http_client.blood", text: r##"namespace marrow
@@ -13319,7 +13920,10 @@ pub fn Http.send(h: Http, method: http.Method, path: str) -> http.ClientResponse
 // still hold for it, for each redirect (each is a request of its own, checked
 // again) and for what a name resolves to.
 //
-// List only hosts you run, and never one a visitor can choose.
+// List only hosts you run, and never one a visitor can choose. The list is for
+// the whole app: an address a visitor typed, or a redirect from another server,
+// reaches a listed origin too, so an app that fetches such addresses should
+// refuse those it did not mean to call.
 //
 // The answer of a listed host is read whole before `http.Client.open` returns:
 // it cannot be streamed.
@@ -14210,13 +14814,14 @@ fn Session.translated(s: Session, errors: Errors) -> Errors {
         File { path: "vendor/marrow/core/log.blood", text: r##"namespace marrow
 
 // Levelled logging, as in laravel/rust-framework: `LOG_LEVEL`, `LOG_CHANNEL`
-// (`stderr`, `daily`, `single`, `syslog`, or several), `LOG_FORMAT`, `LOG_PATH`
+// (`stderr`, `daily`, `single`, `syslog`, `webhook`, or several), `LOG_FORMAT`, `LOG_PATH`
 // and `LOG_DAILY_DAYS`, with `LOG_<CHANNEL>_LEVEL` for one channel.
 // `Logger` is a `std.Log`, so the app logs with `std.Log.info` and the like.
 // Every line is one line: control characters in what is logged become spaces.
 // With `LOG_SYSLOG_ADDR` (`ip:port`) the `syslog` channel keeps each line, as
 // an RFC 5424 datagram with secrets blanked, for `export_telemetry` to send
-// over UDP: see `core/tracing`. Logging itself never touches the network.
+// over UDP: see `core/tracing`. The `webhook` channel keeps errors the same way,
+// to be posted to `LOG_WEBHOOK_URL`. Logging itself never touches the network.
 
 /// The mode of a new log file: its owner only.
 const LOG_FILE_MODE: u32 = 384
@@ -14228,6 +14833,8 @@ const SINGLE_FILE: str = "app.log"
 const MAX_DATAGRAM_LINE: u64 = 8000
 /// Where datagrams wait to be sent, in the log folder.
 const SYSLOG_SPOOL: str = "syslog.spool"
+/// Where lines for the webhook wait.
+const WEBHOOK_SPOOL: str = "webhook.spool"
 /// Where spans wait to be exported when `TRACE_FILE` names no file.
 const SPOOL_FILE: str = "storage/traces/spans.jsonl"
 
@@ -14249,6 +14856,13 @@ pub struct LogOptions {
     pub syslog: bool = false
     /// The syslog server, `ip:port`, sent to over UDP; empty is stderr.
     pub syslog_to: str = ""
+    /// Post lines of `webhook_min` and above to `webhook_url`, as
+    /// `{"text": ..}`, which Slack and Mattermost incoming webhooks take.
+    pub webhook: bool = false
+    pub webhook_url: str = ""
+    pub webhook_min: std.log.Level = .Error
+    /// `HTTP_ALLOW` lists the webhook's origin, so it may be on your network.
+    pub webhook_listed: bool = false
     /// Keys blanked in whatever is sent over the network.
     pub secrets: Vec<str> = []
     /// A channel's own level, instead of `min`.
@@ -14314,6 +14928,8 @@ pub fn parse_log_options(level: str, channels: str, format: str, path: str, days
                 options.single = true
             } else if name == "syslog" {
                 options.syslog = true
+            } else if name == "webhook" {
+                options.webhook = true
             } else if !name.is_empty() {
                 fail std.Malformed { at: 0 }
             }
@@ -14368,6 +14984,7 @@ fn read_log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs, std.sys.Std
             std.Overflow { .. } => { fail bad_log_setting("LOG_SLOW_QUERIES_MS") }
         }
     }
+    if options.webhook { read_webhook(mut options)? }
     options.trace = setting("TRACE_FILE", "")
     options.service = setting("OTEL_SERVICE_NAME", "marrow")
     let server = setting("LOG_SYSLOG_ADDR", "")
@@ -14377,9 +14994,13 @@ fn read_log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs, std.sys.Std
             std.Malformed { .. } => { fail bad_log_setting("LOG_SYSLOG_ADDR") }
         }
         options.syslog_to = server
+    }
+    if !options.syslog_to.is_empty() || options.webhook {
         options.secrets = parse_keys(setting("APP_PREVIOUS_KEYS", ""))
         let key = setting("APP_KEY", "")
         if !key.is_empty() { options.secrets.push(key) }
+        // The webhook's address is a secret of its own.
+        if !options.webhook_url.is_empty() { options.secrets.push(options.webhook_url.clone()) }
     }
     options.trace_url = traces_url(setting("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", ""), setting("OTEL_EXPORTER_OTLP_ENDPOINT", ""))?
     if !options.trace_url.is_empty() {
@@ -14393,6 +15014,23 @@ fn read_log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs, std.sys.Std
         if options.trace.is_empty() { options.trace = SPOOL_FILE.clone() }
     }
     options
+}
+
+/// `LOG_WEBHOOK_URL` and `LOG_WEBHOOK_LEVEL`, for the `webhook` channel. The
+/// address must be `https://`, unless `HTTP_ALLOW` lists its origin, and is
+/// never printed.
+fn read_webhook(mut options: LogOptions) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
+    let url = setting("LOG_WEBHOOK_URL", "")
+    let allowed: Option<Vec<AllowedHost>> = try allowed_hosts_from(setting("HTTP_ALLOW", ""))
+    options.webhook_listed = listed_origin((allowed ?? []).view_of(), url) is .Some(_)
+    let parsed: Option<http.Url> = try http.parse_url(url)
+    let usable = match parsed {
+        .Some(to) => to.scheme is .Https || options.webhook_listed
+        .None => false
+    }
+    if !usable { fail bad_log_setting("LOG_WEBHOOK_URL") }
+    options.webhook_url = url
+    if level_setting("LOG_WEBHOOK_LEVEL")? is .Some(level) { options.webhook_min = level }
 }
 
 /// Says which setting stops the app, and gives the failure to stop it with.
@@ -14428,6 +15066,7 @@ pub fn LogOptions.wants(o: LogOptions, level: std.log.Level) -> bool {
         || (o.daily && takes(level, o.min, o.daily_min))
         || (o.single && takes(level, o.min, o.single_min))
         || (o.syslog && takes(level, o.min, o.syslog_min))
+        || (o.webhook && takes(level, o.webhook_min, .None))
 }
 
 /// `text` as part of one line: no newline or other control character, so what is
@@ -14587,6 +15226,19 @@ fn append_spool(options: LogOptions, datagram: str) needs { std.sys.Fs } fails {
     append_to(file, datagram)?
 }
 
+/// The file of lines not yet posted to the webhook.
+pub fn LogOptions.webhook_spool(o: LogOptions) -> str { "${o.path}/$WEBHOOK_SPOOL" }
+
+fn append_webhook(options: LogOptions, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let file = options.webhook_spool()
+    try {
+        if !std.sys.Fs.exists(file)? { std.sys.Fs.make_dir_all(options.path)? }
+        append_to(file, line)?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("cannot keep a line for the webhook in ${options.path}: $kind")
+    }
+}
+
 /// The syslog severity of a level.
 fn syslog_severity(level: std.log.Level) -> str {
     match level {
@@ -14682,6 +15334,10 @@ pub layer Logger(options: LogOptions, context: LogContext): std.Log needs { std.
         if !options.trace.is_empty() { shown.trace_id = trace_of(context.id, context.traceparent).trace_id }
         let wire = if options.syslog && !options.syslog_to.is_empty() { log_line(options.json, time, level, msg, fields, shown, .Some(options.secrets.clone())) } else { "" }
         write_log(options, level, log_line(options.json, time, level, msg, fields, shown), wire)
+        if options.webhook && takes(level, options.webhook_min, .None) {
+            let kept = log_line(false, time, level, msg, fields, shown, .Some(options.secrets.clone()))
+            append_webhook(options, for_network(options, kept))
+        }
     }
 
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
@@ -15323,7 +15979,7 @@ pub fn together<T: std.Portable>(count: u64, limit: u64, work: |u64| -> T from {
 // With `OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._TRACES_ENDPOINT`) the same lines
 // are also posted there over OTLP/HTTP with JSON, never by the request itself:
 // the file holds them until `export_telemetry` sends them, so a collector that
-// is down slows nothing. Syslog lines wait and are sent the same way.
+// is down slows nothing. Syslog and webhook lines wait and are sent the same way.
 
 /// Where a request is in a trace.
 pub struct TraceRef {
@@ -15765,8 +16421,91 @@ fn export_syslog(log: LogOptions, until: u64) needs { std.sys.Net, std.sys.Clock
     release_claims(claims)
 }
 
-/// Sends what is waiting for the network: syslog lines and spans. Does nothing
-/// without `LOG_SYSLOG_ADDR` or a collector. A call ends within about 5 s and
+/// The most lines in one post to the webhook, and the most of each.
+const WEBHOOK_BATCH: u64 = 20
+const WEBHOOK_LINE: u64 = 2000
+
+/// The request body for `lines`. `<`, `>` and `&` are escaped as Slack asks, so
+/// that what a visitor put in an error cannot mention anyone or make a link.
+fn webhook_body(service: str, lines: [str]) -> str {
+    let text = ""
+    for line in lines {
+        if !text.is_empty() { text.push("\n") }
+        text.push("[$service] ${clipped(line, WEBHOOK_LINE)}")
+    }
+    let escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    "{\"text\":${std.json.encode(escaped)}}"
+}
+
+fn post_webhook(log: LogOptions, body: str) -> Exported needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
+    let plain = log.webhook_listed && !std.text.ascii_lower_str(log.webhook_url).starts_with("https://")
+    provide { http.DnsLookup } {
+        // As any outgoing request: public HTTPS only, unless HTTP_ALLOW lists it.
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: plain, allow_private_ips: log.webhook_listed }) } {
+            try {
+                let request = http.ClientRequest.new(.Post, log.webhook_url).with_text_body(body)
+                let _ = request.headers.remove("content-type")
+                let _ = try request.headers.append("content-type", "application/json")
+                request = request.with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 2000, total_ms: 2000, idle_ms: 2000 })
+                let status = http.Client.execute(request)?.status
+                if status < 300 { Exported.Sent } else if status == 401 || status == 403 { Exported.Denied } else if status == 429 || status >= 500 { Exported.Unsent } else { Exported.Refused }
+            } catch {
+                _ => Exported.Unsent
+            }
+        }
+    }
+}
+
+/// Posts the lines kept for the webhook, starting nothing after `until`. What is
+/// not taken stays on disk for the next call. Its address is never printed.
+fn export_webhook(log: LogOptions, until: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
+    if !log.webhook || log.webhook_url.is_empty() { return }
+    let claims: Vec<Claim> = []
+    try {
+        claims = claim_files(log.webhook_spool())?
+        let stopped = false
+        for claim in claims {
+            if stopped { break }
+            let .Some(lines) = spool_lines(claim.file) else { continue }
+            let at: u64 = 0
+            while at < lines.len() {
+                if std.sys.Clock.now() >= until {
+                    stopped = true
+                    break
+                }
+                let batch: Vec<str> = []
+                let next = at
+                while next < lines.len() && batch.len() < WEBHOOK_BATCH {
+                    batch.push(lines[next].clone())
+                    next += 1
+                }
+                match post_webhook(log, webhook_body(log.service, batch.view_of())) {
+                    .Sent => {}
+                    .Refused => { std.sys.Stdio.eprintln("the webhook refused ${batch.len()} log line(s)") }
+                    _ => {
+                        std.sys.Stdio.eprintln("cannot post to the log webhook: the lines are kept (check LOG_WEBHOOK_URL)")
+                        stopped = true
+                        break
+                    }
+                }
+                at = next
+            }
+            if at >= lines.len() {
+                std.sys.Fs.remove(claim.file)?
+            } else if at > 0 {
+                let rest: Vec<str> = []
+                for i in at..lines.len() { rest.push(lines[i].clone()) }
+                std.sys.Fs.write_atomic(claim.file, "${std.text.join(rest, "\n")}\n")?
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read the lines kept for the webhook") }
+    }
+    release_claims(claims)
+}
+
+/// Sends what is waiting for the network: syslog lines, webhook lines and spans.
+/// Does nothing without `LOG_SYSLOG_ADDR`, a webhook or a collector. A call ends within about 5 s and
 /// leaves the rest for the next one.
 pub fn export_telemetry(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
     export_within(log, EXPORT_BUDGET_NS)
@@ -15775,6 +16514,7 @@ pub fn export_telemetry(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std
 fn export_within(log: LogOptions, budget_ns: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
     let until = std.sys.Clock.now() + budget_ns
     export_syslog(log, until)
+    export_webhook(log, until)
     export_spans(log, until)
 }
 
@@ -15786,7 +16526,7 @@ const SHIP_STEPS: u64 = 10
 /// Exports every two seconds until `stop` is set, then once more: the thread the
 /// server forks. It ends at once when nothing is to be sent anywhere.
 pub fn ship_telemetry(log: LogOptions, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
-    if log.trace_url.is_empty() && log.syslog_to.is_empty() { return }
+    if log.trace_url.is_empty() && log.syslog_to.is_empty() && !log.webhook { return }
     let steps: u64 = 0
     while !stop.load(std.sync.Ordering.SeqCst) {
         std.sys.Clock.sleep(std.time.Duration { ns: SHIP_STEP_NS })
@@ -25607,6 +26347,50 @@ fn forwarded_header(req: http.Request, name: str) -> Option<str> {
     if found.is_empty() { .None } else { .Some(found) }
 }
 "## },
+        File { path: "vendor/marrow/http/hsts.blood", text: r##"namespace marrow
+
+// HTTP Strict Transport Security, off unless asked for. A browser that was
+// given it over HTTPS refuses plain HTTP to the host until the time runs out,
+// and nothing sent later shortens that for one that does not come back. Turn it
+// on once HTTPS works, with a short time first.
+
+const HSTS_HEADER: str = "Strict-Transport-Security"
+
+/// The header's value from `HSTS_MAX_AGE`, in seconds, and
+/// `HSTS_INCLUDE_SUBDOMAINS`. "" sends none, as when the age is unset. An age
+/// of 0 is sent: it tells browsers to forget.
+pub fn hsts_setting() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BadSetting } {
+    try {
+        let age = number_setting("HSTS_MAX_AGE", -1, 0, 63072000)?
+        let under = flag_setting("HSTS_INCLUDE_SUBDOMAINS", false)?
+        hsts_value(age, under)
+    } catch {
+        BadSetting { name, reason } => {
+            std.sys.Stdio.eprintln("$name $reason")
+            fail BadSetting { name, reason }
+        }
+    }
+}
+
+fn hsts_value(age: i64, subdomains: bool) -> str {
+    if age < 0 { return "" }
+    if subdomains { "max-age=$age; includeSubDomains" } else { "max-age=$age" }
+}
+
+/// Adds `Strict-Transport-Security: value` to every response of the app in
+/// scope, refusals included when it is named last:
+/// `provide { marrow.TrustHosts(..), marrow.Hsts(marrow.hsts_setting()?) } { .. }`.
+/// "" adds nothing. A browser heeds the header only over HTTPS.
+pub layer Hsts(value: str): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let response = http.App.handle(mut req)
+        if value.is_empty() || response.header(HSTS_HEADER) is .Some(_) { return response }
+        response.with_header(HSTS_HEADER, value)
+    }
+}
+"## },
         File { path: "vendor/marrow/http/input.blood", text: r##"namespace marrow
 
 // Reading what a request sent, besides the form fields of `params`.
@@ -29209,6 +29993,58 @@ fn name_list(names: Vec<str>) -> str {
     out
 }
 
+/// The middleware `route_middleware` runs by its whole name.
+fn built_in_names() -> Vec<str> {
+    let names: Vec<str> = []
+    for name in ["auth", "admin", "verified", "guest", TOKEN, STATEFUL, BASIC, SIGNED, CONFIRM] { names.push(name.clone()) }
+    names
+}
+
+/// Whether `route_middleware`, or the abilities of "can:", handles `name`.
+fn built_in_middleware(name: str) -> bool {
+    if built_in_names().contains(name) { return true }
+    for start in [SIGNED_IGNORING, "$THROTTLE:", "$CONFIRM:", SCOPE, "role:", "can:", "feature:", "feature.any:", "feature.redirect:"] {
+        if name.len() > start.len() && name.starts_with(start) { return true }
+    }
+    false
+}
+
+/// Refuses a route asking for middleware that nothing handles, once the app has
+/// said which names are its own.
+fn Routes.check_middleware(r: Routes) fails { http.RouteConflict } {
+    let .Some(own) = r.own else { return }
+    for i in 0..r.list.len() {
+        for wanted in r.list[i].middleware {
+            let open: Vec<str> = []
+            let names: Vec<str> = []
+            r.expand(wanted, mut open, mut names)
+            for name in names {
+                if built_in_middleware(name) || own.contains(name) || own.contains(before_colon(name)) { continue }
+                let known = built_in_names()
+                for one in own { add_name(mut known, one.clone()) }
+                for one in r.groups { add_name(mut known, one.0.clone()) }
+                let hint = match nearest_name(name, known) {
+                    .Some(near) => ": did you mean `$near`?"
+                    .None => " (add a name of your own to `names` in http/middleware)"
+                }
+                let route = if r.list[i].name.is_empty() { r.list[i].pattern.clone() } else { r.list[i].name.clone() }
+                let why = "route `$route` has the middleware `$name`, which nothing handles$hint"
+                fail http.RouteConflict.InvalidPattern { index: i, path: why, reason: TABLE_MISTAKE }
+            }
+        }
+    }
+}
+
+fn before_colon(name: str) -> str {
+    for i in 0..name.len() {
+        if name.byte(i) == ':' {
+            let kept: view str = name[0..i]
+            return kept.to_owned()
+        }
+    }
+    name.clone()
+}
+
 /// The name in `names` nearest `name`, if one is a slip or two away.
 fn nearest_name(name: str, names: Vec<str>) -> Option<str> {
     let best: Option<str> = .None
@@ -29399,6 +30235,9 @@ pub struct Routes {
     pub groups: Vec<(str, Vec<str>)> = []
     /// Set by `require_sign_in`: the paths a guest may open besides sign-in's.
     pub wall: Option<Vec<str>> = .None
+    /// The app's own middleware names, from `own_middleware`. Without them a
+    /// name cannot be checked before a request asks for its route.
+    pub own: Option<Vec<str>> = .None
 }
 
 pub fn Routes.new() -> Routes { Routes { list: [] } }
@@ -29770,6 +30609,7 @@ pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inne
     for one in inner.misnamed { r.misnamed.push((one.0.clone(), one.1.clone(), "$name${one.2}")) }
     for one in inner.groups { r.middleware_group(one.0, one.1.view_of()) }
     if inner.wall is .Some(_) { r.refused.push("require_sign_in belongs on the table itself, not on a group of it") }
+    if inner.own is .Some(names) { r.own_middleware(names.view_of()) }
     // `/` and a closing `/` add nothing, and would double the pattern's own.
     let base = trim_slashes(path)
     let prefix = encode_literal(base)
@@ -29838,6 +30678,7 @@ fn Routes.check_table(r: Routes) fails { http.RouteConflict } {
             fail http.RouteConflict.InvalidPattern { index: i, path: r.list[i].pattern.clone(), reason: "optional parameters must end the path of a get, post, put, patch or delete route" }
         }
     }
+    r.check_middleware()?
     r.check_clashes()?
 }
 
@@ -29906,6 +30747,20 @@ pub fn Routes.middleware_group(mut r: Routes, name: str, members: [str]) {
     let kept: Vec<str> = []
     for one in members { kept.push(one.clone()) }
     r.groups.push((name.clone(), kept))
+}
+
+/// Says which middleware names the app's own `middleware.run` handles besides
+/// the built-in ones, a name with parameters by what comes before its `:`.
+/// The table is then refused, at start and in tests, when a route asks for any
+/// other name. Without this call a mistyped name is only found when its route
+/// is asked for, which refuses the request.
+pub fn Routes.own_middleware(mut r: Routes, names: [str]) {
+    let all: Vec<str> = []
+    if r.own is .Some(before) {
+        for name in before { add_name(mut all, name.clone()) }
+    }
+    for name in names { add_name(mut all, name.clone()) }
+    r.own = .Some(all)
 }
 
 /// Adds what `name` stands for to `names`, each once. `open` holds the groups
@@ -30315,6 +31170,9 @@ pub struct Screen {
     /// The pages beside this one of a long list (the notifications), else empty.
     pub newer: str = ""
     pub older: str = ""
+    /// The inputs for your own fields (`SessionConfig.register_fields`, and on
+    /// the register page `login_field`), for a page of your own to add.
+    pub fields: Vec<ShownField> = []
     priv phrases: Option<Phrases>
 }
 
@@ -30371,6 +31229,15 @@ pub enum ScreenData {
     Error { message: str }
 }
 
+pub struct ShownField {
+    /// The input's name.
+    pub name: str
+    /// In the visitor's language.
+    pub label: str
+    /// What it should hold now.
+    pub value: str
+}
+
 pub struct ShownSignIn {
     pub agent: str
     /// Whether it is this one.
@@ -30410,7 +31277,7 @@ pub fn Session.use_screens(mut s: Session, move screens: Screens) {
 
 /// A built-in page for this visitor, in the app's markup when it has some.
 /// `title` is the English text.
-fn Session.screen(s: Session, status: u16, title: str, move data: ScreenData, move body: html.Html, errors: Errors = Errors.new(), notice: str = "", newer: str = "", older: str = "") -> http.Response {
+fn Session.screen(s: Session, status: u16, title: str, move data: ScreenData, move body: html.Html, errors: Errors = Errors.new(), notice: str = "", newer: str = "", older: str = "", move fields: Vec<ShownField> = []) -> http.Response {
     let list: Vec<FieldError> = []
     for e in errors.list { list.push(FieldError { field: e.field.clone(), message: e.message.clone() }) }
     let screen = Screen {
@@ -30423,6 +31290,7 @@ fn Session.screen(s: Session, status: u16, title: str, move data: ScreenData, mo
         locale: s.locale(),
         newer: newer.clone(),
         older: older.clone(),
+        fields,
         phrases: copy_of(s.phrases),
     }
     let inner = s.screens.inner(screen)
@@ -31414,7 +32282,7 @@ pub fn token_session(user: User, scopes: str = "") -> Session needs { sql.Db } f
 /// Lets the "signed" middleware check this request's URL.
 fn Session.trust_links(mut s: Session, config: SessionConfig) {
     s.forwarded_host = config.forwarded.host
-    s.links = .Some(Links { key: config.key.clone(), previous: config.previous_keys.clone(), url: config.url.clone(), trust_proxy: config.trust_proxy, hashing: HashCost { mem_kib: config.hashing.mem_kib, rounds: config.hashing.rounds }, login_column: login_column(config), sign_in_when: config.sign_in_when.clone() })
+    s.links = .Some(Links { key: config.key.clone(), previous: config.previous_keys.clone(), url: config.url.clone(), trust_proxy: config.trust_proxy, hashing: HashCost { mem_kib: config.hashing.mem_kib, rounds: config.hashing.rounds }, login_column: login_column(config), sign_in_when: config.sign_in_when.clone(), secure: config.secure })
 }
 
 /// Signs this request in as `token`, a `token_session`, holds.
@@ -31497,6 +32365,8 @@ pub fn Session.open(req: http.Request, config: SessionConfig) -> Session needs {
     }
     session.forwarded_host = config.forwarded.host
     session.api_tokens = config.api_tokens
+    // For a guard of your own, which reads the keys from here.
+    session.trust_links(config)
     session.known = config.languages.names()
     session.phrases = config.languages.pick(req, session.data.locale)
     session.local_debug = may_debug(req, config)
@@ -31574,7 +32444,10 @@ fn Session.worth_keeping(s: Session, response: http.Response) -> bool {
 
 pub fn Session.token(s: Session) -> str { s.data.token.clone() }
 
-/// The signed-in user's id, or 0 for a guest.
+/// The signed-in user's id, or 0 for a guest. It is what the cookie says and is
+/// not checked against the account: after a password reset, a sign-out elsewhere
+/// or a disabled account it is still the id on a route with no auth check. Act on
+/// `marrow.current_user(session)`, which checks, wherever that matters.
 pub fn Session.user_id(s: Session) -> i64 { s.data.user }
 
 /// Marks the session as user `user` without changing its token. For tests;
@@ -31594,6 +32467,13 @@ priv fn login_session(mut s: Session, user: i64, version: i64, remember: bool = 
     s.data.pending = 0
     s.data.version = version
     s.data.remember = remember
+    s.restart_lifetime()
+}
+
+/// Sets the expiry anew once `remember` has changed, which the one `open` set
+/// did not yet know of. A session made without a clock keeps its own.
+fn Session.restart_lifetime(mut s: Session) {
+    if s.seen > 0 { s.data.expires = s.seen + s.lifetime() }
 }
 
 /// Notes that the password was given again at `now`.
@@ -31613,6 +32493,7 @@ pub fn Session.challenge(mut s: Session, user: i64, version: i64, remember: bool
     s.data.pending_until = until
     s.data.version = version
     s.data.remember = remember
+    s.restart_lifetime()
 }
 
 /// Who owes a second factor, or 0.
@@ -31991,9 +32872,10 @@ fn open_to_guests(req: http.Request, path: str, open: Vec<str>) -> bool needs { 
     let pages: Vec<str> = ["/login", "/register", "/forgot", "/reset", "/two-factor/challenge"]
     if pages.contains(path) { return true }
     if path == "/api/tokens" && req.method() == .Post { return true }
-    // Only a file that is there: a missing one would reach a fallback route.
+    // Only a file that is there, at an address no route claims: a missing one
+    // would reach a fallback route, and a route is asked before the file.
     let files: Vec<str> = ["/app.css", "/marrow.js", "/robots.txt", "/favicon.ico"]
-    if (files.contains(path) || path.starts_with(GUEST_BUILT)) && (req.method() == .Get || req.method() == .Head) && public_file(req).status != 404 { return true }
+    if (files.contains(path) || path.starts_with(GUEST_BUILT)) && (req.method() == .Get || req.method() == .Head) && http.unmatched_response(req) is .Some(_) && public_file(req).status != 404 { return true }
     for entry in open {
         if entry.ends_with("*") {
             let prefix: view str = entry[..entry.len() - 1]
@@ -32468,10 +33350,13 @@ pub fn input_exists(p: Params, mut errors: Errors, key: str, target: str) {
 }
 
 /// `exists` for every item of a list, named `key.0`, `key.1`. A list that is
-/// wrong itself, as by being too long, is not looked up.
-pub fn input_exists_each(p: Params, mut errors: Errors, key: str, target: str) {
+/// wrong itself, as by being too long, is not looked up. Every item is one
+/// query, so a list whose field declares no `max` holds at most 1,000.
+pub fn input_exists_each(p: Params, mut errors: Errors, key: str, target: str, most: u64 = 1000) {
     if errors.has_error(key) { return }
     let values = p.all(key)
+    errors.max_items(key, values, most)
+    if errors.has_error(key) { return }
     for i in 0..values.len() { errors.look_up("$key.$i", values[i], false, target) }
 }
 
@@ -32716,7 +33601,8 @@ pub fn derive_input(s: std.meta.Schema) -> std.meta.DerivePlan {
                 lookups.push(quote { marrow.input_unique($p, mut $errors, $key, $target) })
             } else if rule == "exists" {
                 if kind == "strings" {
-                    lookups.push(quote { marrow.input_exists_each($p, mut $errors, $key, $target) })
+                    let most = std.meta.uint_lit(mut b, count_bound(fields[i].attrs, "max", 1000))
+                    lookups.push(quote { marrow.input_exists_each($p, mut $errors, $key, $target, $most) })
                 } else {
                     lookups.push(quote { marrow.input_exists($p, mut $errors, $key, $target) })
                 }
@@ -33531,6 +34417,8 @@ struct Links {
     login_column: str
     /// `SessionConfig.sign_in_when`, which "auth.basic" asks too.
     sign_in_when: Option<sql.Query>
+    /// `SessionConfig.secure`, for a guard's cookie.
+    secure: bool
 }
 
 /// `path` with `query` added to its query string, percent-encoded.
@@ -33766,18 +34654,43 @@ pub fn page_or_fragment(req: http.Request, status: u16, meta: Meta, before: html
 "## },
         File { path: "vendor/marrow/http/views.blood", text: r##"namespace marrow
 
-/// The layout's own styles. A constant, so it is put in as it is: written in
-/// the template it would be parsed as CSS again on every page.
+/// The layout's own styles: they fit a phone, and follow the visitor's light or
+/// dark setting through `color-scheme`, which `/app.css` can set to `light` to
+/// keep one look. Nothing is loaded from elsewhere. A constant, so it is put in
+/// as it is: written in the template it would be parsed as CSS again on every
+/// page.
 const STYLE: str = """
     <style>
-    body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem; }
-    input, textarea, select { display: block; width: 100%; box-sizing: border-box; margin: .25rem 0 1rem; padding: .5rem; font: inherit; }
-    .errors { color: #a4161a; }
-    .notice { color: #1b6b32; }
-    img { max-width: 100%; height: auto; }
+    :root { color-scheme: light dark; --text: #1c1e21; --page: #fff; --muted: #5c6168; --line: #d5d8dd; --field: #fff; --accent: #2456c9; --on-accent: #fff; --bad: #a4161a; --good: #1b6b32; }
+    @supports (color: light-dark(#000, #fff)) {
+    :root { --text: light-dark(#1c1e21, #e6e7e9); --page: light-dark(#fff, #16181b); --muted: light-dark(#5c6168, #a3a8af); --line: light-dark(#d5d8dd, #3a3f46); --field: light-dark(#fff, #1f2226); --accent: light-dark(#2456c9, #8db0ff); --on-accent: light-dark(#fff, #10131a); --bad: light-dark(#a4161a, #ff8f8f); --good: light-dark(#1b6b32, #7fd79a); }
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { font-family: system-ui, sans-serif; line-height: 1.5; max-width: 40rem; margin: clamp(1rem, 6vw, 3rem) auto; padding: 0 1rem; color: var(--text); background: var(--page); overflow-wrap: break-word; }
+    h1, h2, h3 { line-height: 1.2; margin: 1.5em 0 .5em; }
+    h1 { font-size: 1.75rem; }
+    h1:first-child { margin-top: 0; }
+    h2 { font-size: 1.3rem; }
+    a { color: var(--accent); }
+    label { display: block; }
+    input, textarea, select { display: block; width: 100%; margin: .25rem 0 1rem; padding: .55rem .65rem; font: inherit; color: inherit; background: var(--field); border: 1px solid var(--line); border-radius: .4rem; }
+    input[type=checkbox], input[type=radio] { display: inline; width: auto; margin: 0 .4rem 1rem 0; accent-color: var(--accent); }
+    input[type=file] { padding: .4rem; }
+    button, input[type=submit] { display: inline-block; width: auto; min-height: 2.5rem; margin: .25rem 0; padding: .5rem 1.1rem; font: inherit; font-weight: 600; color: var(--on-accent); background: var(--accent); border: 1px solid var(--accent); border-radius: .4rem; cursor: pointer; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    code, pre { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+    pre { overflow-x: auto; }
+    .errors { color: var(--bad); }
+    .notice { color: var(--good); }
+    img, svg { max-width: 100%; height: auto; }
     table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
-    th, td { text-align: left; padding: .4rem .6rem; border-bottom: 1px solid #ddd; vertical-align: top; }
+    th, td { text-align: left; padding: .4rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); }
     nav.pages { display: flex; flex-wrap: wrap; gap: .25rem .75rem; margin: 1rem 0; }
+    @media (max-width: 40rem) {
+    table { display: block; overflow-x: auto; }
+    input, textarea, select { font-size: max(1rem, 16px); }
+    }
     </style>
     """
 
@@ -44557,7 +45470,8 @@ pub struct PasswordRule {
 /// Rejects a password that misses what `rule` asks for, with a message for each
 /// thing it misses. They are recorded as `min_length`, `max_length`,
 /// `password_letters`, `password_mixed_case`, `password_numbers` and
-/// `password_symbols`. Nothing is looked up in a list of breached passwords.
+/// `password_symbols`. Breached passwords are looked up by
+/// `Errors.uncompromised` and `refuse_breached`, which send a request.
 pub fn Errors.password(mut e: Errors, field: str, value: str, rule: PasswordRule = PasswordRule {}) {
     // An empty password is never enough.
     e.min_length(field, value, if rule.min == 0 { 1 } else { rule.min })
