@@ -11,7 +11,7 @@ A small Rails/Laravel-style web framework written in Blood. It is not at parity 
 - **Start:** [New project](#new-project) · [Run the example](#run-the-example) · [In an app](#in-an-app) · [Layout](#layout) · [Adding a resource](#adding-a-resource) · [Generators](#generators) · [Command arguments and prompts](#command-arguments-and-prompts)
 - **Routes, requests and responses:** [Routing](#routing) · [Query strings and JSON bodies](#query-strings-and-json-bodies) · [Content negotiation](#content-negotiation) · [Redirects with data, old input and form helpers](#redirects-with-data-old-input-and-form-helpers) · [Cookies](#cookies) · [Content-Security-Policy](#content-security-policy) · [Shared view data and fragments](#shared-view-data-and-fragments) · [Downloads](#downloads) · [Cache headers](#cache-headers) · [CORS](#cors) · [Trusted hosts](#trusted-hosts) · [Body limits and proxies](#body-limits-and-proxies) · [Errors and validation](#errors-and-validation)
 - **Pages:** [Caching and public pages](#caching-and-public-pages) · [Prebuild and prefetch](#prebuild-and-prefetch) · [Islands](#islands) · [Your own markup for the built-in pages](#your-own-markup-for-the-built-in-pages) · [Account page and styles](#account-page-and-styles)
-- **Database:** [PostgreSQL](#postgresql) · [Generated resources](#generated-resources) · [Pagination](#pagination) · [Queries and scopes](#queries-and-scopes) · [Transactions](#transactions) · [Writes that arrive at once](#writes-that-arrive-at-once) · [Migrations and failed jobs](#migrations-and-failed-jobs) · [Schema builder](#schema-builder) · [Factories and seeders](#factories-and-seeders)
+- **Database:** [PostgreSQL](#postgresql) · [Generated resources](#generated-resources) · [Pagination](#pagination) · [Models written by hand](#models-written-by-hand) · [Queries and scopes](#queries-and-scopes) · [Transactions](#transactions) · [Writes that arrive at once](#writes-that-arrive-at-once) · [Migrations and failed jobs](#migrations-and-failed-jobs) · [Schema builder](#schema-builder) · [Factories and seeders](#factories-and-seeders)
 - **Accounts and security:** [Policies](#policies) · [API](#api) · [Accounts and API](#accounts-and-api) · [Authentication events](#authentication-events) · [Two-factor and notifications](#two-factor-and-notifications) · [Sessions and CSRF](#sessions-and-csrf) · [Encryption and key rotation](#encryption-and-key-rotation)
 - **Services:** [File storage](#file-storage) · [Sending mail](#sending-mail) · [Mail extras](#mail-extras) · [Application cache](#application-cache) · [Notifications](#notifications) · [Events](#events) · [Broadcasting](#broadcasting) · [Limits and schedules](#limits-and-schedules) · [Workflows](#workflows) · [Flags, commands, pages and languages](#flags-commands-pages-and-languages) · [Settings, packages, ticks and one binary](#settings-packages-ticks-and-one-binary)
 - **Running and testing:** [Logging](#logging) · [Serving](#serving) · [Helpers](#helpers) · [Testing requests, responses, jobs and mail](#testing-requests-responses-jobs-and-mail) · [Database assertions](#database-assertions)
@@ -1390,6 +1390,32 @@ Requests run side by side, so a check followed by a write belongs in one [transa
 - **Factories** number their records under the write lock.
 
 **Apps made earlier:** copy in the new `vendor/marrow/` and run `migrate` (serving does it too). That gives the ids and the account page. It needs `marrow.migrate` rather than `sql.migrate` in `main.blood`. The rebuild copies every such table once, so back the database up first and expect it to take a moment on a large one. Your own handlers and models are not changed: a resource with a `:unique` or `references` column still checks before its transaction and can answer 500 to one of two identical requests, and `factory_with` is not safe to run twice at once. Copy the shape from a newly generated resource.
+
+## Models written by hand
+
+`make:resource` writes a model's methods as code you own. For a table you describe yourself, `@derive(marrow.Model)` writes the basic ones:
+
+```blood
+@derive(sql.Row, marrow.Model)
+pub struct Note {
+    pub id: i64
+    pub title: str
+    pub created_at: str
+    pub updated_at: str
+}
+
+let note = models.Note.create(models.Note { id: 0, title: "Hello", created_at: "", updated_at: "" })?
+note.title = "Hi"
+let _ = models.Note.update(note)?
+let found = models.Note.find(note.id)?
+```
+
+- `table()`, `query()`, `find(id)` (an `Option`), `all()` (by id), `create(record)` (returns the row made), `update(record)` and `delete(id)` (both return how many rows).
+- The table is the struct's name in snake case and plural (`Note` is `notes`); `@marrow.Model(table: "people")` on the struct names another.
+- It needs `id: i64`. Every other field is a column of the same name; a `bool` is an integer column, as Marrow's migrations make it.
+- `id`, `created_at`, `updated_at` and `deleted_at` are never written from the record, so the last three need a database default or `null`. `update` sets `updated_at`.
+- A `deleted_at` field makes the model soft-deleting: `delete` marks the row, and `query`, `find`, `all` and `update` leave it out. `query().with_trashed()` reads it.
+- No hooks, policies, validation or `fillable` list run, and there are no relationships. A struct with its own function of one of these names cannot derive it.
 
 ## Queries and scopes
 
