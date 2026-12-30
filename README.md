@@ -118,7 +118,7 @@ Apps made before roles existed need `marrow.role_migrations(n)` in their migrati
 
 Resource names are singular, and their plurals are English ones (`person` has the table `people`), the same as a derived `Model`'s, except for words English does not count: `make:resource equipment` still makes `equipments`, since the generated code names one and many apart (a hand-written `Model` named `Equipment` reads `equipment`). A resource made before this (`persons`) keeps its table and files: nothing is renamed, and a later `references` or `make:pivot` finds it by its pages or migration.
 
-`marrow make:resource reply comment:references body:text` adds a `comment_id` column that must point at an existing comment, and is deleted with it. Its forms offer a drop-down of comments, named by their first column that is not a reference; `?comment_id=3` on the create page selects one.
+`marrow make:resource reply comment:references body:text` adds a `comment_id` column that must point at an existing comment, and is deleted with it. Its forms offer a drop-down of comments, named by their first column that is not a reference; `?comment_id=3` on the create page selects one. A drop-down holds the first 500 by that name that the visitor may see, and the chosen one; for a longer list, replace it with a search in the generated `comment_choices` and views.
 
 For a generated upload, use a [`file` or `image` column](#file-and-image-columns). By hand, see the blog: `marrow.upload`, `Errors.file`, `marrow.store_upload`, `marrow.serve_upload` and `marrow.remove_upload`. A route that takes files says so to accept larger requests: `r.resource("posts", "/posts", POSTS, true)`.
 
