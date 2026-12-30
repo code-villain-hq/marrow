@@ -66,7 +66,7 @@ In the app's folder, after `blood pkg lock`:
 marrow dev
 ```
 
-It runs the server and `queue:work`, and watches the `.blood` files, `lang/*.json` and `package.lock` (not hidden folders, `public/`, `storage/`, `dist/` or `target/`). After a change it runs `blood check`, then `blood build --dev`, then `migrate` with the new build, and only then restarts both. If one of the three fails, its message is shown and the last good build keeps serving. An error in a test file fails the check too. Ctrl+C stops everything it started.
+It runs the server and `queue:work`, and watches the `.blood` files, `lang/*.json` and `package.lock` (not hidden folders, `public/`, `storage/`, `dist/` or `target/`). After a change it runs `blood check`, then `blood build --dev`, then `migrate` with the new build, and only then restarts both. If one of the three fails, its message is shown and the last good build keeps serving. An error in a test file fails the check too. Ctrl+C stops everything it started. A server or worker still running 10 seconds after being asked to stop is killed, with what it started, such as a job with its own timeout in its `queue:run` process.
 
 Set `APP_KEY` to stay signed in across restarts, and restart `marrow dev` after changing `.env`. Files in `public/` are read as they are. Islands still need `blood run -- build`, the scheduler `blood run -- schedule:work`, and the browser a reload by hand.
 
@@ -80,7 +80,7 @@ blood test
 cd blog && blood run
 ```
 
-The blog listens on http://localhost:3000 and keeps its data in `blog.db` in the directory you run it from. Register at `/register` before writing posts. The blog comes without a `.env`, so it counts as production: to run `db:seed` or `migrate:rollback` there, set `APP_ENV=local`.
+The blog listens on http://localhost:3000 and keeps its data in `blog.db` in the directory you run it from. Register at `/register` before writing posts. The blog comes without a `.env`, so it counts as production, where `serve` needs `APP_KEY`: to try it, run `APP_ENV=local blood run`.
 
 ## In an app
 
@@ -104,7 +104,7 @@ marrow make:command report:send  # console/report_send.blood
 marrow make:job send_report      # jobs/send_report.blood
 ```
 
-Settings come from the environment or `.env`: `APP_ENV` (unset is `production`; `local` on your machine), `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH` (or [PostgreSQL](#postgresql)'s `DB_CONNECTION` and `DB_URL`), `LOG_REQUESTS`, and the [server settings](#serving).
+Settings come from the environment or `.env`: `APP_ENV` (unset is `production`; `local` on your machine), `APP_KEY`, `APP_PORT`, `APP_HTTPS`, `DB_PATH` (or [PostgreSQL](#postgresql)'s `DB_CONNECTION` and `DB_URL`), `LOG_REQUESTS`, and the [server settings](#serving). `APP_HTTPS`, `APP_TRUST_PROXY`, `LOG_REQUESTS` and `LOG_QUERIES` take `true`/`false`, `1`/`0`, `yes`/`no` or `on`/`off`, and anything else stops the app.
 
 Form fields are trimmed of leading and trailing whitespace (Unicode spaces too) and NUL bytes, as Laravel's `TrimStrings` does, except `password`, `password_confirmation` and `current_password`, also in a group such as `user[password]`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
 
@@ -113,6 +113,8 @@ Sign-in is at `/register` and `/login`. Guests can read a resource but must sign
 A `references` column also lists the new records on the parent's page. Generated lists and child lists show 20 records a page ([pagination](#pagination)). Edit `http/errors.blood` to change the 403, 404 and 500 pages.
 
 Apps made before roles existed need `marrow.role_migrations(n)` in their migration list.
+
+`make:resource` and `make:pivot` write over nothing: they stop before writing anything when a model, view, handler or migration of that name is there. A test file that is there is kept, and the resource's tests go in `tests/<names>_resource_tests.blood`. A resource may not take the name of one of Marrow's own routes or tables, such as `notification`, `session` or `api_token`.
 
 `marrow make:resource reply comment:references body:text` adds a `comment_id` column that must point at an existing comment, and is deleted with it. Its forms offer a drop-down of comments, named by their first column that is not a reference; `?comment_id=3` on the create page selects one.
 
@@ -506,7 +508,7 @@ return session.receive_upload(req, marrow.public_disk())
 | Setting | Meaning |
 |---|---|
 | `MAIL_HOST` | the server, `127.0.0.1` unless set |
-| `MAIL_PORT` | 0 (the default) prints mail |
+| `MAIL_PORT` | 0 (the default) prints mail: in full where `APP_ENV` is `local`, `development` or `testing`, otherwise only the recipient and subject, and `serve` refuses a `MAIL_HOST`, `MAIL_USERNAME` or `MAIL_PASSWORD` without a port |
 | `MAIL_ENCRYPTION` | `starttls`, `tls` or `none`. Unset: `tls` for port 465, `none` for this machine, else `starttls` |
 | `MAIL_USERNAME`, `MAIL_PASSWORD` | sign in with `AUTH PLAIN` or `AUTH LOGIN` |
 | `MAIL_FROM_ADDRESS` | the sender's address; `MAIL_FROM` is read when it is unset |
@@ -525,7 +527,7 @@ Apps made before this need `marrow.require_mail_settings()?` at the start of `se
 
 ## Mail extras
 
-`marrow.Mail` also takes `cc`, `bcc`, `reply_to` and `inline`: `inline: [marrow.attach("logo.png", bytes, "image/png")]` shows as `<img src="cid:logo.png">`. For display names write `Name <address>`, which `marrow.mail_to(name, address)` does, and `and_to: [..]` adds recipients to the `To` header. An address holding spaces, line breaks, commas or angle brackets, or a name holding line breaks or angle brackets, stops the message.
+`marrow.Mail` also takes `cc`, `bcc`, `reply_to` and `inline`: `inline: [marrow.attach("logo.png", bytes, "image/png")]` shows as `<img src="cid:logo.png">`. For display names write `Name <address>`, which `marrow.mail_to(name, address)` does, and `and_to: [..]` adds recipients to the `To` header. An address holding spaces, line breaks, commas or angle brackets, or a name holding line breaks or angle brackets, stops the message. So does a line break in the date, or a space, line break or angle bracket in the Message-ID, given to `smtp_message`.
 
 **Your own templates.** A template is a function in your app that returns `html.Html`, so every value in it is escaped. `marrow.mail_button(url, label)` (links only `http`, `https` and `mailto`), `marrow.mail_panel(content)` and `marrow.mail_table(headings, rows)` are ready-made pieces.
 
@@ -573,7 +575,7 @@ Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `ca
 
 ## Notifications
 
-`marrow.notify(user_id, message, url)` stores one for the `/notifications` page; `unread_count`, `mark_read` and `mark_all_read` go with it. To queue it, with mail alongside (needs `queue:work`):
+`marrow.notify(user_id, message, url)` stores one for the `/notifications` page, which links `url` only when it is a path of this site (one leading `/`, no backslash or control character); `unread_count`, `mark_read` and `mark_all_read` go with it. To queue it, with mail alongside (needs `queue:work`):
 
 ```blood
 marrow.queue_notification(user.id, marrow.Notice {
@@ -632,7 +634,7 @@ pub layer App.Channels: marrow.Channels needs { sql.Db } {
 }
 ```
 
-3. In `serve_app` in `main.blood`, call `provide { App.Channels } { marrow.serve_broadcasting(options, config)? }` instead of the `marrow.serve_ticking` line (`bootstrap.ticks()` then never runs). An app with public channels only provides `marrow.Channels.Refuse`.
+3. In `serve_app` in `main.blood`, call `provide { App.Channels } { marrow.serve_broadcasting(options, config, .Some(signals))? }` instead of the `marrow.serve_ticking` line (`bootstrap.ticks()` then never runs). An app with public channels only provides `marrow.Channels.Refuse`.
 
 Send with `marrow.broadcast("news", "posted", json)?` or `marrow.broadcast_private("orders.7", "shipped", json)?`, from a handler or a queued job. Inside a transaction it is sent only if the transaction commits. Listen in the page:
 
@@ -719,6 +721,8 @@ Behind a proxy that ends HTTPS or sends its own `Host`, `APP_TRUST_FORWARDED=pro
 Nothing is cached unless you say so. Every response is `Cache-Control: private, no-store` except files in `public/` and public pages.
 
 The home page of a new app and the list and record pages of generated resources are public pages.
+
+**Hidden files.** `marrow.public_file(req)` serves `public/` and answers 404 for any file or folder whose name starts with a dot, such as `.git` or a stray env file; `public/.well-known/` is served. Apps made earlier replace the `http.serve_file(..."public"...)` call in `app.blood` with it.
 
 **Assets.** `href="/file"` and `src="/file"` links to files in `public/` get `?v=<content hash>`. The server remembers each hash and reads a file again only when its size, times or inode change. That address is kept for a year (`immutable`); any other address is revalidated with its `ETag` (`304`).
 
@@ -835,7 +839,7 @@ The field types are:
 | `str`, `i64` | `unique: "table.column"`, or `"table"` for the column of the field's name |
 | `str`, `i64`, `Vec<str>` | `exists: "table.column"`, or `"table"` by its `id`; on a list, of every item |
 
-`unique` and `exists` need the database, which `from_params` does not use: it notes what to look up, and `validated`, `validated_with` or `errors.check_database()?` does the looking. Until then `errors.is_empty()` is false. A blank value, or one already wrong, is not looked up. To let an edited record keep its value, call `errors.ignore("email", user.id)` in the closure of `validated_with`, with the id of a record you loaded. A condition (`unique_where`) is written there as a call. As with the calls, two requests can both pass before either writes: keep the unique index. Each item of a list with `exists` is one query, so give the list a `max`.
+`unique` and `exists` need the database, which `from_params` does not use: it notes what to look up, and `validated`, `validated_with` or `errors.check_database()?` does the looking. Until then `errors.is_empty()` is false, so after `from_params` of your own call `check_database` before any check that waits for `is_empty`. In a form request's `rules` and in the closure of `validated_with`, which run before the lookups, `is_empty` speaks of the other rules' errors only, and the input is still refused if a lookup then fails. A blank value, or one already wrong, is not looked up. To let an edited record keep its value, call `errors.ignore("email", user.id)` in the closure of `validated_with`, with the id of a record you loaded. A condition (`unique_where`) is written there as a call. As with the calls, two requests can both pass before either writes: keep the unique index. Each item of a list with `exists` is one query, so give the list a `max`.
 
 Other rules are written as calls on `errors`: the `required_*`, `prohibited*`, `present` and `missing` families, the rules against today, `timezone`, `password`, `current_password`, `date_format`, `decimal` and rules of your own.
 
@@ -987,9 +991,9 @@ Set `APP_DEBUG=true` and `APP_ENV=local` in `.env` and a failed page request on 
 
 Give a function `needs { std.Log }`, add it to the `needs` of its callers, and write `std.Log.info("order placed", [.Int("order", id)])`; `trace`, `debug`, `warn` and `error` work the same. The app provides the logger while it handles a request (and `queue:work` while it runs a job), so each line names the request's `X-Request-Id`, method and path, or the job. In a test, `provide { std.Log.Null }`.
 
-`LOG_LEVEL` (default `info`) drops lower lines. `LOG_CHANNEL` is one or a list of `stderr` (default), `daily`, `single` and `syslog`; `single` appends to `app.log` in `LOG_PATH` and never rotates it, and `syslog` writes to stderr with the `<severity>` prefix that systemd's journal reads. With `LOG_SYSLOG_ADDR=ip:port` (an address, not a host name) it sends each line to that server instead, as an RFC 5424 datagram over UDP, with the app's keys, tokens and whatever reads as a secret blanked. Lines wait in `syslog.spool` in `LOG_PATH` until `marrow.ship_telemetry` (the server) or `marrow.export_telemetry` (workers and commands) sends them, about two seconds later; UDP loses what the server does not take. `LOG_STDERR_LEVEL`, `LOG_DAILY_LEVEL`, `LOG_SINGLE_LEVEL` and `LOG_SYSLOG_LEVEL` give one channel a level of its own. `daily` writes `app.YYYY-MM-DD.log` (UTC, readable by its owner only) in `LOG_PATH` (default `storage/logs`) and keeps `LOG_DAILY_DAYS` files (default 14, `0` for all). `LOG_FORMAT=json` writes one JSON object a line. An unknown level or channel stops the app. A logged line is always one line, and a field named like a password, token, secret, key or cookie is blanked. The message and other values are written as you give them, so never pass a secret, a request body or an environment value.
+`LOG_LEVEL` (default `info`) drops lower lines. `LOG_CHANNEL` is one or a list of `stderr` (default), `daily`, `single` and `syslog`; `single` appends to `app.log` in `LOG_PATH` and never rotates it, and `syslog` writes to stderr with the `<severity>` prefix that systemd's journal reads. With `LOG_SYSLOG_ADDR=ip:port` (an address, not a host name) it sends each line to that server instead, as an RFC 5424 datagram over UDP, with the app's keys, tokens and whatever reads as a secret blanked. Lines wait in `syslog.spool` in `LOG_PATH` until `marrow.ship_telemetry` (the server) or `marrow.export_telemetry` (workers and commands) sends them, about two seconds later; UDP loses what the server does not take. `LOG_STDERR_LEVEL`, `LOG_DAILY_LEVEL`, `LOG_SINGLE_LEVEL` and `LOG_SYSLOG_LEVEL` give one channel a level of its own. `daily` writes `app.YYYY-MM-DD.log` (UTC, readable by its owner only) in `LOG_PATH` (default `storage/logs`) and keeps `LOG_DAILY_DAYS` files (default 14, `0` for all). `LOG_FORMAT=json` writes one JSON object a line. An unknown level or channel stops the app, which names the setting. A logged line is always one line, and a field named like a password, token, secret, key or cookie is blanked. The message and other values are written as you give them, so never pass a secret, a request body or an environment value.
 
-An error nothing handled goes to the report hook, `errors.Reporter` in `http/errors.blood`, with secrets blanked as far as they can be recognised. It logs it; edit it to send it elsewhere too, adding what that takes to its `needs`. Call `marrow.report_error(config, "$e")` where you catch an error yourself. A panic is not reported: Blood 0.0.26 offers no way to catch one. A 500 that the built-in account routes answer themselves appears only as the request's line.
+An error nothing handled goes to the report hook, `errors.Reporter` in `http/errors.blood`, with secrets blanked as far as they can be recognised. It logs it; edit it to send it elsewhere too, adding what that takes to its `needs`. Call `marrow.report_error(config, "$e")` where you catch an error yourself. A panic cannot be caught in Blood 0.0.26. In a request, or in a job the server's own background worker runs, it ends the server, with the trap on stderr: run the app under something that restarts it. A job's panic is reported by the worker once it knows of it: at once for a job with a timeout ("it panicked", the trap is on stderr), and otherwise when the reservation has run out (five minutes) and a worker looks again, as "its worker stopped before it finished". A panicking request is never reported. The built-in sign-in and token routes log the cause of a 500 of their own, and `marrow.auth_reported` and `marrow.auth_api_reported` also send it to the hook; only the path is named, never what was sent. **Apps made earlier** put these two in place of `marrow.auth` and `marrow.auth_api_heard` in `app.blood`, and copy `report_lost` and its call in `work_background` from `starter/main.blood`.
 
 `errors.Reporter` may override `fn dont_report(kind: str) -> bool` to leave errors unreported: a kind of your own `marrow.Failure` types, or for any other error what comes before its first `:`.
 
@@ -1018,7 +1022,7 @@ A form's `FormRequest` may add `fn dont_flash() -> Vec<str> { ["card_number"] }`
 
 `TRACE_FILE=storage/logs/traces.jsonl` writes a span for each request and each of its statements, one line of OTLP JSON each, which the OpenTelemetry Collector's `otlpjsonfile` receiver reads; `OTEL_SERVICE_NAME` names the service. A request's `traceparent` header is continued, and log lines carry `trace_id`. Jobs (`marrow.begin_job_run`, `marrow.end_job_run`) and console commands (`marrow.begin_command`, `marrow.end_command`) each get a trace of their own, with their statements under it. A span names the command or the job and its queue, never arguments, payloads or error text.
 
-`OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` for a full URL) also sends the spans to a collector over OTLP/HTTP with JSON, with `OTEL_EXPORTER_OTLP_HEADERS=name=value,..`. No request or job waits for it: the spans wait in `TRACE_FILE` (default `storage/traces/spans.jsonl`), which the export takes and empties, and stay there while the collector is down (about the newest 20 MB are kept). A waiting file that is not UTF-8, as a write cut short can leave it, is renamed to `*.unreadable` and skipped. An export takes each file under a name of its own, so two processes do not send the same one (a file left by a process that died is taken over after a minute, and may then be sent twice), and goes on for a few seconds at most, leaving the rest for the next. `queue:work` exports between jobs, before it reserves the next. A long run of letters and digits in a span's `url.path` is blanked. Without an endpoint the file is kept and not rotated.
+`OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` for a full URL) also sends the spans to a collector over OTLP/HTTP with JSON, with `OTEL_EXPORTER_OTLP_HEADERS=name=value,..` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (which wins for the same name), their values percent-decoded. Spans a collector refuses with 401 or 403 are kept until the credentials are fixed. No request or job waits for it: the spans wait in `TRACE_FILE` (default `storage/traces/spans.jsonl`), which the export takes and empties, and stay there while the collector is down (about the newest 20 MB are kept). A waiting file that is not UTF-8, as a write cut short can leave it, is renamed to `*.unreadable` and skipped. An export takes each file under a name of its own, so two processes do not send the same one (a file left by a process that died is taken over after a minute, and may then be sent twice), and goes on for a few seconds at most, leaving the rest for the next. `queue:work` exports between jobs, before it reserves the next. A long run of letters and digits in a span's `url.path` is blanked. Without an endpoint the file is kept and not rotated.
 
 ### Context
 
@@ -1048,7 +1052,7 @@ One process serves on several threads (on 12 CPUs, 60), so one slow request does
 | `LOG_REQUESTS` | `true` | `false` stops the line logged for each request |
 | `LOG_FORMAT` | `text` | `json` writes each log line as one JSON object; see [Logging](#logging) |
 
-Every response of the served app has an `X-Request-Id` header, and the request's line names it. An incoming `X-Request-Id` of 1 to 128 ASCII letters, digits, `-`, `_`, `.` or `:` is kept; otherwise a new one is made: 32 hex digits, a random prefix per process and then a count, so it names a request and is not a secret. The line has the path only: no query string, headers, cookies or body. On SIGINT or SIGTERM the server stops accepting and finishes requests in progress, for up to `WEB_DRAIN_SECONDS`.
+Every response of the served app has an `X-Request-Id` header, and the request's line names it. An incoming `X-Request-Id` of 1 to 128 ASCII letters, digits, `-`, `_`, `.` or `:` is kept; otherwise a new one is made: 32 hex digits, a random prefix per process and then a count, so it names a request and is not a secret. The line has the path only: no query string, headers, cookies or body. On SIGINT or SIGTERM the server stops accepting and finishes requests in progress, for up to `WEB_DRAIN_SECONDS`. A serving thread that fails logs why, stops the server and makes it exit with an error, so a supervisor set to restart on failure starts it again. New apps watch for the signals (`marrow.stop_signals()`, handed to `serve_ticking`) before they warm pages and start threads; see UPGRADE.md for earlier ones.
 
 A handler runs on the thread that read its request and keeps it until it answers. Password hashing and slow queries therefore occupy threads; hand longer work to the queue with `marrow.dispatch`. A connection already held by a busy thread waits for it.
 
@@ -1181,7 +1185,7 @@ A token is shown once, when it is made; only its digest is stored. There are thr
   ```
 
   The answer is 201 with `{"token": "mt_..", "scopes": [..]}`. `code` is an authenticator or recovery code and is needed only when two-factor sign-in is on; without `scopes` the token has full access, and without `expires_in_days` (1 to 3650) it does not expire. Wrong input is a 422 and too many tries a 429. It shares the sign-in page's limits, 5 tries a minute for an address (and by client address behind a trusted proxy), and the second step's 5 codes a minute.
-- On the server: `blood run -- token:create <email> <name> [days] [scopes]`. `token:revoke <email>` removes all of an account's tokens.
+- On the server: `blood run -- token:create <email> <name> [days] [scopes]`. `days` is 0 to 3650; left out or 0 the token does not expire, and anything else is refused. `token:revoke <email>` removes all of an account's tokens.
 
 **Scopes** limit what a token may do. They are names of your choosing: declare them in the `SessionConfig` as `token_scopes: ["posts.read", "posts.write"]`, so `/tokens` can offer them and `/api/tokens` accept them, and ask for one with route middleware:
 
@@ -1221,7 +1225,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - Registering and changing the email take one bare address only, not `Name <address>`. Verification, reset and change-notice mail is not sent to a stored address that is not bare, and no reset link is made for it. `Name <address>` is for mail your own code builds.
 - Registering sends an email verification link. It works only while signed in to that account. Protect a route with the `verified` middleware to require it.
 - Addresses are trimmed and lowercased when saved and compared without regard to case. Older accounts keep their spelling and can still sign in.
-- **Mail is printed to the terminal** until `MAIL_PORT` names a mail server. Then it is queued, and `blood run -- queue:work` delivers it. See [Sending mail](#sending-mail).
+- **Mail is printed to the terminal** on your machine (`APP_ENV=local`) until `MAIL_PORT` names a mail server. Then it is queued, and `blood run -- queue:work` delivers it. See [Sending mail](#sending-mail).
 - For HTML mail set `html` on the `Mail`, usually `marrow.mail_layout(title, html"<p>$text</p>", footer)`; `body` stays the plain-text version. Attach files with `attachments: [marrow.attach("invoice.pdf", bytes, "application/pdf")]`, at most 25 MiB together. More is refused when the mail is sent, with `mail_fault` saying so. A file name may hold any text but quotes, slashes, backslashes and control characters; an inline image's name is plain ASCII without spaces.
 - In tests nothing is sent: with `queue_mail: true`, `marrow.queued_mail(config.key)?` reads back the messages waiting (they are encrypted; the `assert_mail_*` helpers take the key as their last argument), and `marrow.queued_jobs(name)?` the jobs.
 - [API](#api) requests sign in with a bearer token.
@@ -1244,15 +1248,16 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - A request over a limit gets 429 (JSON for an API client) with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0` and `X-RateLimit-Reset`. Other responses of a throttled route, and of one behind `token`, carry `X-RateLimit-Limit` and `X-RateLimit-Remaining`, when `middleware.after` returns `marrow.route_after(name, mut session, response)`, as a new app's does. Apps made earlier are limited without it, but need that line for the headers.
 - Behind your own proxy, set `APP_TRUST_PROXY=true` to also limit each client address: 20 sign-ins, 5 registrations and 5 reset requests a minute. The address is the last one in `X-Forwarded-For`, so the proxy must append or set that header. A port, brackets and an IPv6 zone are dropped and an IPv4-mapped address counts as IPv4, so `1.2.3.4:5000` and `[2001:db8::1]:443` are fine (an IPv6 address with a port needs the brackets). Anything that is not an address counts as `"unknown"`, one limit shared by all such requests; `marrow.forwarded_for` answers the same way. The server cannot see the connection's own address, so without the setting there is no per-client limit. Never set it if visitors can reach the server directly: they would choose their own address. Apps made earlier add `trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true"` to the `SessionConfig` in `main.blood`. The sign-in limit of 5 tries a minute is then counted per account and client network (an IPv4 address or an IPv6 /64), so a stranger's guesses do not lock the owner out. The cost: someone guessing from many networks gets 5 tries a minute from each. `marrow.once` is given no client, so it counts every try at the account.
 - `token:create <email> <name> <days>` makes a token that expires.
-- `console/schedule.blood` lists the tasks in `tasks()` and runs each by name in `run_task`, which answers `.None` when it worked and `.Some(reason)` when it did not. A task is `marrow.Task { name: "report", cron: "0 8 * * 1" }`. An expression that cannot be read is never due; `marrow.cron_valid` checks one in a test.
+- `console/schedule.blood` lists the tasks in `tasks()` and runs each by name in `run_task`, which answers `.None` when it worked and `.Some(reason)` when it did not. A task is `marrow.Task { name: "report", cron: "0 8 * * 1" }`. An expression that cannot be read is never due (month and day names such as `MON-FRI` are not read), and `schedule:run` says so on stderr, as for a window; `marrow.cron_valid` checks one in a test.
 - `zone: "Europe/Berlin"` reads the expression on that zone's clock, daylight saving included, from the server's `/usr/share/zoneinfo` (a server without it names the task on stderr and never runs it). A time the clock jumps over is not made up for. When the clock is put back, a task tied to some hours runs once, and one that runs every hour runs in both. `offset: 120` is a fixed two hours ahead of UTC, `-300` five behind.
 - `every_seconds: 10` (a divisor of 60) repeats the task in each minute `cron` names. `schedule:run` then stays until the minute ends, so `schedule:work` may wait up to a minute after Ctrl+C. Tasks run one after another: a slow one delays the rest, and a missed turn is not made up for. `schedule:interrupt` (after a deploy) makes every `schedule:run` in progress on the database stop repeating: tasks due that minute still run once, a task already running finishes, and later runs are not affected. In your own loop it needs nothing: `next_due` answers `.None`. Apps made earlier copy that command's branch from `starter/main.blood`.
+- `schedule:clear-cache` releases the overlap lock of each task that holds one, after a run that was killed before it could; a run still going is then no longer protected. Which server has a `one_server` task's minute, and other locks, stay. Apps made earlier copy that command's branch too.
 - `between: "08:00-17:00"` and `unless_between:` are read on the task's clock. For other conditions, `wanted(name)` in `console/schedule.blood` answers `false` to skip a run (`marrow.weekdays()` and the like are UTC).
 - `environments: ["production"]` runs the task only where `APP_ENV` is one of these. **Unset counts as `production`.**
 - `job: "log"` (with `payload`, `queue`) queues a job, `command: ["cache:prune"]` runs a command of the app, `exec: [program, args..]` a program, `shell: "..."` a `/bin/sh` line. Such a task needs no branch in `run_task`; `overlap` on a `job` covers the queueing only.
 - `ping_before`, `ping_after`, `ping_success`, `ping_failure` are addresses asked for with GET (ten seconds at most). A failed ping is noted on stderr, without the address, and changes nothing else.
 - `overlap: 3600` skips the task while its last run still holds its lock, for an hour at most. `one_server: true` runs it (with its repeats) on one of the servers sharing the database.
-- `before(name)` runs ahead of a task and can stop it with `.Some(reason)`. `after(result)` sees `result.failed()`, `result.error` and `result.output`: report failures or successes there. A task that fails does not stop the others, and `schedule:run` then exits with a failure.
+- `before(name)` runs ahead of a task and can stop it with `.Some(reason)`. `after(result)` sees `result.failed()`, `result.error` and `result.output`: report failures or successes there. A task that fails, a database error in `wanted` or around the run included, does not stop the others, and `schedule:run` then exits with a failure.
 - `output: "storage/report.log"` (with `append: true` to add to it) keeps what the task writes to stdout and stderr. The task then runs in its own process, so a crash in it counts as its failure; without `output`, a crash ends the whole `schedule:run`. The folder must exist. `run_task` there sees a new process.
 - `schedule:work` starts `schedule:run` every minute without waiting for the one before. Ctrl+C lets the runs in hand finish.
 - An app made earlier keeps working with its old loop, which leaves out tasks with `zone` or `environments` and ignores `every_seconds`, `wanted`, pings and the declared actions: copy `console/schedule.blood` and `run_schedule` of `main.blood` from a new app to get them. `marrow.due(n)`, `daily_at`, `cron` and the other questions still answer for the current minute.
@@ -1282,7 +1287,7 @@ Apps made earlier: copy `bootstrap/`, `configuration/` and `embedded/`, and the 
 - Per user or other scope: `marrow.feature_value("button", marrow.user_scope(id), || -> str { "blue" })` asks the closure once and keeps the answer (`feature_active` for on/off; `"false"` is inactive). Change it with `activate_feature`, `deactivate_feature`, `forget_feature`, `set_feature_everyone` (stored scopes only) or `feature:purge name`. Needs `marrow.feature_scope_migrations(n)`.
 - Guard a route with flags: `feature:a,b` answers 400 unless all are on, `feature.any:a,b` unless one is, and `feature.redirect:/upgrade,a` sends the visitor to `/upgrade` instead. The signed-in user's stored value (the guests' for a visitor) wins over the global switch; the middleware asks no resolver, so call `feature_active` first where one should decide. Needs both feature migrations.
 - In a test, `marrow.fake_feature("name")`, `fake_feature("name", false)` or `fake_feature_value("button", "red")` pins what every scope gets, without asking resolvers. It writes to the test's database.
-- Add your own commands in `console/commands.blood`, or with `marrow make:command`; `list()` there names them for `blood run -- list`. An app made earlier needs that `list()`, and the `// marrow:commands`, `// marrow:run` and `// marrow:jobs` markers, before the generators work.
+- Add your own commands in `console/commands.blood`, or with `marrow make:command`; `list()` there names them for `blood run -- list`, and a name it lacks is refused with a failure before anything is migrated. An app made earlier needs that `list()`, and the `// marrow:commands`, `// marrow:run` and `// marrow:jobs` markers, before the generators work.
 - `marrow.page_with(status, marrow.Meta { title, description, canonical }, body)`. `Meta` and `PublicPage` also take `head: marrow.Head { .. }` for Open Graph, Twitter cards, `robots` and JSON-LD; see [head metadata](#head-metadata).
 - `marrow.translate(marrow.preferred_locale(req, ["en", "pl"]), "welcome")` reads `lang/pl.txt` (`welcome=Witaj`).
 - Set `SessionConfig { .., languages: marrow.languages(["en", "pl"]) }` and rejected forms and flash messages follow the visitor's choice, else `Accept-Language`. In `lang/pl.txt`, a rule's line is `validation.min_length=:Attribute: co najmniej :min` (or `validation.field.rule`), an upload's rules are `file_type` (`:values`) and `file_size` (`:max`, in bytes), a name is `validation.attributes.email=adres`, and any other message is keyed by its English text (`Signed out.=Wylogowano.`). Start translated messages with a capital. `session.t(key, values)` and `session.t_choice(key, count)` (`plik|pliki|plików`, `{0}`, `[5,*]`) translate your own pages. The built-in pages' headings and labels are keyed by their English text too (`Sign in=Zaloguj się`), as are an `abort`'s message and status name on `marrow.abort_page`. The 403, 404 and 500 pages of `http/errors.blood` are keyed the same way (`Not found=Nie znaleziono`). The sign-in pages' emails are translated too, into the account's saved language (see [Mail extras](#mail-extras)); `marrow.account_links` and token scope names stay English.
@@ -1449,9 +1454,11 @@ let _ = marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabl
 ```
 
 - Narrow: `where_eq`, `where_in`, and `filter` with any `sql` condition (`sql.gt`, `sql.like`, `sql.is_null`, `sql.or_all`, `sql"..."`). Typed column names work: `.filter(sql.eq(models.Post.c().title, "Hello"))`.
+- Common conditions: `where_null`, `where_not_null`, `where_between`, `where_gt`, `where_ge`, `where_lt`, `where_le` and `where_like` (ignores case; on SQLite for ASCII only). On SQLite a word compared with a number column by `where_gt` and its like, or `where_between`, counts as greater than any number, so check what a visitor sends; on PostgreSQL it matches no row.
 - Group and combine: `or_where`, `or_where_eq`, `where_group` (below).
 - A value its column cannot hold, such as `seven` for a number, matches no row, on PostgreSQL as on SQLite, and writes nothing. That covers the values given to `where_eq`, `or_where_eq`, `where_in`, `where_key` and `where_pivot`, and to the `exists` and `unique` rules. What you write yourself (`sql"..."`, `sql.eq`, `sql.gt` and the like in `filter`, `having` or `where_pivot`'s `filter_pivot`) is sent as it is, and PostgreSQL fails the query, so check such a value first. A value that PostgreSQL reads in another spelling, such as `Jan 2 2027 10:00 UTC` for a time or a UUID without hyphens, is compared as usual: where Marrow cannot tell, it asks the database (`pg_input_is_valid`; before PostgreSQL 16 the value is sent as it is, and one the column cannot hold then fails the query). `marrow.Postgres` reads a table's column types once and keeps them; it reads them again after its own `CREATE`, `ALTER`, `DROP`, `DO` or batch, and before altering a value, so a type changed by another process turns no value into one that matches nothing.
-- Sort and cut: `order_by`, `order_by_desc`, `latest`, `take`, `skip`.
+- Sort and cut: `order_by`, `order_by_desc`, `latest`, `oldest` (both by the key, or `latest("created_at")`), `take`, `skip`.
+- Look: `to_sql()` gives the statement and its bound values without running it.
 - Run: `all`, `first`, `count`, `exists`, `sum`, `min`, `max`, `avg`. Aggregates ignore `take` and `skip`; all but `count` and `exists` are `.None` over no values.
 - `marrow.upsert` needs a unique index or primary key on the columns it matches, and every required column in the row.
 
@@ -2014,6 +2021,8 @@ The columns must not be null (a null fails the query). The cursor holds those va
 
 **Simple**, for numbered pages of a large table: `marrow.query("posts").latest().simple_page<models.Post>(marrow.query_value(req, "page"), 20)?` runs one query and counts nothing. It has `items`, `has_more`, `links(path)` for Previous and Next, `json(data, path)` in the shape of Laravel's simple paginator, and `exact` for `PublicPage.keep`. It replaces the query's `skip` and `take`; give it a sort. Generated resources do not use it.
 
+**With a total**: `marrow.query("posts").latest().paginate<models.Post>(marrow.query_value(req, "page"), 20)?` counts and reads in one call (two queries). It has `items`, `paging` (for `links` and `json`) and `exact`. As in Laravel, a page past the last is empty, where `marrow.paging` moves it to the last.
+
 **APIs.** A generated API list takes `?per_page=` (20, at most 100) and answers in the shape of Laravel's paginator: `data`, `current_page`, `last_page`, `per_page`, `total`, `from`, `to`, `path`, the first, last, previous and next page URLs and `links`; a cursor list has `data`, `path`, `per_page`, `next_cursor`, `next_page_url`, `prev_cursor` and `prev_page_url`. In your own handlers use `marrow.per_page(req, 20, 100)`, `paging.json(data, path)` and `page.json(data, path, size)`.
 
 **Public pages.** The page number or cursor is part of the stored page's key: `public_live("posts.index", ["q", "page"])`, and `r.also_vary("posts.show", "replies_page")` for a child list, both written by `make:resource`. A value you read but do not list there is always empty on a public page. A page asked for with a number it does not have, or a cursor naming no record of the list, is shown and not stored (`PublicPage.keep`; set it from `paging.exact(asked)` or `page.exact`).
@@ -2085,7 +2094,7 @@ let result = marrow.Process.new("git", ["log", "-1"]).in_dir(repo).timeout(30).r
 
 **One test.** A failure ends with a `rerun:` line naming the test in full, quoted: `blood test 'app.a visitor can register, sign out and sign in again' --engine native`. Copy the whole name, namespace and all. `blood test -k 'register'` runs every test whose name contains the text.
 
-`marrow.tested(response)` wraps what `http.call` returned. Its assertions chain, and a failure says what was expected and what the response held instead: the status, `Location`, session errors and the start of the body.
+`marrow.tested(response)` wraps what `http.call` returned. Its assertions chain, and a failure says what was expected and what the response held instead: the status, `Location`, session errors and the start of the body, and, from `marrow.client()`, the request (`request: POST /posts`). Blood gives a helper no way to learn its caller's line, so the file and line shown are the framework's; the test's name and that request line say where to look.
 
 ```blood
 let _ = marrow.tested(http.call(.Post, "/posts", marrow.acting_as(1), "_token=t&title="))
@@ -2106,7 +2115,7 @@ let _ = marrow.tested(http.call(.Get, "/api/posts"))
 - Validation, from the session or a JSON 422: `assert_invalid`, `assert_invalid_message`, `assert_valid`. A 422 HTML page has no list to read: use `assert_see`.
 - JSON: `assert_json_path`, `assert_json_missing_path`, `assert_json_count`, `assert_json`, `assert_exact_json`, `assert_json_fragment`, `assert_json_missing`, `assert_json_structure`. Documents are JSON text; a number given to `assert_json_path` needs its type (`1i64`).
 
-Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed: provide `std.sys.Stdio.Capture` and use `assert_mail_sent(to, subject, containing)`, `assert_mail_sent_times(times, to, subject)` or `assert_mail_not_sent(to, subject)`, which see the printed text (not the HTML); `marrow.sent_mail()` lists it. For queued mail set `queue_mail: true`, and give each `assert_mail_*` the key the mail was queued with as its last argument (arguments are positional, so pass `""` for a filter you skip).
+Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed: provide `std.sys.Stdio.Capture` and use `assert_mail_sent(to, subject, containing)`, `assert_mail_sent_times(times, to, subject)` or `assert_mail_not_sent(to, subject)`, which see the printed text (not the HTML); `marrow.sent_mail()` lists it. Account mail is printed only with `print_mail: true` in the session configuration. For queued mail set `queue_mail: true`, and give each `assert_mail_*` the key the mail was queued with as its last argument (arguments are positional, so pass `""` for a filter you skip).
 
 ### Building requests
 
@@ -2187,7 +2196,7 @@ assert marrow.database_count("posts")? == 3
 
 ## Sessions and CSRF
 
-- Sessions live in a cookie encrypted with `APP_KEY` (at least 32 bytes). Without it the app uses a temporary key and sessions end on restart. The cookie is encrypted (AES-256-GCM), so the visitor can neither read nor change it. Cookies that earlier versions only signed still work and are encrypted when next saved.
+- Sessions live in a cookie encrypted with `APP_KEY` (at least 32 bytes). Without it `serve` refuses to start, except where `APP_ENV` is `local`, `development` or `testing`: there it uses a temporary key and sessions end on restart. The cookie is encrypted (AES-256-GCM), so the visitor can neither read nor change it. Cookies that earlier versions only signed still work and are encrypted when next saved.
 - `session.flash("Saved.")` shows a message on the next page that calls `session.take_notice()`.
 - `session.put("cart", "3")` keeps a value; `get`, `pull` and `forget` read and remove it. `session.flash_value("status", "sent")` keeps one until `session.take_flash("status")` reads it (it does not expire after one request, as Laravel's does). `session.reflash()` puts back what this request has read (flashed values, the notice, old input) for another read, and `keep_flash(["status"])` only those values.
 - Lists, numbers and `@derive(std.Json)` types are kept as JSON: `put_json("ids", ids)`, `get_json<Vec<i64>>("ids")`, `push("seen", id)` and `increment("visits")`. A value of another type is left as it is and reads as `.None`. JSON fields a type does not have are ignored, though: `get_json` reads a wider struct as a narrower one, and `push` then rewrites the whole list without the extra fields, so use one type per key.
@@ -2274,7 +2283,7 @@ if !errors.is_empty() { .. }
 
 `marrow.text_table(headers, rows)` returns the rows boxed, to write with `std.sys.Stdio`.
 
-**Help.** `blood run -- help migrate:fresh`, or `--help` after a built-in command, says what it takes and runs nothing. `help` with one of your commands prints its line from `commands.list()`; its `--help` is its own to handle, with `marrow.signature`.
+**Help.** `blood run -- help migrate:fresh`, or `--help` after a built-in command, says what it takes and runs nothing. `help` with one of your commands, or `--help` after it, prints its line from `commands.list()` and runs nothing. A command that writes its own help with `marrow.signature` is named in the third argument: `marrow.help_for(std.os.args(), commands.list(), ["report:send"])` in `main.blood`.
 
 **Progress.** `let bar = marrow.progress_bar(total)`, then `bar.advance()` for each step and `bar.finish()`. It draws on stderr; outside a terminal only `finish` writes.
 

@@ -1,25 +1,122 @@
 namespace marrow
 
+/// One line of `.env`.
+enum EnvLine {
+    /// Blank, or a comment.
+    Nothing,
+    Assigns { name: str, value: str },
+    /// Not `NAME=value`, or a quote that does not close.
+    Broken,
+}
+
 /// The value of `name` in `.env` text: `NAME=value` lines, `#` comments, and
-/// optional double quotes around the value.
+/// quotes around a value, as Laravel reads them. A byte order mark, `export `
+/// and spaces around `=` are allowed. The first line with a name wins.
 pub fn dotenv_value(text: str, name: str) -> Option<str> {
+    for line in env_lines(text) {
+        if env_line(line) is .Assigns { name: found, value } && found == name { return .Some(value.clone()) }
+    }
+    .None
+}
+
+fn env_lines(text: str) -> Vec<str> {
+    // A byte order mark is not part of the first name.
+    if text.len() >= 3 && text.byte(0) == 0xEF && text.byte(1) == 0xBB && text.byte(2) == 0xBF {
+        let rest: view str = text[3..]
+        return rest.to_owned().split("\n")
+    }
+    text.split("\n")
+}
+
+fn env_line(line: str) -> EnvLine {
+    let entry = line.trim_view().to_owned()
+    if entry.is_empty() || entry.starts_with("#") { return .Nothing }
+    if entry.starts_with("export ") {
+        let rest: view str = entry[7..]
+        entry = rest.to_owned().trim_view().to_owned()
+    }
     let at: u64 = 0
-    while at < text.len() {
-        let end = at
-        while end < text.len() && text.byte(end) != '\n' { end += 1 }
-        let line: view str = text[at..end]
-        at = end + 1
-        let entry = line.trim_view().to_owned()
-        if entry.starts_with("#") || !entry.starts_with("$name=") { continue }
-        let raw: view str = entry[name.len() + 1..]
-        let value = raw.trim_view().to_owned()
-        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
-            let inner: view str = value[1..value.len() - 1]
-            return .Some(inner.to_owned())
+    while at < entry.len() && entry.byte(at) != '=' { at += 1 }
+    if at == entry.len() { return .Broken }
+    let before: view str = entry[..at]
+    let name = before.to_owned().trim_view().to_owned()
+    if name.is_empty() || name.contains(" ") || name.contains("\t") || name.contains("\"") || name.contains("'") { return .Broken }
+    let after: view str = entry[at + 1..]
+    match env_value(after.to_owned()) {
+        .Some(value) => .Assigns { name, value }
+        .None => .Broken
+    }
+}
+
+/// What follows the `=`. `.None` when a quote does not close, or more than a
+/// comment follows it.
+fn env_value(after: str) -> Option<str> {
+    let value = after.trim_view().to_owned()
+    if !value.starts_with("\"") && !value.starts_with("'") {
+        // A `#` after a space starts a comment.
+        let at: u64 = 1
+        while at < after.len() {
+            let before = after.byte(at - 1)
+            if after.byte(at) == '#' && (before == ' ' || before == '\t') {
+                let kept: view str = after[..at]
+                return .Some(kept.to_owned().trim_view().to_owned())
+            }
+            at += 1
         }
         return .Some(value)
     }
-    .None
+    let single = value.starts_with("'")
+    let quote: u8 = if single { '\'' } else { '"' }
+    let out = ""
+    let from: u64 = 1
+    let at: u64 = 1
+    while at < value.len() && value.byte(at) != quote {
+        // In double quotes `\"`, `\\`, `\$` and `\n` are escapes.
+        if !single && value.byte(at) == '\\' && at + 1 < value.len() {
+            let next = value.byte(at + 1)
+            if next == '"' || next == '\\' || next == '$' || next == 'n' {
+                let plain: view str = value[from..at]
+                out.push(plain.to_owned())
+                at += 1
+                if next == 'n' {
+                    out.push("\n")
+                    at += 1
+                    from = at
+                } else {
+                    from = at
+                    at += 1
+                }
+                continue
+            }
+        }
+        at += 1
+    }
+    if at >= value.len() { return .None }
+    let plain: view str = value[from..at]
+    out.push(plain.to_owned())
+    let tail: view str = value[at + 1..]
+    let rest = tail.to_owned().trim_view().to_owned()
+    if !rest.is_empty() && !rest.starts_with("#") { return .None }
+    .Some(out)
+}
+
+/// Fails when `.env` is there but cannot be read, is not UTF-8, or has a line
+/// that is not `NAME=value`: its settings would otherwise be taken as unset,
+/// and `DB_PATH`, say, fall back to an empty database. No `.env` is fine.
+/// `main` calls it before reading any setting. The reason never quotes the file.
+pub fn check_env_file() needs { std.sys.Fs } fails { BadSetting } {
+    let text = try { std.sys.Fs.read_text(".env")? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return }
+            fail BadSetting { name: ".env", reason: "cannot be read: $kind" }
+        }
+        std.Malformed { .. } => fail BadSetting { name: ".env", reason: "is not UTF-8 text" }
+    }
+    let number: u64 = 0
+    for line in env_lines(text) {
+        number += 1
+        if env_line(line) is .Broken { fail BadSetting { name: ".env", reason: "line $number is not NAME=value" } }
+    }
 }
 
 /// A setting from the environment, else from `.env` in the working directory,
@@ -38,6 +135,27 @@ pub fn setting(name: str, fallback: str) -> str needs { std.sys.Env, std.sys.Fs 
 pub fn app_environment() -> str needs { std.sys.Env, std.sys.Fs } {
     let name = setting("APP_ENV", "")
     if name.is_empty() { "production" } else { name }
+}
+
+/// Whether `APP_ENV` names a developer's own machine or a test run. Staging,
+/// an unset `APP_ENV` and every other name are deployed servers.
+pub fn developing() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let env = app_environment()
+    env == "local" || env == "development" || env == "testing"
+}
+
+/// The key `serve` runs with: `APP_KEY`, at least 32 bytes. Without one only a
+/// developing app starts, on a temporary key; a server would seal two-factor
+/// secrets that its next start cannot open.
+pub fn serving_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { BadSetting, std.os.Errno } {
+    let key = setting("APP_KEY", "")
+    if key.len() >= 32 { return key }
+    if !developing() {
+        std.sys.Stdio.eprintln("APP_KEY is unset or shorter than 32 bytes: set it (`key:generate` prints one), or APP_ENV=local on your own machine")
+        fail BadSetting { name: "APP_KEY", reason: "is unset or shorter than 32 bytes" }
+    }
+    std.sys.Stdio.eprintln("APP_KEY is unset or shorter than 32 bytes: using a temporary key, so sessions end and two-factor codes stop working on restart")
+    random_hex(32)?
 }
 
 // Typed settings: an app keeps one struct per area in `configuration/`, filled

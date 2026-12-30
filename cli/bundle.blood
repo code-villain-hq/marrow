@@ -10,6 +10,9 @@ pub fn bundle() -> Vec<File> {
 *.db-wal
 .env
 storage/
+/app
+/app.exe
+/dist/
 "## },
         File { path: "README.md", text: r##"# A Marrow app
 
@@ -138,7 +141,7 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
             .Some(refused) => refused
             .None => {
                 let signing: Vec<marrow.AuthEvent> = []
-                let signed = marrow.auth_api_heard(req, config, mut signing)
+                let signed = marrow.auth_api_reported(req, config, mut signing)
                 events.heard(config, signing)
                 match signed {
                     .Some(found) => found
@@ -163,8 +166,7 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
     if http.unmatched_response(req) is .Some(answer) {
         // Anything no route claims may be a file in public/.
         if answer.status == 404 && (req.method() == .Get || req.method() == .Head) {
-            let path = std.text.from_utf8_slice(req.path()) ?? "/"
-            let file = http.serve_file(std.path.OsPath.from_str("public"), path, req)
+            let file = marrow.public_file(req)
             if file.status != 404 { return marrow.secure(errors.respond(req, config, pages.asset_response(req, file))) }
         }
         // Not a file either: a fallback route takes it from here, with its
@@ -199,7 +201,7 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
         }
     }
     if !exempt && !session.allows(req) { return marrow.secure(errors.respond(req, config, marrow.forbidden())) }
-    let signed = marrow.auth(req, mut session, config)
+    let signed = marrow.auth_reported(req, mut session, config)
     events.heard(config, session.auth_events())
     let response = match signed {
         .Some(answer) => answer
@@ -276,16 +278,15 @@ pub layer Ticking: marrow.Ticks needs { sql.Db, std.sys.Clock } {
 /// `marrow.required_setting`, `number_setting`, `flag_setting`, `list_setting`
 /// and `choice_setting`.
 pub struct App {
+    /// Mail uses `APP_NAME` as the sender's name when `MAIL_FROM_NAME` is unset.
     pub name: str
-    pub per_page: i64
 }
 
-/// Read where needed: `configuration.app()?.per_page`. `bootstrap.register`
+/// Read where needed: `configuration.app()?.name`. `bootstrap.register`
 /// reads it at startup, so a wrong value stops the program there.
 pub fn app() -> App needs { std.sys.Env, std.sys.Fs } fails { marrow.BadSetting } {
     App {
         name: marrow.setting("APP_NAME", "Marrow"),
-        per_page: marrow.number_setting("PER_PAGE", 15, 1, 200)?,
     }
 }
 "## },
@@ -302,7 +303,8 @@ pub fn list() -> Vec<(str, str)> {
 }
 
 /// Your own console commands: `blood run -- <name> <arguments>`. Say `false`
-/// for a name you do not handle. `marrow make:command` adds to this. A command
+/// for a name you do not handle. A name that is not in `list` above is refused
+/// before `run` is asked. `marrow make:command` adds to both. A command
 /// that asks with `marrow.secret` or `marrow.autocomplete` needs `std.sys.Tty`,
 /// and `marrow.output` needs `std.sys.Env`, here and on `console` in main.blood.
 pub fn run(name: str) -> bool needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
@@ -471,7 +473,7 @@ pub fn heard(config: marrow.SessionConfig, happened: Vec<marrow.AuthEvent>) need
         let event = Event.Auth(one.clone())
         try { marrow.deliver_event(event, listeners(event), { name, heard => listen(name, heard)? })? } catch {
             marrow.Abort { message } => marrow.report_error(config, "a listener of a sign-in event failed: $message")
-            _ => marrow.report_error(config, "a listener of a sign-in event could not be queued")
+            e => marrow.report_error(config, "a listener of a sign-in event failed or could not be queued: $e")
         }
     }
 }
@@ -651,6 +653,14 @@ pub struct Unconfirmed {}
 @derive(Copy, Show)
 pub struct UnknownSeeder {}
 
+/// A command that no branch of `console` and no `commands.list()` names.
+@derive(Copy, Show)
+pub struct UnknownCommand {}
+
+/// A command was given an argument it cannot use, or named no account.
+@derive(Copy, Show)
+pub struct BadArgument {}
+
 /// A `workflow:` command found no run it applies to, or no workflow tables.
 @derive(Copy, Show)
 pub struct UnknownRun {}
@@ -664,15 +674,36 @@ pub struct TaskFailed {}
 @derive(Copy, Show)
 pub struct UnknownJob {}
 
-/// The signing key from `APP_KEY`, or a temporary one for development.
-fn app_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
-    let key = marrow.setting("APP_KEY", "")
-    if key.len() >= 32 { return key }
-    std.sys.Stdio.eprintln("APP_KEY is unset or shorter than 32 bytes: using a temporary key, so sessions end and two-factor codes stop working on restart")
-    marrow.random_hex(32)?
+/// `marrow.flag_setting`, saying which setting is wrong.
+fn flag(name: str, fallback: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { marrow.BadSetting } {
+    try { marrow.flag_setting(name, fallback)? } catch {
+        marrow.BadSetting { name, reason } => {
+            std.sys.Stdio.eprintln("$name $reason")
+            fail marrow.BadSetting { name, reason }
+        }
+    }
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BuildRefused, marrow.BadSetting, marrow.BadDatabase, marrow.BadMailSettings } {
+/// `APP_PORT`, saying what is wrong with it.
+fn app_port() -> i64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { marrow.BadSetting } {
+    try { marrow.number_setting("APP_PORT", 3000, 1, 65535)? } catch {
+        marrow.BadSetting { name, reason } => {
+            std.sys.Stdio.eprintln("$name $reason")
+            fail marrow.BadSetting { name, reason }
+        }
+    }
+}
+
+/// The days `token:create` was asked for: 0, which never expires, only when
+/// left out or written as 0. `.None` for anything but 0 to 3650.
+fn token_days(given: Option<str>) -> Option<i64> {
+    let .Some(text) = given else { return .Some(0) }
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    let .Some(days) = parsed else { return .None }
+    if days >= 0 && days <= 3650 { .Some(days) } else { .None }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BuildRefused, marrow.BadSetting, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument } {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, marrow.Events.Live } {
         let command = std.os.args().get_cloned(0) ?? "serve"
         // `help <command>`, and `--help` after a built-in: nothing is run.
@@ -688,19 +719,20 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
             return
         }
         let _ = marrow.unpack(embedded.files())?
-        try { bootstrap.register()? } catch {
+        try {
+            marrow.check_env_file()?
+            bootstrap.register()?
+        } catch {
             marrow.BadSetting { name, reason } => {
                 std.sys.Stdio.eprintln("$name $reason")
                 fail marrow.BadSetting { name, reason }
             }
         }
-        let port_text = marrow.setting("APP_PORT", "3000")
-        let port = std.num.parse_u64(port_text)?
-        if port == 0 || port > 65535 { fail std.Overflow {} }
+        let port = app_port()?
         // Set APP_HTTPS=true behind HTTPS so the cookie is only sent there.
-        let secure = marrow.setting("APP_HTTPS", "false") == "true"
+        let secure = flag("APP_HTTPS", false)?
         // These two need no database.
-        if command == "list" {
+        if command == "list" || command == "--help" || command == "-h" {
             std.sys.Stdio.write_out(std.bytes.of_str(marrow.command_list(commands.list())))?
             return
         }
@@ -739,8 +771,8 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         }
         if command == "serve" {
             marrow.require_mail_settings()?
-            let config = marrow.SessionConfig { key: app_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true", forwarded: marrow.trusted_forwarded(), log_requests: marrow.setting("LOG_REQUESTS", "true") == "true", token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost() }
-            for file in config.languages.broken() { std.sys.Stdio.eprintln("$file is not a JSON object of texts: nothing is read from it") }
+            let config = marrow.SessionConfig { key: marrow.serving_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, print_mail: marrow.developing(), trust_proxy: flag("APP_TRUST_PROXY", false)?, forwarded: marrow.trusted_forwarded(), log_requests: flag("LOG_REQUESTS", true)?, token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost() }
+            for file in config.languages.broken() { std.sys.Stdio.eprintln("$file cannot be read as texts: nothing is read from it") }
             let options = marrow.server_options(port.to_u16())?
             // `DB_CONNECTION=pgsql` and `DB_URL` pick PostgreSQL. Its pool holds
             // up to ten connections.
@@ -778,6 +810,9 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
 /// Serves the web application on the database already provided.
 fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs { sql.Db, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict, sql.Error } {
     bootstrap.boot()?
+    // Watched before "warmed" is said and before any thread starts, so that a
+    // SIGTERM from then on lets the server drain.
+    let signals = marrow.stop_signals()?
     let log = config.log.clone()
     provide { App.Web(config) } {
         // Which other sites' scripts may call `/api/`: see README, "CORS".
@@ -801,7 +836,7 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
                         std.tasks.Task.join_ok(move worker)
                         std.tasks.Task.join_ok(move shipper)
                     }
-                    provide { bootstrap.Ticking } { marrow.serve_ticking(options, bootstrap.ticks())? }
+                    provide { bootstrap.Ticking } { marrow.serve_ticking(options, bootstrap.ticks(), .Some(signals))? }
                 }
             }
         }
@@ -821,12 +856,24 @@ fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>, log: marrow.Log
 /// not enforced.
 fn work_background(stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     while marrow.next_background_job(stop) is .Some(job) {
+        // A run a panic cut short, which ends the server: reported once.
+        let told: Option<()> = try report_lost(log)
+        if told is .None { std.sys.Stdio.eprintln("lost background jobs could not be read") }
         let recorded: Option<()> = try record_background(job, log)
         if recorded is .None {
             provide { marrow.Logger(log, marrow.LogContext {}), errors.Reporter } {
                 marrow.report_error(report_keys(), "background job ${job.id} could not be recorded")
             }
         }
+    }
+}
+
+fn report_lost(log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    for event in marrow.unrun_failures()? {
+        provide { marrow.Logger(log, marrow.LogContext { id: "job-${event.id}" }), errors.Reporter } {
+            marrow.report_error(report_keys(), "job ${event.id} failed: ${event.error}")
+        }
+        jobs.processed(event)
     }
 }
 
@@ -851,7 +898,7 @@ fn report_keys() -> marrow.SessionConfig needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// A command with its own log lines, query log and span.
-fn observed_console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings } {
+fn observed_console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument } {
     let log = marrow.log_options()?
     // `queue:work` and the like trace and log each job instead.
     let own = log.for_command(command)
@@ -868,7 +915,7 @@ fn observed_console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.s
 }
 
 /// Every command but `serve` and `build`.
-fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.Log } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings } {
+fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.Log } fails { std.sys.IoError, sql.Error, std.os.Errno, std.Malformed, std.Overflow, Unconfirmed, UnknownSeeder, UnknownJob, UnknownRun, TaskFailed, marrow.BadDatabase, marrow.BadMailSettings, UnknownCommand, BadArgument } {
     if command == "migrate" {
         let count = marrow.migrate_from_schema(database.migrations())?
         std.sys.Stdio.eprintln("applied $count migration(s)")
@@ -892,6 +939,7 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
             std.sys.Stdio.eprintln("$email is now an admin")
         } else {
             std.sys.Stdio.eprintln("no account has the email `$email`")
+            fail BadArgument {}
         }
     } else if command == "user:role" {
         let _ = marrow.migrate_from_schema(database.migrations())?
@@ -902,19 +950,27 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
             std.sys.Stdio.eprintln("$email now has the role $role")
         } else {
             std.sys.Stdio.eprintln("nothing changed: no account has the email `$email`, or `$role` is not user, admin or one of those in http/abilities.blood")
+            fail BadArgument {}
         }
     } else if command == "token:create" || command == "token:revoke" {
+        // Read first: a bad one must not turn into a token that never expires.
+        let .Some(days) = token_days(std.os.args().get_cloned(3)) else {
+            std.sys.Stdio.eprintln("days must be a whole number from 0, for no end, to 3650\nusage: token:create <email> <name> [days] [scopes]")
+            fail BadArgument {}
+        }
         let _ = marrow.migrate_from_schema(database.migrations())?
         let email = std.os.args().get_cloned(1) ?? ""
         match marrow.user_by_email(email)? {
-            .None => std.sys.Stdio.eprintln("no account has the email `$email`")
+            .None => {
+                std.sys.Stdio.eprintln("no account has the email `$email`")
+                fail BadArgument {}
+            }
             .Some(user) => {
                 if command == "token:revoke" {
                     marrow.revoke_tokens(user.id)?
                     std.sys.Stdio.eprintln("removed the API tokens of $email")
                 } else {
                     let label = std.os.args().get_cloned(2) ?? "token"
-                    let days = std.num.parse_i64(std.os.args().get_cloned(3) ?? "0") ?? 0
                     // Several scopes go in one argument: "posts.read posts.write".
                     let scopes = std.os.args().get_cloned(4) ?? "*"
                     std.sys.Stdio.eprintln("token, shown only now:")
@@ -972,6 +1028,9 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
             if command == "queue:clear" { fail Unconfirmed {} }
             fail UnknownJob {}
         }
+    } else if command == "schedule:clear-cache" {
+        let _ = marrow.migrate_from_schema(database.migrations())?
+        marrow.clear_schedule_locks(scheduled.tasks())?
     } else if command == "schedule:interrupt" {
         let _ = marrow.migrate_from_schema(database.migrations())?
         marrow.interrupt_schedule()?
@@ -1009,6 +1068,7 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         let flag = std.os.args().get_cloned(1) ?? ""
         if flag.is_empty() {
             std.sys.Stdio.eprintln("usage: $command <name>")
+            fail BadArgument {}
         } else {
             marrow.set_feature(flag, command == "feature:on")?
             std.sys.Stdio.eprintln("$command $flag")
@@ -1018,16 +1078,30 @@ fn console(command: str) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio,
         let flag = std.os.args().get_cloned(1) ?? ""
         if flag.is_empty() {
             std.sys.Stdio.eprintln("usage: $command <name>")
+            fail BadArgument {}
         } else {
             marrow.purge_feature(flag)?
             std.sys.Stdio.eprintln("purged $flag")
         }
     } else {
+        // Refused before migrating: a mistyped `migrate:status` changes nothing.
+        if !listed(command) { unknown(command)? }
         let _ = marrow.migrate_from_schema(database.migrations())?
-        if !commands.run(command)? {
-            std.sys.Stdio.eprintln("unknown command `$command`\n\n${marrow.command_list(commands.list())}")
-        }
+        if !commands.run(command)? { unknown(command)? }
     }
+}
+
+/// Whether `commands.list()` names `command`.
+fn listed(command: str) -> bool {
+    for one in commands.list() {
+        if one.0 == command { return true }
+    }
+    false
+}
+
+fn unknown(command: str) needs { std.sys.Stdio } fails { UnknownCommand } {
+    std.sys.Stdio.eprintln("unknown command `$command`\n\n${marrow.command_list(commands.list())}")
+    fail UnknownCommand {}
 }
 
 /// Runs the tasks due this minute, and their repeats until it ends. One that
@@ -1037,8 +1111,17 @@ fn run_schedule() needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sy
     let failed = false
     let run = marrow.schedule_run(scheduled.tasks())
     while run.next_due() is .Some(task) {
-        if !scheduled.wanted(task.name)? { continue }
-        let .Some(started) = run.start(task)? else { continue }
+        if scheduled_failed(mut run, task) { failed = true }
+    }
+    if failed { fail TaskFailed {} }
+}
+
+/// Runs one due task and says whether it failed. A database error is reported
+/// and counted against this task only, so the others still run.
+fn scheduled_failed(mut run: marrow.ScheduleRun, task: marrow.Task) -> bool needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll } {
+    try {
+        if !scheduled.wanted(task.name)? { return false }
+        let .Some(started) = run.start(task)? else { return false }
         let error: Option<str> = if scheduled.before(task.name) is .Some(reason) {
             .Some(reason.clone())
         } else if task.runs_itself() {
@@ -1046,11 +1129,26 @@ fn run_schedule() needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sy
         } else {
             try { scheduled.run_task(task.name)? } catch { e => .Some("$e") }
         }
-        let result = run.finish(started, error)?
-        if result.failed() { failed = true }
+        // `after` hears of the task even when its end cannot be recorded.
+        let result = try { run.finish(started, error)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("task ${task.name} failed: could not record the run: $e")
+                marrow.TaskResult { name: task.name.clone(), error: .Some("could not record the run: $e"), output: "" }
+            }
+        }
+        let failed = result.failed()
         scheduled.after(result)
+        failed
+    } catch {
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("task ${task.name} failed: no random bytes")
+            true
+        }
+        e => {
+            std.sys.Stdio.eprintln("task ${task.name} failed: $e")
+            true
+        }
     }
-    if failed { fail TaskFailed {} }
 }
 
 /// Works the queue until it is told to stop. SIGINT (Ctrl+C) and SIGTERM let
@@ -1381,6 +1479,35 @@ test "a command writes what it found" {
         assert commands.run("users:count")?
         marrow.assert_error_output("0 user(s)")
         marrow.assert_output_missing("user")
+    }
+}
+"## },
+        File { path: "tests/console_tests.blood", text: r##"namespace app
+
+test "only a name that commands.list has is one of your own commands" {
+    assert listed("users:count")
+    assert !listed("migrate:statsu")
+    assert !listed("users:coun")
+}
+
+test "token:create takes whole days, and never expiring only when asked for" {
+    assert token_days(.None) == .Some(0)
+    assert token_days(.Some("0")) == .Some(0)
+    assert token_days(.Some("30")) == .Some(30)
+    assert token_days(.Some("3650")) == .Some(3650)
+    for wrong in ["30d", "7.5", "-1", "", "3651", "99999999999999999999"] {
+        assert token_days(.Some(wrong.clone())) is .None
+    }
+}
+
+test "a scheduled task whose database call fails is counted, and does not end the run" {
+    // No tables, so taking the overlap lock fails.
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Net.Live, std.sys.Dns.Live, sql.sqlite.Memory } {
+        let tasks: Vec<marrow.Task> = [marrow.Task { name: "locked", cron: "* * * * *", overlap: 60 }]
+        let run = marrow.schedule_run(tasks)
+        assert run.next_due() is .Some(task) && scheduled_failed(mut run, task)
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("task locked failed")
     }
 }
 "## },
@@ -1968,7 +2095,7 @@ fn save_profile(user: User, name: str, email: str, config: SessionConfig, locale
         if sql"UPDATE users SET name = $name, email = $email, verified_at = 0, verify_sent = 0 WHERE id = $id AND totp_enabled = 0".exec()? == 0 { return false }
         // A reset link mailed to the old address must not outlive it.
         let _ = sql"DELETE FROM password_resets WHERE email = $old".exec()?
-        send_account_mail(Mail { to: old.clone(), subject: config.languages.t(locale, "Your email address was changed"), body: config.languages.t(locale, "If this was not you, contact the site's owner.") }, config.queue_mail, config.key)?
+        send_account_mail(Mail { to: old.clone(), subject: config.languages.t(locale, "Your email address was changed"), body: config.languages.t(locale, "If this was not you, contact the site's owner.") }, config.queue_mail, config.key, config.print_mail)?
         send_verification(User { id, name: name.clone(), email: email.clone(), role: user.role.clone() }, config, locale)?
     }
     true
@@ -2301,16 +2428,51 @@ pub fn auth_table() -> Routes {
 }
 
 /// Answers a sign-in route, or `.None` when the request is for something else.
-/// A failure is logged and answered with a 500. `config` supplies what mailed links need.
+/// A failure is logged with its cause and answered with a 500. `config` supplies what mailed links need.
+/// `auth_reported` also passes it to the app's `ErrorReporter`.
 pub fn auth(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    // Every web request passes here before its route's middleware runs.
-    session.trust_links(config)
-    try { auth_route(req, mut session, config)? } catch {
-        e => {
-            std.sys.Stdio.eprintln("sign-in failed")
+    match auth_outcome(req, mut session, config) {
+        .Ok(answer) => answer
+        .Err(why) => {
+            log_failure(config, why)
             .Some(server_error())
         }
     }
+}
+
+/// `auth`, with a failure's cause going to the `ErrorReporter`, redacted, as
+/// an app's own errors do.
+pub fn auth_reported(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, ErrorReporter } {
+    match auth_outcome(req, mut session, config) {
+        .Ok(answer) => answer
+        .Err(why) => {
+            report_error(config, why)
+            .Some(server_error())
+        }
+    }
+}
+
+/// What `auth_route` answered, or why it could not.
+fn auth_outcome(req: http.Request, mut session: Session, config: SessionConfig) -> Result<Option<http.Response>, str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    // Every web request passes here before its route's middleware runs.
+    session.trust_links(config)
+    let at = failed_path(req)
+    try { .Ok(auth_route(req, mut session, config)?) } catch {
+        std.os.Errno { code } => .Err("$at failed: system error $code")
+        std.Malformed { .. } => .Err("$at failed: stored data could not be read")
+        std.crypto.Argon2Error.InvalidParallelism | std.crypto.Argon2Error.InvalidIterations | std.crypto.Argon2Error.MemoryTooSmall | std.crypto.Argon2Error.PasswordTooLong | std.crypto.Argon2Error.SaltTooShort | std.crypto.Argon2Error.SaltTooLong | std.crypto.Argon2Error.SecretTooLong | std.crypto.Argon2Error.AssociatedDataTooLong | std.crypto.Argon2Error.TagTooShort | std.crypto.Argon2Error.TagTooLong => .Err("$at failed: the password could not be hashed (check the Argon2 settings)")
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => .Err("$at failed: encryption failed")
+        e => .Err("$at failed: $e")
+    }
+}
+
+/// The path a failure is about: never its query or body, which may hold a
+/// password, a token or a code.
+fn failed_path(req: http.Request) -> str { std.text.from_utf8_slice(req.path()) ?? "a sign-in route" }
+
+/// One line on stderr, with what looks like a secret blanked.
+fn log_failure(config: SessionConfig, why: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(safe_error(single_line(why), config.key, config.previous_keys))
 }
 
 fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError, std.Malformed } {
@@ -2951,7 +3113,7 @@ fn forgot(req: http.Request, mut session: Session, config: SessionConfig) -> htt
             }
             if !chosen.is_empty() { locale = chosen }
         }
-        send_account_mail(Mail { to: email.clone(), subject: config.languages.t(locale, "Reset your password"), body: config.languages.t(locale, "Open this link within an hour: :link", [("link", link)]) }, config.queue_mail, config.key)?
+        send_account_mail(Mail { to: email.clone(), subject: config.languages.t(locale, "Reset your password"), body: config.languages.t(locale, "Open this link within an hour: :link", [("link", link)]) }, config.queue_mail, config.key, config.print_mail)?
         if account is .Some(user) { session.events.push(AuthEvent.PasswordResetLinkSent { user: user.id }) }
     }
     // The same answer either way, so it does not tell who has an account.
@@ -4270,19 +4432,47 @@ pub fn auth_api(req: http.Request, config: SessionConfig) -> Option<http.Respons
 
 /// `auth_api`, adding the authentication events of the request to `heard`.
 pub fn auth_api_heard(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEvent>) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let failed = ""
+    let answer = token_routes(req, config, mut heard, mut failed)
+    if !failed.is_empty() { log_failure(config, failed) }
+    answer
+}
+
+/// `auth_api_heard`, with a failure's cause going to the `ErrorReporter`.
+pub fn auth_api_reported(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEvent>) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, ErrorReporter } {
+    let failed = ""
+    let answer = token_routes(req, config, mut heard, mut failed)
+    if !failed.is_empty() { report_error(config, failed) }
+    answer
+}
+
+/// The token routes, with why a 500 was answered put in `failed`.
+fn token_routes(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEvent>, mut failed: str) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let path = std.text.from_utf8_slice(req.path()) ?? ""
     if req.route_id() == AUTH + 32 && req.method() == .Delete && path == "/api/tokens/current" {
         return try { .Some(revoke_current(req)?) } catch {
             e => {
-                std.sys.Stdio.eprintln("token revocation failed")
+                failed = "token revocation failed: $e"
                 .Some(api_error(500, "server error"))
             }
         }
     }
     if req.route_id() != AUTH + 26 || req.method() != .Post || path != "/api/tokens" { return .None }
     try { .Some(token_sign_in(req, config, mut heard)?) } catch {
+        std.os.Errno { code } => {
+            failed = "token sign-in failed: system error $code"
+            .Some(api_error(500, "server error"))
+        }
+        std.crypto.Argon2Error.InvalidParallelism | std.crypto.Argon2Error.InvalidIterations | std.crypto.Argon2Error.MemoryTooSmall | std.crypto.Argon2Error.PasswordTooLong | std.crypto.Argon2Error.SaltTooShort | std.crypto.Argon2Error.SaltTooLong | std.crypto.Argon2Error.SecretTooLong | std.crypto.Argon2Error.AssociatedDataTooLong | std.crypto.Argon2Error.TagTooShort | std.crypto.Argon2Error.TagTooLong => {
+            failed = "token sign-in failed: the password could not be hashed (check the Argon2 settings)"
+            .Some(api_error(500, "server error"))
+        }
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => {
+            failed = "token sign-in failed: encryption failed"
+            .Some(api_error(500, "server error"))
+        }
         e => {
-            std.sys.Stdio.eprintln("token sign-in failed")
+            failed = "token sign-in failed: $e"
             .Some(api_error(500, "server error"))
         }
     }
@@ -4823,7 +5013,7 @@ fn store_verification(user: User, config: SessionConfig, locale: str) needs { sq
     let expires = now + VERIFY_SECONDS
     let signature = verify_signature(config.key, id, user.email, expires)
     let link = "${config.url}/verify?id=$id&expires=$expires&signature=$signature"
-    send_account_mail(Mail { to: user.email.clone(), subject: config.languages.t(locale, "Verify your email address"), body: config.languages.t(locale, "Open this link within a day: :link", [("link", link)]) }, config.queue_mail, config.key)?
+    send_account_mail(Mail { to: user.email.clone(), subject: config.languages.t(locale, "Verify your email address"), body: config.languages.t(locale, "Open this link within a day: :link", [("link", link)]) }, config.queue_mail, config.key, config.print_mail)?
 }
 
 /// Marks the account verified if the link is genuine and still in time.
@@ -5829,7 +6019,9 @@ fn turn(move wire: Wire, mut hub: Hub, read: bool, now_ms: u64) -> Option<Wire> 
             }
             .Ping(payload) => {
                 hub.heard_from(key, now_ms)
-                http.ws_encode_frame_into(mut tx, true, 10, payload.view_of(), .None)
+                // None while it is behind, or a reader that does not read
+                // could grow what waits with its own pings.
+                if tx.len() < SOCKET_QUEUE_BYTES { http.ws_encode_frame_into(mut tx, true, 10, payload.view_of(), .None) }
             }
             .Pong => hub.heard_from(key, now_ms)
             .Close(why) => code = .Some(why)
@@ -5883,16 +6075,13 @@ fn dismiss(move stream: http.Duplex, code: u16) needs { std.sys.Net } {
 }
 
 /// Holds every WebSocket of the process until the server stops.
-fn socket_thread(arrivals: std.sync.Mutex<Vec<Arrival>>, places: std.sync.Mutex<StreamPlaces>, stop: std.sync.Atomic<bool>, secret: str) needs { sql.Db, Channels, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    try { run_sockets(arrivals, places, stop, secret)? } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("broadcasting: the socket thread failed: stopping")
-            stop.store(true, std.sync.Ordering.SeqCst)
-        }
+fn socket_thread(arrivals: std.sync.Mutex<Vec<Arrival>>, places: std.sync.Mutex<StreamPlaces>, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, secret: str) needs { sql.Db, Channels, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    try { run_sockets(arrivals, places, stop, failed, secret)? } catch {
+        std.sys.IoError { kind, path } => thread_failed("broadcasting sockets: $kind $path", stop, failed)
     }
 }
 
-fn run_sockets(arrivals: std.sync.Mutex<Vec<Arrival>>, places: std.sync.Mutex<StreamPlaces>, stop: std.sync.Atomic<bool>, secret: str) needs { sql.Db, Channels, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+fn run_sockets(arrivals: std.sync.Mutex<Vec<Arrival>>, places: std.sync.Mutex<StreamPlaces>, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, secret: str) needs { sql.Db, Channels, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     let wires = Vec.new_linear<Wire>()
     let hub = Hub { secret: secret.clone() }
@@ -5939,10 +6128,7 @@ fn run_sockets(arrivals: std.sync.Mutex<Vec<Arrival>>, places: std.sync.Mutex<St
         } catch {
             std.sys.IoError { .. } => false
         }
-        if !waited {
-            std.sys.Stdio.eprintln("broadcasting: cannot wait on the sockets: stopping")
-            stop.store(true, std.sync.Ordering.SeqCst)
-        }
+        if !waited { thread_failed("broadcasting: cannot wait on the sockets", stop, failed) }
         let ready: Map<u64, bool> = Map.new<u64, bool>()
         for event in events { ready.insert(event.token.raw, true) }
         let now = std.sys.Clock.now() / 1_000_000
@@ -7777,6 +7963,9 @@ pub fn command_params(args: Vec<str>, names: Vec<str>, mut errors: Errors) -> Pa
 ///     if report.wants_help(std.os.args()) { std.sys.Stdio.eprintln(report.help()) }
 ///     let input = Report.from_params(report.params(std.os.args(), mut errors), mut errors)
 ///
+/// For `--help` to reach it, name the command to `help_for` in `main.blood`:
+/// `marrow.help_for(std.os.args(), commands.list(), ["send:report"])`.
+///
 /// A value follows as `--days=7`, `--days 7`, `-d 7`, `-d7` or `-d=7`, and
 /// flags can be joined, as `-wx`. `-h` is always help. `-q`, `-v`, `--quiet`,
 /// `--verbose`, `--ansi` and `--no-ansi` are accepted for `marrow.output`
@@ -8457,8 +8646,9 @@ pub fn lang_publish(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { 
     }
     let file = "lang/$locale.txt"
     let text = if std.sys.Fs.exists(file)? { std.sys.Fs.read_text(file)? } else { "" }
-    let (known, broken) = language_lines(locale)
-    if broken { std.sys.Stdio.eprintln("lang/$locale.json is not a JSON object of texts: its lines were not looked at") }
+    let unread: Vec<str> = []
+    let known = language_lines(locale, mut unread)
+    for one in unread { std.sys.Stdio.eprintln("$one cannot be read as texts: its lines were not looked at") }
     let have = Set<str>.new()
     for line in known { let _ = have.insert(line.0.clone()) }
     // A line published before and still commented out is there already.
@@ -8533,6 +8723,7 @@ fn built_in() -> Vec<Signature> {
         signature("queue:work", "Work the queue", [], [("queue=", "Queues to take from, first first, as high,default"), ("sleep=", "Seconds to wait when there is no job"), ("max-jobs=", "Stop after so many jobs"), ("max-time=", "Stop after so many seconds"), ("timeout=", "Seconds a job may run"), ("stop-when-empty", "Stop when no job is waiting")]),
         signature("route:list", "List the routes", [], [("path=", "Only paths containing this"), ("name=", "Only names containing this"), ("method=", "Only this HTTP method"), ("middleware", "Show middleware, also -v"), ("json", "Print as JSON")]),
         signature("route:urls", "Write routes/urls.blood: a typed function for each named route"),
+        signature("schedule:clear-cache", "Release the overlap locks of scheduled tasks"),
         signature("schedule:interrupt", "End the sub-minute repeats of runs in progress"),
         signature("schedule:list", "List the scheduled tasks and their next runs"),
         signature("schedule:run", "Run the tasks that are due"),
@@ -8556,8 +8747,10 @@ fn built_in() -> Vec<Signature> {
 /// What to print when `args` (`std.os.args()`) asks for help, else `.None`:
 /// `help [command]`, or `--help` or `-h` after a built-in command. Ask before
 /// running anything, so that `migrate:fresh --help` deletes nothing. `own` is
-/// your commands and what they do; one of them sees its own `--help`.
-pub fn help_for(args: Vec<str>, own: Vec<(str, str)>) -> Option<str> {
+/// your commands and what they do, and `--help` after one says that. Name in
+/// `signed` those that write their own help with `Signature.wants_help`, which
+/// then see it.
+pub fn help_for(args: Vec<str>, own: Vec<(str, str)>, signed: Vec<str> = []) -> Option<str> {
     let command = args.get_cloned(0) ?? "serve"
     let wanted = command.clone()
     if command == "help" {
@@ -8571,9 +8764,7 @@ pub fn help_for(args: Vec<str>, own: Vec<(str, str)>) -> Option<str> {
             if args[i] == "--help" || args[i] == "-h" { asked = true }
         }
         if !asked { return .None }
-        for one in own {
-            if one.0 == command { return .None }
-        }
+        if signed.contains(command) { return .None }
     }
     for known in built_in() {
         if known.name == wanted { return .Some(known.help()) }
@@ -9275,26 +9466,123 @@ fn rule(widths: Vec<u64>, left: str, middle: str, right: str) -> str {
 "## },
         File { path: "vendor/marrow/core/config.blood", text: r##"namespace marrow
 
+/// One line of `.env`.
+enum EnvLine {
+    /// Blank, or a comment.
+    Nothing,
+    Assigns { name: str, value: str },
+    /// Not `NAME=value`, or a quote that does not close.
+    Broken,
+}
+
 /// The value of `name` in `.env` text: `NAME=value` lines, `#` comments, and
-/// optional double quotes around the value.
+/// quotes around a value, as Laravel reads them. A byte order mark, `export `
+/// and spaces around `=` are allowed. The first line with a name wins.
 pub fn dotenv_value(text: str, name: str) -> Option<str> {
+    for line in env_lines(text) {
+        if env_line(line) is .Assigns { name: found, value } && found == name { return .Some(value.clone()) }
+    }
+    .None
+}
+
+fn env_lines(text: str) -> Vec<str> {
+    // A byte order mark is not part of the first name.
+    if text.len() >= 3 && text.byte(0) == 0xEF && text.byte(1) == 0xBB && text.byte(2) == 0xBF {
+        let rest: view str = text[3..]
+        return rest.to_owned().split("\n")
+    }
+    text.split("\n")
+}
+
+fn env_line(line: str) -> EnvLine {
+    let entry = line.trim_view().to_owned()
+    if entry.is_empty() || entry.starts_with("#") { return .Nothing }
+    if entry.starts_with("export ") {
+        let rest: view str = entry[7..]
+        entry = rest.to_owned().trim_view().to_owned()
+    }
     let at: u64 = 0
-    while at < text.len() {
-        let end = at
-        while end < text.len() && text.byte(end) != '\n' { end += 1 }
-        let line: view str = text[at..end]
-        at = end + 1
-        let entry = line.trim_view().to_owned()
-        if entry.starts_with("#") || !entry.starts_with("$name=") { continue }
-        let raw: view str = entry[name.len() + 1..]
-        let value = raw.trim_view().to_owned()
-        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
-            let inner: view str = value[1..value.len() - 1]
-            return .Some(inner.to_owned())
+    while at < entry.len() && entry.byte(at) != '=' { at += 1 }
+    if at == entry.len() { return .Broken }
+    let before: view str = entry[..at]
+    let name = before.to_owned().trim_view().to_owned()
+    if name.is_empty() || name.contains(" ") || name.contains("\t") || name.contains("\"") || name.contains("'") { return .Broken }
+    let after: view str = entry[at + 1..]
+    match env_value(after.to_owned()) {
+        .Some(value) => .Assigns { name, value }
+        .None => .Broken
+    }
+}
+
+/// What follows the `=`. `.None` when a quote does not close, or more than a
+/// comment follows it.
+fn env_value(after: str) -> Option<str> {
+    let value = after.trim_view().to_owned()
+    if !value.starts_with("\"") && !value.starts_with("'") {
+        // A `#` after a space starts a comment.
+        let at: u64 = 1
+        while at < after.len() {
+            let before = after.byte(at - 1)
+            if after.byte(at) == '#' && (before == ' ' || before == '\t') {
+                let kept: view str = after[..at]
+                return .Some(kept.to_owned().trim_view().to_owned())
+            }
+            at += 1
         }
         return .Some(value)
     }
-    .None
+    let single = value.starts_with("'")
+    let quote: u8 = if single { '\'' } else { '"' }
+    let out = ""
+    let from: u64 = 1
+    let at: u64 = 1
+    while at < value.len() && value.byte(at) != quote {
+        // In double quotes `\"`, `\\`, `\$` and `\n` are escapes.
+        if !single && value.byte(at) == '\\' && at + 1 < value.len() {
+            let next = value.byte(at + 1)
+            if next == '"' || next == '\\' || next == '$' || next == 'n' {
+                let plain: view str = value[from..at]
+                out.push(plain.to_owned())
+                at += 1
+                if next == 'n' {
+                    out.push("\n")
+                    at += 1
+                    from = at
+                } else {
+                    from = at
+                    at += 1
+                }
+                continue
+            }
+        }
+        at += 1
+    }
+    if at >= value.len() { return .None }
+    let plain: view str = value[from..at]
+    out.push(plain.to_owned())
+    let tail: view str = value[at + 1..]
+    let rest = tail.to_owned().trim_view().to_owned()
+    if !rest.is_empty() && !rest.starts_with("#") { return .None }
+    .Some(out)
+}
+
+/// Fails when `.env` is there but cannot be read, is not UTF-8, or has a line
+/// that is not `NAME=value`: its settings would otherwise be taken as unset,
+/// and `DB_PATH`, say, fall back to an empty database. No `.env` is fine.
+/// `main` calls it before reading any setting. The reason never quotes the file.
+pub fn check_env_file() needs { std.sys.Fs } fails { BadSetting } {
+    let text = try { std.sys.Fs.read_text(".env")? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return }
+            fail BadSetting { name: ".env", reason: "cannot be read: $kind" }
+        }
+        std.Malformed { .. } => fail BadSetting { name: ".env", reason: "is not UTF-8 text" }
+    }
+    let number: u64 = 0
+    for line in env_lines(text) {
+        number += 1
+        if env_line(line) is .Broken { fail BadSetting { name: ".env", reason: "line $number is not NAME=value" } }
+    }
 }
 
 /// A setting from the environment, else from `.env` in the working directory,
@@ -9313,6 +9601,27 @@ pub fn setting(name: str, fallback: str) -> str needs { std.sys.Env, std.sys.Fs 
 pub fn app_environment() -> str needs { std.sys.Env, std.sys.Fs } {
     let name = setting("APP_ENV", "")
     if name.is_empty() { "production" } else { name }
+}
+
+/// Whether `APP_ENV` names a developer's own machine or a test run. Staging,
+/// an unset `APP_ENV` and every other name are deployed servers.
+pub fn developing() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let env = app_environment()
+    env == "local" || env == "development" || env == "testing"
+}
+
+/// The key `serve` runs with: `APP_KEY`, at least 32 bytes. Without one only a
+/// developing app starts, on a temporary key; a server would seal two-factor
+/// secrets that its next start cannot open.
+pub fn serving_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { BadSetting, std.os.Errno } {
+    let key = setting("APP_KEY", "")
+    if key.len() >= 32 { return key }
+    if !developing() {
+        std.sys.Stdio.eprintln("APP_KEY is unset or shorter than 32 bytes: set it (`key:generate` prints one), or APP_ENV=local on your own machine")
+        fail BadSetting { name: "APP_KEY", reason: "is unset or shorter than 32 bytes" }
+    }
+    std.sys.Stdio.eprintln("APP_KEY is unset or shorter than 32 bytes: using a temporary key, so sessions end and two-factor codes stop working on restart")
+    random_hex(32)?
 }
 
 // Typed settings: an app keeps one struct per area in `configuration/`, filled
@@ -9532,7 +9841,8 @@ fn seal_with_nonce(label: str, key: str, nonce: [u8], context: str, plain: str) 
 /// What `seal_value` sealed, or `.None` when it was altered or sealed with
 /// another key, label or context.
 fn open_value(label: str, key: str, context: str, stored: str) -> Option<str> {
-    if stored.len() <= 27 || !stored.starts_with(SEALED) { return .None }
+    // A request can send any text, and a slice that cuts a character traps.
+    if stored.len() <= 27 || !stored.starts_with(SEALED) || !stored.is_char_boundary(27) { return .None }
     let nonce_hex: view str = stored[3..27]
     let body_hex: view str = stored[27..]
     let nonce = try { std.enc.hex_decode_vec(nonce_hex.to_owned())? } catch { std.Malformed { .. } => return .None }
@@ -9792,17 +10102,27 @@ pub fn run_ticks(ticks: Vec<Tick>, stop: std.sync.Atomic<bool>) needs { Ticks, s
 
 /// `serve`, with `ticks` run beside it until it stops. A refused route table is
 /// explained on stderr.
-pub fn serve_ticking(options: ServerOptions, ticks: Vec<Tick>) needs { Ticks, http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
-    check_app_routes()?
+pub fn serve_ticking(options: ServerOptions, ticks: Vec<Tick>, move signals: Option<std.sys.SignalWatcher> = .None) needs { Ticks, http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
     if ticks.is_empty() {
-        serve(options)?
+        serve(options, move signals)?
         return
+    }
+    // Before the ticking thread, for the reason `stop_signals` gives.
+    let watcher = match move signals {
+        .Some(watching) => watching
+        .None => stop_signals()?
+    }
+    try { check_app_routes()? } catch {
+        e => {
+            std.sys.Signals.close(move watcher) ?? ()
+            fail e
+        }
     }
     let stop = std.sync.Atomic.new<bool>(false)
     scope {
         let ticking = fork { run_ticks(ticks, stop) }
         // The ticking thread is told to stop however serving ends.
-        try { serve(options)? } catch {
+        try { serve(options, .Some(watcher))? } catch {
             e => {
                 stop.store(true, std.sync.Ordering.SeqCst)
                 std.tasks.Task.join_ok(move ticking)
@@ -11091,9 +11411,13 @@ pub fn pick_locale(header: str, supported: [str]) -> str {
         let end = at
         while end < header.len() && header.byte(end) != ',' && header.byte(end) != ';' { end += 1 }
         let asked: view str = header[at..end]
-        let wanted = asked.trim_view().to_owned()
+        // `pt-BR` asks for `pt_BR.txt` too; the app's own spelling is given.
+        let wanted = locale_key(asked.trim_view().to_owned())
         for locale in supported {
-            if wanted == locale || wanted.starts_with("$locale-") { return locale.clone() }
+            if wanted == locale_key(locale) { return locale.clone() }
+        }
+        for locale in supported {
+            if wanted.starts_with("${locale_key(locale)}-") { return locale.clone() }
         }
         // Skip a ";q=..." up to the next comma.
         while end < header.len() && header.byte(end) != ',' { end += 1 }
@@ -11101,6 +11425,8 @@ pub fn pick_locale(header: str, supported: [str]) -> str {
     }
     if supported.len() > 0 { supported[0].clone() } else { "en" }
 }
+
+fn locale_key(locale: str) -> str { std.text.ascii_lower_str(locale).replace("_", "-") }
 
 /// Whether `locale` can only name a file in `lang/`: letters, digits, `-` and
 /// `_`, so that one taken from a request cannot lead elsewhere.
@@ -11114,7 +11440,8 @@ fn locale_name(locale: str) -> bool {
 /// The line for `key` in the language files of `locale`. A missing file or key
 /// gives the key back, so nothing is ever blank.
 pub fn translate(locale: str, key: str) -> str needs { std.sys.Fs } {
-    for line in language_lines(locale).0 {
+    let unread: Vec<str> = []
+    for line in language_lines(locale, mut unread) {
         if line.0 == key { return line.1.clone() }
     }
     key.clone()
@@ -11143,8 +11470,7 @@ pub fn languages(locales: [str]) -> Languages needs { std.sys.Fs } {
     let list: Vec<Phrases> = []
     let unread: Vec<str> = []
     for locale in locales {
-        let (lines, broken) = language_lines(locale)
-        if broken { unread.push("lang/$locale.json") }
+        let lines = language_lines(locale, mut unread)
         if list.len() > 0 {
             for line in list[0].lines { lines.push((line.0.clone(), line.1.clone())) }
         }
@@ -11153,8 +11479,9 @@ pub fn languages(locales: [str]) -> Languages needs { std.sys.Fs } {
     Languages { list, unread }
 }
 
-/// The JSON files that could not be read as an object of texts, so that the app
-/// can say so at startup. Nothing is taken from them.
+/// The language files that could not be read (a `.txt` that is not UTF-8, a
+/// `.json` that is not an object of texts), so that the app can say so at
+/// startup. Nothing is taken from them.
 pub fn Languages.broken(l: Languages) -> Vec<str> {
     let found: Vec<str> = []
     for file in l.unread { found.push(file.clone()) }
@@ -11162,19 +11489,32 @@ pub fn Languages.broken(l: Languages) -> Vec<str> {
 }
 
 /// The lines of a language: those of its `.txt` file, which win, then those of
-/// its `.json` file. Whether the JSON one is there and broken comes second.
-fn language_lines(locale: str) -> (Vec<(str, str)>, bool) needs { std.sys.Fs } {
+/// its `.json` file. A file that is there and cannot be read is added to
+/// `unread`.
+fn language_lines(locale: str, mut unread: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } {
     let found: Vec<(str, str)> = []
     // The name becomes part of a path.
-    if !locale_name(locale) { return (found, false) }
+    if !locale_name(locale) { return found }
     let text = try { std.sys.Fs.read_text("lang/$locale.txt")? } catch {
-        std.sys.IoError { .. } => ""
-        std.Malformed { .. } => ""
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { unread.push("lang/$locale.txt") }
+            ""
+        }
+        std.Malformed { .. } => {
+            unread.push("lang/$locale.txt")
+            ""
+        }
     }
     text_lines(text, mut found)
     let json = try { std.sys.Fs.read_text("lang/$locale.json")? } catch {
-        std.sys.IoError { .. } => return (found, false)
-        std.Malformed { .. } => return (found, true)
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { unread.push("lang/$locale.json") }
+            return found
+        }
+        std.Malformed { .. } => {
+            unread.push("lang/$locale.json")
+            return found
+        }
     }
     let nested: Vec<(str, str)> = []
     try {
@@ -11182,10 +11522,13 @@ fn language_lines(locale: str) -> (Vec<(str, str)>, bool) needs { std.sys.Fs } {
         let root = std.json.Cursor.new(bytes.view_of())
         json_lines(mut root, "", mut nested, 0)?
     } catch {
-        std.json.Bad { .. } => return (found, true)
+        std.json.Bad { .. } => {
+            unread.push("lang/$locale.json")
+            return found
+        }
     }
     found.append_move(nested)
-    (found, false)
+    found
 }
 
 /// The `key=text` lines of a `.txt` file. `#` starts a comment line.
@@ -11390,7 +11733,8 @@ fn capitalised(text: str) -> str {
 /// The form of `text` for `count`, as Laravel's `trans_choice`: forms are
 /// separated by `|`, and may start with `{0}` (exactly) or `[2,*]` (a range).
 /// Without those, the locale's plural rule picks one: English and most others
-/// have two forms, French counts 0 as one, Polish has three.
+/// have two forms, French counts 0 as one; Polish, Russian, Ukrainian,
+/// Belarusian, Serbian, Croatian, Bosnian, Czech and Slovak have three.
 pub fn choose(text: str, count: i64, locale: str = "en") -> str {
     let forms = text.split("|")
     let plain: Vec<str> = []
@@ -11405,11 +11749,16 @@ pub fn choose(text: str, count: i64, locale: str = "en") -> str {
         }
     }
     let n = if count < 0 { 0 - count } else { count }
-    let index: u64 = if locale.starts_with("pl") {
-        let tail = n % 10
-        let teen = n % 100 >= 12 && n % 100 <= 14
-        if n == 1 { 0 } else if tail >= 2 && tail <= 4 && !teen { 1 } else { 2 }
-    } else if locale.starts_with("fr") {
+    let language = locale_key(locale).split("-")[0].clone()
+    let tail = n % 10
+    let few = tail >= 2 && tail <= 4 && (n % 100 < 12 || n % 100 > 14)
+    let index: u64 = if language == "pl" {
+        if n == 1 { 0 } else if few { 1 } else { 2 }
+    } else if language == "ru" || language == "uk" || language == "be" || language == "sr" || language == "hr" || language == "bs" {
+        if tail == 1 && n % 100 != 11 { 0 } else if few { 1 } else { 2 }
+    } else if language == "cs" || language == "sk" {
+        if n == 1 { 0 } else if n >= 2 && n <= 4 { 1 } else { 2 }
+    } else if language == "fr" {
         if n <= 1 { 0 } else { 1 }
     } else {
         if n == 1 { 0 } else { 1 }
@@ -11641,22 +11990,42 @@ fn channel_level(name: str) -> Option<std.log.Level> fails { std.Malformed } {
 /// `LOG_DAILY_DAYS`, the `LOG_<CHANNEL>_LEVEL` of each channel, `LOG_QUERIES`,
 /// `LOG_SLOW_QUERIES_MS`, `LOG_SYSLOG_ADDR`, `TRACE_FILE`, `OTEL_SERVICE_NAME`,
 /// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`, and
-/// `OTEL_EXPORTER_OTLP_HEADERS`.
-pub fn log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, std.Overflow } {
-    let options = parse_log_options(setting("LOG_LEVEL", ""), setting("LOG_CHANNEL", ""), setting("LOG_FORMAT", ""), setting("LOG_PATH", ""), setting("LOG_DAILY_DAYS", ""))?
-    options.stderr_min = channel_level(setting("LOG_STDERR_LEVEL", ""))?
-    options.daily_min = channel_level(setting("LOG_DAILY_LEVEL", ""))?
-    options.single_min = channel_level(setting("LOG_SINGLE_LEVEL", ""))?
-    options.syslog_min = channel_level(setting("LOG_SYSLOG_LEVEL", ""))?
-    options.queries = setting("LOG_QUERIES", "") == "true"
+/// `OTEL_EXPORTER_OTLP_HEADERS` with `OTEL_EXPORTER_OTLP_TRACES_HEADERS`. A
+/// setting that cannot be read is named on stderr.
+pub fn log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.Overflow } {
+    let level = setting("LOG_LEVEL", "")
+    if !level.is_empty() && log_level(level) is .None { fail bad_log_setting("LOG_LEVEL") }
+    let channels = setting("LOG_CHANNEL", "")
+    try { let _ = parse_log_options("", channels, "", "", "")? } catch {
+        std.Malformed { .. } => { fail bad_log_setting("LOG_CHANNEL") }
+        std.Overflow { .. } => { fail bad_log_setting("LOG_CHANNEL") }
+    }
+    let days = setting("LOG_DAILY_DAYS", "")
+    try { let _ = parse_log_options("", "", "", "", days)? } catch {
+        std.Malformed { .. } => { fail bad_log_setting("LOG_DAILY_DAYS") }
+        std.Overflow { .. } => { fail bad_log_setting("LOG_DAILY_DAYS") }
+    }
+    let options = parse_log_options(level, channels, setting("LOG_FORMAT", ""), setting("LOG_PATH", ""), days)?
+    options.stderr_min = level_setting("LOG_STDERR_LEVEL")?
+    options.daily_min = level_setting("LOG_DAILY_LEVEL")?
+    options.single_min = level_setting("LOG_SINGLE_LEVEL")?
+    options.syslog_min = level_setting("LOG_SYSLOG_LEVEL")?
+    options.queries = log_flag("LOG_QUERIES", false)?
     let slow = setting("LOG_SLOW_QUERIES_MS", "")
-    if !slow.is_empty() { options.slow_ms = std.num.parse_u64(slow)? }
+    if !slow.is_empty() {
+        options.slow_ms = try { std.num.parse_u64(slow)? } catch {
+            std.Malformed { .. } => { fail bad_log_setting("LOG_SLOW_QUERIES_MS") }
+            std.Overflow { .. } => { fail bad_log_setting("LOG_SLOW_QUERIES_MS") }
+        }
+    }
     options.trace = setting("TRACE_FILE", "")
     options.service = setting("OTEL_SERVICE_NAME", "marrow")
     let server = setting("LOG_SYSLOG_ADDR", "")
     if !server.is_empty() {
         // Refused at start, not dropped line by line.
-        let _ = std.sys.SocketAddr.parse(server)?
+        try { let _ = std.sys.SocketAddr.parse(server)? } catch {
+            std.Malformed { .. } => { fail bad_log_setting("LOG_SYSLOG_ADDR") }
+        }
         options.syslog_to = server
         options.secrets = parse_keys(setting("APP_PREVIOUS_KEYS", ""))
         let key = setting("APP_KEY", "")
@@ -11664,10 +12033,38 @@ pub fn log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs } fails { std
     }
     options.trace_url = traces_url(setting("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", ""), setting("OTEL_EXPORTER_OTLP_ENDPOINT", ""))?
     if !options.trace_url.is_empty() {
-        options.trace_headers = setting("OTEL_EXPORTER_OTLP_HEADERS", "")
+        // The traces ones come last, so that they win.
+        let headers: Vec<str> = []
+        for name in ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"] {
+            let list = setting(name, "")
+            if !list.is_empty() { headers.push(list) }
+        }
+        options.trace_headers = std.text.join(headers, ",")
         if options.trace.is_empty() { options.trace = SPOOL_FILE.clone() }
     }
     options
+}
+
+/// Says which setting stops the app, and gives the failure to stop it with.
+fn bad_log_setting(name: str) -> std.Malformed needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$name cannot be read")
+    std.Malformed { at: 0 }
+}
+
+fn level_setting(name: str) -> Option<std.log.Level> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
+    try { channel_level(setting(name, ""))? } catch {
+        std.Malformed { .. } => { fail bad_log_setting(name) }
+    }
+}
+
+/// `flag_setting` for the logging settings, whose callers stop on `Malformed`.
+fn log_flag(name: str, fallback: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
+    try { flag_setting(name, fallback)? } catch {
+        BadSetting { reason, .. } => {
+            std.sys.Stdio.eprintln("$name $reason")
+            fail std.Malformed { at: 0 }
+        }
+    }
 }
 
 /// Whether a channel with its own level `own`, or else `min`, takes `level`.
@@ -11801,7 +12198,10 @@ fn prune_logs(dir: str, keep: u64) needs { std.sys.Fs } fails { std.sys.IoError 
     let extra = names.len() - keep
     let at: u64 = 0
     while at < extra {
-        std.sys.Fs.remove("$dir/${names[at]}")?
+        // Another thread writing the day's first line may have removed it.
+        try { std.sys.Fs.remove("$dir/${names[at]}")? } catch {
+            std.sys.IoError { .. } => {}
+        }
         at += 1
     }
 }
@@ -11886,26 +12286,36 @@ pub fn write_log(options: LogOptions, level: std.log.Level, line: str, wire: str
         shown = true
     }
     let lost = false
+    let why = ""
     if syslog && !options.syslog_to.is_empty() {
         let time = std.time.format_rfc3339(std.sys.Clock.wall())
         let sent = for_network(options, if wire.is_empty() { line } else { wire })
         try { append_spool(options, syslog_datagram(options.service, time, level, sent))? } catch {
-            std.sys.IoError { .. } => { lost = true }
+            std.sys.IoError { kind, .. } => {
+                lost = true
+                why = "$kind"
+            }
         }
     }
     if options.single && takes(level, options.min, options.single_min) {
         try { append_single(options, line)? } catch {
-            std.sys.IoError { .. } => { lost = true }
+            std.sys.IoError { kind, .. } => {
+                lost = true
+                why = "$kind"
+            }
         }
     }
     if options.daily && takes(level, options.min, options.daily_min) {
         let time = std.time.format_rfc3339(std.sys.Clock.wall())
         try { append_daily(options, time, line)? } catch {
-            std.sys.IoError { .. } => { lost = true }
+            std.sys.IoError { kind, .. } => {
+                lost = true
+                why = "$kind"
+            }
         }
     }
     if lost {
-        std.sys.Stdio.eprintln("cannot write the log file in ${options.path}")
+        std.sys.Stdio.eprintln("cannot write the log file in ${options.path}: $why")
         if !shown { std.sys.Stdio.eprintln(line) }
     }
 }
@@ -12523,10 +12933,15 @@ pub fn Str.ulid() -> str needs { std.sys.Random, std.sys.Clock } fails { std.os.
 
 pub fn Str.is_ulid(text: str) -> bool {
     if text.len() != 26 || text.byte(0) > '7' { return false }
-    let upper = std.text.ascii_upper_str(text)
+    // Byte by byte: a slice of other letters would cut one in two and trap.
     for i in 0..26 {
-        let letter: view str = upper[i..i + 1]
-        if !CROCKFORD.contains(letter.to_owned()) { return false }
+        let c = text.byte(i)
+        let upper = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+        let found = false
+        for j in 0..CROCKFORD.len() {
+            if CROCKFORD.byte(j) == upper { found = true }
+        }
+        if !found { return false }
     }
     true
 }
@@ -12666,7 +13081,7 @@ pub fn write_span(path: str, line: str) needs { std.sys.Fs, std.sys.Stdio } {
         }
         append_to(path, line)?
     } catch {
-        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot write the trace file $path") }
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("cannot write the trace file $path: $kind") }
     }
 }
 
@@ -12778,6 +13193,8 @@ enum Exported {
     Sent
     /// The collector will never take it.
     Refused
+    /// It refused the credentials, which can be put right: kept.
+    Denied
     /// Worth another try.
     Unsent
 }
@@ -12787,19 +13204,24 @@ fn post_spans(log: LogOptions, body: str) -> Exported needs { std.sys.Net, std.s
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             try {
                 let request = http.ClientRequest.new(.Post, log.trace_url)
+                // As OpenTelemetry writes them: `name=value,..` with the values
+                // percent-encoded, and a later name replacing an earlier one.
                 for pair in log.trace_headers.split(",") {
                     let parts = pair.split("=")
                     if parts.len() < 2 { continue }
                     let name = parts[0].trim()
-                    let value: view str = pair[parts[0].len() + 1..]
-                    let _ = try request.headers.append(name, value.to_owned().trim())
+                    let written: view str = pair[parts[0].len() + 1..]
+                    let value = ""
+                    std.enc.push_percent_decode_lossy(mut value, written.to_owned().trim())
+                    let _ = request.headers.remove(name)
+                    let _ = try request.headers.append(name, value)
                 }
                 request = request.with_text_body(body)
                 let _ = request.headers.remove("content-type")
                 let _ = try request.headers.append("content-type", "application/json")
                 request = request.with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 2000, total_ms: 2000, idle_ms: 2000 })
                 let status = http.Client.execute(request)?.status
-                if status < 300 { Exported.Sent } else if status == 429 || status >= 500 { Exported.Unsent } else { Exported.Refused }
+                if status < 300 { Exported.Sent } else if status == 401 || status == 403 { Exported.Denied } else if status == 429 || status >= 500 { Exported.Unsent } else { Exported.Refused }
             } catch {
                 _ => Exported.Unsent
             }
@@ -12944,8 +13366,13 @@ fn export_spans(log: LogOptions, until: u64) needs { std.sys.Net, std.sys.Clock,
                 match post_spans(log, export_body(batch.view_of())) {
                     .Sent => {}
                     .Refused => { std.sys.Stdio.eprintln("the trace collector refused ${batch.len()} span(s)") }
+                    .Denied => {
+                        std.sys.Stdio.eprintln("the trace collector refused the credentials in OTEL_EXPORTER_OTLP_HEADERS: the spans are kept")
+                        stopped = true
+                        break
+                    }
                     .Unsent => {
-                        std.sys.Stdio.eprintln("cannot reach the trace collector")
+                        std.sys.Stdio.eprintln("cannot send to the trace collector: check that it is up, and OTEL_EXPORTER_OTLP_ENDPOINT and OTEL_EXPORTER_OTLP_HEADERS")
                         stopped = true
                         break
                     }
@@ -13758,9 +14185,10 @@ impl<T: std.Json> sql.Param for Json<T> {
 }
 
 /// A JSON column's text as the value it writes, for an API to send nested. Its
-/// numbers keep every digit. Text that is not JSON reads as `null`.
+/// numbers keep every digit. Text that is not JSON is sent as a string, so a
+/// client that sends the record back does not overwrite it with `null`.
 pub fn json_document(text: str) -> std.json.Value {
-    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Str(text.clone()) }
 }
 
 /// `json_document` of a column that may be empty.
@@ -14307,12 +14735,14 @@ fn is_moment(text: str) -> bool {
     if !starts_with_day(text) || impossible_day(text) { return false }
     if text.len() == 10 { return true }
     let mark = text.byte(10)
+    if mark != ' ' && mark != 'T' { return false }
     let rest: view str = text[11..text.len()]
-    (mark == ' ' || mark == 'T') && is_clock(rest.to_owned())
+    is_clock(rest.to_owned())
 }
 
 fn starts_with_day(text: str) -> bool {
-    if text.len() < 10 { return false }
+    // The value may be a request's: a slice that cuts a character traps.
+    if text.len() < 10 || !text.is_char_boundary(10) { return false }
     let day: view str = text[0..10]
     is_day(day.to_owned())
 }
@@ -15646,6 +16076,76 @@ fn insert_row(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)]) 
     let columns = sql.join_queries(names, ", ")
     let listed = sql.join_queries(bound, ", ")
     sql"INSERT INTO $target($columns) VALUES($listed) ON CONFLICT DO NOTHING".exec()? > 0
+}
+"## },
+        File { path: "vendor/marrow/database/helpers.blood", text: r##"namespace marrow
+
+// Conditions on null, ranges, order and patterns, and the query as SQL.
+
+/// Rows whose column is null.
+pub fn Select.where_null(move q: Select, column: str) -> Select {
+    let name = column_ref(column)
+    q.filter(sql"$name IS NULL")
+}
+
+pub fn Select.where_not_null(move q: Select, column: str) -> Select {
+    let name = column_ref(column)
+    q.filter(sql"$name IS NOT NULL")
+}
+
+/// Rows whose column is from `low` to `high`, both included.
+///
+/// A value the column cannot hold, such as `seven` for a number, matches no row
+/// on PostgreSQL here and in `where_gt` and its like. SQLite compares it as
+/// text, which is above every number, so check what a visitor sends.
+pub fn Select.where_between<T: sql.ToVal>(move q: Select, column: str, low: T, high: T) -> Select {
+    let name = column_ref(column)
+    let first = compared(q.table, column)
+    let second = compared(q.table, column)
+    let from = sql.bind(low)
+    let to = sql.bind(high)
+    q.filter(sql"$name BETWEEN $first$from AND $second$to")
+}
+
+/// Rows whose column is greater than `value`. See `where_between` for values the
+/// column cannot hold.
+pub fn Select.where_gt<T: sql.ToVal>(move q: Select, column: str, value: T) -> Select { q.where_ordered(column, ">", value) }
+
+/// Greater than or equal to `value`.
+pub fn Select.where_ge<T: sql.ToVal>(move q: Select, column: str, value: T) -> Select { q.where_ordered(column, ">=", value) }
+
+/// Less than `value`.
+pub fn Select.where_lt<T: sql.ToVal>(move q: Select, column: str, value: T) -> Select { q.where_ordered(column, "<", value) }
+
+/// Less than or equal to `value`.
+pub fn Select.where_le<T: sql.ToVal>(move q: Select, column: str, value: T) -> Select { q.where_ordered(column, "<=", value) }
+
+fn Select.where_ordered<T: sql.ToVal>(move q: Select, column: str, comparison: str, value: T) -> Select {
+    let mark = compared(q.table, column)
+    let bound = sql.bind(value)
+    q.filter(comparing(column_ref(column), comparison, sql"$mark$bound"))
+}
+
+/// Rows whose column matches `pattern`, in which `%` stands for any text and `_`
+/// for one character. Case is ignored, on SQLite for ASCII letters only. As in
+/// Laravel, `\` before `%` or `_` makes it an ordinary character on PostgreSQL
+/// but not on SQLite, which has no escape.
+///
+///     q.where_like("title", "%blood%")
+pub fn Select.where_like(move q: Select, column: str, pattern: str) -> Select {
+    let name = column_ref(column)
+    let wanted = sql.bind(pattern.clone())
+    q.filter(sql"lower(CAST($name AS TEXT)) LIKE lower($wanted)")
+}
+
+/// The statement `all` would run, and its bound values, to look at or log. The
+/// values may be private. On PostgreSQL the text holds comments that name the
+/// columns compared, and the values are as given, before they are read as their
+/// columns' types.
+///
+///     let (text, values) = marrow.query("posts").where_eq("id", 1i64).to_sql()?
+pub fn Select.to_sql(move q: Select) -> (str, Vec<sql.Val>) needs { sql.Db } fails { sql.Error } {
+    q.locked(q.rows(q.limit)).build(sql.Db.dialect())?
 }
 "## },
         File { path: "vendor/marrow/database/ids.blood", text: r##"namespace marrow
@@ -17706,10 +18206,23 @@ pub fn Select.order_by_desc(move q: Select, column: str) -> Select {
     next
 }
 
-/// Newest first, by `id`.
-pub fn Select.latest(move q: Select) -> Select {
-    let id = "${q.table}.${q.key}"
-    q.order_by_desc(id)
+/// Newest first: by `column`, or by the key (`id`) when none is named. It sorts
+/// after any sort already given.
+///
+///     q.latest("created_at")
+pub fn Select.latest(move q: Select, column: str = "") -> Select {
+    let by = q.sort_column(column)
+    q.order_by_desc(by)
+}
+
+/// Oldest first, as `latest`.
+pub fn Select.oldest(move q: Select, column: str = "") -> Select {
+    let by = q.sort_column(column)
+    q.order_by(by)
+}
+
+fn Select.sort_column(q: Select, column: str) -> str {
+    if column.is_empty() { "${q.table}.${q.key}" } else { column.clone() }
 }
 
 /// At most `count` rows. Aggregates ignore it.
@@ -17796,6 +18309,11 @@ pub fn Select.first<T: sql.Row>(move q: Select) -> Option<T> needs { sql.Db } fa
 }
 
 pub fn Select.count(move q: Select) -> i64 needs { sql.Db } fails { sql.Error } {
+    q.counted()?
+}
+
+/// `count`, keeping the query for more.
+fn Select.counted(q: Select) -> i64 needs { sql.Db } fails { sql.Error } {
     let source = q.source()
     if q.groups.is_empty() && q.havings.is_empty() && !q.distinct { return sql"SELECT COUNT(*) $source".scalar<i64>()? }
     // The number of groups, or of distinct rows.
@@ -18960,18 +19478,17 @@ pub fn Select.with_avg(move q: Select, rel: Relation, column: str, alias: str) -
 /// The words of a statement, split on spaces and the opening bracket.
 fn words(text: str) -> Vec<str> {
     let out: Vec<str> = []
-    let current = ""
-    for i in 0..text.len() {
-        let c = text.byte(i)
-        if c == ' ' || c == '(' || c == '\n' {
-            if !current.is_empty() { out.push(current) }
-            current = ""
-        } else {
-            let one: view str = text[i..i + 1]
-            current.push(one.to_owned())
+    // Whole words are cut out, at ASCII bytes: a slice of one byte of a longer
+    // character would trap.
+    let from: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() && text.byte(i) != ' ' && text.byte(i) != '(' && text.byte(i) != '\n' { continue }
+        if i > from {
+            let word: view str = text[from..i]
+            out.push(word.to_owned())
         }
+        from = i + 1
     }
-    if !current.is_empty() { out.push(current) }
     out
 }
 
@@ -19036,6 +19553,10 @@ pub fn down_of(up: str) -> Option<str> {
     .Some(std.text.join(down, "; "))
 }
 
+/// How often `migrate` tries a SQLite database that stays busy, each try having
+/// waited out the connection's busy timeout.
+const BUSY_TRIES: u64 = 12
+
 /// Runs the migrations not yet applied and returns how many ran. Use it in
 /// place of `sql.migrate`: it takes the page cache's triggers away first, carries
 /// out the builder's changes to existing tables, and afterwards stops tables from
@@ -19045,7 +19566,9 @@ pub fn down_of(up: str) -> Option<str> {
 /// was left out is run even after later ones.
 ///
 /// Each migration runs in its own transaction. On PostgreSQL a lock makes
-/// servers that start together take turns.
+/// servers that start together take turns. SQLite has no lock to hold across
+/// them, so one that loses the race for a migration looks again and runs what
+/// is left; the number returned then leaves out what it ran before that.
 pub fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
     if on_postgres() {
         // The lock is held by one connection while the migrations, each in its
@@ -19055,6 +19578,24 @@ pub fn migrate(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { s
             apply(migrations)?
         })?
     }
+    let busy: u64 = 0
+    loop {
+        let before = recorded()?
+        match try migrate_sqlite(migrations) {
+            .Ok(count) => return count
+            .Err(error) => {
+                // Another process recorded a migration meanwhile, so what
+                // failed here may be its work done twice. With nothing new
+                // recorded the error is the migration's own.
+                if error is .Busy { busy += 1 }
+                if recorded()? <= before && !(error is .Busy && busy < BUSY_TRIES) { fail error }
+            }
+        }
+    }
+}
+
+/// One attempt at `migrate` on SQLite.
+fn migrate_sqlite(migrations: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
     if migrations_table()? {
         let ran = applied()?
         let pending = false
@@ -20320,6 +20861,20 @@ pub fn asset_version(path: str) -> str needs { std.sys.Fs } {
     fingerprint(bytes.view_of())
 }
 
+/// The file in `public/` a request names, or a 404. Hidden files and folders,
+/// such as `.git` or an env file left there, are not served, `.well-known` apart.
+pub fn public_file(req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let path = std.text.from_utf8_slice(req.path()) ?? "/"
+    // Checked decoded, as `%2e` names a dot too.
+    let .Some(found) = decode_path(path) else { return not_found() }
+    let parts = found.split("/")
+    for i in 0..parts.len() {
+        let well_known = i == 1 && parts[i] == ".well-known"
+        if parts[i].starts_with(".") && !well_known { return not_found() }
+    }
+    http.serve_file(std.path.OsPath.from_str("public"), path, req)
+}
+
 /// Cache headers for a response that served a file from `public/`.
 ///
 /// An address carrying the file's current fingerprint (`/app.css?v=...`) may be
@@ -21446,11 +22001,11 @@ pub fn store_field(req: http.Request, field: str, image: bool = false) -> str ne
     try { if image { keep_upload(file, types.view_of())? } else { store_upload(file)? } } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("could not store an upload: $kind at $path")
-            fail Abort { status: 500 }
+            fail Abort { status: 500, failure: .Some(Failed { kind: "UploadNotStored", detail: "$kind at $path" }) }
         }
         std.os.Errno { .. } => {
             std.sys.Stdio.eprintln("could not name an upload: no random bytes")
-            fail Abort { status: 500 }
+            fail Abort { status: 500, failure: .Some(Failed { kind: "UploadNotStored", detail: "no random bytes for a name" }) }
         }
     }
 }
@@ -21536,6 +22091,9 @@ priv fn read_request<T: Input + FormRequest>(req: http.Request, session: Session
     let errors = Errors.new()
     FormRequest.prepare<T>(mut errors)
     let made: T = Input.from_params<T>(input, mut errors)
+    // `check_database` comes after the rules and the closure, which would
+    // otherwise find `errors` never empty.
+    errors.looked_up_later = true
     FormRequest.rules(made, input, mut errors)
     Read { made, input, errors }
 }
@@ -21543,7 +22101,8 @@ priv fn read_request<T: Input + FormRequest>(req: http.Request, session: Session
 priv fn finish<T: FormRequest>(req: http.Request, mut session: Session, form: str, move read: Read<T>) -> Result<T, http.Response> {
     // Answered whatever the outcome, so the handler never acts on it.
     if is_precognitive(req) { return .Err(precognition_response(req, session.translated(read.errors))) }
-    if read.errors.is_empty() { return .Ok(read.made) }
+    // A lookup never made refuses the input, whatever `is_empty` says above.
+    if read.errors.list.is_empty() && read.errors.pending.is_empty() { return .Ok(read.made) }
     .Err(back(req, mut session, form, kept_fields(read.input, FormRequest.dont_flash<T>()), read.errors))
 }
 
@@ -22753,6 +23312,35 @@ pub fn Select.simple_page<T: sql.Row + Clone>(move q: Select, asked: str, per_pa
     }
     let exact = asked.is_empty() || (asked == "$number" && (number == 1 || !items.is_empty()))
     SimplePage { items, number, per_page: size, has_more, exact }
+}
+
+/// A numbered page read with its total.
+pub struct NumberedPage<T> {
+    pub items: Vec<T>
+    /// The numbers, for `paging.links` and `paging.json`.
+    pub paging: Paging
+    /// Whether the query value was absent, or names this page and the page has
+    /// rows or is the first. Set `PublicPage.keep` to this, not `paging.exact`.
+    pub exact: bool
+}
+
+/// The page the query value `asked` names and the number of matching rows, in
+/// one call of two queries. It replaces the query's `skip` and `take`; give it a
+/// sort. As in Laravel, anything but a whole number above 0 is page 1, and a
+/// page past the last is empty. The two queries see one moment only inside a
+/// transaction.
+///
+///     let page = marrow.query("posts").latest().paginate<models.Post>(marrow.query_value(req, "page"), 20)?
+pub fn Select.paginate<T: sql.Row + Clone>(move q: Select, asked: str, per_page: i64) -> NumberedPage<T> needs { sql.Db } fails { sql.Error } {
+    // High enough for any list, low enough that the offset cannot overflow.
+    let number = std.num.min(std.num.max(std.num.parse_i64(asked) ?? 1, 1), 4_294_967_295)
+    let size = std.num.min(std.num.max(per_page, 1), 1_000_000)
+    let total = q.counted()?
+    let offset = (number - 1) * size
+    let items: Vec<T> = []
+    if offset < total { items = q.skip(offset).take(size).all<T>()? }
+    let exact = asked.is_empty() || (asked == "$number" && (number == 1 || !items.is_empty()))
+    NumberedPage { items, paging: Paging { number, per_page: size, total }, exact }
 }
 
 /// Previous and next links for the list at `path`, which may carry a query.
@@ -25694,7 +26282,7 @@ layer PasswordGate(permits: u64): http.App needs { http.App } {
 /// `WEB_MAX_CONNECTIONS`, `WEB_REQUEST_SECONDS`, `WEB_STALL_SECONDS`,
 /// `WEB_DRAIN_SECONDS`, `BROADCAST_CONNECTIONS`, `BROADCAST_PER_USER`,
 /// `LOG_REQUESTS` and those `log_options` reads.
-pub fn server_options(port: u16) -> ServerOptions needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.Overflow } {
+pub fn server_options(port: u16) -> ServerOptions needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed, std.Overflow } {
     let cpus = std.tasks.Tasks.width()
     let threads = std.num.clamp(count_setting("WEB_THREADS", default_threads(cpus))?, 1, MAX_THREADS)
     ServerOptions {
@@ -25710,41 +26298,84 @@ pub fn server_options(port: u16) -> ServerOptions needs { std.sys.Env, std.sys.F
         drain_seconds: std.num.min(count_setting("WEB_DRAIN_SECONDS", 10)?, 3600),
         broadcast_connections: count_setting("BROADCAST_CONNECTIONS", 1000)?,
         broadcast_per_user: count_setting("BROADCAST_PER_USER", 10)?,
-        log_requests: setting("LOG_REQUESTS", "true") == "true",
+        log_requests: log_flag("LOG_REQUESTS", true)?,
         log: log_options()?,
     }
 }
 
+/// Watches SIGINT and SIGTERM for `serve`. An app that starts threads or says it
+/// is up before it serves calls this first and hands the watcher over: a signal
+/// sent before then ends the process without a drain, and on Linux a thread
+/// started earlier still takes it that way.
+pub fn stop_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+}
+
+/// The listening socket and the watcher of a server about to start. A bad route
+/// table is reported here, once, before any thread starts.
+fn open_server(port: u16, move signals: Option<std.sys.SignalWatcher>) -> (std.os.Fd, std.sys.SignalWatcher) needs { http.App, std.sys.Net, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
+    let watcher = match move signals {
+        .Some(watching) => watching
+        .None => stop_signals()?
+    }
+    let listener = try { listen_checked(port)? } catch {
+        e => {
+            std.sys.Signals.close(move watcher) ?? ()
+            fail e
+        }
+    }
+    (listener, watcher)
+}
+
+fn listen_checked(port: u16) -> std.os.Fd needs { http.App, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
+    check_app_routes()?
+    http.listen(port)?
+}
+
 /// Serves the `http.App` in scope on `127.0.0.1` with `options.threads`
 /// threads, until SIGINT or SIGTERM. Requests in progress are then finished.
-/// The `sql.Db` behind the app is shared by the threads.
-pub fn serve(options: ServerOptions) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
-    // A bad route table is reported once, before any thread starts.
-    check_app_routes()?
-    let listener = http.listen(options.port)?
-    defer std.sys.Net.close(move listener) ?? ()
+/// The `sql.Db` behind the app is shared by the threads. `signals` is from
+/// `stop_signals`, when the app watched before calling. Fails when it stopped
+/// because a serving thread did.
+pub fn serve(options: ServerOptions, move signals: Option<std.sys.SignalWatcher> = .None) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
     // Opened before the threads, which on Linux must inherit its signal mask.
-    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    let (listener, watcher) = open_server(options.port, move signals)?
+    defer std.sys.Net.close(move listener) ?? ()
     let stop = std.sync.Atomic.new<bool>(false)
+    let failed = std.sync.Atomic.new<bool>(false)
     std.sys.Stdio.eprintln("serving on http://localhost:${options.port} with ${options.threads} thread(s)")
     provide { PasswordGate(options.password_hashes) } {
         provide { RequestLog(options.log_requests, options.log, false) } {
-            serve_threads(listener, options, 0, stop, watcher)
+            serve_threads(listener, options, 0, stop, failed, watcher)
         }
     }
     std.sys.Signals.close(move watcher) ?? ()
     std.sys.Stdio.eprintln("stopped")
+    check_threads(failed)?
+}
+
+/// Fails when a thread's failure is what stopped the server, so the process
+/// exits with an error and its supervisor starts it again.
+fn check_threads(failed: std.sync.Atomic<bool>) fails { std.sys.IoError } {
+    if failed.load(std.sync.Ordering.SeqCst) { fail std.sys.io(.Invalid, "a serving thread") }
+}
+
+/// Logs what made a thread fail and has the others stop.
+fn thread_failed(cause: str, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("a serving thread failed: $cause: stopping")
+    failed.store(true, std.sync.Ordering.SeqCst)
+    stop.store(true, std.sync.Ordering.SeqCst)
 }
 
 /// Starts one thread for each step down, and waits for a signal at the bottom.
-fn serve_threads(listener: std.os.Fd, options: ServerOptions, started: u64, stop: std.sync.Atomic<bool>, watcher: std.sys.SignalWatcher) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+fn serve_threads(listener: std.os.Fd, options: ServerOptions, started: u64, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, watcher: std.sys.SignalWatcher) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
     if started >= options.threads {
-        wait_for_stop(stop, watcher)
+        wait_for_stop(stop, failed, watcher)
         return
     }
     scope {
-        let thread = fork { serve_thread(listener, options, stop) }
-        serve_threads(listener, options, started + 1, stop, watcher)
+        let thread = fork { serve_thread(listener, options, stop, failed) }
+        serve_threads(listener, options, started + 1, stop, failed, watcher)
         std.tasks.Task.join_ok(move thread)
     }
 }
@@ -25755,21 +26386,20 @@ fn serve_threads(listener: std.os.Fd, options: ServerOptions, started: u64, stop
 /// with presence channels.
 /// `config` is the one the app's sessions use. Each thread holds its streams
 /// beside its other connections, so they keep no request waiting.
-pub fn serve_broadcasting(options: ServerOptions, config: SessionConfig) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
-    check_app_routes()?
-    let listener = http.listen(options.port)?
+pub fn serve_broadcasting(options: ServerOptions, config: SessionConfig, move signals: Option<std.sys.SignalWatcher> = .None) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    let (listener, watcher) = open_server(options.port, move signals)?
     defer std.sys.Net.close(move listener) ?? ()
-    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     let stop = std.sync.Atomic.new<bool>(false)
+    let failed = std.sync.Atomic.new<bool>(false)
     let places = std.sync.Mutex.new(StreamPlaces {})
     std.sys.Stdio.eprintln("serving on http://localhost:${options.port} with ${options.threads} thread(s), broadcasting")
     // WebSockets are handed from the serving threads to one of their own.
     let arrivals = std.sync.Mutex.new(Vec.new<Arrival>())
     scope {
-        let sockets = fork { socket_thread(arrivals, places, stop, socket_secret(config)) }
+        let sockets = fork { socket_thread(arrivals, places, stop, failed, socket_secret(config)) }
         provide { PasswordGate(options.password_hashes) } {
             provide { RequestLog(options.log_requests, options.log, true) } {
-                broadcast_threads(listener, options, config, 0, stop, places, arrivals, watcher)
+                broadcast_threads(listener, options, config, 0, stop, failed, places, arrivals, watcher)
             }
         }
         std.tasks.Task.join_ok(move sockets)
@@ -25778,24 +26408,25 @@ pub fn serve_broadcasting(options: ServerOptions, config: SessionConfig) needs {
     let _ = std.sync.Mutex.into_inner(move places)
     std.sys.Signals.close(move watcher) ?? ()
     std.sys.Stdio.eprintln("stopped")
+    check_threads(failed)?
 }
 
 /// The streams and WebSockets that may be open at once.
 fn most_listeners(options: ServerOptions) -> u64 { std.num.min(options.broadcast_connections, std.num.max(options.max_connections / 2, 1)) }
 
-fn broadcast_threads(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, started: u64, stop: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, arrivals: std.sync.Mutex<Vec<Arrival>>, watcher: std.sys.SignalWatcher) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+fn broadcast_threads(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, started: u64, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, arrivals: std.sync.Mutex<Vec<Arrival>>, watcher: std.sys.SignalWatcher) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
     if started >= options.threads {
-        wait_for_stop(stop, watcher)
+        wait_for_stop(stop, failed, watcher)
         return
     }
     scope {
-        let thread = fork { broadcast_thread(listener, options, config, stop, places, arrivals) }
-        broadcast_threads(listener, options, config, started + 1, stop, places, arrivals, watcher)
+        let thread = fork { broadcast_thread(listener, options, config, stop, failed, places, arrivals) }
+        broadcast_threads(listener, options, config, started + 1, stop, failed, places, arrivals, watcher)
         std.tasks.Task.join_ok(move thread)
     }
 }
 
-fn broadcast_thread(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, stop: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, arrivals: std.sync.Mutex<Vec<Arrival>>) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+fn broadcast_thread(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, arrivals: std.sync.Mutex<Vec<Arrival>>) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
     let most = most_listeners(options)
     // Never all of a thread's connections: it would stop accepting requests.
     let here = std.num.min(most, std.num.max(options.per_thread() / 2, 1))
@@ -25811,20 +26442,18 @@ fn broadcast_thread(listener: std.os.Fd, options: ServerOptions, config: Session
             http.serve_exchange_on(listener, serve_options(options))?
         }
     } catch {
-        _ => {
-            std.sys.Stdio.eprintln("a serving thread failed: stopping")
-            stop.store(true, std.sync.Ordering.SeqCst)
-        }
+        std.sys.IoError { kind, path } => thread_failed("$kind $path", stop, failed)
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => thread_failed("conflicting routes", stop, failed)
     }
 }
 
-fn wait_for_stop(stop: std.sync.Atomic<bool>, watcher: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+fn wait_for_stop(stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, watcher: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
     while !stop.load(std.sync.Ordering.SeqCst) {
         try {
             if std.sys.Signals.wait(watcher, .Some(200_000_000))? is .Some(_) { break }
         } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("cannot wait for signals: stopping")
+            std.sys.IoError { kind, path } => {
+                thread_failed("cannot wait for signals: $kind $path", stop, failed)
                 break
             }
         }
@@ -25845,17 +26474,15 @@ fn serve_options(options: ServerOptions) -> http.ServeOptions {
     }
 }
 
-fn serve_thread(listener: std.os.Fd, options: ServerOptions, stop: std.sync.Atomic<bool>) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+fn serve_thread(listener: std.os.Fd, options: ServerOptions, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let server = serve_options(options)
     try {
         http.serve_on(listener, server, |_ms: u64| -> http.TickAction {
             if stop.load(std.sync.Ordering.SeqCst) { http.TickAction.Stop } else { http.TickAction.Continue }
         })?
     } catch {
-        _ => {
-            std.sys.Stdio.eprintln("a serving thread failed: stopping")
-            stop.store(true, std.sync.Ordering.SeqCst)
-        }
+        std.sys.IoError { kind, path } => thread_failed("$kind $path", stop, failed)
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => thread_failed("conflicting routes", stop, failed)
     }
 }
 "## },
@@ -25888,6 +26515,10 @@ pub struct SessionConfig {
     pub asset_url: str = ""
     /// Queue mail for `queue:work` to deliver, instead of printing it.
     pub queue_mail: bool = false
+    /// Print the text of account mail that is not queued, with its reset and
+    /// verification links: `marrow.developing()`. Otherwise only the recipient
+    /// and subject are logged.
+    pub print_mail: bool = false
     /// Every request arrives through a proxy of yours that sets
     /// `X-Forwarded-For`: limit sign-in, register and forgot by that address.
     pub trust_proxy: bool = false
@@ -28001,7 +28632,9 @@ fn signature_refusal(key: str, url: str, path: str, query: str, ignore: str, now
         if name == EXPIRES {
             expires = part_value(part)
             expiries += 1
-        } else if ignored.contains(name) {
+        } else if !name.is_empty() && ignored.contains(name) {
+            // With nothing to ignore the list holds one empty name, which
+            // must not let `&=anything` be added.
             continue
         }
         if kept_any { kept.push("&") }
@@ -29285,21 +29918,26 @@ fn queued_plain(name: str, payload: str, key: str, previous: Vec<str>) -> Option
 
 /// Sends mail as the web application sees it: queued for `queue:work` when
 /// `queued`, its payload encrypted with `APP_KEY`, otherwise printed to stderr
-/// so a developer can follow its links. Mail that `mail_fault` faults is
+/// so a developer can follow its links; on a server only the recipient and
+/// subject are. Mail that `mail_fault` faults is
 /// neither, and the fault is printed.
 pub fn send_mail(mail: Mail, queued: bool) needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
     let key = if queued { setting("APP_KEY", "") } else { "" }
-    send_mail_with(mail, queued, key)?
+    send_mail_with(mail, queued, key, developing())?
 }
 
 /// `send_mail` for a caller that holds the app key.
-fn send_mail_with(mail: Mail, queued: bool, key: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+fn send_mail_with(mail: Mail, queued: bool, key: str, print_text: bool) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if mail_fault(mail) is .Some(why) {
         std.sys.Stdio.eprintln("mail not sent: $why")
         return
     }
     if queued {
         dispatch_sealed(key, MAIL_JOB, std.json.encode(mail), 0)?
+    } else if !print_text {
+        // A body holds reset and verification links, and headers may too: a
+        // server's log must not.
+        std.sys.Stdio.eprintln("mail to ${mail.to}: ${mail.subject}\n(not sent, and its text not logged: no mail server is set)")
     } else {
         std.sys.Stdio.eprintln("mail to ${mail.to}: ${mail.subject}\n${printed_body(mail.body)}")
         for other in mail.and_to { std.sys.Stdio.eprintln("also to: $other") }
@@ -29327,12 +29965,12 @@ fn printed_body(body: str) -> str {
 
 /// Mail about an account goes to one bare address only: a stored address such as
 /// `a<b@c.d>` would otherwise be delivered to the one in the brackets.
-fn send_account_mail(mail: Mail, queued: bool, key: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+fn send_account_mail(mail: Mail, queued: bool, key: str, print_text: bool) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if !email_address(mail.to) {
         std.sys.Stdio.eprintln("account mail not sent: the stored address is not a bare email address")
         return
     }
-    send_mail_with(mail, queued, key)?
+    send_mail_with(mail, queued, key, print_text)?
 }
 
 /// Delivers a queued message. `.None` means it was accepted. A permanent
@@ -29677,10 +30315,12 @@ fn mail_date(seconds: i64) -> str {
 }
 
 /// The message as SMTP carries it, or `.None` when an address, a name, the
-/// subject or a file's name, type or data could smuggle in a command, the files
+/// subject, the date, the Message-ID or a file's name, type or data could
+/// smuggle in a command, the files
 /// are too large, or there are inline images without HTML.
 pub fn smtp_message(mail: Mail, from: str, from_name: str = "", date: str = "", message_id: str = "") -> Option<str> {
     if !email_address(from) || !shown_name(from_name) || !subject_text(mail.subject) { return .None }
+    if !subject_text(date) || (!message_id.is_empty() && !address(message_id)) { return .None }
     // A file still to be downloaded would be sent empty.
     if extras_fault(mail) is .Some(_) || has_urls(mail) { return .None }
     for one in recipients(mail) {
@@ -29717,7 +30357,7 @@ pub fn smtp_code(reply: str) -> Option<u64> {
         i += 1
     }
     let line: view str = reply[at..]
-    if line.len() < 5 { return .None }
+    if line.len() < 5 || !line.is_char_boundary(3) { return .None }
     let code: view str = line[0..3]
     // "250-..." is followed by more lines; "250 ..." is the last.
     if line.byte(3) == '-' { return .None }
@@ -29762,16 +30402,28 @@ pub fn mark_all_read(user: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE notifications SET read = 1 WHERE user_id = $user".exec()?
 }
 
+/// Whether `url` is a path of this site. A browser reads `\` as `/` and drops
+/// tabs and line ends, so either could make `/x` lead elsewhere.
+fn own_link(url: str) -> bool {
+    if !url.starts_with("/") || url.starts_with("//") { return false }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c < 32 || c == 127 || c == '\\' { return false }
+    }
+    true
+}
+
 fn notification_list(found: Vec<Notification>, session: Session) -> http.Response {
     let items: Vec<html.Html> = []
     let list: Vec<Notification> = []
     for n in found {
-        list.push(Notification { id: n.id, message: n.message.clone(), url: n.url.clone(), read: n.read })
+        // Only paths in this app become links, here and on a page of your own.
+        let url = if own_link(n.url) { n.url.clone() } else { "" }
+        list.push(Notification { id: n.id, message: n.message.clone(), url: url.clone(), read: n.read })
         let text = if n.read == 0 { html"<strong>${n.message}</strong>" } else { html"${n.message}" }
-        // Only paths in this app become links.
-        if n.url.starts_with("/") && !n.url.starts_with("//") {
+        if !url.is_empty() {
             items.push(html"""
-                <li><a href="${n.url}">$text</a></li>
+                <li><a href="$url">$text</a></li>
                 """)
         } else {
             items.push(html"<li>$text</li>")
@@ -29938,6 +30590,10 @@ fn mail_settings_fault() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys
     let config = try { mail_config()? } catch {
         std.Malformed { .. } => return .Some("MAIL_PORT must be a number up to 65535 and MAIL_ENCRYPTION one of starttls, tls and none")
         std.Overflow { .. } => return .Some("MAIL_PORT must be a number up to 65535")
+    }
+    // Half set up, a server would send nothing and say nothing.
+    if config.port == 0 && !developing() && (!setting("MAIL_HOST", "").is_empty() || !config.username.is_empty() || !config.password.is_empty()) {
+        return .Some("MAIL_PORT is not set, so no mail would be sent: set it, or remove MAIL_HOST, MAIL_USERNAME and MAIL_PASSWORD")
     }
     mail_config_fault(config)
 }
@@ -30182,7 +30838,7 @@ fn exchange(move link: Link, mut seen: std.bytes.Bytes, line: str, status: u64, 
 /// does not offer `name` at all.
 fn offered(ehlo: str, name: str) -> Option<str> {
     for line in ehlo.split("\r\n") {
-        if line.len() < 4 { continue() }
+        if line.len() < 4 || !line.is_char_boundary(4) { continue() }
         let rest: view str = line[4..]
         let upper = rest.to_owned().upper()
         if upper == name { return .Some("") }
@@ -30521,12 +31177,13 @@ pub fn smtp_send(mail: Mail, config: MailConfig, message_id: str = "") -> Option
 //         }
 //     }
 //
+//     let signals = marrow.stop_signals()?
 //     let stop = std.sync.Atomic.new<bool>(false)
 //     scope {
 //         let worker = fork { work_background(stop) }
 //         // However serving ends, the worker is told to.
 //         defer stop.store(true, std.sync.Ordering.SeqCst)
-//         marrow.serve(options)?
+//         marrow.serve(options, .Some(signals))?
 //     }
 
 /// The queue the server's own worker takes.
@@ -30731,8 +31388,12 @@ fn settle(job: Job, error: Option<str>) -> Settled needs { sql.Db, std.sys.Clock
         let delay: view str = asked[8..]
         release_reserved(job, std.num.parse_i64(delay.to_owned()) ?? 0)?
         .Released
+    } else if unreadable_chain(job) {
+        why = "the job ran, but the jobs chained after it cannot be read, so none was queued"
+        fresh = fail_for_good(job, why)?
+        .Failed
     } else {
-        let context = followed_context(job)
+        let context = followed_context(job)?
         // Before the batch counts the job, which may be its last.
         if asked == "skip" && batch != 0 { cache_put(skipped_key(batch), "1", 2_592_000)? }
         sql.tx_write(|mut tx: sql.Tx| -> () {
@@ -30769,7 +31430,7 @@ fn note_failure(event: JobEvent) needs { sql.Db, std.sys.Clock } fails { sql.Err
 }
 
 /// The runs that failed without answering, since the last call: the job's
-/// worker died on its last try, it ran past its `retry_for`, or it was killed
+/// worker died (a panic ends it), it ran past its `retry_for`, or it was killed
 /// for its timeout. Each is returned once, to whichever worker asks first, for
 /// the hook that `settle_job`'s event goes to. One not asked for is forgotten
 /// after a day. Needs `service_migrations`.
@@ -30788,6 +31449,27 @@ pub fn unrun_failures() -> Vec<JobEvent> needs { sql.Db } fails { sql.Error } {
 
 fn read_unrun_note(text: str) -> Option<UnrunNote> {
     try { .Some(std.json.decode<UnrunNote>(text.clone())?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// A run whose worker stopped, as a panic stops it, with tries left: noted
+/// once for `unrun_failures`, as nothing else would report it. The job stays
+/// ready to be taken again.
+fn note_lost_runs(named: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let lost = if named {
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout FROM jobs WHERE error = '' AND attempts > 0 AND attempts < max_tries AND available <= $now AND available <> 0"
+    } else {
+        sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, 'default' AS queue, 0 AS timeout FROM jobs WHERE error = '' AND attempts > 0 AND attempts < max_tries AND available <= $now AND available <> 0"
+    }
+    for job in lost.query_as<Job>()? {
+        let id = job.id
+        let attempt = job.attempts
+        let why = "its worker stopped before it finished"
+        if sql"UPDATE jobs SET error = $why WHERE id = $id AND attempts = $attempt AND error = '' AND available <= $now".exec()? == 1 {
+            let queue = if named { job.queue.clone() } else { kept_queue(id)? }
+            note_failure(JobEvent { id, name: job.name.clone(), queue, attempt, outcome: .Retrying, error: why })?
+        }
+    }
 }
 
 /// Only the run that has the job may give it back.
@@ -30825,7 +31507,7 @@ fn record_error(job: Job, reason: str) -> Recorded needs { sql.Db, std.sys.Clock
     let expired = limits.retry_until > 0 && now + retry_delay(job) >= limits.retry_until
     // An empty reason would look like a run that never ended.
     let why = if reason.is_empty() { "failed" } else { reason }
-    let context = followed_context(job)
+    let context = followed_context(job)?
     let fresh = false
     let last = sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } {
@@ -30857,7 +31539,7 @@ struct Recorded {
 
 fn fail_for_good(job: Job, reason: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let id = job.id
-    let context = followed_context(job)
+    let context = followed_context(job)?
     let fresh = sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } { force_failure(job, reason, context)? }
     })?
@@ -31820,6 +32502,7 @@ fn fail_lost_jobs(named: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error
         fail_unrun(found, "its worker stopped before it finished")?
     }
     fail_released_and_lost(named)?
+    note_lost_runs(named)?
 }
 
 /// The queue of a job read without it, as an app may not have the column.
@@ -31921,9 +32604,21 @@ pub fn finish_job(job: Job) needs { sql.Db, std.sys.Clock } fails { sql.Error } 
 
 /// The context to hand on, read outside the transaction, only for a job that
 /// something may follow.
-fn followed_context(job: Job) -> str needs { sql.Db } {
+fn followed_context(job: Job) -> str needs { sql.Db } fails { sql.Error } {
     if job.chain.is_empty() && job.batch == 0 { return "" }
-    job_context(job.id)
+    // An app may not have the column; any other error is not "no context".
+    if !has_column("jobs", "context")? { return "" }
+    let id = job.id
+    let found = sql"SELECT context FROM jobs WHERE id = $id".query_opt<KeptContext>()?
+    if found is .Some(row) { return row.context.clone() }
+    ""
+}
+
+/// Whether the job has a chain that no `QueuedJob` list can be read from, say
+/// one written by another version of the app.
+fn unreadable_chain(job: Job) -> bool {
+    if job.chain.is_empty() { return false }
+    try { let _ = std.json.decode<Vec<QueuedJob>>(job.chain.clone())?; false } catch { std.json.Bad { .. } => true }
 }
 
 fn complete_job(job: Job, context: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -31938,7 +32633,8 @@ fn complete_job(job: Job, context: str) needs { sql.Db, std.sys.Clock } fails { 
     if !job.unique_key.is_empty() { release_claim(job)? }
     if !job.chain.is_empty() {
         let rest = try { std.json.decode<Vec<QueuedJob>>(job.chain.clone())? } catch {
-            std.json.Bad { .. } => Vec.new()
+            // Kept: the transaction, and so the delete, is rolled back.
+            std.json.Bad { .. } => fail sql.Error.Decode
         }
         if !rest.is_empty() { push_link(rest, job.batch, job.queue, context)? }
     }
@@ -32284,7 +32980,7 @@ pub fn run_isolated(job: Job, seconds: i64) needs { sql.Db, std.sys.Clock, std.s
         command.stderr = .Inherit
         std.sys.timeout(mut command, seconds.to_u64() * 1_000_000_000)
         match std.sys.Process.run_status(command)?.status {
-            .Code { code } => if code == 0 { "its process did not record an outcome: does main.blood have `queue:run`?" } else { "its process ended with code $code" }
+            .Code { code } => if code == 0 { "its process did not record an outcome: does main.blood have `queue:run`?" } else { if code == 101 { "it panicked: its process ended with code $code" } else { "its process ended with code $code" } }
             .Signal { number } => "its process was ended by signal $number"
             .Unknown => "its process ended without a status"
         }
@@ -32406,6 +33102,10 @@ pub fn schedule_run(tasks: Vec<Task>) -> ScheduleRun needs { std.sys.Clock, std.
         if !task.environments.is_empty() && !task.environments.contains(env) { continue }
         if !valid_repeat(task.every_seconds) {
             std.sys.Stdio.eprintln("task ${task.name} never runs: every_seconds must divide 60")
+            continue
+        }
+        if task.unreadable() is .Some(what) {
+            std.sys.Stdio.eprintln("task ${task.name} never runs: cannot read $what")
             continue
         }
         let due = if task.zone.is_empty() {
@@ -32874,6 +33574,14 @@ fn Task.inside_windows(t: Task, local: i64) -> bool {
     if span(local, t.unless_between) is .Some(inside) { !inside } else { false }
 }
 
+/// Its cron expression or window that cannot be read, if any.
+fn Task.unreadable(t: Task) -> Option<str> {
+    if !cron_valid(t.cron) { return .Some("cron `${t.cron}`") }
+    if !t.between.is_empty() && span(0, t.between) is .None { return .Some("between `${t.between}`") }
+    if !t.unless_between.is_empty() && span(0, t.unless_between) is .None { return .Some("unless_between `${t.unless_between}`") }
+    .None
+}
+
 /// `window` of one `HH:MM-HH:MM` text.
 fn span(now: i64, text: str) -> Option<bool> {
     let ends = text.split("-")
@@ -33009,6 +33717,21 @@ pub fn schedule_list(tasks: Vec<Task>) -> str needs { sql.Db, std.sys.Clock, std
         rows.push(row)
     }
     text_table(headers, rows)
+}
+
+/// `schedule:clear-cache`: gives up the overlap lock of each task that holds
+/// one, for a run that was killed before it could. A run that is still going
+/// is no longer protected. Which server has a `one_server` task's minute, and
+/// every other lock, stays.
+pub fn clear_schedule_locks(tasks: Vec<Task>) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let cleared = false
+    for task in tasks {
+        if task.overlap <= 0 || !cache_has("marrow_lock:${overlap_name(task.name)}")? { continue }
+        force_release_lock(overlap_name(task.name))?
+        std.sys.Stdio.eprintln("Overlap lock cleared for `${task.name}`.")
+        cleared = true
+    }
+    if !cleared { std.sys.Stdio.eprintln("No overlap locks found.") }
 }
 
 fn next_run_text(task: Task, now: i64) -> str needs { std.sys.Fs } {
@@ -33463,8 +34186,9 @@ fn marker_of(full: str) -> str {
 }
 
 fn marked(full: str) -> bool needs { std.sys.Fs } {
+    // A mark that cannot be looked at may be there: the file stays private.
     try { std.sys.Fs.lstat(marker_of(full))?; true } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { kind, .. } => !absent(kind)
     }
 }
 
@@ -33507,22 +34231,36 @@ pub fn Disk.file_visibility(d: Disk, path: str) -> str needs { std.sys.Fs } fail
 
 /// A file's bytes, or `.None` when there is no such file.
 pub fn Disk.get(d: Disk, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
-    if !d.exists(path)? { return .None }
+    if !file_at(d.place(path)?)? { return .None }
     .Some(std.sys.Fs.read(d.place(path)?)?)
 }
 
 /// Whether `path` is a file on the disk. A folder is not.
 pub fn Disk.exists(d: Disk, path: str) -> bool needs { std.sys.Fs } fails { BadPath } {
     let full = d.place(path)?
-    try { std.sys.Fs.lstat(full)?.kind is .File } catch {
+    try { file_at(full)? } catch {
         std.sys.IoError { .. } => false
+    }
+}
+
+/// Whether the system's answer means there is nothing at the path.
+fn absent(kind: std.sys.IoKind) -> bool { kind is .NotFound || kind is .NotDir }
+
+/// Whether there is a file at `full`; an error that leaves it unknown is passed
+/// on.
+fn file_at(full: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.lstat(full)?.kind is .File } catch {
+        std.sys.IoError { kind, path } => {
+            if absent(kind) { return false }
+            fail std.sys.IoError { kind, path }
+        }
     }
 }
 
 /// Removes a file. One that is not there is not a failure.
 pub fn Disk.delete(d: Disk, path: str) needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
     let full = d.place(path)?
-    if d.exists(path)? { std.sys.Fs.remove(full)? }
+    if file_at(d.place(path)?)? { std.sys.Fs.remove(full)? }
     // A mark left behind would make the next file of this name private.
     if !d.directory_exists(path)? { set_mark(full, false)? }
 }
@@ -34112,6 +34850,8 @@ const SHOWN_BODY: u64 = 1200
 pub struct TestResponse {
     pub response: http.Response
     pub config: SessionConfig
+    /// What `client()` sent, shown when an assertion fails; empty otherwise.
+    pub request: str = ""
 }
 
 pub fn tested(move response: http.Response, move config: SessionConfig = testing_config()) -> TestResponse {
@@ -34125,7 +34865,8 @@ priv fn TestResponse.check(t: TestResponse, problem: Option<str>) needs { std.te
 
 /// The status, the telling headers, the session's errors and the start of the body.
 fn TestResponse.summary(t: TestResponse) -> str {
-    let out = "status ${t.response.status}"
+    let out = if t.request.is_empty() { "" } else { "request: ${t.request}\n" }
+    out.push("status ${t.response.status}")
     if !t.response.content_type.is_empty() { out.push(", ${t.response.content_type}") }
     if t.response.header("Location") is .Some(at) { out.push("\nlocation: $at") }
     if t.session_data() is .Some(data) {
@@ -34686,11 +35427,11 @@ pub fn TestClient.send(c: TestClient, method: http.Method, path: str) -> TestRes
         take_cookies(mut jar, response)
         check_links(response, at)
         let next: Option<str> = if c.follow { redirect_target(response, c.config.url) } else { .None }
-        let .Some(target) = next else { return tested(response, c.config_copy()) }
+        let .Some(target) = next else { return client_response(response, c.config_copy(), method, path, at) }
         hops += 1
         if hops > MAX_REDIRECTS {
             std.test.fail_msg("followed $MAX_REDIRECTS redirects without arriving at a page; the last led to $target")
-            return tested(response, c.config_copy())
+            return client_response(response, c.config_copy(), method, path, at)
         }
         // Only 307 and 308 repeat the method and the body.
         if response.status != 307 && response.status != 308 {
@@ -34699,6 +35440,24 @@ pub fn TestClient.send(c: TestClient, method: http.Method, path: str) -> TestRes
         }
         at = target
     }
+}
+
+/// `tested`, naming the request, so that a failed assertion says which of a
+/// test's requests it was about.
+fn client_response(move response: http.Response, move config: SessionConfig, method: http.Method, path: str, arrived: str) -> TestResponse {
+    let verb = match method {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Patch => "PATCH"
+        .Delete => "DELETE"
+        .Options => "OPTIONS"
+        _ => "request"
+    }
+    let made = tested(response, move config)
+    made.request = if arrived == path { "$verb $path" } else { "$verb $path (redirected to $arrived)" }
+    made
 }
 
 /// Fails the test on what would otherwise pass in silence or without a reason.
@@ -38156,6 +38915,9 @@ pub struct Errors {
     priv first_only: bool = false
     /// The `unique` and `exists` rules of a derived `Input` not yet looked up.
     priv pending: Vec<InputLookup> = []
+    /// Set for a form request, which makes `pending`'s lookups itself after the
+    /// rules, so that `is_empty` does not count them there.
+    priv looked_up_later: bool = false
 }
 
 struct Told {
@@ -38168,8 +38930,10 @@ struct Told {
 
 pub fn Errors.new() -> Errors { Errors { list: [], custom: [], path: [], told: [] } }
 
-/// Whether nothing is wrong. It is false while `check_database` is still due.
-pub fn Errors.is_empty(e: Errors) -> bool { e.list.is_empty() && e.pending.is_empty() }
+/// Whether nothing is wrong. After `from_params`, it is false while
+/// `check_database` is still due. In the rules and closure of a form request,
+/// whose lookups are made after them, it speaks of the errors found so far.
+pub fn Errors.is_empty(e: Errors) -> bool { e.list.is_empty() && (e.looked_up_later || e.pending.is_empty()) }
 
 pub fn Errors.add(mut e: Errors, field: str, message: str) {
     e.list.push(FieldError { field: e.full_name(field), message: message.clone() })

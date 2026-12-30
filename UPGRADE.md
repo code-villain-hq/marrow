@@ -158,6 +158,9 @@ These also apply to an app made by a later Marrow than the first.
 - **WebSockets and event streams that send an `Origin` need this site's, with the scheme of `APP_URL`.** Behind HTTPS set `APP_URL` to the `https://` address, or browsers are refused.
 - **Behind a proxy that rewrites `Host`, add `forwarded: marrow.trusted_forwarded()` to the `SessionConfig`** in `main.blood`, and name `host` in `APP_TRUST_FORWARDED`. The CSRF, origin and `Referer` checks then compare with the host your proxy names (README.md, the forwarded headers).
 - **Naming a route that does not exist now stops the app at start.** This covers `r.protect`, `max_body`, `without_csrf`, `cache_headers` and the `public_*` options; add the routes before the options that name them.
+- **`marrow.log_options` and `marrow.server_options` need `std.sys.Stdio`**, to name a setting they cannot read. A function of yours that lists its own `needs` and calls one must list it too.
+- **To have more failures reported** (optional; the old calls still work): in `app.blood` use `marrow.auth_reported` and `marrow.auth_api_reported` in place of `marrow.auth` and `marrow.auth_api_heard`; in `main.blood` copy `report_lost` and its call in `work_background`, and the `schedule:clear-cache` branch, from `starter/main.blood`.
+- The `APP_KEY` rule on a server and how `main.blood` reads yes/no settings changed too: see "`.env`, `APP_KEY` and mail on a server" and "Console and settings fixes" below.
 
 ## 5. `database/migrations.blood`
 
@@ -250,6 +253,16 @@ For `uploads:prune`, which deletes uploaded files that no row names (README.md s
 
 The steps above keep the app behaving as before, with these differences: form fields other than passwords are trimmed, and queued mail is encrypted with `APP_KEY`. Newer features (CORS, trusted hosts, public pages, `_method`, the mail settings check, request logging and so on) need their wiring copied from `starter/`; [README.md](README.md) says what each needs under "Apps made earlier".
 
+## `.env`, `APP_KEY` and mail on a server
+
+A development machine is one with `APP_ENV` `local`, `development` or `testing`. Every other value, and none, is a server.
+
+- **A server does not start without an `APP_KEY` of 32 bytes or more.** In `main.blood`, delete `app_key()` and use `key: marrow.serving_key()?` in `SessionConfig`.
+- **A server does not start with mail half set up**: `MAIL_HOST`, `MAIL_USERNAME` or `MAIL_PASSWORD` without `MAIL_PORT`. This needs no change in your code.
+- **Mail that is not sent is printed in full only on a development machine.** A server logs the recipient and subject. Add `print_mail: marrow.developing()` to `SessionConfig` in `main.blood`, or account mail prints no link on your machine either. A test that reads a link from printed mail needs `print_mail: true`, or `APP_ENV=testing` when it calls `send_mail` itself.
+- **A `.env` that cannot be read stops start-up**: unreadable, not UTF-8, or with a line that is not `NAME=value`. In `main.blood`, call `marrow.check_env_file()?` before `bootstrap.register()?`, inside the same `try`.
+- `.env` lines are now read as Laravel reads them: `export NAME=value`, spaces around `=`, single quotes and a byte order mark work, `\"`, `\\`, `\$` and `\n` are escapes inside double quotes, and ` #` starts a comment after a value without quotes (quote a value that holds one). A quoted value may not run over several lines, and `$OTHER` is not expanded.
+
 ## PostgreSQL
 
 The first Marrow had only SQLite. README.md, "PostgreSQL", says how to switch an app; Marrow has no tool that moves existing rows from SQLite.
@@ -261,6 +274,19 @@ std.sys.Stdio.eprintln(migrations.create_gadgets().up)
 ```
 
 Remove the line, and replace that migration's `up: marrow.create_table(..)...build()` with the printed text as a string, exactly: `up: r#"CREATE TABLE ..."#`.
+
+## Console and settings fixes
+
+Copying `vendor/marrow/` gives some of these. The rest are in `main.blood`, which is yours: copy them from `starter/main.blood`.
+
+- **A mistyped command** such as `migrate:statsu` applied pending migrations and exited 0. In `main.blood`, add `UnknownCommand`, `listed` and `unknown`, use them in the last branch of `console` before `migrate_from_schema`, and add the error to the `fails` of `console`, `observed_console` and `main`. **Each command of your own then needs its line in `commands.list()`**, as `make:command` writes.
+- **A bad `days` in `token:create`** (`30d`, `-1`) made a token with full access that never expired. Copy `token_days`, `BadArgument` and the `token:create` branch. Then look for such tokens: `SELECT id, user_id, name FROM api_tokens WHERE expires = 0`. An unknown email or a missing name now also fails, in `user:admin`, `user:role`, `token:*` and `feature:*`.
+- **`APP_HTTPS=1` or `yes` left the session cookie without `Secure`**, and `APP_TRUST_PROXY=1` left proxy trust off. Copy `flag` and use it for `APP_HTTPS`, `APP_TRUST_PROXY` and `LOG_REQUESTS`; a value that is no yes or no now stops the app. Check what yours are set to: a `1` that did nothing starts to count.
+- **A database error in one scheduled task** ended the whole `schedule:run`. Copy `run_schedule` and `scheduled_failed`.
+- **`--help` after one of your own commands** now prints its line from `commands.list()` and does not run it. If a command writes its own help with `marrow.signature`, name it: `marrow.help_for(std.os.args(), commands.list(), ["report:send"])`.
+- A task whose `cron` or window cannot be read is now named on stderr by `schedule:run`.
+- `.gitignore`: add `/app` and `/dist/`, and `.env` and `*.db*` if you started from `blog/`.
+- An app copied from `blog/`: add `hashing: marrow.hash_cost()` to the `SessionConfig`, or `ARGON_MEMORY` and `ARGON_TIME` are ignored.
 
 ## Negative numbers in typed input
 
@@ -277,3 +303,7 @@ New passwords are hashed with Argon2id at 64 MiB and 4 passes (before: 19 MiB an
 - `marrow.needs_rehash` is now true for any cost other than the one asked for, not only a lower one, and for a string that is not a hash it can read.
 - To keep the old cost, set `ARGON_MEMORY=19456` and `ARGON_TIME=2`. Going back to the old `vendor/marrow/` also works: it reads the new hashes.
 - A test build is slow at hashing: about a second a hash at the new cost, against a 30 second limit per test. `marrow.testing_config()` now hashes at the old cost; in tests, also pass `marrow.testing_cost()` to `marrow.hash_password`.
+
+## Stopping while starting
+
+A SIGTERM sent after "warmed" but before the server listens ends the process without a drain, and on Linux the background threads started in `serve_app` can take the signal that way at any time. In `main.blood`, in `serve_app`, add `let signals = marrow.stop_signals()?` just after `bootstrap.boot()?` and pass `.Some(signals)` as the last argument of `marrow.serve_ticking` (or of `marrow.serve` or `marrow.serve_broadcasting`).
