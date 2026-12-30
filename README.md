@@ -15,11 +15,11 @@ A small Rails/Laravel-style web framework written in Blood. It is not at parity 
 
 ## Install
 
-Marrow needs Blood 0.0.26:
+Marrow needs Blood 0.0.28:
 
 ```bash
-blood toolchain install 0.0.26
-blood toolchain default 0.0.26
+blood toolchain install 0.0.28
+blood toolchain default 0.0.28
 ```
 
 Then build the `marrow` command once, from this folder:
@@ -134,7 +134,7 @@ Other differences:
 
 **Tests.** `marrow test` uses SQLite in memory. The framework's PostgreSQL tests are skipped unless `MARROW_TEST_PG` holds the URL of a database for tests; each makes and drops its own schema there. They fail when the server it names does not answer.
 
-**Apps made earlier** first follow [UPGRADE.md](UPGRADE.md). To switch one to PostgreSQL, also add `Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }` to its `package.blood` and copy the `marrow.postgres_url()` branches from `starter/main.blood`. Handlers generated earlier lack the lock, so two identical requests can answer 500 to one of them on PostgreSQL: copy `lock_for_transaction` from a newly generated `insert_checked` and `change_checked`.
+**Apps made earlier** first follow [UPGRADE.md](UPGRADE.md). To switch one to PostgreSQL, also add `Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }` and `Dep { name: "crypto", source: .Blood }` to its `package.blood`, provide `crypto.Unaudited` beside `tls.Unaudited` in `main`, and copy the `marrow.postgres_url()` branches from `starter/main.blood`. Handlers generated earlier lack the lock, so two identical requests can answer 500 to one of them on PostgreSQL: copy `lock_for_transaction` from a newly generated `insert_checked` and `change_checked`.
 
 ## Routing
 
@@ -757,7 +757,7 @@ r.data_page("posts.show", .{ reads: ["posts", "comments"], max_age: 3600 })
 
 A write to a listed table, by any thread, server process, `queue:work`, `db:seed` or a database shell, makes the next request build the page again, and writes to other tables leave it. **List every table of every join and child list: a table left out leaves the page stale until a listed one changes.** Leave `reads` out and any write rebuilds it, which is slow but not wrong. `serve` refuses to start when a name is not a counted table. For data from elsewhere read `"tag:weather"` and call `marrow.purge("weather")` when it changes. A migration drops every stored page. `login_attempts`, `rate_hits`, `user_sessions`, `jobs`, `api_tokens`, `broadcasts` and the key-value `cache` table are never counted, so visitors and the scheduler cannot empty the cache: purge a tag for a page that shows a value from one. A page that depends on the time needs `max_age` (seconds); there is no time limit otherwise. Triggers do the counting (table `marrow_versions`), so on PostgreSQL the database user must own the tables. The cache is in memory, one for each server process: 200 pages, 200 KB a page, 8 MB in all, least recently used dropped first. A page that writes to the database is shown but not kept. An old page is never shown after a counted write: the next request builds the new one while it waits.
 
-Run migrations with `marrow.migrate`, not `sql.migrate`. Blood 0.0.26 refuses `ALTER TABLE ... RENAME` and `DROP COLUMN` while the database holds triggers; `marrow.migrate` and `migrate:rollback` remove them first (`marrow.unwatch`) and the next cached page puts them back.
+Run migrations with `marrow.migrate`, not `sql.migrate`. Blood refuses `ALTER TABLE ... RENAME` and `DROP COLUMN` while the database holds triggers; `marrow.migrate` and `migrate:rollback` remove them first (`marrow.unwatch`) and the next cached page puts them back.
 
 A guest gets no session cookie until there is something to keep: a form with a CSRF token, a message, or a sign-in.
 
@@ -850,7 +850,7 @@ marrow.island_with("counter", state, ui.counter(state), .{ load: .Visible })   /
 | `reply:<status>:<path>` | the answer to `send`; status 0 when it did not arrive |
 | `page:visible`, `page:hidden`, `page:leave`, `page:tick` | the page and the clock |
 
-**What it can call**, declared as `extern service` functions: `dom_patch(island, html)` changes the island's elements, keeping those that stay (matched by position, so a reordered list moves content between elements); `dom_send(island, flags, method, path, body)` sends a request to this site, form encoded, with the CSRF token unless `flags` is 1 (a route `without_csrf`), and 2 lets it outlive the page; `dom_now()` is the time in milliseconds. `std.sys.Clock` and `std.sys.Random` do not link for wasm in Blood 0.0.26.
+**What it can call**, declared as `extern service` functions: `dom_patch(island, html)` changes the island's elements, keeping those that stay (matched by position, so a reordered list moves content between elements); `dom_send(island, flags, method, path, body)` sends a request to this site, form encoded, with the CSRF token unless `flags` is 1 (a route `without_csrf`), and 2 lets it outlive the page; `dom_now()` is the time in milliseconds. `std.sys.Clock` and `std.sys.Random` did not link for wasm in Blood 0.0.26 (not rechecked on 0.0.28).
 
 A page that is shared holds no CSRF token, so the loader asks `/_token` before its first write: it answers only this site's scripts, and gives a guest a session. Live updates need `serve_broadcasting` (see [Broadcasting](#broadcasting)).
 
@@ -1058,7 +1058,7 @@ Give a function `needs { std.Log }`, add it to the `needs` of its callers, and w
 
 `LOG_LEVEL` (default `info`) drops lower lines. `LOG_CHANNEL` is one or a list of `stderr` (default), `daily`, `single` and `syslog`; `single` appends to `app.log` in `LOG_PATH` and never rotates it, and `syslog` writes to stderr with the `<severity>` prefix that systemd's journal reads. With `LOG_SYSLOG_ADDR=ip:port` (an address, not a host name) it sends each line to that server instead, as an RFC 5424 datagram over UDP, with the app's keys, tokens and whatever reads as a secret blanked. Lines wait in `syslog.spool` in `LOG_PATH` until `marrow.ship_telemetry` (the server) or `marrow.export_telemetry` (workers and commands) sends them, about two seconds later; UDP loses what the server does not take. `LOG_STDERR_LEVEL`, `LOG_DAILY_LEVEL`, `LOG_SINGLE_LEVEL` and `LOG_SYSLOG_LEVEL` give one channel a level of its own. `daily` writes `app.YYYY-MM-DD.log` (UTC, readable by its owner only) in `LOG_PATH` (default `storage/logs`) and keeps `LOG_DAILY_DAYS` files (default 14, `0` for all). `LOG_FORMAT=json` writes one JSON object a line. An unknown level or channel stops the app, which names the setting. A logged line is always one line, and a field named like a password, token, secret, key or cookie is blanked. The message and other values are written as you give them, so never pass a secret, a request body or an environment value.
 
-An error nothing handled goes to the report hook, `errors.Reporter` in `http/errors.blood`, with secrets blanked as far as they can be recognised. It logs it; edit it to send it elsewhere too, adding what that takes to its `needs`. Call `marrow.report_error(config, "$e")` where you catch an error yourself. A panic cannot be caught in Blood 0.0.26. In a request, or in a job the server's own background worker runs, it ends the server, with the trap on stderr: run the app under something that restarts it. A job's panic is reported by the worker once it knows of it: at once for a job with a timeout ("it panicked", the trap is on stderr), and otherwise when the reservation has run out (five minutes) and a worker looks again, as "its worker stopped before it finished". A panicking request is never reported. The built-in sign-in and token routes log the cause of a 500 of their own, and `marrow.auth_reported` and `marrow.auth_api_reported` also send it to the hook; only the path is named, never what was sent. **Apps made earlier** put these two in place of `marrow.auth` and `marrow.auth_api_heard` in `app.blood`, and copy `report_lost` and its call in `work_background` from `starter/main.blood`.
+An error nothing handled goes to the report hook, `errors.Reporter` in `http/errors.blood`, with secrets blanked as far as they can be recognised. It logs it; edit it to send it elsewhere too, adding what that takes to its `needs`. Call `marrow.report_error(config, "$e")` where you catch an error yourself. A panic cannot be caught in Blood. In a request, or in a job the server's own background worker runs, it ends the server, with the trap on stderr: run the app under something that restarts it. A job's panic is reported by the worker once it knows of it: at once for a job with a timeout ("it panicked", the trap is on stderr), and otherwise when the reservation has run out (five minutes) and a worker looks again, as "its worker stopped before it finished". A panicking request is never reported. The built-in sign-in and token routes log the cause of a 500 of their own, and `marrow.auth_reported` and `marrow.auth_api_reported` also send it to the hook; only the path is named, never what was sent. **Apps made earlier** put these two in place of `marrow.auth` and `marrow.auth_api_heard` in `app.blood`, and copy `report_lost` and its call in `work_background` from `starter/main.blood`.
 
 `errors.Reporter` may override `fn dont_report(kind: str) -> bool` to leave errors unreported: a kind of your own `marrow.Failure` types, or for any other error what comes before its first `:`.
 
@@ -1130,7 +1130,7 @@ So that one client cannot take every place, each client that can be told apart h
 - **Known browser.** `marrow.sign_in` (so sign-in, registration and the two-factor step) leaves a `marrow_device` cookie for a year, sealed with `APP_KEY`. It signs nobody in: it only says which account this browser once reached. `server_options` reads `APP_KEY` and `APP_PREVIOUS_KEYS` for it; an app that signs sessions with another key sets `ServerOptions.device_keys`. Without `APP_KEY` (a temporary key in development) no browser is known.
 - **Behind your proxy** (`APP_TRUST_PROXY=true`), everyone else is told apart by client address (IPv6 by /64), so one address takes 2 places however many connections it opens. Those with the cookie at one address also hold 2 between them, however many accounts they belong to, apart from the 2 of those without it. People behind one shared address share each of the two: a third sign-in of the same kind at the same moment gets a 503.
 
-What this does not protect, since Blood gives no peer address: **without a trusted proxy, a flood can still answer 503 to nearly every sign-in from a browser or app with no device cookie** (first visits, private windows, `POST /api/tokens`, `auth.basic`) for as long as it lasts. **Anyone who can register can fill the kept places too**, since each account gets a cookie and each cookie 2 places: without a trusted proxy, `ceil(kept / 2)` accounts (by default 1 with 4 CPUs, 3 with 12 or more) together with a flood without cookies leave returning users with a 503 as well. Behind a proxy that takes accounts used from that many addresses, and enough addresses (those included) to fill the open places; a flood from many addresses can still do both. A cookie also stays good for its year after its account is disabled, deleted or has its password reset. Put a per-address connection and request limit in the proxy, and limit who can register there if this matters. Hashing cannot be moved to `http.WorkerPool`: Blood 0.0.26 does not let a worker use the app or its database. Marrow's sign-ins refuse an empty password without hashing. Hashing your own code does with a password from elsewhere (the query string, another field or header, or outside a request) is not counted.
+What this does not protect, since Blood gives no peer address: **without a trusted proxy, a flood can still answer 503 to nearly every sign-in from a browser or app with no device cookie** (first visits, private windows, `POST /api/tokens`, `auth.basic`) for as long as it lasts. **Anyone who can register can fill the kept places too**, since each account gets a cookie and each cookie 2 places: without a trusted proxy, `ceil(kept / 2)` accounts (by default 1 with 4 CPUs, 3 with 12 or more) together with a flood without cookies leave returning users with a 503 as well. Behind a proxy that takes accounts used from that many addresses, and enough addresses (those included) to fill the open places; a flood from many addresses can still do both. A cookie also stays good for its year after its account is disabled, deleted or has its password reset. Put a per-address connection and request limit in the proxy, and limit who can register there if this matters. Hashing cannot be moved to `http.WorkerPool`: Blood 0.0.26 did not let a worker use the app or its database (not rechecked on 0.0.28). Marrow's sign-ins refuse an empty password without hashing. Hashing your own code does with a password from elsewhere (the query string, another field or header, or outside a request) is not counted.
 
 On macOS every serving thread wakes for each new connection, so connections that are not kept alive cost more CPU the more threads there are. Keep-alive, or a proxy that keeps its connections to the app open, avoids it; `WEB_THREADS` lowers it.
 
@@ -1695,6 +1695,10 @@ Needs `marrow.queue_migrations(n)` (two versions); apps made earlier must add it
 - A worker has a job for 5 minutes, renewed every 15 seconds while it runs (`marrow.keep_reserved(job, { => .. })` in `run_job`), so a long job is not run a second time. Apps made earlier copy `run_job`, `record_background` and their `std.tasks.Tasks` needs from `starter/main.blood`; without it, and in `work_connection`, a job with no timeout that passes 5 minutes is run again. A job whose worker dies is taken again after 5 minutes; if that was its last try, the next worker to look fails it, which frees its unique claim and counts it against its batch.
 - `marrow.lock(name, seconds)` returns an owner token or `.None`; `release_lock(name, owner)`, `force_release_lock(name)`.
 
+Needs Blood 0.0.28 (`blood toolchain install 0.0.28`). Each app names it in `workspace.blood` (`toolchain: "0.0.28"`), and `blood` switches to it by itself, so the default toolchain and `BLOOD_TOOLCHAIN` need not be set.
+
+See [DEPLOY.md](DEPLOY.md) to put an app online.
+
 ### Typed, encrypted, debounced, immediate and background jobs
 
 - **Typed data.** `marrow.dispatch_data("report", Report { user: 7 })` queues a `@derive(std.Json)` value; in the handler, `marrow.with_data(job, { report: Report => build(report) })`. `marrow.queued_data` makes one for a chain or batch.
@@ -2164,7 +2168,7 @@ let result = marrow.Process.new("git", ["log", "-1"]).in_dir(repo).timeout(30).r
 `with_header`, `with_token`, `with_basic_auth` and `accept_json` set a header, replacing one of the same name.
 
 - `marrow.Http` returns Blood's `http.ClientResponse` (`is_ok`, `text`, `json<T>`, `header`, `filter_status_ok`). It times out after 30 seconds and retries only methods safe to repeat unless told otherwise. It follows redirects: to another scheme, host or port only a GET or HEAD goes on, without your headers or body, and another method gets the 3xx answer back. A full address ignores `base_url` but is still sent your token, so never pass one a visitor chose. No multipart, pools or response streaming; use `http.Client` itself for those.
-- Calls need `http.Client` and `std.sys.Clock`. New apps provide the client at their root (earlier ones add it): `provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live }`. `http.Client.Live` refuses `http://` and private addresses; for a service on your own network use `http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })`, and never for addresses users supply.
+- Calls need `http.Client` and `std.sys.Clock`. New apps provide the client at their root (earlier ones add it): `provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live }`. `http.Client.Live` refuses `http://` and private addresses; for a service on your own network use `http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })`, and never for addresses users supply.
 - `marrow.Process` passes each argument as it is, with no shell. It stops a program after 60 seconds. `environment(pairs)` replaces the whole environment; without it the program inherits yours, secrets included. No input pipe, pools or background processes.
 
 ## Testing requests, responses, jobs and mail
@@ -2244,7 +2248,7 @@ A job that needs more (`std.sys.Random`, an HTTP client) needs that provided too
 `marrow.run_job("report", { job => jobs.handle(job) })?` does all three. `take_job` counts a try and `record_job` finishes or fails the job as a worker does; then `assert_succeeded`, `assert_released` or `assert_failed("reason")`. `marrow.test_job(name, payload, attempt)` makes a job to hand straight to a handler.
 
 ```blood
-provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Fixed, sql.sqlite.Memory } {
     marrow.command_args(["users:greet", "Ada"])   // what std.os.args() answers
     marrow.answer_prompts(["yes"])
     assert commands.run("users:greet")?

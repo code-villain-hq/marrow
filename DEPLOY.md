@@ -4,7 +4,7 @@ Blood is pre-alpha and its cryptography is unaudited. Read [PARITY.md](PARITY.md
 
 ## Build
 
-Build with Blood 0.0.26, on the same operating system and CPU type as the server (cross-building has not been tried).
+Build with Blood 0.0.28, on the same operating system and CPU type as the server (cross-building has not been tried).
 
 In the app's folder:
 
