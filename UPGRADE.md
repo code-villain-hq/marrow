@@ -157,13 +157,133 @@ These also apply to an app made by a later Marrow than the first.
 - **`marrow.cache_flexible` needs `std.sys.Random`** and fails with `std.os.Errno`: add both wherever it is called.
 - **WebSockets and event streams that send an `Origin` need this site's, with the scheme of `APP_URL`.** Behind HTTPS set `APP_URL` to the `https://` address, or browsers are refused.
 - **Behind a proxy that rewrites `Host`, add `forwarded: marrow.trusted_forwarded()` to the `SessionConfig`** in `main.blood`, and name `host` in `APP_TRUST_FORWARDED`. The CSRF, origin and `Referer` checks then compare with the host your proxy names (README.md, the forwarded headers).
-- **Naming a route that does not exist now stops the app at start.** This covers `r.protect`, `max_body`, `without_csrf`, `cache_headers` and the `public_*` options; add the routes before the options that name them.
+- **Naming a route that does not exist now stops the app at start.** This covers `r.protect`, `max_body`, `without_csrf`, `cache_headers` and the public page options; add the routes before the options that name them.
 - **`marrow.log_options` and `marrow.server_options` need `std.sys.Stdio`**, to name a setting they cannot read. A function of yours that lists its own `needs` and calls one must list it too.
 - **To have more failures reported** (optional; the old calls still work): in `app.blood` use `marrow.auth_reported` and `marrow.auth_api_reported` in place of `marrow.auth` and `marrow.auth_api_heard`; in `main.blood` copy `report_lost` and its call in `work_background`, and the `schedule:clear-cache` branch, from `starter/main.blood`.
 - **`first_or_create` and `update_or_create` no longer find a soft-deleted row** (`deleted_at`). They insert a new one, or fail with `sql.Error.UniqueViolation` where a unique index still holds the deleted one.
 - **Models made earlier keep their code.** In one with `timestamps`, add `.stamped()` to the query in `query()`, so that bulk `update`, `increment` and `delete` move `updated_at`. On PostgreSQL, add `marrow.lock_row("<table>", id)?` before the first read in `patched`, `rewritten`, `quietly_rewritten` (`record.id` there), `removed`, `quietly_removed`, `revived`, `purged`, `pruned` and, in a model that holds files, `files_of`. Without it in the two `quietly_` functions, `update_quietly` and `delete_quietly` stay unlocked. A handler that keeps an uploaded file needs the same line before it reads the old name.
 - **`marrow.upsert` and `marrow.update_or_create` now set `updated_at`** on a row they change, unless you give it a value, where the column holds text. A column of another type, such as Unix seconds, is left as it was.
 - The `APP_KEY` rule on a server and how `main.blood` reads yes/no settings changed too: see "`.env`, `APP_KEY` and mail on a server" and "Console and settings fixes" below.
+
+## Public pages and the page cache
+
+For an app with public pages (`public_fixed` or `public_live` in `routes/web.blood`, as every app had since public pages came in). This is a breaking change: after step 2, `blood check` refuses until the edits below are made. Skip it for an app without public pages. **Make them in your own files**: copying `routes/web.blood` from `starter/` would replace all your routes. The examples use a resource `posts`.
+
+Take the two new files from a new project, as in step 2:
+
+```bash
+new=$(mktemp -d) && (cd "$new" && marrow new fresh --no-lock) && cp "$new/fresh/public/marrow.js" public/marrow.js && rm -f public/account.js
+```
+
+Without `public/marrow.js` the app builds and runs, but record buttons never appear on shared pages.
+
+### `routes/web.blood`
+
+1. Above `// marrow:ids`, add `const CONTROLS: u32 = 4`. Use another number if a route of yours has 4.
+2. In `table()`, rename the options. Keep the `if models.Post.open()` blocks around them, and `also_vary` as it is.
+
+   | Before | After |
+   | --- | --- |
+   | `r.public_fixed("about")` | `r.fixed_page("about")` |
+   | `r.public_live("posts.show")` | `r.data_page("posts.show")` |
+   | `r.public_live("posts.index", ["q", "page"])` | `r.data_page("posts.index", .{ vary: ["q", "page"] })` |
+
+   And above `// marrow:routes` add the part that shows the record buttons:
+
+   ```blood
+   r.personal_part("record.controls", "/_part/controls/{resource}/{id}", CONTROLS)
+   ```
+
+3. Rename `live_pages` to `data_pages`.
+4. A page's `body` is now a list, and `tail` is gone: `body: x` becomes `body: [.Html(x)]`, and `body: x, tail: y` becomes `body: [.Html(x), .Html(y)]`. Do this in `fixed_pages`, `data_pages` and every handler that makes a `marrow.PublicPage`.
+5. Replace `own_parts` with these three functions, keeping `// marrow:own` in `personal_parts`:
+
+   ```blood
+   pub fn shared_parts(visit: marrow.Visit) -> Option<html.Html> needs { sql.Db } fails { sql.Error } {
+       .None
+   }
+
+   pub fn personal_parts(visit: marrow.Visit, viewer: marrow.Viewer) -> Option<html.Html> needs { sql.Db } fails { sql.Error } {
+       if visit.route == CONTROLS && visit.param(0) == "posts" { return .Some(posts.controls(visit.number(1), viewer.user, viewer.token)?) }
+       // marrow:own
+       .None
+   }
+
+   pub fn page_paths(route: u32) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+       []
+   }
+   ```
+
+   Each line of `own_parts` for a resource, `if visit.route == POSTS + 3 { .. }`, becomes one `CONTROLS` line like the one above. For a resource with a `route_key`, load the record with `find_by_<column>(visit.param(1))` and pass its `id`. A part of your own needs its own `r.personal_part` and a `marrow.lazy` or `.Inline` where the page shows it (README.md, "Parts").
+6. In `dispatch` or `answer`, `marrow.page_for` lost its last argument: `marrow.page_for(mut session, .Some(page), html.Html.empty())?` becomes `marrow.page_for(mut session, .Some(page))?`.
+
+### `http/handlers/`, for each resource
+
+In `show_page`, take the buttons as a last argument, and put them (or their place) between the record and its lists:
+
+```blood
+pub fn show_page(id: i64, user: Option<marrow.User>, asked: marrow.Asked, move buttons: Option<html.Html> = .None) -> Option<marrow.PublicPage> needs { sql.Db } fails { sql.Error } {
+    // .. as before, then:
+    let controls_place = buttons ?? marrow.lazy(routes.url("record.controls", ["posts", "$id"]))
+    .Some(marrow.PublicPage { title: "Post", body: [.Html(views.posts.show(record)), .Html(controls_place), .Html(html.Html.concat(related.view_of()))], keep })
+}
+```
+
+Keep `asked: marrow.Asked, move buttons:` on that one line: `make:resource` looks for it. A resource with a `route_key` passes `record.route_key()` in place of `"$id"`. `show` then gives its visitor their buttons directly, so they need no JavaScript:
+
+```blood
+pub fn show(record: models.Post, asked: marrow.Asked, mut session: marrow.Session) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = marrow.current_user(session)?
+    let buttons = controls(record.id, user, session.token())?
+    marrow.page_for(mut session, show_page(record.id, user, asked, .Some(buttons))?)?
+}
+```
+
+### `app.blood`
+
+1. In `layer App.Pages`, replace `live` and `own` with:
+
+   ```blood
+   fn data(visit: marrow.Visit) -> Option<marrow.PublicPage> fails { sql.Error } { routes.data_pages(visit)? }
+
+   fn part(visit: marrow.Visit) -> Option<html.Html> fails { sql.Error } { routes.shared_parts(visit)? }
+
+   fn personal(visit: marrow.Visit, viewer: marrow.Viewer) -> Option<html.Html> fails { sql.Error } { routes.personal_parts(visit, viewer)? }
+
+   fn paths(route: u32) -> Vec<Vec<str>> fails { sql.Error } { routes.page_paths(route)? }
+   ```
+
+2. `marrow.PageCache.new()` becomes `marrow.PageCache.for_server(config)`.
+3. Delete `let kind = table.kind(visit.route)`, and call `marrow.public_response(req, table, visit, pages, config)?`.
+4. In the `catch` of `marrow.account_fragment`, put this arm above `e => ..`:
+
+   ```blood
+   std.os.Errno { .. } => {
+       marrow.report_error(config, "no random bytes")
+       marrow.failed(req, config, "no random bytes")
+   }
+   ```
+
+5. Only for islands that send requests: copy the `/_token` branch from `starter/app.blood`.
+
+### `main.blood`
+
+1. Replace the body of `if command == "build" { .. }` with `build(std.os.args().contains("--require-database"), std.os.args().contains("--fast"))?` and `return`, and copy the functions `build`, `build_on_postgres`, `build_data` and `cache_limits` from `starter/main.blood`.
+2. Add `build: marrow.build_identity(), page_cache: cache_limits()` to the `marrow.SessionConfig` of `serve`.
+3. In `serve_app`, add `marrow.check_page_reads(routes.table())?` right after `bootstrap.boot()?`, and `marrow.BuildRefused` to the function's `fails`.
+
+### `tests/`
+
+A signed-in visitor's page still holds their menu, so tests of it stand. Two other things change:
+
+- The buttons of a shared record page are no longer in its HTML. In a generated resource test, `http.call(.Get, "/posts/1", marrow.acting_as(1))` followed by `.contains("/posts/1/delete")` becomes the same check of `"/_part/controls/posts/1"`.
+- A test that looks for `<link rel="prefetch" href="/about">` should look for `<meta name="marrow-prefetch" content="/about ">`.
+
+### What behaves differently
+
+- A page that read the database expired after 60 seconds. A `data_page` is kept until a table changes, so one that shows the time, or a value from the `cache` table, needs `.{ max_age: 60 }` or `purge` (README.md, "Public pages"). Naming its tables with `reads` keeps it longer; left out, any write rebuilds it.
+- Record buttons on a shared page need JavaScript.
+- Run `./app build` again: what an earlier build left in `dist/` is replaced.
 
 ## 5. `database/migrations.blood`
 

@@ -90,7 +90,7 @@ Settings come from the environment or `.env`: `APP_ENV` (unset is `production`; 
 
 Form fields are trimmed of leading and trailing whitespace (Unicode spaces too) and NUL bytes, as Laravel's `TrimStrings` does, except `password`, `password_confirmation` and `current_password`, also in a group such as `user[password]`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
 
-Sign-in is at `/register` and `/login`. Guests can read a resource but must sign in to change it. Every record has an owner (`user_id`). The model's [policy](#policies) decides who may see, make, edit and delete it: by default anyone sees it, and the owner or an admin changes it. Make an admin with `marrow user:admin ada@example.com`; the `admin` middleware limits a route to admins.
+Sign-in is at `/register` and `/login`. **A resource is private unless you make it public**: `make:resource contact name:string` shows its records to signed-in visitors only and stores none of its pages, and `make:resource post title:string public` lets guests read it and builds its pages once for everyone. Every record has an owner (`user_id`). The model's [policy](#policies) decides who may see, make, edit and delete it: the owner or an admin changes it. Make an admin with `marrow user:admin ada@example.com`; the `admin` middleware limits a route to admins.
 
 A `references` column also lists the new records on the parent's page. Generated lists and child lists show 20 records a page ([pagination](#pagination)). Edit `http/errors.blood` to change the 403, 404 and 500 pages.
 
@@ -731,62 +731,130 @@ The home page of a new app and the list and record pages of generated resources 
 
 ```blood
 r.get("about", "/about", ABOUT)
-r.public_fixed("about")              // page comes from fixed_pages
+r.fixed_page("about")                // page comes from fixed_pages
 r.get("feed", "/feed", FEED)
-r.public_live("feed", ["q"])         // page comes from live_pages, reads ?q=
+r.data_page("feed", .{ reads: ["posts"], vary: ["q"] })   // from data_pages, reads ?q=
 ```
 
-A public page is not a handler that returns a response. It gets a `marrow.Visit` (the path's `{...}` parts and the query values you declared, nothing else) and returns a `marrow.PublicPage` (title, description, canonical, body and an optional tail). It has no session, cookie or headers, so it cannot differ by visitor. `fixed_pages` has no `needs`, so the compiler refuses a database or clock call in it. `live_pages` has `needs { sql.Db }`. This is as strong as your code: a page that `provide`s its own capability, or reads a private table by an id in the address, is still yours to get right. A route with middleware is never public.
+A public page is not a handler that returns a response. It gets a `marrow.Visit` (the path's `{...}` parts and the query values you declared, nothing else) and returns a `marrow.PublicPage` (title, description, canonical and a body, which is a list of pieces: `.Html(markup)`, or `.Inline(id, args)` for a [part](#parts)). It has no session, cookie or headers, so it cannot differ by visitor. `fixed_pages` has no `needs`, so the compiler refuses a database or clock call in it. `data_pages` has `needs { sql.Db }`. This is as strong as your code: a page that `provide`s its own capability, or reads a private table by an id in the address, is still yours to get right. A route with middleware is never public.
 
-The server keeps only that shared part and adds each visitor's own parts per request, on the server, with no JavaScript: the account menu and flash message on top, and what `own_parts` returns between the body and the tail. `own_parts(visit, user, token)` is asked only for a signed-in visitor and its answer is never stored; it is where a generated record page gets its edit and delete buttons for the owner or an admin.
+Every guest is given the same copy. A signed-in visitor is given it under their own account menu, made on the server, so it needs no JavaScript and no second request: that response is `private, no-store`, as is one for a message that waits or a page with an inline personal part. `PublicPage.account` is `.Inline` by default. `.Lazy` gives signed-in visitors the shared copy too, with the signed-out menu until `marrow.js` puts their own in its place (without JavaScript it stays), and `.Hidden` leaves the menu out. Reading pages keeps a session alive: a shared copy asked for with a session saved more than a minute ago is sent `private, no-store` with the cookie saved again.
 
 | Request | Response |
 |---|---|
-| no session cookie or `Authorization` | signed-out menu; `public, max-age=0, must-revalidate`, `ETag`, `Vary: Cookie` |
-| with a session | their menu, token and message; `private, no-store` |
+| a guest, and a signed-in visitor of a `.Lazy` or `.Hidden` page | the shared copy; `public, max-age=0, must-revalidate`, `ETag` |
+| signed in with the menu inline, a message waits, an inline personal part, or a session due to be saved | their own; `private, no-store`, `Vary: Cookie` |
 
-**Generated resources** keep the list (per search and page number or cursor) and each record page, with its child lists (per page of each). `index_page` and `show_page` in the handlers build them and are not told who is asking, so **everyone sees the same records**. To show some records only to some people, remove the `public_live` line or protect the route (`r.protect("stories.show", "auth")`): the page is then built per request through `dispatch`, where `marrow.page_for` takes the same shared page, and you can check the session there. The generated test expects the pages to be public. Sign-in forms and create and edit forms are never kept.
+**Generated resources** made `public` keep the list (per page number or cursor; searches are built each time) and each record page, with its child lists (per page of each). `index_page` and `show_page` in the handlers build them and are not told who is asking, so **everyone sees the same records**. To show some records only to some people, remove the `data_page` line or protect the route (`r.protect("stories.show", "auth")`): the page is then built per request through `dispatch`, where `marrow.page_for` takes the same shared page, and you can check the session there. The generated test expects the pages to be public. Sign-in forms and create and edit forms are never kept.
 
 **Warming.** `serve` calls `marrow.warm(routes.table())` after migrating: it asks for every public page without `{...}` in its path as a signed-out visitor, so the home page and resource lists are built before the first visitor arrives. A deploy restarts the server, so it warms too.
 
-**When a stored page is dropped.** Triggers count every write in the database (table `marrow_versions`), so a write by any thread, server process, `queue:work`, `db:seed` or a database shell is seen on the next request. Creating, altering or dropping a table counts too. Writes to `login_attempts`, `rate_hits`, `user_sessions`, `jobs` and `schema_migrations` do not: a public page that reads those, or whose query depends on the time, can be up to 60 seconds old. The cache is in memory, one for each server process: 200 pages, 200 KB a page, 8 MB in all, least recently used dropped first. A public page that writes to the database is shown but not kept. An old page is never shown after a write: the next request builds the new one while it waits, which takes well under a millisecond for the generated pages with 2,000 records.
+**When a stored page is built again.** `data_page` says what the page reads:
+
+```blood
+r.data_page("posts.show", .{ reads: ["posts", "comments"], max_age: 3600 })
+```
+
+A write to a listed table, by any thread, server process, `queue:work`, `db:seed` or a database shell, makes the next request build the page again, and writes to other tables leave it. **List every table of every join and child list: a table left out leaves the page stale until a listed one changes.** Leave `reads` out and any write rebuilds it, which is slow but not wrong. `serve` refuses to start when a name is not a counted table. For data from elsewhere read `"tag:weather"` and call `marrow.purge("weather")` when it changes. A migration drops every stored page. `login_attempts`, `rate_hits`, `user_sessions`, `jobs`, `api_tokens`, `broadcasts` and the key-value `cache` table are never counted, so visitors and the scheduler cannot empty the cache: purge a tag for a page that shows a value from one. A page that depends on the time needs `max_age` (seconds); there is no time limit otherwise. Triggers do the counting (table `marrow_versions`), so on PostgreSQL the database user must own the tables. The cache is in memory, one for each server process: 200 pages, 200 KB a page, 8 MB in all, least recently used dropped first. A page that writes to the database is shown but not kept. An old page is never shown after a counted write: the next request builds the new one while it waits.
 
 Run migrations with `marrow.migrate`, not `sql.migrate`. Blood 0.0.26 refuses `ALTER TABLE ... RENAME` and `DROP COLUMN` while the database holds triggers; `marrow.migrate` and `migrate:rollback` remove them first (`marrow.unwatch`) and the next cached page puts them back.
 
 A guest gets no session cookie until there is something to keep: a form with a CSRF token, a message, or a sign-in.
 
+`r.shared_max_age("posts.index", 60)` lets a CDN or proxy answer for a route on its own for 60 seconds (`s-maxage`): what it gives may be that old, and messages do not show on that page. Without it a CDN may sit in front with no setup and stays correct, because it asks each time. Marrow purges nothing.
+
+### Parts
+
+A part is a piece of a public page that is kept and rebuilt on its own, such as a list of the latest comments on an otherwise unchanging page:
+
+```blood
+r.shared_part("latest", "/_part/latest", LATEST, .{ reads: ["comments"] })   // in routes/web.blood
+body: [.Html(views.home.index()), .Inline(LATEST, [])]                       // in a page
+```
+
+`shared_parts` in `routes/web.blood` makes its markup. Like `data_pages` it has the database and is not told who is asking, so it may show only what everyone may see. The server joins the parts into the page per request, so the page needs no JavaScript and a part is rebuilt when its own `reads` change. `args` are the values of the `{...}` in the part's path; a part cannot hold another part, a route with middleware shows parts with `marrow.page_for_parts` (its handler needs `marrow.Pages`), and a page with one gets no file in `dist/static/`. At its own address a part is a page; asked for with a `Marrow-Part` header it is the bare markup, never indexed.
+
+### Personal parts
+
+What depends on who is asking is a personal part:
+
+```blood
+r.personal_part("menu", "/_part/menu", MENU)                          // in routes/web.blood
+r.personal_part("compose", "/_part/compose", COMPOSE, .{ form: "/" })
+```
+
+`personal_parts(visit, viewer)` there makes its markup. `marrow.Viewer` holds `user` (`.None` for a guest), the CSRF `token` and `old`, and only Marrow can make one, so code that takes a `Viewer` cannot run while a shared page is built. A part's markup is never stored. Its route takes no middleware, so check `viewer.user` yourself. Put it into a page in one of two ways:
+
+| In the page | Without JavaScript | The page's response |
+|---|---|---|
+| `.Html(marrow.lazy(url("menu", []), fallback))` | your fallback stays | the shared copy, the same for everyone |
+| `.Inline(MENU, [])` | complete | `private, no-store`, `Vary: Cookie` |
+
+`lazy` fetches only for signed-in browsers (a readable `marrow_signed_in` cookie that nothing trusts), so a guest costs no extra request; pass `true` third to fetch for guests too. The fallback is empty unless you give one; a link to the part's address works without JavaScript, because opened directly a part is a whole page.
+
+A shared page never holds form errors or old input. A part that shows a form names the path it is remembered under (`form`, as given to `back_with_errors`) and gets it in `viewer.old`, once. So after a refused post the redirect returns to the shared page and the fetched part shows the errors. A guest's form needs `lazy`'s third argument.
+
+**Controls on the rows of a shared list.** Either put `.Inline(CONTROLS, ["$id"])` after each row, which works without JavaScript and makes the page private, or keep the page shared: write `marrow.slot("row-$id")` in each row and return `marrow.fill_slot("row-$id", buttons)` for the viewer's rows from one lazy part.
+
 ### Head metadata
 
 ```blood
 let head = marrow.Head { og_type: "article", image: "https://example.com/cover.png", twitter_card: "summary_large_image", json_ld: [std.json.encode(article)] }
-.Some(marrow.PublicPage { title: post.title, description: post.summary, canonical: url, head, body })
+.Some(marrow.PublicPage { title: post.title, description: post.summary, canonical: url, head, body: [.Html(body)] })
 ```
 
 `Meta` (for `marrow.page_with`) and `PublicPage` take the same `head`. Fields are the `og_*` and `twitter_*` tags, `image` and `image_alt`, `robots` and `json_ld`; an empty one writes nothing. Once an Open Graph field or `image` is set, `og:title` and `og:description` default to the page's; once a Twitter field is set, its title, description and image default to the Open Graph ones. Everything is escaped. A JSON-LD document goes in a `<script type="application/ld+json">` with `<`, `>` and `&` written as `\u003c` and the like, so a value cannot end the element; make it with `std.json.encode`, not by joining text. Give addresses in full: paths are not resolved. A public page's head is shared and cached like its body, so put nothing personal there. `title_template` (`"{title} - My Shop"`) builds the `<title>`, `icons` and `feeds` write `<link>` tags and `theme_color` its meta tag. There are no site-wide defaults: put them in a function that returns a `Head`.
 
 ## Prebuild and prefetch
 
-`marrow build` (on a server, `./app build`; in development, `marrow build --assets`) writes every `public_fixed` page without `{...}` in its path to `dist/`, as a signed-out visitor sees it, and fails if one holds anything personal. It also compiles `islands/`. The server does not read `dist/`; it is for a proxy or CDN (see [DEPLOY.md](DEPLOY.md)).
+`marrow build` (on a server, `./app build`; in development, `marrow build --assets`) renders ahead of time, so that no visitor waits for a first render:
 
-A page that links (`<a href="/about">`) to a public route with a fixed address gets `<link rel="prefetch">` for it, five at most. Sign-in pages, private routes and anything that changes data are never prefetched. Stylesheets are also named in a `Link: rel=preload` header.
+- every `fixed_page`, before any database exists, failing if one holds something personal;
+- every data page without `{...}`, and the addresses `page_paths` in `routes/web.blood` lists for one with, when the database is there and migrated. Without one it says what it put off, and `serve` builds those at startup; `build --require-database` fails instead.
+
+It also compiles `islands/`. `serve` reads the pages back from `dist/` (`dist/manifest.json`) and uses a copy only when it was made by this very build (the executable, `APP_URL` and `ASSET_URL`) for this database, its schema and the versions of the tables the page reads. So a page built in CI against another database is rendered again rather than served. To use build-time data pages in production, build against the production database (or the SQLite file you ship), with its settings, and run `build` again after restoring a backup: a restored database repeats old counts. `PAGE_CACHE_PAGES` (200) and `PAGE_CACHE_BYTES` (8000000) limit the pages rendered on demand; built pages are not dropped for those, and what does not fit in memory is read from `dist/`.
+
+`dist/static/` holds the fixed pages as a signed-out visitor sees them, for a proxy or CDN to serve (see [DEPLOY.md](DEPLOY.md)). The rest of `dist/` is for `serve` alone.
+
+Stylesheets are also named in a `Link: rel=preload` header. A page with `marrow.js` also lists, in a `meta` tag, which of the pages it links to are public ones with a fixed address; pointing at such a link fetches it. The browser still asks the server before showing it (`max-age=0`), which answers `304` without the page again.
 
 ## Islands
 
-A part of a page can run in the browser as Blood compiled to WebAssembly:
+A part of a page can run in the browser as Blood compiled to WebAssembly. What it shows is written once, in `ui/`, and called by both the server (for the first HTML) and the browser (after every change); what it does is in `islands/<name>/`.
 
 ```bash
 marrow make:island counter
 ```
 
 ```blood
-marrow.island("counter", "5", html"<p>Count: 5</p>")   // name, props, server HTML
+let state = ui.Counter { count: 5 }
+marrow.island_with("counter", state, ui.counter(state), .{ load: .Visible })   // in a view or page
 ```
 
 ```bash
-BLOOD_WASM_LD=/path/to/wasm-ld marrow build
+./app build            # optimised for size
+./app build --fast     # quicker to compile, about twice the size
 ```
 
-Only a page with an island loads `/islands.js`, preloads the module and allows `'wasm-unsafe-eval'`. The server HTML stays if JavaScript or the module fails. An app without `islands/` needs no `wasm-ld`. A build that is refused says why on stderr, such as an island that did not compile. The island's `render` sets HTML: escape text of your own. `std.sys.Clock` and `std.sys.Random` do not link for wasm in Blood 0.0.26.
+`make:island` writes `ui/counter.blood` (the `@derive(std.Json)` props and the render function), `islands/counter/` (the event logic), `public/islands.js`, and adds `ui` and the island to `package.blood` and `workspace.blood`. `ui/` is compiled for both sides, so it cannot depend on Marrow. The props are printed into the page: never put a secret there, nor anything about one visitor on a public page. `marrow.island(name, props, fallback)` still passes text. The server HTML stays if JavaScript or the module fails, and only a page with an island loads `/islands.js`, preloads the module and allows `'wasm-unsafe-eval'`. An island inside a lazy part is not started.
+
+**`wasm-ld`.** Building an island needs it; an app without `islands/` does not. It comes with LLVM (`brew install lld`, `apt install lld`), and rustup ships one at `~/.rustup/toolchains/<host>/lib/rustlib/<target>/bin/gcc-ld/wasm-ld`. When it is not on `PATH`, set `BLOOD_WASM_LD` to it. Marrow downloads nothing. A build that is refused says why on stderr, such as an island that did not compile.
+
+**Options** of `island_with`: `load` (`.Load`, `.Idle` or `.Visible`), `subscribe` and `events` (broadcasting), `resync`, `tick_ms`.
+
+**What the island exports.** `island_mount(island, props) -> handle`; `island_event(island, handle, msg, value)` for a click, typing, a change or a form submit on an element with `data-msg="n"` (`value` is the control's value, the form's fields, or `data-arg`); and, when wanted, `island_receive(island, handle, name, data)` for everything that arrives from outside:
+
+| `name` | When |
+|---|---|
+| `event:<name>` | a broadcast on a subscribed channel; `data` is what was sent |
+| `reply:<status>:<path>` | the answer to `send`; status 0 when it did not arrive |
+| `page:visible`, `page:hidden`, `page:leave`, `page:tick` | the page and the clock |
+
+**What it can call**, declared as `extern service` functions: `dom_patch(island, html)` changes the island's elements, keeping those that stay (matched by position, so a reordered list moves content between elements); `dom_send(island, flags, method, path, body)` sends a request to this site, form encoded, with the CSRF token unless `flags` is 1 (a route `without_csrf`), and 2 lets it outlive the page; `dom_now()` is the time in milliseconds. `std.sys.Clock` and `std.sys.Random` do not link for wasm in Blood 0.0.26.
+
+A page that is shared holds no CSRF token, so the loader asks `/_token` before its first write: it answers only this site's scripts, and gives a guest a session. Live updates need `serve_broadcasting` (see [Broadcasting](#broadcasting)).
+
+**Islands made before** (breaking): the loader and the exports changed. Delete `public/islands.js` and `islands/<name>/`, run `make:island` again and move your logic over; name each island's entry `island_<name>.main`.
 
 ## Errors and validation
 
@@ -1137,11 +1205,11 @@ fn post_id(key: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
 
 Apps made earlier add `http/abilities.blood` as in `starter/`, and the `can:` branch in `http/middleware/app.blood`; `role:` needs neither, and a `role:` branch of your own still comes first.
 
-**Shared pages and policies.** A generated model also has `open()`, true at first: every guest may see every record, so its list and record pages are built once and shared. **When `can_view` refuses anyone, make `open()` return false.** The pages are then built for each visitor, sent `private, no-store`, and filtered by `can_view`; the list is filtered before it is split into pages, which reads every matching record, so for large tables put the rule into the model's `count` and `page` too. If you forget, nothing leaks into a shared page, because a shared page is built as a guest and leaves out what a guest may not see; but its owner cannot see it there either, and the page count still includes it. A record page that lists another resource (a book and its orders) is shared only while that resource is `open()` too, so returning false there is enough for owners to see their list.
+**Shared pages and policies.** A generated model also has `open()`, true for a resource made `public`: every guest may see every record, so its list and record pages are built once and shared. It has `sees_all(user)` too: whether this visitor may see every record, so that lists and counts come straight from the database (`user is .Some(_)` for a private resource). **To publish a private resource, make both true and let `can_view` allow guests. When `can_view` refuses anyone, make `open()` return false, and `sees_all` false for them.** The pages are then built for each visitor, sent `private, no-store`, and filtered by `can_view`; for a visitor `sees_all` refuses, the list is filtered before it is split into pages, which reads every matching record, so for large tables put the rule into the model's `count` and `page` too. If you forget, nothing leaks into a shared page, because a shared page is built as a guest and leaves out what a guest may not see; but its owner cannot see it there either, and the page count still includes it (as it does when `sees_all` says true and `can_view` refuses). A record page that lists another resource (a book and its orders) is shared only while that resource is `open()` too, so returning false there is enough for owners to see their list.
 
 **A parent's page is shared by the parent's `open()`, not the child's.** While it is shared, its child list is the guest's, so children only their owner may see are missing there, even for the owner, and the list can look empty. Make the parent's `open()` return false too.
 
-`can_view` also filters what other resources show of the record: the children on a parent's page, parent names in lists and reference drop-downs. Not covered: `make:pivot` accessors, your own queries, and "is already taken" on a unique column, which tells that a value exists. Pages you make public yourself with `public_live` are yours to check; a route with middleware is never public.
+`can_view` also filters what other resources show of the record: the children on a parent's page, parent names in lists and reference drop-downs. Not covered: `make:pivot` accessors, your own queries, and "is already taken" on a unique column, which tells that a value exists. Pages you make public yourself with `data_page` are yours to check; a route with middleware is never public.
 
 Resources made earlier have `can_change` returning `bool` and keep working. Adding policies to one means editing it by hand, as a fresh resource shows; a child generated later filters it only if the parent has `can_view` (and then needs `open` and `visible` too).
 
@@ -1247,7 +1315,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 
   then `r.protect("uploads.store", "throttle:uploads")`. A request must be within every limit, and a refused one counts toward none. `per(max, seconds)` takes up to a day. Seconds are whole clock seconds. Outside routes, `marrow.limit_remaining(key, max, seconds)` and `marrow.clear_limit(key)` go with `too_many`.
 - `marrow.too_many(key, max, seconds)` limits anything; the `token` middleware allows each account 60 requests a minute. Each use is counted in one statement, so requests arriving together cannot pass the limit (on PostgreSQL they take turns under a lock). A password try is counted before the password is checked.
-- `r.protect`, `max_body`, `without_csrf`, `cache_headers` and the `public_*` options name routes added before them; a name no route has stops the app at start.
+- `r.protect`, `max_body`, `without_csrf`, `cache_headers`, `fixed_page`, `data_page` and `shared_max_age` name routes added before them; a name no route has stops the app at start.
 - `r.protect("comments.store", "throttle:10")` allows 10 requests a minute on a route; `throttle:100,5` is 100 in five minutes (at most `,1440`, a day). Routes with the same numbers share a count; a third part, as `throttle:5,1,uploads`, keeps one apart. A signed-in user is counted by account. A guest is counted by address behind a trusted proxy (`APP_TRUST_PROXY=true`); **without one all guests share one count**, so one visitor can use it up for the others.
 - A request over a limit gets 429 (JSON for an API client) with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0` and `X-RateLimit-Reset`. Other responses of a throttled route, and of one behind `token`, carry `X-RateLimit-Limit` and `X-RateLimit-Remaining`, when `middleware.after` returns `marrow.route_after(name, mut session, response)`, as a new app's does. Apps made earlier are limited without it, but need that line for the headers.
 - Behind your own proxy, set `APP_TRUST_PROXY=true` to also limit each client address: 20 sign-ins, 5 registrations and 5 reset requests a minute. The address is the last one in `X-Forwarded-For`, so the proxy must append or set that header. A port, brackets and an IPv6 zone are dropped and an IPv4-mapped address counts as IPv4, so `1.2.3.4:5000` and `[2001:db8::1]:443` are fine (an IPv6 address with a port needs the brackets). Anything that is not an address counts as `"unknown"`, one limit shared by all such requests; `marrow.forwarded_for` answers the same way. The server cannot see the connection's own address, so without the setting there is no per-client limit. Never set it if visitors can reach the server directly: they would choose their own address. Apps made earlier add `trust_proxy: marrow.setting("APP_TRUST_PROXY", "false") == "true"` to the `SessionConfig` in `main.blood`. The sign-in limit of 5 tries a minute is then counted per account and client network (an IPv4 address or an IPv6 /64), so a stranger's guesses do not lock the owner out. The cost: someone guessing from many networks gets 5 tries a minute from each. `marrow.once` is given no client, so it counts every try at the account.
@@ -1752,9 +1820,9 @@ For steps inside a job of your own, `marrow.step_result` and `marrow.finish_step
 - `/account` changes name, email and password.
 - `public/app.css` is loaded by every page.
 
-**Apps made earlier** get the `no-store` default and lazy session cookies by copying in the new `vendor/marrow/`. Asset caching, public pages and islands need these edits, as in `starter/`: in `app.blood` pass served files through `marrow.asset_response`, pages through `marrow.stamped` and `marrow.hinted`, and add `App.Pages`, the page cache and the public branch; add `fixed_pages`, `live_pages` and `own_parts` to `routes/web.blood`. In `main.blood` replace `sql.migrate` with `marrow.migrate`, without which a migration that renames or drops a column fails once a page has been cached.
+**Apps made earlier** get the `no-store` default and lazy session cookies by copying in the new `vendor/marrow/`. Asset caching, public pages and islands need these edits, as in `starter/`: in `app.blood` pass served files through `marrow.asset_response`, pages through `marrow.stamped` and `marrow.hinted`, and add `App.Pages`, the page cache and the public branch; add `fixed_pages`, `data_pages`, `shared_parts`, `personal_parts` and `page_paths` to `routes/web.blood`. In `main.blood` replace `sql.migrate` with `marrow.migrate`, without which a migration that renames or drops a column fails once a page has been cached.
 
-**Apps with a page cache from before** (breaking): add `own` to `App.Pages` calling `routes.own_parts`; use `pages.stamped` and `pages.asset_response` in place of the `marrow.` ones to remember file hashes; call `marrow.warm` in `serve`; `marrow.public_document` takes a fourth argument, the visitor's own part (`html.Html.empty()`). `make:resource` now needs the `// marrow:pages` and `// marrow:own` comments in `live_pages` and `own_parts` in `routes/web.blood`, as in `starter/`. Resources made earlier keep working and stay private.
+**Apps with a page cache from before** (breaking): follow [UPGRADE.md, "Public pages and the page cache"](UPGRADE.md#public-pages-and-the-page-cache). It changes your own files; do not copy `routes/web.blood` from `starter/`, which would replace your routes.
 
 ## Generated resources
 
@@ -2030,7 +2098,7 @@ The columns must not be null (a null fails the query). The cursor holds those va
 
 **APIs.** A generated API list takes `?per_page=` (20, at most 100) and answers in the shape of Laravel's paginator: `data`, `current_page`, `last_page`, `per_page`, `total`, `from`, `to`, `path`, the first, last, previous and next page URLs and `links`; a cursor list has `data`, `path`, `per_page`, `next_cursor`, `next_page_url`, `prev_cursor` and `prev_page_url`. In your own handlers use `marrow.per_page(req, 20, 100)`, `paging.json(data, path)` and `page.json(data, path, size)`.
 
-**Public pages.** The page number or cursor is part of the stored page's key: `public_live("posts.index", ["q", "page"])`, and `r.also_vary("posts.show", "replies_page")` for a child list, both written by `make:resource`. A value you read but do not list there is always empty on a public page. A page asked for with a number it does not have, or a cursor naming no record of the list, is shown and not stored (`PublicPage.keep`; set it from `paging.exact(asked)` or `page.exact`).
+**Public pages.** The page number or cursor is part of the stored page's key: `data_page("posts.index", .{ reads: ["posts"], vary: ["q", "page"] })`, and `r.also_vary("posts.show", "replies_page")` for a child list, both written by `make:resource`. A value you read but do not list there is always empty on a public page. A page asked for with a number it does not have, or a cursor naming no record of the list, is shown and not stored (`PublicPage.keep`; set it from `paging.exact(asked)` or `page.exact`).
 
 ## Factories and seeders
 

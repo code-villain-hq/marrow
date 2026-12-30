@@ -15,7 +15,7 @@ marrow build
 
 `marrow build` locks the packages if the app has no `package.lock`, runs `blood build --release --opt 3 --lto full -o app`, then `./app build`. `--opt 3 --lto full` made requests about 15% faster than a plain `blood build`. `--lto full` is slow to rebuild: in a new app on a busy 12-CPU Mac, a rebuild after a one-line change took over 7 minutes with it and under 30 seconds with `--lto thin`, whose binary was 6% larger (times on an idle machine are much shorter). Use `marrow build --thin` while you try things out on a release build. Request speed with `thin` has not been measured, so ship `full`.
 
-`./app build` needs no database. It writes fixed public pages to `dist/` and compiles `islands/` into `public/islands/`; for islands it needs `blood` on the `PATH` (or `BLOOD`) and `wasm-ld` (`BLOOD_WASM_LD`) on the build machine. It exits with an error if a page cannot be prebuilt.
+`./app build` needs no database. It writes fixed public pages to `dist/`, data pages too when the database is there and migrated (`--require-database` to insist; see [Prebuild and prefetch](README.md#prebuild-and-prefetch), and run it with the production settings), and compiles `islands/` into `public/islands/`; for islands it needs `blood` on the `PATH` (or `BLOOD`) and `wasm-ld` (`BLOOD_WASM_LD`) on the build machine. It exits with an error if a page cannot be prebuilt.
 
 Copy `app` to the server together with `public/`, any file your code reads as it runs (such as `resources/terms.pdf` attached with `marrow.attach_path`) and, if you use them, `lang/`, `dist/` and `database/schema/` (the dump `schema:dump` writes: a new database is made from it, so ship it if you have one, above all if you have removed old migrations). Or run `marrow embed` after `marrow build` and then `marrow build` once more: the binary then carries `public/` and `lang/` (nothing else) and writes them out where it starts (see [One binary](README.md#settings-packages-ticks-and-one-binary)). **Run it, and every command, from that folder**: paths are relative to where it starts. Started elsewhere, it silently reads no `.env`, creates an empty `app.db` there (unless `DB_PATH` is absolute) and serves a site with no users or data.
 
@@ -116,12 +116,12 @@ server {
 
 ## Caching in front of the app
 
-The app already sends the right `Cache-Control`: a proxy or CDN that follows it needs no rules. Public pages are `public, max-age=0, must-revalidate` with `Vary: Cookie`, so the cache must either honour `Vary` or be told to pass requests with a `marrow_session` cookie straight to the app. Never tell it to ignore `private`, `no-store` or cookies.
+The app already sends the right `Cache-Control`: a proxy or CDN that follows it needs no rules. No CDN is needed. Public pages are `public, max-age=0, must-revalidate` with an `ETag`, so a cache in front asks each time and stays correct. A signed-in visitor's page is `private, no-store`. A route with `shared_max_age` adds `s-maxage`, which lets it answer alone. A page with the account menu (the default) adds `Vary: Cookie`, which the cache must honour, so it keeps a copy per cookie header. Never tell it to ignore `private`, `no-store` or cookies.
 
-Serving `dist/` from the proxy is optional. Those files hold the signed-out menu, so serve them only to requests without a session; `public/account.js` also fills in the real menu from `/_account` (never stored) if a signed-in visitor gets one. Add the security headers there yourself, because the app is not involved. For nginx, put the `map` inside `http` and these two locations in place of `location /` in the server block above:
+Serving `dist/` from the proxy is optional. Those files hold the signed-out menu and no message, so serve them only to requests without a session. Add the security headers there yourself, because the app is not involved. Only `dist/static/` is for a file server: the rest of `dist/` is copies `serve` checks against the database, which a file server cannot. A CDN needs no setup: public pages are revalidated, and a route with `shared_max_age` may be answered by the CDN alone. For nginx (not tried in this version), put the `map` inside `http` and these two locations in place of `location /` in the server block above:
 
 ```nginx
-map $cookie_marrow_session $prebuilt { "" /dist; default /none; }
+map $cookie_marrow_session $prebuilt { "" /dist/static; default /none; }
 location / {
     root /path/to/app;
     add_header Cache-Control "public, max-age=0, must-revalidate";

@@ -1,0 +1,192 @@
+namespace marrow
+
+layer Testing.PartPages: Pages needs { sql.Db } {
+    fn fixed(visit: Visit) -> Option<PublicPage> { .None }
+
+    fn data(visit: Visit) -> Option<PublicPage> fails { sql.Error } {
+        if visit.route == 5 { return .Some(PublicPage { title: "Wall", body: [.Html(lazy("/_compose", html"<a href=\"/_compose\">write</a>", true)), .Html(slot("row-1"))] }) }
+        if visit.route == 6 { return .Some(PublicPage { title: "Mine", body: [.Inline(4, [])] }) }
+        let title = sql"SELECT title FROM posts".scalar<str>()?
+        .Some(PublicPage {
+            title: "Home",
+            // What a user typed cannot stand in for a part.
+            body: [.Html(html"<h1>$title</h1>"), .Inline(2, ["a"]), .Html(html"<footer></footer>"), .Inline(9, [])],
+        })
+    }
+
+    fn part(visit: Visit) -> Option<html.Html> fails { sql.Error } {
+        let count = sql"SELECT count(*) FROM likes".scalar<i64>()?
+        let title = sql"SELECT title FROM posts".scalar<str>()?
+        let which = visit.param(0)
+        .Some(html"<aside>$which $count $title</aside>")
+    }
+
+    fn personal(visit: Visit, viewer: Viewer) -> Option<html.Html> fails { sql.Error } {
+        if visit.route == 3 {
+            let name = match viewer.user { .Some(u) => u.name.clone(), .None => "guest" }
+            return .Some(html"<p>hello $name</p>")
+        }
+        if visit.route != 4 { return .None }
+        let token = csrf_field(viewer.token)
+        let text = viewer.old.text("text", "")
+        let why = ""
+        for e in viewer.old.errors.list { why = e.message.clone() }
+        .Some(html"<form>$token<input name=\"text\" value=\"$text\">$why</form>")
+    }
+
+    fn paths(route: u32) -> Vec<Vec<str>> fails { sql.Error } { [] }
+}
+
+fn part_routes() -> Routes {
+    let r = Routes.new()
+    r.get("home", "/", 1)
+    r.get("wall", "/wall", 5)
+    r.get("mine", "/mine", 6)
+    r.data_page("home", .{ reads: ["posts"] })
+    r.shared_part("latest", "/_part/{name}", 2, .{ reads: ["posts", "likes"] })
+    r.personal_part("hello", "/_hello", 3)
+    r.personal_part("compose", "/_compose", 4, .{ form: "/write" })
+    r.data_page("wall", .{ reads: ["posts"] })
+    r.data_page("mine", .{ reads: ["posts"] })
+    r.shared_max_age("wall", 60)
+    r.shared_max_age("hello", 60)
+    r
+}
+
+fn part_setup() needs { sql.Db } fails { sql.Error } {
+    let all = auth_migrations(1)
+    all.append_move(role_migrations(3))
+    all.append_move(account_migrations(4))
+    let _ = sql.migrate(all)?
+    let _ = sql"INSERT INTO users(id, name, email, password) VALUES(1, 'Ada', 'ada@example.com', ''), (2, 'Bob', 'bob@example.com', '')".exec()?
+    sql.Db.exec_script("CREATE TABLE posts(title TEXT); CREATE TABLE likes(n INTEGER); INSERT INTO posts VALUES ('t')")?
+}
+
+layer Testing.PartApp: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let cache: PageCache = PageCache.new()
+    defer { PageCache.close(move cache) }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        part_routes().register(mut b)?
+        b.add(.Post, "/write", 7)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        // A form that is refused: what was sent is remembered for "/write".
+        if req.route_id() == 7 {
+            let session = try { Session.open(req, testing_config())? } catch { std.os.Errno { .. } => return server_error() }
+            let errors = Errors.new()
+            errors.add("text", "is too long")
+            let _ = session.remember("/write", req, ["text"], errors)
+            return session.save(redirect("/wall"), testing_config())
+        }
+        let table = part_routes()
+        let .Some(visit) = table.visit(req) else { return not_found() }
+        provide { Testing.PartPages } {
+            try { public_response(req, table, visit, cache, testing_config())? } catch { e => server_error() }
+        }
+    }
+}
+
+test "a part is joined into its page, kept on its own and served alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Testing.PartApp } {
+        sql.Db.exec_script("CREATE TABLE posts(title TEXT); CREATE TABLE likes(n INTEGER); INSERT INTO posts VALUES ('<!--part-->')")?
+        check_page_reads(part_routes())?
+        let first = body_text(http.call(.Get, "/"))
+        assert first.contains("<h1>&lt;!--part--&gt;</h1><aside>a 0 &lt;!--part--&gt;</aside><footer></footer>")
+
+        // Only the part reads likes: the page is as it was, the part is new.
+        let _ = sql"INSERT INTO likes VALUES (1)".exec()?
+        assert body_text(http.call(.Get, "/")).contains("<aside>a 1 ")
+
+        let alone = http.call(.Get, "/_part/a", "Marrow-Part: 1\r\n")
+        assert body_text(alone) == "<aside>a 1 &lt;!--part--&gt;</aside>"
+        assert alone.header("X-Robots-Tag") is .Some(robots) && robots == "noindex"
+        assert alone.header("Cache-Control") is .Some(cached) && cached == "public, max-age=0, must-revalidate"
+        assert alone.header("Set-Cookie") is .None
+
+        let whole = body_text(http.call(.Get, "/_part/b"))
+        assert whole.contains("<aside>b 1 ") && whole.contains("<!DOCTYPE html>")
+    }
+}
+
+test "a personal part differs by viewer and is never shared" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Testing.PartApp } {
+        part_setup()?
+        let ada = http.call(.Get, "/_hello", "${acting_as(1)}Marrow-Part: 1\r\n")
+        assert body_text(ada) == "<p>hello Ada</p>"
+        assert ada.header("Cache-Control") is .Some(c) && c == "private, no-store"
+        assert ada.header("X-Robots-Tag") is .Some(robots) && robots == "noindex"
+        assert body_text(http.call(.Get, "/_hello", "${acting_as(2)}Marrow-Part: 1\r\n")) == "<p>hello Bob</p>"
+        assert body_text(http.call(.Get, "/_hello", "Marrow-Part: 1\r\n")) == "<p>hello guest</p>"
+        let whole = body_text(http.call(.Get, "/_hello", acting_as(1)))
+        assert whole.contains("<p>hello Ada</p>") && whole.contains("Sign out")
+
+        // A lazy place keeps the page shared, whoever asks without a session.
+        let wall = http.call(.Get, "/wall")
+        assert wall.header("Cache-Control") is .Some(w) && w == "public, max-age=0, must-revalidate, s-maxage=60"
+        assert body_text(wall).contains("<script src=\"/marrow.js") && !body_text(ada).contains("<script")
+        assert body_text(wall).contains("<div data-part=\"/_compose\" data-guests><a href=\"/_compose\">write</a></div><span data-slot=\"row-1\"></span>")
+
+        let mine = http.call(.Get, "/mine")
+        assert mine.header("Cache-Control") is .Some(m) && m == "private, no-store"
+        assert body_text(mine).contains("<form>") && mine.header("Set-Cookie") is .Some(_)
+    }
+}
+
+test "a refused form is shown by its part, once, and never in the shared copy" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, Testing.PartApp } {
+        part_setup()?
+        let refused = http.call(.Post, "/write", "content-type: application/x-www-form-urlencoded\r\n", "text=abc")
+        let visitor = headers_after(refused)
+
+        // The page stays the shared one, without what was typed.
+        let wall = body_text(http.call(.Get, "/wall", visitor))
+        assert wall.contains("data-part=") && !wall.contains("abc") && !wall.contains("too long")
+
+        // Another site's request for the part does not use it up.
+        let foreign = body_text(http.call(.Get, "/_compose", "${visitor}sec-fetch-dest: image\r\n"))
+        assert !foreign.contains("abc")
+
+        let shown = http.call(.Get, "/_compose", "${visitor}Marrow-Part: 1\r\n")
+        let form = body_text(shown)
+        assert form.contains("value=\"abc\"") && form.contains("is too long") && form.contains("name=\"_token\"")
+        let after = body_text(http.call(.Get, "/_compose", "${headers_after(shown)}Marrow-Part: 1\r\n"))
+        assert !after.contains("abc") && !after.contains("too long")
+
+        let signed = http.call(.Get, "/_compose", "${acting_as(1)}Marrow-Part: 1\r\n")
+        assert set_cookie(signed, "marrow_signed_in") is .Some(mark) && mark == "1"
+        assert set_cookie(shown, "marrow_signed_in") is .None
+    }
+}
+
+test "a slot fill keeps its content" {
+    let button = html"<button>edit</button>"
+    assert fill_slot("row-1", button).into_str() == "<div hidden data-fill=\"row-1\"><button>edit</button></div>"
+}
+
+layer Testing.TokenApp: http.App needs { std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/_token", 1)?
+        b.add(.Post, "/write", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == 1 { return try { token_response(req, testing_config())? } catch { std.os.Errno { .. } => server_error() } }
+        let session = try { Session.open(req, testing_config())? } catch { std.os.Errno { .. } => return server_error() }
+        if session.allows(req) { http.Response.text(200, "written") } else { forbidden() }
+    }
+}
+
+test "a script gets the token for its own session, and another site does not" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, Testing.TokenApp } {
+        let asked = http.call(.Get, "/_token")
+        assert asked.header("Cache-Control") is .Some(c) && c == "private, no-store"
+        let token = body_text(asked)
+        assert !token.is_empty()
+        let visitor = headers_after(asked)
+        assert http.call(.Post, "/write", "${visitor}x-csrf-token: $token\r\n").status == 200
+        assert http.call(.Post, "/write", visitor).status == 403
+        assert http.call(.Get, "/_token", "sec-fetch-site: cross-site\r\n").status == 403
+    }
+}

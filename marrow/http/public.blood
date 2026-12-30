@@ -1,12 +1,15 @@
 namespace marrow
 
 /// Who may see a route's page. `Fixed` pages depend only on their address;
-/// `Live` pages also read the database. Everything else is `Private`.
+/// `Data` pages also read the database, and so does a `SharedPart` of one.
+/// Everything else is `Private`.
 @derive(Copy, Eq, Show)
 pub enum RouteKind {
     Private
     Fixed
-    Live
+    Data
+    SharedPart
+    PersonalPart
 }
 
 /// All a public page is told about a request: which route, the parts of the
@@ -33,6 +36,37 @@ pub fn Visit.query(v: Visit, name: str) -> str {
     ""
 }
 
+/// How a public page shows the account menu to a signed-in visitor.
+@derive(Copy, std.Json)
+pub enum AccountMenu {
+    /// The page stays the shared copy, with the signed-out menu until
+    /// `marrow.js` puts the visitor's own in its place.
+    Lazy
+    /// Made on the server, which makes the response of a signed-in visitor
+    /// private. It needs no JavaScript and no second request, and guests are
+    /// still given the shared copy. The default.
+    Inline
+    /// No menu.
+    Hidden
+}
+
+/// The menu of the copy everyone is given.
+fn shared_menu(menu: AccountMenu) -> html.Html {
+    let out = account_links(.None, "")
+    match menu {
+        .Lazy => html"<div data-account data-part=\"/_account\">$out</div>"
+        .Inline => html"<div data-account>$out</div>"
+        .Hidden => html.Html.empty()
+    }
+}
+
+/// The menu of a response made for one visitor.
+fn private_menu(menu: AccountMenu, user: Option<User>, token: str) -> html.Html {
+    if menu is .Hidden { return html.Html.empty() }
+    let out = account_links(user, token)
+    html"<div data-account>$out</div>"
+}
+
 /// The shared part of a page: what goes under the account menu. Whoever builds
 /// one is not told who is asking, so it holds nothing personal.
 pub struct PublicPage {
@@ -41,9 +75,9 @@ pub struct PublicPage {
     pub canonical: str = ""
     /// See `Meta.head`. Shared like the body, so nothing personal.
     pub head: Head = Head {}
-    pub body: html.Html
-    /// Shared too, and shown after the visitor's own controls.
-    pub tail: html.Html = html.Html.empty()
+    pub body: Vec<Piece>
+    /// How the account menu above the page is made.
+    pub account: AccountMenu = .Inline
     /// Whether the page may be stored. Set false for one made from a query
     /// value that does not name a page, such as `?page=999`.
     pub keep: bool = true
@@ -53,37 +87,105 @@ pub struct PublicPage {
 /// the compiler proves those pages read nothing but their address.
 pub service Pages {
     fn fixed(visit: Visit) -> Option<PublicPage>;
-    fn live(visit: Visit) -> Option<PublicPage> fails { sql.Error };
-    /// What only this signed-in visitor sees on the page, such as the owner's
-    /// buttons. Asked on every request and never stored. `token` is their CSRF
-    /// token, for forms.
-    fn own(visit: Visit, user: User, token: str) -> html.Html fails { sql.Error };
+    fn data(visit: Visit) -> Option<PublicPage> fails { sql.Error };
+    /// What a `shared_part` shows. Like `data`, it is not told who is asking.
+    fn part(visit: Visit) -> Option<html.Html> fails { sql.Error };
+    /// What a `personal_part` shows to `viewer`. Never stored.
+    fn personal(visit: Visit, viewer: Viewer) -> Option<html.Html> fails { sql.Error };
+    /// Which addresses of a data route with `{...}` `./app build` renders, each
+    /// the values of those parts. The others are built when first asked for.
+    fn paths(route: u32) -> Vec<Vec<str>> fails { sql.Error };
 }
 
-/// Marks the GET route `name` public: its page comes from the address alone.
-pub fn Routes.public_fixed(mut r: Routes, name: str) { r.publish(name, .Fixed, [], "public_fixed") }
+/// What a page built from the database depends on.
+pub struct DataPage {
+    /// The tables it reads, every join and child list included: it is built
+    /// again after a write to one of them. `"tag:weather"` is dropped by
+    /// `purge("weather")`. Left empty, any write rebuilds it: slow, not wrong.
+    /// Listing too few leaves it stale until one of those listed changes.
+    pub reads: Vec<str> = []
+    /// The query values the page reads.
+    pub vary: Vec<str> = []
+    /// For a page that depends on the time: built again after this many
+    /// seconds. 0 keeps it until the data changes.
+    pub max_age: i64 = 0
+}
+
+/// Marks the GET route `name` public: its page comes from the address alone, so
+/// it is built once, by `./app build` or at startup.
+pub fn Routes.fixed_page(mut r: Routes, name: str) { r.publish(name, .Fixed, DataPage {}, "fixed_page") }
 
 /// Marks the GET route `name` public: its page comes from the address and the
-/// database. `vary` names the query values it reads.
-pub fn Routes.public_live(mut r: Routes, name: str, vary: [str] = []) { r.publish(name, .Live, vary, "public_live") }
+/// database, and is kept until what it reads changes.
+pub fn Routes.data_page(mut r: Routes, name: str, options: DataPage = DataPage {}) { r.publish(name, .Data, options, "data_page") }
 
-fn Routes.publish(mut r: Routes, name: str, kind: RouteKind, vary: [str], option: str) {
+fn Routes.publish(mut r: Routes, name: str, kind: RouteKind, options: DataPage, option: str) {
     for i in r.named(name, option) {
         if r.list[i].method != .Get || r.list[i].fallback || r.list[i].status != 0 || r.list[i].any_method { continue }
         r.list[i].kind = kind
+        r.list[i].max_age = options.max_age
         r.list[i].vary = []
-        for v in vary { r.list[i].vary.push(v.clone()) }
+        for v in options.vary { r.list[i].vary.push(v.clone()) }
+        r.list[i].reads = []
+        for t in options.reads { r.list[i].reads.push(t.clone()) }
     }
+}
+
+/// Lets a CDN or proxy answer for a public route on its own for `seconds`
+/// (`s-maxage`), without asking the server: what it gives may be that old, and a
+/// visitor with a message waiting does not see it on this page. Browsers still
+/// ask every time. Call it after `fixed_page`, `data_page` or `shared_part`.
+pub fn Routes.shared_max_age(mut r: Routes, name: str, seconds: i64) {
+    for i in r.named(name, "shared_max_age") {
+        let kind = r.list[i].kind
+        if r.list[i].method != .Get || kind == .Private || kind == .PersonalPart { continue }
+        r.list[i].shared_max_age = seconds
+    }
+}
+
+fn Routes.shared_seconds(r: Routes, id: u32) -> i64 {
+    for route in r.list {
+        if route.id == id { return route.shared_max_age }
+    }
+    0
 }
 
 /// Adds a query value that a public route reads, so that each of its values has
 /// its own stored page: the page number of a child list, say. Call it after
-/// `public_live`; on a private route it does nothing.
+/// `data_page`; on a private route it does nothing.
 pub fn Routes.also_vary(mut r: Routes, name: str, query: str) {
     for i in r.named(name, "also_vary") {
         if r.list[i].method != .Get || r.list[i].kind == .Private { continue }
         r.list[i].vary.push(query.clone())
     }
+}
+
+/// Adds a table that a data page reads, for a list added to the page later. A
+/// route that names none already rebuilds after any write.
+pub fn Routes.also_reads(mut r: Routes, name: str, table: str) {
+    for i in r.named(name, "also_reads") {
+        if r.list[i].method != .Get || r.list[i].kind != .Data || r.list[i].reads.is_empty() { continue }
+        r.list[i].reads.push(table.clone())
+    }
+}
+
+/// How a public route's page is kept.
+struct PagePolicy {
+    kind: RouteKind
+    reads: Vec<str>
+    max_age: i64
+}
+
+fn Routes.policy(r: Routes, id: u32) -> PagePolicy {
+    let kind = r.kind(id)
+    let reads: Vec<str> = []
+    let max_age: i64 = 0
+    for route in r.list {
+        if route.id != id || route.method != .Get { continue }
+        for t in route.reads { reads.push(t.clone()) }
+        max_age = route.max_age
+    }
+    PagePolicy { kind, reads, max_age }
 }
 
 /// Every query value the visit was given: those the route declared.
@@ -130,24 +232,128 @@ pub fn Routes.visit(r: Routes, req: http.Request) -> Option<Visit> {
     .None
 }
 
-/// The whole document: the visitor's own parts around the shared ones. They are
-/// joined here rather than by replacing markers, so nothing a user typed can
-/// move or fake a part.
-pub fn public_document(page: PublicPage, account: html.Html, flash: html.Html, own: html.Html) -> http.Response {
-    let body = page.body
-    let tail = page.tail
+/// The whole document: the account menu and message around the page, `body`
+/// being the page's pieces joined. They are joined here rather than by
+/// replacing markers, so nothing a user typed can move or fake a part.
+pub fn public_document(page: PublicPage, body: html.Html, account: html.Html, flash: html.Html) -> http.Response {
+    // A page with a `lazy` place needs the script, and one with a menu has it
+    // so that pointing at a link fetches ahead. Escaped text cannot spell the
+    // tag, so nothing a user typed can ask for it.
+    let wanted = !(page.account is .Hidden) || html"$body".into_str().contains("<div data-part=\"")
+    let script = if wanted { html"<script src=\"/marrow.js\" defer></script>" } else { html.Html.empty() }
     let content = html"""
-        <div data-account>$account</div>$flash$body$own$tail
+        $account$flash$body$script
         """
     page_with(200, Meta { title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), head: page.head.clone() }, content)
 }
 
 /// A shared page built for this request alone, for a route that is not public
 /// (behind sign-in, say): the same page as the public path gives, never kept.
-pub fn page_for(mut session: Session, page: Option<PublicPage>, own: html.Html) -> http.Response needs { sql.Db } fails { sql.Error } {
+/// A page with parts needs `page_for_parts`: here it is a server error rather
+/// than a page with pieces missing.
+pub fn page_for(mut session: Session, page: Option<PublicPage>) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(found) = page else { return not_found() }
+    let out: Vec<html.Html> = []
+    for piece in found.body {
+        match piece {
+            .Html(markup) => out.push(html.Html.raw_trusted(html"${markup}".into_str()))
+            .Inline(_, _) => return server_error()
+        }
+    }
+    private_page(mut session, found, html.Html.concat(out.view_of()))?
+}
+
+/// `page_for` for a page with parts. The handler needs `marrow.Pages`, which
+/// the app provides around `dispatch`.
+pub fn page_for_parts(mut session: Session, page: Option<PublicPage>) -> http.Response needs { Pages, sql.Db } fails { sql.Error } {
     let .Some(found) = page else { return not_found() }
     let user = current_user(session)?
-    public_document(found, account_links(user, session.token()), notice(session.take_notice()), own)
+    let out: Vec<html.Html> = []
+    for piece in found.body {
+        match piece {
+            .Html(markup) => out.push(html.Html.raw_trusted(html"${markup}".into_str()))
+            .Inline(id, args) => if Pages.part(part_visit(id, args))? is .Some(shown) {
+                out.push(shown)
+            } else if Pages.personal(part_visit(id, args), viewer_for(mut session, user, "", false))? is .Some(shown) {
+                out.push(shown)
+            }
+        }
+    }
+    private_page(mut session, found, html.Html.concat(out.view_of()))?
+}
+
+fn private_page(mut session: Session, page: PublicPage, body: html.Html) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let user = current_user(session)?
+    public_document(page, body, private_menu(page.account, user, session.token()), notice(session.take_notice()))
+}
+
+/// The shared pieces of `page` joined, each part from the cache or made now.
+/// `.None` when the page also has a personal part inline, which
+/// `compose_personal` makes for one viewer.
+fn PageCache.compose(cache: PageCache, table: Routes, page: PublicPage) -> Option<html.Html> needs { Pages, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let out: Vec<html.Html> = []
+    for piece in page.body {
+        match piece {
+            .Html(markup) => out.push(html.Html.raw_trusted(html"${markup}".into_str()))
+            .Inline(id, args) => {
+                if table.kind(id) == .PersonalPart { return .None }
+                if cache.shared_piece(table, id, args)? is .Some(shown) { out.push(shown) }
+            }
+        }
+    }
+    .Some(html.Html.concat(out.view_of()))
+}
+
+fn PageCache.compose_personal(cache: PageCache, table: Routes, page: PublicPage, mut session: Session, user: Option<User>, ahead: bool) -> html.Html needs { Pages, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let out: Vec<html.Html> = []
+    for piece in page.body {
+        match piece {
+            .Html(markup) => out.push(html.Html.raw_trusted(html"${markup}".into_str()))
+            .Inline(id, args) => {
+                if table.kind(id) == .PersonalPart {
+                    let viewer = viewer_for(mut session, user, table.form_of(id), ahead)
+                    if Pages.personal(part_visit(id, args), viewer)? is .Some(shown) { out.push(shown) }
+                } else if cache.shared_piece(table, id, args)? is .Some(shown) {
+                    out.push(shown)
+                }
+            }
+        }
+    }
+    html.Html.concat(out.view_of())
+}
+
+fn PageCache.shared_piece(cache: PageCache, table: Routes, id: u32, args: Vec<str>) -> Option<html.Html> needs { Pages, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    if table.kind(id) != .SharedPart { return .None }
+    let .Some(part) = cache.fetch(part_visit(id, args), table.policy(id))? else { return .None }
+    let out: Vec<html.Html> = []
+    for inner in part.body {
+        if inner is .Html(markup) { out.push(html.Html.raw_trusted(html"${markup}".into_str())) }
+    }
+    .Some(html.Html.concat(out.view_of()))
+}
+
+/// A personal part asked for at its own address: bare for `marrow.js`, and a
+/// whole page for a browser that followed a link to it.
+fn personal_response(req: http.Request, table: Routes, visit: Visit, cache: PageCache, config: SessionConfig) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    let session = try { Session.open(req, config)? } catch {
+        std.os.Errno { .. } => return server_error()
+    }
+    let user = current_user(session)?
+    let bare = req.header("marrow-part") is .Some(_)
+    // Another site can make a browser ask for this address, but cannot set the
+    // header: that must not use up what a form was sent.
+    let ahead = is_prefetch(req) || (!bare && (req.header("sec-fetch-dest") ?? "document") != "document")
+    let viewer = viewer_for(mut session, user, table.form_of(visit.route), ahead)
+    let .Some(shown) = Pages.personal(visit, viewer)? else { return not_found() }
+    let response = if bare {
+        http.Response.html(200, shown)
+    } else {
+        let page = PublicPage { title: "", head: Head { robots: "noindex" }, body: [] }
+        let flash = if ahead { html.Html.empty() } else { notice(session.take_notice()) }
+        public_document(page, shown, private_menu(.Inline, user, session.token()), flash)
+    }
+    let response = cache.stamped(response).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie, Marrow-Part").with_header("X-Robots-Tag", "noindex")
+    if ahead { response } else { session.save(response, config) }
 }
 
 /// Whether a request carries anything that could make the answer its own.
@@ -184,45 +390,90 @@ fn public_tag(body: [u8], asset_url: str) -> str {
 /// Answers a public route.
 ///
 /// Only the shared part is ever stored: it is built by `Pages.fixed` or
-/// `Pages.live`, which are not told who is asking. A visitor with no session gets a public
+/// `Pages.data`, which are not told who is asking. A visitor with no session gets a public
 /// response that caches may keep and revalidate. A visitor with one gets the
 /// same shared part under their own menu and message, `private, no-store`.
-pub fn public_response(req: http.Request, visit: Visit, kind: RouteKind, cache: PageCache, config: SessionConfig) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
-    let page = match cache.fetch(visit, kind)? {
+pub fn public_response(req: http.Request, table: Routes, visit: Visit, cache: PageCache, config: SessionConfig) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    let policy = table.policy(visit.route)
+    if policy.kind == .PersonalPart { return personal_response(req, table, visit, cache, config)? }
+    let page = match cache.fetch(visit, policy)? {
         .Some(found) => found
         .None => return not_found()
     }
-    if !has_identity(req) {
-        let response = cache.stamped(public_document(page, account_links(.None, ""), html.Html.empty(), html.Html.empty()))
-        let tag = public_tag(response.body.as_bytes(), config.asset_url)
-        let asked = req.header("if-none-match") ?? ""
-        let answer = if tag_matches(asked, tag) { http.Response.empty(304) } else { response }
-        return answer.with_header("Cache-Control", "public, max-age=0, must-revalidate").with_header("ETag", tag).with_header("Vary", "Cookie")
+    let body = cache.compose(table, page)?
+    // A part asked for on its own, to be put into a page: the same for
+    // everyone, whatever the request carries.
+    if policy.kind == .SharedPart && req.header("marrow-part") is .Some(_) {
+        let .Some(shown) = body else { return not_found() }
+        let response = cache.stamped(http.Response.html(200, shown))
+        return revalidated(req, response, config, table.shared_seconds(visit.route)).with_header("Vary", "Marrow-Part").with_header("X-Robots-Tag", "noindex")
+    }
+    let answer = shared_document(req, table, visit, cache, config, page, body)?
+    if policy.kind != .SharedPart { return answer }
+    answer.with_added_header("Vary", "Marrow-Part").with_header("X-Robots-Tag", "noindex")
+}
+
+/// A shared response, or `304` when the browser holds it already.
+fn revalidated(req: http.Request, move response: http.Response, config: SessionConfig, shared_seconds: i64) -> http.Response {
+    let tag = public_tag(response.body.as_bytes(), config.asset_url)
+    let asked = req.header("if-none-match") ?? ""
+    let answer = if tag_matches(asked, tag) { http.Response.empty(304) } else { response }
+    let cached = if shared_seconds > 0 { "public, max-age=0, must-revalidate, s-maxage=$shared_seconds" } else { "public, max-age=0, must-revalidate" }
+    answer.with_header("Cache-Control", cached).with_header("ETag", tag)
+}
+
+fn shared_document(req: http.Request, table: Routes, visit: Visit, cache: PageCache, config: SessionConfig, page: PublicPage, body: Option<html.Html>) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    // The shared copy is the same for every visitor. A response is made for one
+    // when a message waits for them, when the menu is inline and they are
+    // signed in, or when their session is due to be saved again, so that
+    // reading pages keeps it alive. A fetch ahead does none of the three.
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let held: Option<Session> = if has_identity(req) { Session.load(req, config, now) } else { .None }
+    let ahead = is_prefetch(req)
+    let own = match held {
+        .Some(found) => {
+            let member = found.user_id() != 0
+            (!ahead && (found.waiting() || (member && found.stale(now)))) || (member && page.account is .Inline)
+        }
+        .None => false
+    }
+    if body is .Some(shared) && !own {
+        let response = cache.stamped(public_document(page, shared, shared_menu(page.account), html.Html.empty()))
+        let answer = revalidated(req, response, config, table.shared_seconds(visit.route))
+        return if page.account is .Inline { answer.with_header("Vary", "Cookie") } else { answer }
     }
     let session = try { Session.open(req, config)? } catch {
         std.os.Errno { .. } => return server_error()
     }
     let user = current_user(session)?
-    let own = match user {
-        .Some(found) => Pages.own(visit, found, session.token())?
-        .None => html.Html.empty()
-    }
-    // A fetch ahead must not use up the message.
-    let ahead = is_prefetch(req)
     let flash = if ahead { html.Html.empty() } else { notice(session.take_notice()) }
-    let response = cache.stamped(public_document(page, account_links(user, session.token()), flash, own)).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie")
+    let shown = match body {
+        .Some(shared) => shared
+        .None => cache.compose_personal(table, page, mut session, user, ahead)?
+    }
+    let response = cache.stamped(public_document(page, shown, private_menu(page.account, user, session.token()), flash)).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie")
     if ahead { response } else { session.save(response, config) }
 }
 
-/// The account menu on its own, for the script that fills it into prebuilt
-/// files. Never stored.
-pub fn account_fragment(req: http.Request, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let menu = match Session.load(req, config, now) {
-        .Some(session) => account_links(current_user(session)?, session.token())
-        .None => account_links(.None, "")
-    }
-    http.Response.html(200, menu).with_header("Cache-Control", "private, no-store")
+/// The account menu on its own, for `marrow.js` to put into a shared page.
+/// Never stored.
+pub fn account_fragment(req: http.Request, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let session = Session.open(req, config)?
+    let menu = account_links(current_user(session)?, session.token())
+    let response = http.Response.html(200, menu).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie").with_header("X-Robots-Tag", "noindex")
+    // Reading a page keeps a session alive.
+    session.save(response, config)
+}
+
+/// The CSRF token on its own, for an island that writes from a shared page,
+/// which holds none. Only this site's scripts can read it: there are no CORS
+/// headers here, and a request another site made is refused.
+pub fn token_response(req: http.Request, config: SessionConfig) -> http.Response needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let site = req.header("sec-fetch-site") ?? "same-origin"
+    if site != "same-origin" && site != "none" { return forbidden() }
+    let session = Session.open(req, config)?
+    let response = http.Response.text(200, session.token()).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie").with_header("X-Robots-Tag", "noindex")
+    session.save(response, config)
 }
 
 /// Asks for every public page with a fixed address as a signed-out visitor, so
@@ -231,7 +482,8 @@ pub fn account_fragment(req: http.Request, config: SessionConfig) -> http.Respon
 pub fn warm(r: Routes) -> u64 needs { http.App } {
     let warmed: u64 = 0
     for route in r.list {
-        if route.method != .Get || route.fallback || route.pattern.contains("{") || route.pattern.contains("*") || r.kind(route.id) == .Private { continue }
+        let kind = r.kind(route.id)
+        if route.method != .Get || route.fallback || route.pattern.contains("{") || route.pattern.contains("*") || kind == .Private || kind == .PersonalPart { continue }
         if http.call(.Get, route.pattern).status == 200 { warmed += 1 }
     }
     warmed

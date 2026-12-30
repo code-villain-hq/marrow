@@ -1,46 +1,153 @@
 namespace marrow
 
-/// The most pages kept, the largest one kept, and the most memory all may take.
-const MAX_PAGES: u64 = 200
+/// The largest page kept in memory, and the longest address.
 const MAX_PAGE_BYTES: u64 = 200_000
-const MAX_CACHE_BYTES: u64 = 8_000_000
 const MAX_KEY_BYTES: u64 = 600
-/// A page built from the database is rebuilt after this long even when nothing
-/// was written, because a query can depend on the time.
-const LIVE_SECONDS: i64 = 60
+
+/// How much memory the page cache may use. Pages rendered on demand keep to
+/// `pages` and `bytes`, least recently used dropped first. Pages `./app build`
+/// rendered are never dropped for those: up to `bytes` of them stay in memory,
+/// and the rest are read from `dist/`.
+@derive(Copy)
+pub struct CacheLimits {
+    pub pages: u64 = 200
+    pub bytes: u64 = 8_000_000
+}
 
 /// The shared part of one page. It is made only from a `PublicPage`, which has
 /// nowhere to put a name, a token or a message meant for one visitor.
 struct Kept {
-    version: str
-    expires: i64
+    /// What it was made from: see `Versions.stamp`.
+    stamp: str
+    /// When, in seconds since 1970: `max_age` counts from here.
+    made: i64
     title: str
     description: str
     canonical: str
     head: Head
-    body: str
-    tail: str
+    body: Vec<KeptPiece>
+    account: AccountMenu
+}
+
+/// A `Piece` as it is stored: markup, or the part it names.
+@derive(std.Json)
+struct KeptPiece {
+    inline: bool
+    part: u32
+    args: Vec<str>
+    text: str
+}
+
+fn KeptPiece.piece(k: KeptPiece) -> Piece {
+    if k.inline { .Inline(k.part, k.args.clone()) } else { .Html(html.Html.raw_trusted(k.text.clone())) }
+}
+
+fn kept_pieces(body: Vec<Piece>) -> Vec<KeptPiece> {
+    let out: Vec<KeptPiece> = []
+    for piece in body {
+        match piece {
+            .Html(markup) => out.push(KeptPiece { inline: false, part: 0, args: [], text: html"${markup}".into_str() })
+            .Inline(id, args) => out.push(KeptPiece { inline: true, part: id, args: args.clone(), text: "" })
+        }
+    }
+    out
+}
+
+fn pieces(kept: Vec<KeptPiece>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for piece in kept { out.push(piece.piece()) }
+    out
+}
+
+fn pieces_size(kept: Vec<KeptPiece>) -> u64 {
+    let total: u64 = 0
+    for piece in kept {
+        total += piece.text.len()
+        for arg in piece.args { total += arg.len() }
+    }
+    total
+}
+
+/// Whether any piece holds a CSRF field, which belongs to one visitor.
+fn holds_token(kept: Vec<KeptPiece>) -> bool {
+    for piece in kept {
+        if piece.text.contains("name=\"_token\"") { return true }
+    }
+    false
 }
 
 struct Shelf {
     pages: Map<str, Kept>
     bytes: u64
+    /// The pages of the last build, by key.
+    built: Map<str, Built>
+    built_bytes: u64
     /// The schema version at which every table was last seen to be watched.
     watched: i64
+}
+
+/// A page `./app build` rendered. It keeps its place when it is rendered again.
+struct Built {
+    stamp: str
+    made: i64
+    /// Where to read it, while it is not in memory, and the build that wrote it.
+    file: str
+    build: str
+    kept: Option<Kept>
+}
+
+fn current(stamp: str, made: i64, wanted: str, max_age: i64, now: i64) -> bool {
+    stamp == wanted && (max_age <= 0 || now - made < max_age)
 }
 
 /// The server's page cache: bounded, and the least recently used page goes first.
 pub struct PageCache {
     priv shelf: std.sync.Mutex<Shelf>
     priv assets: Assets
+    priv limits: CacheLimits
 }
 
-pub fn PageCache.new() -> PageCache {
-    PageCache { shelf: std.sync.Mutex.new(Shelf { pages: Map.new(), bytes: 0, watched: -1 }), assets: Assets.new() }
+pub fn PageCache.new(limits: CacheLimits = CacheLimits {}) -> PageCache {
+    PageCache { shelf: std.sync.Mutex.new(Shelf { pages: Map.new(), bytes: 0, built: Map.new(), built_bytes: 0, watched: -1 }), assets: Assets.new(), limits }
+}
+
+/// The server's cache, holding what `./app build` rendered for this very build
+/// (`build`, from `build_identity`; empty loads nothing). Each page is still
+/// checked against this database before it is served.
+pub fn PageCache.open(build: str, limits: CacheLimits = CacheLimits {}) -> PageCache needs { std.sys.Fs } {
+    let cache = PageCache.new(limits)
+    if !build.is_empty() { cache.load(build) }
+    cache
+}
+
+fn PageCache.load(cache: PageCache, build: str) needs { std.sys.Fs } {
+    let .Some(manifest) = read_manifest() else { return }
+    if manifest.build != build { return }
+    for entry in manifest.pages {
+        if !entry.file.starts_with("dist/data/") || entry.file.contains("..") { continue }
+        let kept: Option<Kept> = .None
+        if read_stored(entry.file, build, entry.key, entry.stamp) is .Some(page) {
+            let made = kept_from(entry.stamp, entry.made, page)
+            if made.size(entry.key) <= MAX_PAGE_BYTES { kept = .Some(made) }
+        }
+        std.sync.Mutex.with(cache.shelf, |mut s: Shelf| {
+            if kept is .Some(found) && s.built_bytes + found.size(entry.key) > cache.limits.bytes { kept = .None }
+            if kept is .Some(found) { s.built_bytes += found.size(entry.key) }
+            s.built.insert(entry.key.clone(), Built { stamp: entry.stamp.clone(), made: entry.made, file: entry.file.clone(), build: build.clone(), kept: move kept })
+        })
+    }
+}
+
+/// `open` with the server's settings.
+pub fn PageCache.for_server(config: SessionConfig) -> PageCache needs { std.sys.Fs } { PageCache.open(config.build, config.page_cache) }
+
+/// How many pages of the last build are known.
+pub fn PageCache.prebuilt(cache: PageCache) -> u64 {
+    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| s.built.len())
 }
 
 pub fn PageCache.close(move cache: PageCache) {
-    let PageCache { shelf, assets } = move cache
+    let PageCache { shelf, assets, limits } = move cache
     let _ = std.sync.Mutex.into_inner(move shelf)
     Assets.close(move assets)
 }
@@ -60,7 +167,7 @@ pub fn PageCache.stamped(cache: PageCache, move response: http.Response) -> http
 /// `asset_response` for a server, with the same memory of file hashes.
 pub fn PageCache.asset_response(cache: PageCache, req: http.Request, move response: http.Response) -> http.Response needs { std.sys.Fs } { asset_headers(cache.assets, req, response) }
 
-fn Kept.size(k: Kept, key: str) -> u64 { key.len() + k.title.len() + k.description.len() + k.canonical.len() + k.head.size() + k.body.len() + k.tail.len() }
+fn Kept.size(k: Kept, key: str) -> u64 { key.len() + k.title.len() + k.description.len() + k.canonical.len() + k.head.size() + pieces_size(k.body) }
 
 fn Head.size(h: Head) -> u64 {
     let total = h.og_type.len() + h.og_title.len() + h.og_description.len() + h.og_url.len() + h.og_site_name.len() + h.og_locale.len() + h.image.len() + h.image_alt.len()
@@ -69,41 +176,83 @@ fn Head.size(h: Head) -> u64 {
     total
 }
 
-/// The page stored under `key`, if it was made at `version` and is not too old.
-priv fn PageCache.get(cache: PageCache, key: str, version: str, now: i64) -> Option<PublicPage> {
-    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| -> Option<PublicPage> {
-        match s.pages.shift_remove(key.clone()) {
-            .Some(kept) => {
-                if kept.version != version || kept.expires <= now {
-                    s.bytes -= kept.size(key)
-                    return .None
-                }
-                let page = PublicPage { title: kept.title.clone(), description: kept.description.clone(), canonical: kept.canonical.clone(), head: kept.head.clone(), body: html.Html.raw_trusted(kept.body.clone()), tail: html.Html.raw_trusted(kept.tail.clone()) }
+fn Kept.page(kept: Kept) -> PublicPage {
+    PublicPage { title: kept.title.clone(), description: kept.description.clone(), canonical: kept.canonical.clone(), head: kept.head.clone(), body: pieces(kept.body), account: kept.account }
+}
+
+fn kept_from(stamp: str, made: i64, page: PublicPage) -> Kept {
+    Kept { stamp: stamp.clone(), made, title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), head: page.head.clone(), body: kept_pieces(page.body), account: page.account }
+}
+
+/// What a lookup finds: the page, a file of the build to read it from, or
+/// nothing current.
+enum Hit {
+    Page(PublicPage)
+    File(str, str)
+    Miss
+}
+
+priv fn PageCache.find(cache: PageCache, key: str, stamp: str, max_age: i64, now: i64) -> Hit {
+    std.sync.Mutex.with(cache.shelf, |mut s: Shelf| -> Hit {
+        if s.pages.shift_remove(key.clone()) is .Some(kept) {
+            if !current(kept.stamp, kept.made, stamp, max_age, now) {
+                s.bytes -= kept.size(key)
+            } else {
+                let page = kept.page()
                 // Put back at the young end.
                 s.pages.insert(key.clone(), kept)
-                .Some(page)
+                return .Page(page)
             }
-            .None => .None
         }
+        let .Some(built) = s.built.shift_remove(key.clone()) else { return .Miss }
+        let found: Hit = .Miss
+        if current(built.stamp, built.made, stamp, max_age, now) {
+            found = match built.kept {
+                .Some(kept) => .Page(kept.page())
+                .None => if built.file.is_empty() { .Miss } else { .File(built.file.clone(), built.build.clone()) }
+            }
+        }
+        // Its place is kept, for when it is rendered again.
+        s.built.insert(key.clone(), built)
+        found
     })
 }
 
-/// Keeps a page. One with a CSRF field in it, or too large, is not kept.
-priv fn PageCache.put(cache: PageCache, key: str, version: str, expires: i64, page: PublicPage) {
-    let body = html"${page.body}".into_str()
-    let tail = html"${page.tail}".into_str()
-    if key.len() > MAX_KEY_BYTES || body.contains("name=\"_token\"") || tail.contains("name=\"_token\"") { return }
-    let kept = Kept { version: version.clone(), expires, title: page.title.clone(), description: page.description.clone(), canonical: page.canonical.clone(), head: page.head.clone(), body, tail }
+/// The current page under `key`, from memory or from the build's files.
+fn PageCache.get(cache: PageCache, key: str, stamp: str, max_age: i64, now: i64) -> Option<PublicPage> needs { std.sys.Fs } {
+    match cache.find(key, stamp, max_age, now) {
+        .Page(page) => .Some(page)
+        .File(file, build) => read_stored(file, build, key, stamp)
+        .Miss => .None
+    }
+}
+
+/// Keeps a page. One with a CSRF field in it, or too large, is not kept. One
+/// the build rendered stays among the build's pages, while there is room.
+priv fn PageCache.put(cache: PageCache, key: str, stamp: str, made: i64, page: PublicPage) {
+    let kept = kept_from(stamp, made, page)
+    if key.len() > MAX_KEY_BYTES || holds_token(kept.body) { return }
     let size = kept.size(key)
-    if size > MAX_PAGE_BYTES { return }
+    if size > MAX_PAGE_BYTES || size > cache.limits.bytes || cache.limits.pages == 0 { return }
     std.sync.Mutex.with(cache.shelf, |mut s: Shelf| {
         if s.pages.shift_remove(key.clone()) is .Some(old) { s.bytes -= old.size(key) }
-        while s.pages.len() >= MAX_PAGES || s.bytes + size > MAX_CACHE_BYTES {
+        if s.built.shift_remove(key.clone()) is .Some(slot) {
+            let before = match slot.kept {
+                .Some(old) => old.size(key)
+                .None => 0
+            }
+            s.built_bytes -= before
+            let fits = s.built_bytes + size <= cache.limits.bytes
+            if fits { s.built_bytes += size }
+            s.built.insert(key.clone(), Built { stamp: stamp.clone(), made, file: "", build: "", kept: if fits { .Some(move kept) } else { .None } })
+            if fits { return }
+        }
+        while s.pages.len() >= cache.limits.pages || s.bytes + size > cache.limits.bytes {
             let oldest = s.pages.keys_view()[0].clone()
             if s.pages.shift_remove(oldest.clone()) is .Some(gone) { s.bytes -= gone.size(oldest) }
         }
         s.bytes += size
-        s.pages.insert(key.clone(), kept)
+        s.pages.insert(key.clone(), kept_from(stamp, made, page))
     })
 }
 
@@ -127,46 +276,118 @@ priv fn cache_key(v: Visit) -> str {
 ///
 /// The only way into the cache: what it keeps was made by the application's
 /// `Pages` service from a `Visit`, so nothing from a session can reach it.
-fn PageCache.fetch(cache: PageCache, visit: Visit, kind: RouteKind) -> Option<PublicPage> needs { Pages, sql.Db, std.sys.Clock } fails { sql.Error } {
+///
+/// A page from the database is current while the tables it `reads` are as they
+/// were when it was made (any write at all, when none are named), and for no
+/// longer than `max_age` seconds when that is set.
+fn PageCache.fetch(cache: PageCache, visit: Visit, policy: PagePolicy) -> Option<PublicPage> needs { Pages, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     let key = cache_key(visit)
     let now = std.sys.Clock.wall().ns / 1_000_000_000
-    // With no version (a busy database, say) the page is built and not kept.
-    let stamp: Option<str> = if kind == .Live { try cache.data_version() } else { .Some("fixed") }
-    let version = stamp ?? ""
-    if !version.is_empty() && cache.get(key, version, now) is .Some(page) { return .Some(page) }
-    let made = if kind == .Live { Pages.live(visit)? } else { Pages.fixed(visit) }
+    let data = policy.kind == .Data || policy.kind == .SharedPart
+    // With no stamp (a busy database, say) the page is built and not kept.
+    let stamp = if data { cache.stamp(policy.reads) } else { "fixed" }
+    let max_age = if data { policy.max_age } else { 0 }
+    if !stamp.is_empty() && cache.get(key, stamp, max_age, now) is .Some(page) { return .Some(page) }
+    let made: Option<PublicPage> = match policy.kind {
+        .SharedPart => match Pages.part(visit)? {
+            .Some(shown) => .Some(PublicPage { title: "", head: Head { robots: "noindex" }, body: [.Html(shown)] })
+            .None => .None
+        }
+        .Data => Pages.data(visit)?
+        _ => Pages.fixed(visit)
+    }
     match made {
         .Some(page) => {
             // A page that wrote, or raced a write, is shown but not kept.
-            let after: Option<str> = if kind == .Live { try cache.data_version() } else { .Some("fixed") }
-            let steady = !version.is_empty() && (after ?? "") == version
-            let expires = if kind == .Live { now + LIVE_SECONDS } else { std.i64.MAX }
-            if steady && page.keep { cache.put(key, version, expires, page) }
+            let after = if data { cache.stamp(policy.reads) } else { "fixed" }
+            if !stamp.is_empty() && after == stamp && page.keep { cache.put(key, stamp, now, page) }
             .Some(page)
         }
         .None => .None
     }
 }
 
-@derive(sql.Row)
-struct TableName {
-    name: str
+/// The stamp a page reading `reads` would be stored with now, or empty when the
+/// database cannot say.
+fn PageCache.stamp(cache: PageCache, reads: Vec<str>) -> str needs { sql.Db } {
+    let seen: Option<Versions> = try cache.versions()
+    match seen {
+        .Some(versions) => versions.stamp(reads)
+        .None => ""
+    }
 }
 
-/// A stamp that changes with every write to the database, so a stored page is
-/// never older than the data.
+@derive(sql.Row)
+struct TagCount {
+    tag: str
+    version: i64
+}
+
+/// The row of `marrow_versions` holding the random identity of this database.
+const DATABASE_TAG: str = "@db"
+
+/// How far each table has moved. `tags` holds one row for each watched table,
+/// named in lowercase, and one for each `purge` tag.
+struct Versions {
+    database: i64
+    /// Changes when the database's shape does.
+    schema: str
+    tags: Vec<TagCount>
+}
+
+fn Versions.version(v: Versions, tag: str) -> Option<i64> {
+    for counted in v.tags {
+        if counted.tag == tag { return .Some(counted.version) }
+    }
+    .None
+}
+
+fn Versions.total(v: Versions) -> i64 {
+    let total: i64 = 0
+    for counted in v.tags { total += counted.version }
+    total
+}
+
+/// Which database, which shape, and the versions of what `reads` names. A name
+/// that is not counted (see `check_page_reads`) makes it every write: slow, not
+/// stale. A `tag:` never purged is at 0.
+fn Versions.stamp(v: Versions, reads: Vec<str>) -> str {
+    let database = v.database
+    let out = "$database:${v.schema}"
+    let every = reads.is_empty()
+    for name in reads {
+        let tag = read_tag(name)
+        let version = v.version(tag)
+        if version is .None && !tag.starts_with("tag:") { every = true }
+        let at = version ?? 0
+        out.push(";$tag=$at")
+    }
+    if every {
+        let total = v.total()
+        out.push(";*=$total")
+    }
+    out
+}
+
+/// Table names ignore case; the tags of `purge` do not.
+fn read_tag(name: str) -> str {
+    if name.starts_with("tag:") { name.clone() } else { std.text.lower(name) }
+}
+
+/// Reads the versions, watching first any table that is not watched yet.
 ///
-/// The count lives in the database and is raised by triggers, so a write by any
+/// The counts live in the database and are raised by triggers, so a write by any
 /// thread or process (another server, the queue worker, `db:seed`, the SQLite
 /// shell) is seen by every cache on its next lookup. Each cache keeps its own
-/// pages; none needs to be told. The schema version covers dropped tables.
+/// pages; none needs to be told.
 ///
 /// Triggers are installed when a page is first built from the database, and for
 /// a table that has none. The tables that only record traffic (sign-in attempts,
-/// rate limits, sessions, jobs, API tokens and their last use, broadcasts) are left out, so visitors cannot empty the cache
-/// by knocking.
-fn PageCache.data_version(cache: PageCache) -> str needs { sql.Db } fails { sql.Error } {
-    if on_postgres() { return postgres_data_version()? }
+/// rate limits, sessions, jobs, API tokens and their last use, broadcasts) and
+/// the key-value `cache` table (counters, locks) are left out, so visitors and
+/// the scheduler cannot empty the cache by knocking.
+fn PageCache.versions(cache: PageCache) -> Versions needs { sql.Db } fails { sql.Error } {
+    if on_postgres() { return postgres_versions()? }
     let schema = sql"PRAGMA schema_version".scalar<i64>()?
     // Only a change of schema can leave a table without its triggers.
     if std.sync.Mutex.with(cache.shelf, |mut s: Shelf| s.watched) != schema {
@@ -176,14 +397,68 @@ fn PageCache.data_version(cache: PageCache) -> str needs { sql.Db } fails { sql.
         }
         std.sync.Mutex.with(cache.shelf, |mut s: Shelf| { s.watched = schema })
     }
-    let count = sql"SELECT version FROM marrow_versions".scalar<i64>()?
-    "$schema:$count"
+    let rows = sql"SELECT tag, version FROM marrow_versions".query_as<TagCount>()?
+    versions_from("$schema", rows)
 }
 
-/// How many tables still lack their three triggers; the version table itself
-/// counts as one while it is missing.
+fn versions_from(schema: str, rows: Vec<TagCount>) -> Versions {
+    let database: i64 = 0
+    let tags: Vec<TagCount> = []
+    for row in rows {
+        if row.tag == DATABASE_TAG { database = row.version } else { tags.push(TagCount { tag: row.tag.clone(), version: row.version }) }
+    }
+    Versions { database, schema: schema.clone(), tags }
+}
+
+/// A stamp that changes with every write to a watched table.
+fn PageCache.data_version(cache: PageCache) -> str needs { sql.Db } fails { sql.Error } {
+    let every: Vec<str> = []
+    cache.versions()?.stamp(every)
+}
+
+/// Drops the stored pages that read `tag:<tag>`, and those that name no tables:
+/// for data from outside the database, or written without it. A page declares
+/// it with `.{ reads: ["tag:weather"] }`; this is `purge("weather")`.
+pub fn purge(tag: str) needs { sql.Db } fails { sql.Error } {
+    let name = "tag:$tag"
+    if on_postgres() {
+        let seen = watched_tables()?
+        if seen.unfinished() { watch_postgres_tables()? }
+        let _ = sql"INSERT INTO marrow_versions AS v (tag, slot, version) VALUES ($name, 0, 1) ON CONFLICT (tag, slot) DO UPDATE SET version = v.version + 1".exec()?
+        return
+    }
+    if unwatched()? > 0 { watch_tables()? }
+    let _ = sql"INSERT INTO marrow_versions(tag, version) VALUES ($name, 1) ON CONFLICT(tag) DO UPDATE SET version = version + 1".exec()?
+}
+
+/// Refuses a route that says it reads something that is not counted: a
+/// misspelt table, or one of those left out. `serve` asks before listening.
+pub fn check_page_reads(r: Routes) needs { sql.Db } fails { sql.Error, BuildRefused } {
+    let cache = PageCache.new()
+    defer { PageCache.close(move cache) }
+    let versions: Option<Versions> = .None
+    for route in r.list {
+        if (route.kind != .Data && route.kind != .SharedPart) || route.reads.is_empty() { continue }
+        if versions is .None { versions = .Some(cache.versions()?) }
+        let .Some(known) = versions else { return }
+        for read in route.reads {
+            let tag = read_tag(read)
+            if tag.starts_with("tag:") || known.version(tag) is .Some(_) { continue }
+            fail BuildRefused { reason: "${route.name} reads `$read`, which is not a table whose writes are counted" }
+        }
+    }
+}
+
+@derive(sql.Row)
+struct TableName {
+    name: str
+}
+
+/// How many tables still lack their three triggers. The version table counts as
+/// one while it is missing, or is the one an earlier version made, and so does a
+/// trigger on `cache`, which an earlier version watched.
 fn unwatched() -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"SELECT (SELECT COUNT(*) FROM sqlite_master t WHERE t.type = 'table' AND t.sql NOT LIKE 'CREATE VIRTUAL%' AND t.name NOT LIKE 'sqlite^_%' ESCAPE '^' AND t.name NOT IN ('marrow_versions', 'schema_migrations', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs', 'api_tokens', 'broadcasts') AND (SELECT COUNT(*) FROM sqlite_master g WHERE g.type = 'trigger' AND g.tbl_name = t.name AND g.name LIKE 'marrow^_v^_%' ESCAPE '^') < 3) + (SELECT COUNT(*) = 0 FROM sqlite_master WHERE type = 'table' AND name = 'marrow_versions')".scalar<i64>()?
+    sql"SELECT (SELECT COUNT(*) FROM sqlite_master t WHERE t.type = 'table' AND t.sql NOT LIKE 'CREATE VIRTUAL%' AND t.name NOT LIKE 'sqlite^_%' ESCAPE '^' AND t.name NOT IN ('marrow_versions', 'schema_migrations', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs', 'api_tokens', 'broadcasts', 'cache') AND (SELECT COUNT(*) FROM sqlite_master g WHERE g.type = 'trigger' AND g.tbl_name = t.name AND g.name LIKE 'marrow^_v^_%' ESCAPE '^') < 3) + (SELECT COUNT(*) = 0 FROM sqlite_master WHERE type = 'table' AND name = 'marrow_versions' AND sql LIKE '%(tag TEXT%') + (SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'cache' AND name LIKE 'marrow^_v^_%' ESCAPE '^')".scalar<i64>()?
 }
 
 /// Removes the triggers that count writes; the page caches put them back on
@@ -203,26 +478,33 @@ fn drop_triggers(triggers: Vec<TableName>) needs { sql.Db } fails { sql.Error } 
 
 /// Safe to run from several processes at once: every step may be repeated.
 fn watch_tables() needs { sql.Db } fails { sql.Error } {
-    sql.Db.exec_script("CREATE TABLE IF NOT EXISTS marrow_versions(version INTEGER NOT NULL); INSERT INTO marrow_versions(version) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM marrow_versions)")?
+    // An earlier version counted everything in one number.
+    if sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'marrow_versions' AND sql LIKE '%(tag TEXT%'".scalar<i64>()? == 0 {
+        unwatch()?
+        sql.Db.exec_script("DROP TABLE IF EXISTS marrow_versions")?
+    }
+    sql.Db.exec_script("CREATE TABLE IF NOT EXISTS marrow_versions(tag TEXT PRIMARY KEY, version INTEGER NOT NULL); INSERT OR IGNORE INTO marrow_versions(tag, version) VALUES('@db', abs(random() / 2))")?
     // A renamed table keeps its triggers under the old name, which would stop a
     // new table of that name from getting its own.
-    let stale = sql"SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'marrow^_v^_%' ESCAPE '^' AND name NOT IN ('marrow_v_' || tbl_name || '_INSERT', 'marrow_v_' || tbl_name || '_UPDATE', 'marrow_v_' || tbl_name || '_DELETE')".query_as<TableName>()?
+    let stale = sql"SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'marrow^_v^_%' ESCAPE '^' AND (tbl_name = 'cache' OR name NOT IN ('marrow_v_' || tbl_name || '_INSERT', 'marrow_v_' || tbl_name || '_UPDATE', 'marrow_v_' || tbl_name || '_DELETE'))".query_as<TableName>()?
     drop_triggers(stale)?
-    let tables = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%' AND name NOT LIKE 'sqlite^_%' ESCAPE '^' AND name NOT IN ('marrow_versions', 'schema_migrations', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs', 'api_tokens', 'broadcasts')".query_as<TableName>()?
+    let tables = sql"SELECT name FROM sqlite_master t WHERE t.type = 'table' AND t.sql NOT LIKE 'CREATE VIRTUAL%' AND t.name NOT LIKE 'sqlite^_%' ESCAPE '^' AND t.name NOT IN ('marrow_versions', 'schema_migrations', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs', 'api_tokens', 'broadcasts', 'cache') AND (SELECT COUNT(*) FROM sqlite_master g WHERE g.type = 'trigger' AND g.tbl_name = t.name AND g.name LIKE 'marrow^_v^_%' ESCAPE '^') < 3".query_as<TableName>()?
     for table in tables {
         let quoted = table.name.replace("\"", "\"\"")
+        let tag = std.text.lower(table.name)
+        let literal = tag.replace("'", "''")
         for event in ["INSERT", "UPDATE", "DELETE"] {
-            sql.Db.exec_script("CREATE TRIGGER IF NOT EXISTS \"marrow_v_${quoted}_$event\" AFTER $event ON \"$quoted\" BEGIN UPDATE marrow_versions SET version = version + 1; END")?
+            sql.Db.exec_script("CREATE TRIGGER IF NOT EXISTS \"marrow_v_${quoted}_$event\" AFTER $event ON \"$quoted\" BEGIN UPDATE marrow_versions SET version = version + 1 WHERE tag = '$literal'; END")?
         }
+        // Counts what was written before the triggers were there.
+        let _ = sql"INSERT INTO marrow_versions(tag, version) VALUES ($tag, 1) ON CONFLICT(tag) DO UPDATE SET version = version + 1".exec()?
     }
-    // Whatever was written before the triggers were there.
-    let _ = sql"UPDATE marrow_versions SET version = version + 1".exec()?
 }
 
 // PostgreSQL has no schema version and many writers at once, so it counts
 // differently. Each connection raises a row of its own, which no other writer
-// waits for, and the version is the sum of the rows. A row is seen when its
-// write commits, never before, unlike a sequence.
+// waits for, and a table's version is the sum of its rows. A row is seen when
+// its write commits, never before, unlike a sequence.
 
 @derive(Copy, sql.Row)
 struct Watched {
@@ -230,27 +512,37 @@ struct Watched {
     missing: i64
     /// Changes when a table is made or dropped.
     tables: i64
+    /// 1 when the version table is this version's.
+    shaped: i64
+    /// A trigger an earlier version put on `cache`.
+    stray: i64
 }
+
+fn Watched.unfinished(w: Watched) -> bool { w.missing > 0 || w.shaped == 0 || w.stray > 0 }
 
 fn watched_tables() -> Watched needs { sql.Db } fails { sql.Error } {
-    sql"SELECT COUNT(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = c.oid AND g.tgname = 'marrow_v')) AS missing, CAST(COALESCE(SUM(CAST(c.oid AS BIGINT)), 0) AS BIGINT) AS tables FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND NOT c.relispartition AND c.relname NOT IN ('marrow_versions', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs', 'api_tokens', 'broadcasts')".query_one<Watched>()?
+    sql"SELECT COUNT(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = c.oid AND g.tgname = 'marrow_v')) AS missing, CAST(COALESCE(SUM(CAST(c.oid AS BIGINT)), 0) AS BIGINT) AS tables, (SELECT COUNT(*) FROM pg_attribute a WHERE a.attrelid = to_regclass('marrow_versions') AND a.attname = 'tag') AS shaped, (SELECT COUNT(*) FROM pg_trigger s WHERE s.tgrelid = to_regclass('cache') AND s.tgname = 'marrow_v') AS stray FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND NOT c.relispartition AND c.relname NOT IN ('marrow_versions', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs', 'api_tokens', 'broadcasts', 'cache')".query_one<Watched>()?
 }
 
-/// Unlike on SQLite, `schema_migrations` is watched, so that a migration that
-/// only alters a table changes the version too.
-fn postgres_data_version() -> str needs { sql.Db } fails { sql.Error } {
+/// Unlike on SQLite, `schema_migrations` is watched and counts as part of the
+/// schema, so that a migration that only alters a table changes every stamp.
+fn postgres_versions() -> Versions needs { sql.Db } fails { sql.Error } {
     let seen = watched_tables()?
-    if seen.missing > 0 {
+    if seen.unfinished() {
         watch_postgres_tables()?
         seen = watched_tables()?
     }
-    let count = sql"SELECT CAST(COALESCE(SUM(version), 0) AS BIGINT) FROM marrow_versions".scalar<i64>()?
-    "${seen.tables}:$count"
+    let rows = sql"SELECT tag, CAST(SUM(version) AS BIGINT) AS version FROM marrow_versions GROUP BY tag".query_as<TagCount>()?
+    let versions = versions_from("${seen.tables}", rows)
+    let migrated = versions.version("schema_migrations") ?? 0
+    versions.schema.push(".$migrated")
+    versions
 }
 
 @derive(sql.Row)
 struct Qualified {
     name: str
+    tag: str
 }
 
 /// Puts the triggers on, in one transaction. Servers doing it at once take
@@ -263,12 +555,26 @@ fn watch_postgres_tables() needs { sql.Db } fails { sql.Error } {
 
 fn add_postgres_triggers() needs { sql.Db } fails { sql.Error } {
     lock_for_transaction("page-cache")?
-    let _ = sql"CREATE TABLE IF NOT EXISTS marrow_versions(slot INTEGER PRIMARY KEY, version INTEGER NOT NULL)".exec()?
-    let _ = sql"CREATE OR REPLACE FUNCTION marrow_bump() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO marrow_versions AS v (slot, version) VALUES (pg_backend_pid() % 4096, 1) ON CONFLICT (slot) DO UPDATE SET version = v.version + 1; RETURN NULL; END'".exec()?
-    let tables = sql"SELECT quote_ident(c.relname) AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND NOT c.relispartition AND c.relname NOT IN ('marrow_versions', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs', 'api_tokens', 'broadcasts') AND NOT EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = c.oid AND g.tgname = 'marrow_v')".query_as<Qualified>()?
+    let seen = watched_tables()?
+    // An earlier version counted everything in one number, and the cache too.
+    if seen.shaped == 0 { let _ = sql"DROP TABLE IF EXISTS marrow_versions".exec()? }
+    if seen.stray > 0 { let _ = sql"DROP TRIGGER marrow_v ON cache".exec()? }
+    let _ = sql"CREATE TABLE IF NOT EXISTS marrow_versions(tag TEXT NOT NULL, slot INTEGER NOT NULL, version BIGINT NOT NULL, PRIMARY KEY (tag, slot))".exec()?
+    let _ = sql"INSERT INTO marrow_versions(tag, slot, version) VALUES ('@db', 0, CAST(floor(random() * 1000000000000000) AS BIGINT)) ON CONFLICT DO NOTHING".exec()?
+    let _ = sql"CREATE OR REPLACE FUNCTION marrow_bump() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO marrow_versions AS v (tag, slot, version) VALUES (lower(TG_TABLE_NAME), pg_backend_pid() % 4096, 1) ON CONFLICT (tag, slot) DO UPDATE SET version = v.version + 1; RETURN NULL; END'".exec()?
+    // A table that has its trigger but lost its count (the version table was
+    // made anew) gets one, so that it can be named.
+    let tables = sql"SELECT quote_ident(c.relname) AS name, lower(c.relname) AS tag FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND NOT c.relispartition AND c.relname NOT IN ('marrow_versions', 'login_attempts', 'rate_hits', 'user_sessions', 'jobs', 'api_tokens', 'broadcasts', 'cache')".query_as<Qualified>()?
     for table in tables {
+        let name = table.name.clone()
+        if sql"SELECT COUNT(*) FROM pg_trigger WHERE tgrelid = to_regclass($name) AND tgname = 'marrow_v'".scalar<i64>()? > 0 {
+            let tag = table.tag.clone()
+            let _ = sql"INSERT INTO marrow_versions(tag, slot, version) VALUES ($tag, -1, 0) ON CONFLICT DO NOTHING".exec()?
+            continue
+        }
         let _ = sql.frag("CREATE TRIGGER marrow_v AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON ${table.name} FOR EACH STATEMENT EXECUTE FUNCTION marrow_bump()").exec()?
+        // Counts what was written before the trigger was there.
+        let tag = table.tag.clone()
+        let _ = sql"INSERT INTO marrow_versions AS v (tag, slot, version) VALUES ($tag, -1, 1) ON CONFLICT (tag, slot) DO UPDATE SET version = v.version + 1".exec()?
     }
-    // Whatever was written before the triggers were there.
-    let _ = sql"INSERT INTO marrow_versions AS v (slot, version) VALUES (-1, 1) ON CONFLICT (slot) DO UPDATE SET version = v.version + 1".exec()?
 }
