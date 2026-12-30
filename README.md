@@ -701,6 +701,8 @@ The request's log line shows what was sent: 200 for a stream that opened, or the
 
 ### WebSockets and Laravel Echo
 
+An app without accounts need not register the sign-in pages to broadcast: register `marrow.broadcast_routes(mut b)?` in place of `marrow.auth_routes`, and in `handle`, after the session and CSRF checks, `if marrow.broadcast_response(req) is .Some(answer)` answers with it. [examples/emoji-grid/app.blood](examples/emoji-grid/app.blood) does this.
+
 `serve_broadcasting` also speaks the Pusher protocol, as Reverb does, so Laravel Echo and pusher-js work. There is no separate server, and the key is always `marrow`:
 
 ```js
@@ -2235,7 +2237,7 @@ let result = marrow.Process.new("git", ["log", "-1"]).in_dir(repo).timeout(30).r
 `with_header`, `with_token`, `with_basic_auth` and `accept_json` set a header, replacing one of the same name.
 
 - `marrow.Http` returns Blood's `http.ClientResponse` (`is_ok`, `text`, `json<T>`, `header`, `filter_status_ok`). It times out after 30 seconds and retries only methods safe to repeat unless told otherwise. It follows redirects: to another scheme, host or port only a GET or HEAD goes on, without your headers or body, and another method gets the 3xx answer back. A full address ignores `base_url` but is still sent your token, so never pass one a visitor chose. No pools or response streaming; use `http.Client` itself for those.
-- `attach(field, bytes, filename, content_type)` sends files as `multipart/form-data`, with the fields of `form`: `marrow.Http.new().attach("photo", std.sys.Fs.read(path)?, "me.png", "image/png").post(url)?`. A `json` or `body` set as well is not sent.
+- `attach(field, bytes, filename, content_type)` sends files as `multipart/form-data`, with the fields of `form`: `marrow.Http.new().attach("photo", std.sys.Fs.read(path)?, "me.png", "image/png").post(url)?`. `form`, `json` and `body` each replace what an earlier one set, so calling `form` again drops its fields. A `json` or `body` set with `attach` is not sent.
 - Calls need `http.Client` and `std.sys.Clock`. New apps provide the client at their root (earlier ones add it): `provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live }`. `http.Client.Live` refuses `http://` and private addresses; for a service on your own network use `http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })`, and never for addresses users supply.
 - `marrow.Process` passes each argument as it is, with no shell. It stops a program after 60 seconds. `environment(pairs)` replaces the whole environment; without it the program inherits yours, secrets included. No input pipe, pools or background processes.
 

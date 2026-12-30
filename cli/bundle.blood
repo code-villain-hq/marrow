@@ -2799,9 +2799,7 @@ pub fn auth_table() -> Routes {
     r.post("account.destroy", "/account/delete", AUTH + 30)
     r.post("two-factor.recovery-codes", "/two-factor/recovery-codes", AUTH + 31)
     r.delete("api.tokens.current", "/api/tokens/current", AUTH + 32)
-    r.get("broadcasting", "/broadcasting", AUTH + 33)
-    r.get("broadcasting.socket", "/broadcasting/app/{key}", AUTH + 34)
-    r.post("broadcasting.auth", "/broadcasting/auth", AUTH + 35)
+    add_broadcast_routes(mut r)
     r
 }
 
@@ -2855,10 +2853,7 @@ fn log_failure(config: SessionConfig, why: str) needs { std.sys.Stdio } {
 
 fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError, std.Malformed } {
     let route = req.route_id()
-    // Only `serve_broadcasting` turns these into a stream, a socket or a
-    // channel's signature. An app's error pages replace a 403 or 404, so the
-    // answer is neither.
-    if route >= AUTH + 33 && route <= AUTH + 35 { return .Some(http.Response.empty(501).with_header(BROADCAST_MARK, "ready")) }
+    if broadcast_response(req) is .Some(answer) { return .Some(answer) }
     if route == AUTH { return .Some(register_form(mut session, config)) }
     if route == AUTH + 1 {
         if client_limited(req, config, "register", CLIENT_REGISTERS)? { return .Some(too_many_attempts(session)) }
@@ -5534,6 +5529,38 @@ const MAX_MEMBER_BYTES: u64 = 2048
 /// Marks the answer to a stream that the app's middleware let by.
 const BROADCAST_MARK: str = "x-marrow-broadcasting"
 
+const BROADCAST_STREAM_ROUTE: u32 = AUTH + 33
+const BROADCAST_SOCKET_ROUTE: u32 = AUTH + 34
+const BROADCAST_AUTH_ROUTE: u32 = AUTH + 35
+
+/// Registers `GET /broadcasting`, `GET /broadcasting/app/{key}` and
+/// `POST /broadcasting/auth` without the sign-in pages, for an app that
+/// broadcasts and has no accounts of its own. `auth_routes` already has them,
+/// so call one or the other. Answer them with `broadcast_response`.
+pub fn broadcast_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let r = Routes.new()
+    add_broadcast_routes(mut r)
+    r.register(mut b)?
+}
+
+fn add_broadcast_routes(mut r: Routes) {
+    r.get("broadcasting", "/broadcasting", BROADCAST_STREAM_ROUTE)
+    r.get("broadcasting.socket", "/broadcasting/app/{key}", BROADCAST_SOCKET_ROUTE)
+    r.post("broadcasting.auth", "/broadcasting/auth", BROADCAST_AUTH_ROUTE)
+}
+
+/// What a broadcasting route answers once the request is let by, or `.None`
+/// for another route. Run the session and CSRF checks first, as `auth` expects.
+/// Only `serve_broadcasting` turns this into a stream, a socket or a channel's
+/// signature. An app's error pages replace a 403 or 404, so it is neither.
+///
+///     if marrow.broadcast_response(req) is .Some(answer) { return answer }
+pub fn broadcast_response(req: http.Request) -> Option<http.Response> {
+    let route = req.route_id()
+    if route < BROADCAST_STREAM_ROUTE || route > BROADCAST_AUTH_ROUTE { return .None }
+    .Some(http.Response.empty(501).with_header(BROADCAST_MARK, "ready"))
+}
+
 /// A broadcast was refused: its channel or event name is not plain, or its
 /// data is longer than `MAX_BROADCAST_BYTES`.
 @derive(Copy, Show)
@@ -7453,8 +7480,9 @@ fn ipv6_address(text: str) -> str {
 
 /// The network a visitor asks from: an IPv4 address, or the /64 of an IPv6
 /// one, which one machine usually has to itself. Empty when visitors cannot be
-/// told apart.
-fn client_network(req: http.Request, config: SessionConfig) -> str {
+/// told apart, which is without a trusted proxy (`trust_proxy`). A limit keyed
+/// on it holds however often the visitor drops their cookie.
+pub fn client_network(req: http.Request, config: SessionConfig) -> str {
     if !config.trust_proxy { return "" }
     match forwarded_for(req) {
         .Some(address) => network_of(address)
@@ -12437,8 +12465,23 @@ pub fn Http.without_redirecting(move h: Http) -> Http {
     h
 }
 
-/// A JSON body.
+/// Forgets the body set before. The content type that `form` or `body` gave
+/// goes with it.
+fn Http.without_body(move h: Http) -> Http {
+    h.fields = []
+    if h.kind != "form" && h.kind != "text" { return h }
+    let kept: Vec<(str, str)> = []
+    for pair in h.headers {
+        if !std.text.eq_ignore_ascii_case(pair.0, "content-type") { kept.push((pair.0.clone(), pair.1.clone())) }
+    }
+    h.headers = kept
+    h.kind = ""
+    h
+}
+
+/// A JSON body. It replaces one set before, by `form` too.
 pub fn Http.json(move h: Http, text: str) -> Http {
+    let h = h.without_body()
     h.kind = "json"
     h.text = text.clone()
     h
@@ -12446,14 +12489,15 @@ pub fn Http.json(move h: Http, text: str) -> Http {
 
 pub fn Http.json_value<T: std.Json>(move h: Http, value: T) -> Http { h.json(std.json.encode(value)) }
 
-/// A body sent as it is, with its content type.
+/// A body sent as it is, with its content type. It replaces one set before.
 pub fn Http.body(move h: Http, content_type: str, text: str) -> Http {
+    let h = h.without_body()
     h.kind = "text"
     h.text = text.clone()
     h.with_header("content-type", content_type)
 }
 
-/// An `application/x-www-form-urlencoded` body.
+/// An `application/x-www-form-urlencoded` body. It replaces one set before.
 pub fn Http.form(move h: Http, fields: [(str, str)]) -> Http {
     let text = ""
     for pair in fields {
@@ -12462,8 +12506,8 @@ pub fn Http.form(move h: Http, fields: [(str, str)]) -> Http {
         text.push("=")
         std.enc.push_percent(mut text, pair.1, .Form)
     }
-    for pair in fields { h.fields.push((pair.0.clone(), pair.1.clone())) }
     let formed = h.body("application/x-www-form-urlencoded", text)
+    for pair in fields { formed.fields.push((pair.0.clone(), pair.1.clone())) }
     formed.kind = "form"
     formed
 }
