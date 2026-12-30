@@ -1060,7 +1060,7 @@ fn post_id(key: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
 
 Apps made earlier add `http/abilities.blood` as in `starter/`, and the `can:` branch in `http/middleware/app.blood`; `role:` needs neither, and a `role:` branch of your own still comes first.
 
-**Shared pages and policies.** A generated model also has `open()`, true at first: every guest may see every record, so its list and record pages are built once and shared. **When `can_view` refuses anyone, make `open()` return false.** The pages are then built for each visitor, sent `private, no-store`, and filtered by `can_view`; the list is filtered before it is split into pages, which reads every matching record, so for large tables put the rule into the model's `count` and `page` too. If you forget, nothing leaks into a shared page, because a shared page is built as a guest and leaves out what a guest may not see; but its owner cannot see it there either, and the page count still includes it.
+**Shared pages and policies.** A generated model also has `open()`, true at first: every guest may see every record, so its list and record pages are built once and shared. **When `can_view` refuses anyone, make `open()` return false.** The pages are then built for each visitor, sent `private, no-store`, and filtered by `can_view`; the list is filtered before it is split into pages, which reads every matching record, so for large tables put the rule into the model's `count` and `page` too. If you forget, nothing leaks into a shared page, because a shared page is built as a guest and leaves out what a guest may not see; but its owner cannot see it there either, and the page count still includes it. A record page that lists another resource (a book and its orders) is shared only while that resource is `open()` too, so returning false there is enough for owners to see their list.
 
 **A parent's page is shared by the parent's `open()`, not the child's.** While it is shared, its child list is the guest's, so children only their owner may see are missing there, even for the owner, and the list can look empty. Make the parent's `open()` return false too.
 
@@ -1683,7 +1683,7 @@ marrow make:resource event title:string venue:references:nullable done:boolean d
 - `api` also adds a JSON API at `/api/<names>`: `GET` and `POST` on the list, `GET`, `PUT` and `DELETE` on one record, behind the `token` middleware, with the same validation and policies as the pages, and a test of it. `PUT` replaces the whole record. The API has no `deleted_at` or timestamp fields. Apps made earlier need a `// marrow:api` line in `routes/api.blood`, above its final 404.
 - Times are UTC, stored as `YYYY-MM-DD HH:MM:SS`; the form says so and does not convert from the visitor's time zone.
 - With `timestamps`, `update` moves `updated_at` and leaves `created_at` alone, whatever the struct holds. (This changed: new models have no `revise`, and older ones keep theirs.)
-- A boolean cannot be nullable or unique, and SQL keywords such as `order` or `on` cannot name columns. A default may not contain quotes, backslashes, `$`, braces, `;`, `?` or `__`.
+- A boolean cannot be nullable or unique, and SQL keywords such as `order` or `on` cannot name columns, and neither can `html` or `marrow` in `make:resource`, whose views call those modules. A default may not contain quotes, backslashes, `$`, braces, `;`, `?` or `__`.
 
 ### File and image columns
 
