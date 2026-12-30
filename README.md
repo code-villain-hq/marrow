@@ -338,9 +338,11 @@ r.without_middleware("admin.status", "auth")                         // after th
 
 **Global middleware** is in `http/middleware/app.blood`: add names to `global()`, and handle them in `run_global` and, for the response, `after_global`. They run on every request, public pages, the API, sign-in, files and 404s included, but not on CORS preflights under `/api/`, which are answered first. There is no session yet; put anything about who is asking on a route or group. An app made earlier needs `through_global` from `starter/app.blood`.
 
+**Sign-in for the whole app.** Call `r.require_sign_in()` in `table()` of `routes/web.blood`. Everything then needs sign-in, `/_token`, `/_account`, files, `/up` and the 404 page too: a guest is redirected to `/login`, or gets a 401 as JSON when asking for it and under `/api/`. Open are only sign-up, sign-in, password reset, two-factor, `POST /api/tokens`, `/app.css`, `/marrow.js`, `/robots.txt`, `/favicon.ico` and `/build/assets/` (Vite), and what you name: `r.require_sign_in(["/up", "/docs/*"])`. Name the other files your sign-in pages load, webhooks, signed links and routes behind a guard of your own. Under `/api/`, a route with `token`, `stateful`, `auth.basic`, `auth` or `scope:` judges for itself; any other needs a bearer token. No response of a closed app may be kept by a shared cache. `tests/access_tests.blood` asks for every route as a guest. An app made earlier needs the `sign_in_wall` and `behind_wall` lines of `through_global` in `starter/app.blood`; without them `require_sign_in` does nothing.
+
 ### Listing routes
 
-`marrow route:list` prints every route, the sign-in ones included. `-v` adds each route's middleware, `--json` prints JSON, and `--path=`, `--name=` and `--method=` filter. There are no handler names to show. The middleware listed is what the table declares; the sign-in routes check who is asking themselves.
+`marrow route:list` prints every route, the sign-in ones, `/_token` and `/_account` included. `-v` adds each route's middleware, `--json` prints JSON, and `--path=`, `--name=` and `--method=` filter. There are no handler names to show. The middleware listed is what the table declares; the sign-in routes check who is asking themselves.
 
 ### Absolute and signed URLs
 
@@ -379,7 +381,7 @@ HTML forms send only GET and POST. Add `marrow.method_field("DELETE")` (or `"PUT
 ### Redirects
 
 - `marrow.redirect_back(req, "/posts")` returns to the page the browser came from, when its `Referer` is on this site, and to the fallback otherwise.
-- A guest refused by `auth`, `admin` or `verified` on a GET is returned to that page after signing in or registering. In your own handlers use `session.intend(marrow.current_path(req))` and `marrow.redirect(session.take_intended("/"))`.
+- A guest refused by `auth`, `admin` or `verified` on a GET is returned to that page after signing in or registering. Only a page the browser went to is remembered: not an icon, image or script it loads, a script's request or a prefetch (`session.remember_page(req)`). In your own handlers use `session.intend(marrow.current_path(req))` and `marrow.redirect(session.take_intended("/"))`.
 - A guest who opens a mailed verification link signs in, comes back to it, and verifying then returns to the page `verified` had refused.
 - Both follow only paths on this site: one leading `/`, no backslash, space or control character. `marrow.local_path` is that check, for any address you take from a request.
 - Sign-in's own paths (`/login`, `/register`, `/logout`) are fixed and not in the table.
