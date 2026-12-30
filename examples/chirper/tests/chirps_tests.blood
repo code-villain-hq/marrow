@@ -1,0 +1,103 @@
+namespace app
+
+fn chirpers() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO users(id, name, email, password, role) VALUES(1, 'Ada', 'ada@example.com', '', 'user'), (2, 'Bob', 'bob@example.com', '', 'user'), (3, 'Cleo', 'cleo@example.com', '', 'user')".exec()?
+}
+
+test "guests see no chirps and can post none" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        for answer in [http.call(.Get, "/chirps"), http.call(.Post, "/chirps", marrow.guest_headers(), "_token=t&message=hi")] {
+            assert answer.header("Location") is .Some(to) && to == "/login"
+        }
+        assert marrow.database_count("chirps")? == 0
+    }
+}
+
+test "a new visitor signs up and posts, and the feed shows the newest first" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        let signed_up = marrow.client()
+            .field("name", "Ada")
+            .field("email", "ada@example.com")
+            .field("password", "a long test passphrase")
+            .field("password_confirmation", "a long test passphrase")
+            .post("/register")
+        let _ = signed_up.assert_redirect_to("/")
+        for message in ["first chirp", "second chirp"] {
+            let _ = marrow.client().with_cookies_from(signed_up).field("message", message).post("/chirps").assert_redirect_to("/chirps")
+        }
+        let _ = marrow.client().with_cookies_from(signed_up).get("/chirps")
+            .assert_ok()
+            .assert_see("Ada")
+            .assert_see_in_order(["second chirp", "first chirp"])
+    }
+}
+
+test "only the writer may edit or delete a chirp" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        chirpers()?
+        let _ = marrow.client().acting_as(1).field("message", "tea is ready").post("/chirps").assert_redirect_to("/chirps")
+
+        let _ = marrow.client().acting_as(2).get("/chirps")
+            .assert_see("tea is ready")
+            .assert_dont_see("/chirps/1/edit")
+            .assert_dont_see("/chirps/1/delete")
+        let _ = marrow.client().acting_as(2).get("/chirps/1/edit").assert_forbidden()
+        let _ = marrow.client().acting_as(2).field("message", "mine now").post("/chirps/1").assert_forbidden()
+        let _ = marrow.client().acting_as(2).post("/chirps/1/delete").assert_forbidden()
+        assert marrow.database_has("chirps", [("message", sql.text("tea is ready"))])?
+
+        let _ = marrow.client().acting_as(1).get("/chirps").assert_see("/chirps/1/edit").assert_see("/chirps/1/delete")
+        let _ = marrow.client().acting_as(1).get("/chirps/1/edit").assert_ok().assert_see("tea is ready")
+        let _ = marrow.client().acting_as(1).field("message", "coffee, actually").post("/chirps/1").assert_redirect_to("/chirps")
+        assert marrow.database_has("chirps", [("message", sql.text("coffee, actually"))])?
+        let _ = marrow.client().acting_as(1).post("/chirps/1/delete").assert_redirect_to("/chirps")
+        assert marrow.database_count("chirps")? == 0
+    }
+}
+
+test "an empty or over-long chirp is refused and nothing is queued" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        chirpers()?
+        let long = ""
+        for _i in 0..256 { long.push("x") }
+        for message in ["", "   ", long] {
+            let _ = marrow.client().acting_as(1).field("message", message).post("/chirps").assert_redirect_to("/chirps").assert_invalid(["message"])
+        }
+        assert marrow.database_count("chirps")? == 0
+        marrow.assert_nothing_pushed()?
+    }
+}
+
+test "everyone but the writer is mailed about a new chirp" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        chirpers()?
+        let _ = marrow.client().acting_as(1).field("message", "<b>hello</b>").post("/chirps").assert_redirect_to("/chirps")
+        // `assert_dont_see` also looks for the escaped text, so ask the body itself.
+        let feed = marrow.body_text(http.call(.Get, "/chirps", marrow.acting_as(2)))
+        assert feed.contains("&lt;b&gt;hello") && !feed.contains("<b>hello")
+        marrow.assert_pushed_with("notify_others", "1")?
+
+        marrow.run_job("notify_others", { job => jobs.handle(job) })?.assert_succeeded()
+        // No mail server is set, so the job prints the mail; nothing is left queued.
+        marrow.assert_mail_sent_times(2, "", "New chirp from Ada")
+        marrow.assert_mail_sent("bob@example.com")
+        marrow.assert_mail_sent("cleo@example.com")
+        marrow.assert_mail_not_sent("ada@example.com")
+        marrow.assert_mail_not_queued()?
+    }
+}
+
+test "the feed is split into pages" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        chirpers()?
+        let _ = models.Chirp.factory(21, 1)?
+        let _ = marrow.client().acting_as(1).get("/chirps").assert_see("?page=2")
+        let _ = marrow.client().acting_as(1).get("/chirps?page=2").assert_see("?page=1")
+    }
+}
