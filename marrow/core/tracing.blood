@@ -8,7 +8,7 @@ namespace marrow
 // With `OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._TRACES_ENDPOINT`) the same lines
 // are also posted there over OTLP/HTTP with JSON, never by the request itself:
 // the file holds them until `export_telemetry` sends them, so a collector that
-// is down slows nothing. Syslog lines wait and are sent the same way.
+// is down slows nothing. Syslog and webhook lines wait and are sent the same way.
 
 /// Where a request is in a trace.
 pub struct TraceRef {
@@ -450,8 +450,91 @@ fn export_syslog(log: LogOptions, until: u64) needs { std.sys.Net, std.sys.Clock
     release_claims(claims)
 }
 
-/// Sends what is waiting for the network: syslog lines and spans. Does nothing
-/// without `LOG_SYSLOG_ADDR` or a collector. A call ends within about 5 s and
+/// The most lines in one post to the webhook, and the most of each.
+const WEBHOOK_BATCH: u64 = 20
+const WEBHOOK_LINE: u64 = 2000
+
+/// The request body for `lines`. `<`, `>` and `&` are escaped as Slack asks, so
+/// that what a visitor put in an error cannot mention anyone or make a link.
+fn webhook_body(service: str, lines: [str]) -> str {
+    let text = ""
+    for line in lines {
+        if !text.is_empty() { text.push("\n") }
+        text.push("[$service] ${clipped(line, WEBHOOK_LINE)}")
+    }
+    let escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    "{\"text\":${std.json.encode(escaped)}}"
+}
+
+fn post_webhook(log: LogOptions, body: str) -> Exported needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
+    let plain = log.webhook_listed && !std.text.ascii_lower_str(log.webhook_url).starts_with("https://")
+    provide { http.DnsLookup } {
+        // As any outgoing request: public HTTPS only, unless HTTP_ALLOW lists it.
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: plain, allow_private_ips: log.webhook_listed }) } {
+            try {
+                let request = http.ClientRequest.new(.Post, log.webhook_url).with_text_body(body)
+                let _ = request.headers.remove("content-type")
+                let _ = try request.headers.append("content-type", "application/json")
+                request = request.with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 2000, total_ms: 2000, idle_ms: 2000 })
+                let status = http.Client.execute(request)?.status
+                if status < 300 { Exported.Sent } else if status == 401 || status == 403 { Exported.Denied } else if status == 429 || status >= 500 { Exported.Unsent } else { Exported.Refused }
+            } catch {
+                _ => Exported.Unsent
+            }
+        }
+    }
+}
+
+/// Posts the lines kept for the webhook, starting nothing after `until`. What is
+/// not taken stays on disk for the next call. Its address is never printed.
+fn export_webhook(log: LogOptions, until: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
+    if !log.webhook || log.webhook_url.is_empty() { return }
+    let claims: Vec<Claim> = []
+    try {
+        claims = claim_files(log.webhook_spool())?
+        let stopped = false
+        for claim in claims {
+            if stopped { break }
+            let .Some(lines) = spool_lines(claim.file) else { continue }
+            let at: u64 = 0
+            while at < lines.len() {
+                if std.sys.Clock.now() >= until {
+                    stopped = true
+                    break
+                }
+                let batch: Vec<str> = []
+                let next = at
+                while next < lines.len() && batch.len() < WEBHOOK_BATCH {
+                    batch.push(lines[next].clone())
+                    next += 1
+                }
+                match post_webhook(log, webhook_body(log.service, batch.view_of())) {
+                    .Sent => {}
+                    .Refused => { std.sys.Stdio.eprintln("the webhook refused ${batch.len()} log line(s)") }
+                    _ => {
+                        std.sys.Stdio.eprintln("cannot post to the log webhook: the lines are kept (check LOG_WEBHOOK_URL)")
+                        stopped = true
+                        break
+                    }
+                }
+                at = next
+            }
+            if at >= lines.len() {
+                std.sys.Fs.remove(claim.file)?
+            } else if at > 0 {
+                let rest: Vec<str> = []
+                for i in at..lines.len() { rest.push(lines[i].clone()) }
+                std.sys.Fs.write_atomic(claim.file, "${std.text.join(rest, "\n")}\n")?
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read the lines kept for the webhook") }
+    }
+    release_claims(claims)
+}
+
+/// Sends what is waiting for the network: syslog lines, webhook lines and spans.
+/// Does nothing without `LOG_SYSLOG_ADDR`, a webhook or a collector. A call ends within about 5 s and
 /// leaves the rest for the next one.
 pub fn export_telemetry(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
     export_within(log, EXPORT_BUDGET_NS)
@@ -460,6 +543,7 @@ pub fn export_telemetry(log: LogOptions) needs { std.sys.Net, std.sys.Clock, std
 fn export_within(log: LogOptions, budget_ns: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
     let until = std.sys.Clock.now() + budget_ns
     export_syslog(log, until)
+    export_webhook(log, until)
     export_spans(log, until)
 }
 
@@ -471,7 +555,7 @@ const SHIP_STEPS: u64 = 10
 /// Exports every two seconds until `stop` is set, then once more: the thread the
 /// server forks. It ends at once when nothing is to be sent anywhere.
 pub fn ship_telemetry(log: LogOptions, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
-    if log.trace_url.is_empty() && log.syslog_to.is_empty() { return }
+    if log.trace_url.is_empty() && log.syslog_to.is_empty() && !log.webhook { return }
     let steps: u64 = 0
     while !stop.load(std.sync.Ordering.SeqCst) {
         std.sys.Clock.sleep(std.time.Duration { ns: SHIP_STEP_NS })

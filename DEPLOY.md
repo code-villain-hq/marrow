@@ -28,6 +28,7 @@ Set these in the environment or in `.env` (never commit it):
 | `APP_ENV` | `production`, or leave it unset, which means the same. Do not copy your development `.env`, which says `local` |
 | `APP_KEY` | `serve` will not start without it. 32 or more random characters, kept the same across restarts. `./app key:generate` writes one to `.env`; `./app key:generate --show` only prints one, for a server that takes it from the environment. It encrypts sessions, two-factor secrets and your encrypted values, and signs links. To replace it, put the old one in `APP_PREVIOUS_KEYS` |
 | `APP_HTTPS` | whether the cookie is only sent over HTTPS. Unset, it is when `APP_URL` starts with `https://`; `false` turns it off |
+| `HSTS_MAX_AGE` | seconds browsers are to use only HTTPS; unset sends nothing. `HSTS_INCLUDE_SUBDOMAINS=true` covers subdomains. Start short |
 | `APP_TRUST_PROXY` | `true` once your proxy sets `X-Forwarded-For`, to limit sign-in, register and forgot-password by client address |
 | `APP_URL` | the address visitors use, for mailed links |
 | `APP_PORT` | the local port, 3000 unless set |
@@ -36,6 +37,7 @@ Set these in the environment or in `.env` (never commit it):
 | `MAIL_HOST`, `MAIL_PORT`, `MAIL_ENCRYPTION`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_FROM_ADDRESS`, `MAIL_FROM_NAME`, `MAIL_CA_FILE` | the mail server and sender, see [Sending mail](README.md#sending-mail). With mail on, `APP_KEY` is required by `serve` and `queue:work`; when replacing it, list the old one in `APP_PREVIOUS_KEYS` until queued mail has gone. Keep the password out of the repository. Outgoing TLS is 1.3 only |
 | `LOG_REQUESTS` | `false` if the proxy already logs requests |
 | `LOG_LEVEL`, `LOG_CHANNEL` | `info` and `stderr` suit a process manager that collects output; `daily` also writes files to `LOG_PATH` (`storage/logs`), kept `LOG_DAILY_DAYS` days |
+| `LOG_WEBHOOK_URL` | with `webhook` in `LOG_CHANNEL`, errors are posted there (Slack or Mattermost incoming webhook) |
 | `WEB_THREADS`, `DB_READERS`, `PASSWORD_HASHES`, `WEB_MAX_CONNECTIONS` and the time limits | see [Serving](README.md#serving) |
 
 ## Run

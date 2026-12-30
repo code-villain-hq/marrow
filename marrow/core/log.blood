@@ -1,13 +1,14 @@
 namespace marrow
 
 // Levelled logging, as in laravel/rust-framework: `LOG_LEVEL`, `LOG_CHANNEL`
-// (`stderr`, `daily`, `single`, `syslog`, or several), `LOG_FORMAT`, `LOG_PATH`
+// (`stderr`, `daily`, `single`, `syslog`, `webhook`, or several), `LOG_FORMAT`, `LOG_PATH`
 // and `LOG_DAILY_DAYS`, with `LOG_<CHANNEL>_LEVEL` for one channel.
 // `Logger` is a `std.Log`, so the app logs with `std.Log.info` and the like.
 // Every line is one line: control characters in what is logged become spaces.
 // With `LOG_SYSLOG_ADDR` (`ip:port`) the `syslog` channel keeps each line, as
 // an RFC 5424 datagram with secrets blanked, for `export_telemetry` to send
-// over UDP: see `core/tracing`. Logging itself never touches the network.
+// over UDP: see `core/tracing`. The `webhook` channel keeps errors the same way,
+// to be posted to `LOG_WEBHOOK_URL`. Logging itself never touches the network.
 
 /// The mode of a new log file: its owner only.
 const LOG_FILE_MODE: u32 = 384
@@ -19,6 +20,8 @@ const SINGLE_FILE: str = "app.log"
 const MAX_DATAGRAM_LINE: u64 = 8000
 /// Where datagrams wait to be sent, in the log folder.
 const SYSLOG_SPOOL: str = "syslog.spool"
+/// Where lines for the webhook wait.
+const WEBHOOK_SPOOL: str = "webhook.spool"
 /// Where spans wait to be exported when `TRACE_FILE` names no file.
 const SPOOL_FILE: str = "storage/traces/spans.jsonl"
 
@@ -40,6 +43,13 @@ pub struct LogOptions {
     pub syslog: bool = false
     /// The syslog server, `ip:port`, sent to over UDP; empty is stderr.
     pub syslog_to: str = ""
+    /// Post lines of `webhook_min` and above to `webhook_url`, as
+    /// `{"text": ..}`, which Slack and Mattermost incoming webhooks take.
+    pub webhook: bool = false
+    pub webhook_url: str = ""
+    pub webhook_min: std.log.Level = .Error
+    /// `HTTP_ALLOW` lists the webhook's origin, so it may be on your network.
+    pub webhook_listed: bool = false
     /// Keys blanked in whatever is sent over the network.
     pub secrets: Vec<str> = []
     /// A channel's own level, instead of `min`.
@@ -105,6 +115,8 @@ pub fn parse_log_options(level: str, channels: str, format: str, path: str, days
                 options.single = true
             } else if name == "syslog" {
                 options.syslog = true
+            } else if name == "webhook" {
+                options.webhook = true
             } else if !name.is_empty() {
                 fail std.Malformed { at: 0 }
             }
@@ -159,6 +171,7 @@ fn read_log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs, std.sys.Std
             std.Overflow { .. } => { fail bad_log_setting("LOG_SLOW_QUERIES_MS") }
         }
     }
+    if options.webhook { read_webhook(mut options)? }
     options.trace = setting("TRACE_FILE", "")
     options.service = setting("OTEL_SERVICE_NAME", "marrow")
     let server = setting("LOG_SYSLOG_ADDR", "")
@@ -168,9 +181,13 @@ fn read_log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs, std.sys.Std
             std.Malformed { .. } => { fail bad_log_setting("LOG_SYSLOG_ADDR") }
         }
         options.syslog_to = server
+    }
+    if !options.syslog_to.is_empty() || options.webhook {
         options.secrets = parse_keys(setting("APP_PREVIOUS_KEYS", ""))
         let key = setting("APP_KEY", "")
         if !key.is_empty() { options.secrets.push(key) }
+        // The webhook's address is a secret of its own.
+        if !options.webhook_url.is_empty() { options.secrets.push(options.webhook_url.clone()) }
     }
     options.trace_url = traces_url(setting("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", ""), setting("OTEL_EXPORTER_OTLP_ENDPOINT", ""))?
     if !options.trace_url.is_empty() {
@@ -184,6 +201,23 @@ fn read_log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs, std.sys.Std
         if options.trace.is_empty() { options.trace = SPOOL_FILE.clone() }
     }
     options
+}
+
+/// `LOG_WEBHOOK_URL` and `LOG_WEBHOOK_LEVEL`, for the `webhook` channel. The
+/// address must be `https://`, unless `HTTP_ALLOW` lists its origin, and is
+/// never printed.
+fn read_webhook(mut options: LogOptions) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
+    let url = setting("LOG_WEBHOOK_URL", "")
+    let allowed: Option<Vec<AllowedHost>> = try allowed_hosts_from(setting("HTTP_ALLOW", ""))
+    options.webhook_listed = listed_origin((allowed ?? []).view_of(), url) is .Some(_)
+    let parsed: Option<http.Url> = try http.parse_url(url)
+    let usable = match parsed {
+        .Some(to) => to.scheme is .Https || options.webhook_listed
+        .None => false
+    }
+    if !usable { fail bad_log_setting("LOG_WEBHOOK_URL") }
+    options.webhook_url = url
+    if level_setting("LOG_WEBHOOK_LEVEL")? is .Some(level) { options.webhook_min = level }
 }
 
 /// Says which setting stops the app, and gives the failure to stop it with.
@@ -219,6 +253,7 @@ pub fn LogOptions.wants(o: LogOptions, level: std.log.Level) -> bool {
         || (o.daily && takes(level, o.min, o.daily_min))
         || (o.single && takes(level, o.min, o.single_min))
         || (o.syslog && takes(level, o.min, o.syslog_min))
+        || (o.webhook && takes(level, o.webhook_min, .None))
 }
 
 /// `text` as part of one line: no newline or other control character, so what is
@@ -378,6 +413,19 @@ fn append_spool(options: LogOptions, datagram: str) needs { std.sys.Fs } fails {
     append_to(file, datagram)?
 }
 
+/// The file of lines not yet posted to the webhook.
+pub fn LogOptions.webhook_spool(o: LogOptions) -> str { "${o.path}/$WEBHOOK_SPOOL" }
+
+fn append_webhook(options: LogOptions, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let file = options.webhook_spool()
+    try {
+        if !std.sys.Fs.exists(file)? { std.sys.Fs.make_dir_all(options.path)? }
+        append_to(file, line)?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("cannot keep a line for the webhook in ${options.path}: $kind")
+    }
+}
+
 /// The syslog severity of a level.
 fn syslog_severity(level: std.log.Level) -> str {
     match level {
@@ -473,6 +521,10 @@ pub layer Logger(options: LogOptions, context: LogContext): std.Log needs { std.
         if !options.trace.is_empty() { shown.trace_id = trace_of(context.id, context.traceparent).trace_id }
         let wire = if options.syslog && !options.syslog_to.is_empty() { log_line(options.json, time, level, msg, fields, shown, .Some(options.secrets.clone())) } else { "" }
         write_log(options, level, log_line(options.json, time, level, msg, fields, shown), wire)
+        if options.webhook && takes(level, options.webhook_min, .None) {
+            let kept = log_line(false, time, level, msg, fields, shown, .Some(options.secrets.clone()))
+            append_webhook(options, for_network(options, kept))
+        }
     }
 
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }

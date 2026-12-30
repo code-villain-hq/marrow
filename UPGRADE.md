@@ -24,6 +24,14 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **Route table mistakes** need no edit. A table the server would refuse now also fails `./app build` and `marrow dev`, and `protect_reads` of a resource that is not mounted is refused where it was ignored: remove the line, or fix the name. `marrow dev` needs the rebuilt `marrow` command and the `route:list` branch in `main.blood` for this; without them the server still says why when it starts.
 
+**Catch a mistyped middleware name at start** (optional): add `pub fn names() -> Vec<str>` from `starter/http/middleware/app.blood` to `http/middleware/app.blood`, list in it every name of your own that `run` handles (`"tenant"` for `tenant:north`, those of packages included), and end `routes.table()` with `r.own_middleware(middleware.names())`. Without these an app works as before.
+
+**HSTS** (optional, off unless `HSTS_MAX_AGE` is set): in `serve_app` of `main.blood`, add `let hsts = marrow.hsts_setting()?` beside `allowed_hosts`, and `marrow.Hsts(hsts)` after `marrow.TrustHosts(..)` in its `provide`.
+
+**Errors to a webhook** (optional) needs no edit: set `LOG_CHANNEL=stderr,webhook` and `LOG_WEBHOOK_URL` (README, "Logging").
+
+**New default styles** for the built-in layout need no edit: pages fit a phone and follow the visitor's light or dark setting. `public/app.css` still comes after them. An `app.css` that sets light colours of its own should add `:root { color-scheme: light; }` (or set both text and background), or a visitor in dark mode gets a mix of the two.
+
 **Faster, smaller starts:** in `serve` of `main.blood`, pass `build: marrow.serving_identity()` in place of `marrow.build_identity()` (`build` keeps the latter), and put the `start_again` loop inside `if marrow.needs_wal_switch(path) { ... }`, as in a new app. Without these edits an app works as before.
 
 **A faster start on SQLite:** copy the `serve` lines of `main.blood` from `let path` through the opening of the pool with `readers` from a new app: a database that is already there is then migrated on the serving pool, not on one of its own that is closed again. Without the edit an app works as before.
@@ -35,6 +43,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 1. In `main.blood`: add `http.Client`, `http.HostLookup` to the `needs` of `serve_app` and `marrow.BadSetting` to its `fails`; read `let allowed = marrow.allowed_hosts()?` before `marrow.stop_signals()` and provide `marrow.AllowHosts(allowed)` with `App.Web(config)`; add `marrow.AllowHosts(marrow.allowed_hosts()?)` where `run_console` is provided.
 2. Add `http.Client` to the `needs`, and `http.ClientError` to the `fails`, of `dispatch` and `answer` in `routes/web.blood` and of `handle` (`needs` only), `dispatch` and `answer` in `routes/api.blood`; add `http.Client` to the `needs` of `App.Web`, `through_global` and `answer` in `app.blood`, and the `http.ClientError` arms to the `catch` in `app.blood` and `routes/api.blood`.
 3. In tests that provide `App.Web`, also provide `http.Client.Stub(http.ClientStubConfig.empty())`.
+
+For jobs, scheduled tasks, console commands and listeners, copy from a new app `jobs/handle.blood`'s `handle` and `run_named` (keeping your own jobs in `run_named`), `listen` and `listener_rows` of `events/listeners.blood`, `run_own` and `run_one_task` of `main.blood`, and add `http.Client` (with `std.sys.Clock`) to the `needs` the compiler then names, and `http.ClientError` to the `fails` of `commands.run` and `scheduled.run_task`. Tests that dispatch an event or run a command then also provide the stub.
 
 If you gave the server `http.Client.Reactor` with `allow_private_ips: true` to reach a service of your own, provide `http.Client.Live` again and list that service in `HTTP_ALLOW`.
 
