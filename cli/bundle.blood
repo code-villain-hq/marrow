@@ -2157,7 +2157,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         if client_limited(req, config, "register", CLIENT_REGISTERS)? { return .Some(too_many_attempts(session)) }
         return .Some(register(req, mut session, config)?)
     }
-    if route == AUTH + 2 { return .Some(login_form(mut session)) }
+    if route == AUTH + 2 { return .Some(login_form(mut session, config)) }
     if route == AUTH + 3 {
         if client_limited(req, config, "login", CLIENT_LOGINS)? {
             session.events.push(AuthEvent.LoginThrottled { login: params(req).text("email").clone() })
@@ -2289,23 +2289,31 @@ fn register_form(mut session: Session, config: SessionConfig) -> http.Response {
     let confirmation = password_field("password_confirmation", session.t("Confirm password"))
     let more: Vec<html.Html> = []
     for field in config.register_fields { more.push(text_field(field.name, session.t(field.label), old.text(field.name, ""))) }
+    let username: Vec<html.Html> = []
+    if config.login_field is .Some(field) { username.push(text_field(field.name, session.t(field.label), old.text(field.name, ""))) }
     let title = session.t("Register")
     let other = session.t("Sign in instead")
     let body = html"""
-        <h1>$title</h1>$errors<form method="post" action="/register">$csrf$name$email$more$password$confirmation<button>$title</button></form>
+        <h1>$title</h1>$errors<form method="post" action="/register">$csrf$name$email$username$more$password$confirmation<button>$title</button></form>
         <p><a href="/login">$other</a></p>
         """
     session.screen(200, "Register", shown, body, old.errors)
 }
 
-fn login_form(mut session: Session) -> http.Response {
+fn login_form(mut session: Session, config: SessionConfig) -> http.Response {
     let old = session.old("/login")
     let said = session.take_notice()
     let flash = notice(said)
     let errors = error_list(old.errors)
     let csrf = csrf_field(session.token())
-    let shown = ScreenData.Login { email: old.text("email", "") }
-    let email = text_field("email", session.t("Email"), old.text("email", ""))
+    let column = sign_in_field(config)
+    let label = match config.login_field {
+        .Some(field) => field.label.clone()
+        .None => "Email"
+    }
+    // A page of your own reads what was typed as `email`, whichever it was.
+    let shown = ScreenData.Login { email: old.text(column, "") }
+    let email = text_field(column, session.t(label), old.text(column, ""))
     let password = password_field("password", session.t("Password"))
     let remember = check_field("remember", session.t("Remember me"))
     let title = session.t("Sign in")
@@ -2325,6 +2333,17 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
             return server_error()
         }
     }
+    if config.login_field is .Some(field) {
+        let listed = config.register_fields
+        let twice = false
+        for other in listed {
+            if other.name == field.name { twice = true }
+        }
+        if twice || !register_column(field.name) {
+            std.sys.Stdio.eprintln("`${field.name}` cannot be the sign-in field")
+            return server_error()
+        }
+    }
     let form = params(req)
     let name = form.text("name")
     let email = normalize_email(form.text("email"))
@@ -2338,14 +2357,25 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
     errors.confirmed("password", password, form.text("password_confirmation"))
     // Only the fields the app listed are read: a form cannot set any other column.
     let kept: Vec<str> = ["name", "email"]
+    let username = ""
+    if config.login_field is .Some(field) {
+        username = normalize_email(form.text(field.name))
+        errors.presence(field.name, username)
+        errors.max_length(field.name, username, field.max)
+        if !username.is_empty() && !valid_username(username) { errors.add(field.name, "may only have letters, digits, dots, dashes and underscores") }
+        kept.push(field.name.clone())
+    }
     for field in config.register_fields {
         let value = form.text(field.name).trim()
         if field.required { errors.presence(field.name, value) }
         errors.max_length(field.name, value, field.max)
         kept.push(field.name.clone())
     }
-    if errors.is_empty() && stored_email(email)? is .Some {
-        errors.add("email", "is already registered")
+    if errors.is_empty() {
+        if stored_email(email)? is .Some { errors.add("email", "is already registered") }
+        if config.login_field is .Some(field) {
+            if account_by_login(field.name, username)? is .Some { errors.add(field.name, "is already registered") }
+        }
     }
     if !errors.is_empty() { return back(req, mut session, "/register", kept.view_of(), errors) }
     let hashed = hash_password(password, config.hashing)?
@@ -2357,10 +2387,24 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
         let value = form.text(field.name).trim()
         values.push(sql"$value")
     }
+    if config.login_field is .Some(field) {
+        columns.push(sql.ident(field.name))
+        values.push(sql"$username")
+    }
     let into = sql.join_queries(columns, ", ")
     let bound = sql.join_queries(values, ", ")
-    if sql"INSERT INTO users($into) VALUES($bound) ON CONFLICT(email) DO NOTHING".exec()? == 0 {
-        errors.add("email", "is already registered")
+    // With a sign-in field, its unique index can refuse the row too.
+    let insert = if config.login_field is .Some {
+        sql"INSERT INTO users($into) VALUES($bound) ON CONFLICT DO NOTHING"
+    } else {
+        sql"INSERT INTO users($into) VALUES($bound) ON CONFLICT(email) DO NOTHING"
+    }
+    if insert.exec()? == 0 {
+        let taken = match config.login_field {
+            .Some(field) => if stored_email(email)? is .Some { "email" } else { field.name.clone() }
+            .None => "email"
+        }
+        errors.add(taken, "is already registered")
         return back(req, mut session, "/register", kept.view_of(), errors)
     }
     let id = sql"SELECT id FROM users WHERE email = $email".scalar<i64>()?
@@ -2372,15 +2416,22 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
     redirect(session.take_intended("/"))
 }
 
-fn login(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+fn login(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    if config.login_field is .Some(field) {
+        if !register_column(field.name) {
+            std.sys.Stdio.eprintln("`${field.name}` cannot be the sign-in field")
+            return server_error()
+        }
+    }
     let form = params(req)
     let remember = form.text("remember") == "on"
-    match check_password(form.text("email"), form.text("password"), remember, config.hashing, mut session.events)? {
+    let column = sign_in_field(config)
+    match check_password(form.text(column), form.text("password"), remember, config.hashing, mut session.events, login_column(config))? {
         .Limited => too_many_attempts(session)
         .Wrong => {
             let errors = Errors.new()
-            errors.add("email", "and password do not match")
-            back(req, mut session, "/login", ["email"], errors)
+            errors.add(column, "and password do not match")
+            back(req, mut session, "/login", [column], errors)
         }
         .Right(found) => {
             if two_factor_enabled(found.id)? {
@@ -2406,8 +2457,8 @@ enum Attempt {
 
 /// Checks a password, for the sign-in page and for API token sign-in alike, so
 /// both count against the same limit. A right one replaces a weaker hash.
-fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut heard: Vec<AuthEvent>) -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
-    let found = verify_credentials(typed, password, remember, cost, true, mut heard)?
+fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "") -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let found = verify_credentials(typed, password, remember, cost, true, mut heard, column)?
     if found is .Right(account) {
         if needs_rehash(account.password, cost) { rehash_password(account.id, password, account.password, cost)? }
     }
@@ -2418,8 +2469,19 @@ fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut
 /// a right password; without it only this try is taken back. "auth.basic" sends
 /// the password with every request, and must not clear the count of someone
 /// else's guesses each time.
-priv fn verify_credentials(typed: str, password: str, remember: bool, cost: HashCost, forget: bool, mut heard: Vec<AuthEvent>) -> Attempt needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
-    let email = normalize_email(typed)
+priv fn verify_credentials(typed: str, password: str, remember: bool, cost: HashCost, forget: bool, mut heard: Vec<AuthEvent>, column: str = "") -> Attempt needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    let plain = normalize_email(typed)
+    // What the tries are counted under: the account's address, whatever names
+    // it was asked by, so that no second name buys more guesses.
+    let email = if column.is_empty() {
+        plain.clone()
+    } else {
+        match account_by_login(column, plain)? {
+            .Some(found) => normalize_email(found.email)
+            // Holds a space, so it is no account's address.
+            .None => "no account $plain"
+        }
+    }
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let since = now - WINDOW_SECONDS
     sql"DELETE FROM login_attempts WHERE at < $since".exec()?
@@ -2430,8 +2492,12 @@ priv fn verify_credentials(typed: str, password: str, remember: bool, cost: Hash
         return .Limited
     }
     heard.push(AuthEvent.AttemptingLogin { login: typed.clone(), remember })
-    let known = stored_email(typed)? ?? ""
-    let account = sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $known".query_opt<Account>()?
+    let account = if column.is_empty() {
+        let known = stored_email(typed)? ?? ""
+        sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $known".query_opt<Account>()?
+    } else {
+        account_by_login(column, plain)?
+    }
     let stored = match account {
         .Some(found) => found.password.clone()
         .None => absent_hash(cost)
@@ -2753,6 +2819,31 @@ pub fn back(req: http.Request, mut session: Session, form: str, fields: [str], e
     let list = error_list(said)
     session.screen(422, "Invalid", ScreenData.Invalid, list, said)
 }
+
+/// The column accounts sign in by besides the default, or "" for the email.
+fn login_column(config: SessionConfig) -> str {
+    match config.login_field {
+        .Some(field) => field.name.clone()
+        .None => ""
+    }
+}
+
+/// The name of the sign-in form's field.
+fn sign_in_field(config: SessionConfig) -> str {
+    match config.login_field {
+        .Some(field) => field.name.clone()
+        .None => "email"
+    }
+}
+
+/// The account whose `column` holds `name`, which the caller has trimmed and
+/// lowercased. Nothing but a valid username is looked up, so an empty one or
+/// an address never matches.
+fn account_by_login(column: str, name: str) -> Option<Account> needs { sql.Db } fails { sql.Error } {
+    if !register_column(column) || !valid_username(name) { return .None }
+    let field = sql.ident(column)
+    sql"SELECT id, name, email, password, role, session_version FROM users WHERE $field = $name ORDER BY id LIMIT 1".query_opt<Account>()?
+}
 "## },
         File { path: "vendor/marrow/auth/confirm.blood", text: r##"namespace marrow
 
@@ -2879,6 +2970,9 @@ pub fn deliver_event<T: std.Json>(event: T, listeners: Vec<Listener>, run: (str,
 const STATEFUL: str = "stateful"
 /// Lets in an email and password sent with the request, and signs nobody in.
 const BASIC: str = "auth.basic"
+/// Refusals a minute by `request_guard` from one client address, when a
+/// trusted proxy names it.
+const CLIENT_WRONG_KEYS: i64 = 20
 
 fn api_path(req: http.Request) -> bool {
     (std.text.from_utf8_slice(req.path()) ?? "").starts_with("/api/")
@@ -2928,14 +3022,16 @@ pub enum OnceSignIn {
 /// without signing anyone in. Limited as the sign-in page is, per address. An
 /// account with two-factor sign-in is always refused, as a password alone does
 /// not sign it in. `cost` is the app's `SessionConfig.hashing`, so that an
-/// address with no account takes as long to refuse as one with.
-pub fn once(email: str, password: str, cost: HashCost) -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+/// address with no account takes as long to refuse as one with. With
+/// `SessionConfig.login_field`, give its column as `login_field`, and `email`
+/// holds that name.
+pub fn once(email: str, password: str, cost: HashCost, login_field: str = "") -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
     let heard: Vec<AuthEvent> = []
-    once_heard(email, password, cost, mut heard)?
+    once_heard(email, password, cost, mut heard, login_field)?
 }
 
-fn once_heard(email: str, password: str, cost: HashCost, mut heard: Vec<AuthEvent>) -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
-    match verify_credentials(email, password, false, cost, false, mut heard)? {
+fn once_heard(email: str, password: str, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "") -> OnceSignIn needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+    match verify_credentials(email, password, false, cost, false, mut heard, column)? {
         .Limited => .Limited
         .Wrong => .Refused
         .Right(account) => if two_factor_enabled(account.id)? { .Refused } else { .Right(account.user()) }
@@ -2990,7 +3086,7 @@ fn basic_middleware(req: http.Request, mut session: Session) -> Option<http.Resp
         session.events.push(AuthEvent.LoginThrottled { login: given.email.clone() })
         return .Some(too_many_basic())
     }
-    let found = try { once_heard(given.email, given.password, links.hashing, mut session.events)? } catch {
+    let found = try { once_heard(given.email, given.password, links.hashing, mut session.events, links.login_column)? } catch {
         std.crypto.Argon2Error.InvalidParallelism | std.crypto.Argon2Error.InvalidIterations | std.crypto.Argon2Error.MemoryTooSmall | std.crypto.Argon2Error.PasswordTooLong | std.crypto.Argon2Error.SaltTooShort | std.crypto.Argon2Error.SaltTooLong | std.crypto.Argon2Error.SecretTooLong | std.crypto.Argon2Error.AssociatedDataTooLong | std.crypto.Argon2Error.TagTooShort | std.crypto.Argon2Error.TagTooLong => return .Some(server_error())
         _ => ?
     }
@@ -3023,18 +3119,29 @@ fn too_many_basic() -> http.Response {
 /// Only for routes under `/api/`, so nobody is left signed in, and refused to a
 /// page of another site. The request has the `scopes` given, separated by
 /// spaces, and none unless you give some. An account makes 60 requests a minute,
-/// counted with its token requests. Wrong credentials are not limited here:
-/// make keys long and random, and keep their SHA-256 digest, not the key.
+/// counted with its token requests.
+///
+/// Behind a trusted proxy (`SessionConfig.trust_proxy`), an address that was
+/// refused 20 times a minute gets a 429 for every request to a guard, right key
+/// or not, so that guessing stops paying. Without one, visitors cannot be told
+/// apart and nothing limits wrong keys: make keys long and random, and keep
+/// their SHA-256 digest, not the key.
 pub fn request_guard(req: http.Request, name: str, found: Option<User>, mut session: Session, scopes: str = "") -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if !api_path(req) {
         std.sys.Stdio.eprintln("a request guard only works on routes under /api/")
         return .Some(server_error())
     }
     if another_site(req) { return .Some(api_error(403, "Forbidden")) }
+    let .Some(links) = session.links else { return .Some(server_error()) }
+    let config = SessionConfig { key: "", trust_proxy: links.trust_proxy }
+    // Counted first and taken back for a right key, as "auth.basic" does, so
+    // that requests arriving meanwhile see it.
+    if client_limited(req, config, "guard", CLIENT_WRONG_KEYS)? { return .Some(too_many_basic()) }
     let .Some(user) = found else { return .Some(api_error(401, "unauthenticated")) }
     // An account that has since been deleted signs nobody in.
     let id = user.id
     if sql"SELECT COUNT(*) FROM users WHERE id = $id".scalar<i64>()? == 0 { return .Some(api_error(401, "unauthenticated")) }
+    client_take_back(req, config, "guard")?
     let key = "api:$id"
     if limit_request(req, name, key, API_PER_MINUTE, 60, mut session)? is .Some(refused) { return .Some(refused) }
     session.adopt(user, scopes)?
@@ -3408,6 +3515,30 @@ fn register_column(name: str) -> bool {
     }
     true
 }
+
+/// Lowercase letters, digits, `.`, `-` and `_`. Without `@`, so that no
+/// username reads as an address.
+fn valid_username(name: str) -> bool {
+    if name.is_empty() { return false }
+    for c in name.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+/// The column and unique index for signing in by a username, listed in
+/// `SessionConfig.login_field`. Uses versions `first` and `first + 1`. Accounts
+/// made before have none, and cannot sign in with a password until you give
+/// them one, in lowercase.
+///
+///     config.login_field = .Some(marrow.RegisterField { name: "username", label: "Username", max: 40 })
+pub fn username_migrations(first: i64, column: str = "username") -> Vec<sql.Migration> {
+    if !register_column(column) { return [] }
+    [
+        sql.Migration { version: first, name: "add_user_$column", up: "ALTER TABLE users ADD COLUMN $column TEXT" },
+        sql.Migration { version: first + 1, name: "unique_user_$column", up: "CREATE UNIQUE INDEX users_${column}_unique ON users($column)" },
+    ]
+}
 "## },
         File { path: "vendor/marrow/auth/sign_ins.blood", text: r##"namespace marrow
 
@@ -3643,7 +3774,7 @@ struct TokenRequest {
     expires_in_days: Option<i64>
 }
 
-fn read_token_request(body: [u8]) -> TokenRequest fails { std.json.Bad } {
+fn read_token_request(body: [u8], field: str) -> TokenRequest fails { std.json.Bad } {
     let json = std.json.Cursor.new(body)
     let scopes: Option<Vec<str>> = .None
     if json.opt_field("scopes")? is .Some(found) {
@@ -3658,7 +3789,7 @@ fn read_token_request(body: [u8]) -> TokenRequest fails { std.json.Bad } {
         expires_in_days = .Some(value.as_i64()?)
     }
     TokenRequest {
-        email: json.str_or("email", "")?,
+        email: json.str_or(field, "")?,
         password: json.str_or("password", "")?,
         device_name: json.str_or("device_name", "")?,
         code: json.str_or("code", "")?,
@@ -3717,16 +3848,17 @@ fn revoke_current(req: http.Request) -> http.Response needs { sql.Db, std.sys.Cl
 
 fn token_sign_in(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEvent>) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError } {
     // Shares the sign-in page's limits, so this is no second place to guess.
+    let field = sign_in_field(config)
     if client_limited(req, config, "login", CLIENT_LOGINS)? {
-        let login = try { read_token_request(req.body_bytes())?.email } catch { std.json.Bad { .. } => "(unreadable)" }
+        let login = try { read_token_request(req.body_bytes(), field)?.email } catch { std.json.Bad { .. } => "(unreadable)" }
         heard.push(AuthEvent.LoginThrottled { login })
         return api_error(429, "too many attempts")
     }
-    let input = try { read_token_request(req.body_bytes())? } catch {
-        std.json.Bad { .. } => return api_error(400, "send JSON with email, password and device_name")
+    let input = try { read_token_request(req.body_bytes(), field)? } catch {
+        std.json.Bad { .. } => return api_error(400, "send JSON with $field, password and device_name")
     }
     let errors = Errors.new()
-    errors.presence("email", input.email)
+    errors.presence(field, input.email)
     errors.presence("password", input.password)
     errors.presence("device_name", input.device_name)
     errors.max_length("device_name", input.device_name, MAX_TOKEN_NAME)
@@ -3746,10 +3878,10 @@ fn token_sign_in(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEv
         days = asked
     }
     if !errors.is_empty() { return invalid(errors) }
-    let account = match check_password(input.email, input.password, false, config.hashing, mut heard)? {
+    let account = match check_password(input.email, input.password, false, config.hashing, mut heard, login_column(config))? {
         .Limited => return api_error(429, "too many attempts")
         .Wrong => {
-            errors.add("email", "and password do not match")
+            errors.add(field, "and password do not match")
             return invalid(errors)
         }
         .Right(found) => found
@@ -22400,6 +22532,11 @@ pub struct SessionConfig {
     /// More fields of the register page, saved to columns of `users` that your
     /// own migration adds.
     pub register_fields: Vec<RegisterField> = []
+    /// Sign in by this column of `users` in place of the email: the sign-in
+    /// page, `POST /api/tokens` and "auth.basic". Registration asks for it,
+    /// and its column must be unique: see `marrow.username_migrations`. Mail,
+    /// verification and password reset still go by the email.
+    pub login_field: Option<RegisterField> = .None
     /// What new API tokens start with, so a secret scanner can recognize them.
     /// Letters, digits and `-._~+/`; anything else means "mt_".
     pub token_prefix: str = "mt_"
@@ -22533,7 +22670,7 @@ pub fn token_session(user: User, scopes: str = "") -> Session needs { sql.Db } f
 
 /// Lets the "signed" middleware check this request's URL.
 fn Session.trust_links(mut s: Session, config: SessionConfig) {
-    s.links = .Some(Links { key: config.key.clone(), previous: config.previous_keys.clone(), url: config.url.clone(), trust_proxy: config.trust_proxy, hashing: HashCost { mem_kib: config.hashing.mem_kib, rounds: config.hashing.rounds } })
+    s.links = .Some(Links { key: config.key.clone(), previous: config.previous_keys.clone(), url: config.url.clone(), trust_proxy: config.trust_proxy, hashing: HashCost { mem_kib: config.hashing.mem_kib, rounds: config.hashing.rounds }, login_column: login_column(config) })
 }
 
 /// Signs this request in as `token`, a `token_session`, holds.
@@ -23750,6 +23887,8 @@ struct Links {
     trust_proxy: bool
     /// What "auth.basic" checks an unknown address's password at.
     hashing: HashCost
+    /// What "auth.basic" signs in by, or "" for the email.
+    login_column: str
 }
 
 /// `path` with `query` added to its query string, percent-encoded.

@@ -1,0 +1,143 @@
+namespace marrow
+
+fn username_config() -> SessionConfig {
+    let config = testing_config()
+    config.login_field = .Some(RegisterField { name: "username", label: "Username", max: 20 })
+    config
+}
+
+/// The sign-in pages with a username, and `/api/` behind "auth.basic".
+layer UsernamePages: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth_routes(mut b)?
+        b.add(.Get, "/api/basic", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = username_config()
+        if auth_api(req, config) is .Some(answer) { return answer }
+        if req.route_id() == 1 {
+            let session = api_session(config)
+            return try {
+                if route_middleware(req, "auth.basic", mut session)? is .Some(refused) { return refused }
+                created(ApiError { message: signed_in(session)?.name })
+            } catch {
+                Abort { status, message, errors } => abort_response(req, status, message, errors)
+                e => server_error()
+            }
+        }
+        let session = try { Session.open(req, config)? } catch {
+            e => return server_error()
+        }
+        if !session.allows(req) { return forbidden() }
+        match auth(req, mut session, config) {
+            .Some(answer) => session.save(answer, config)
+            .None => not_found()
+        }
+    }
+}
+
+fn username_setup_migrations() -> Vec<sql.Migration> {
+    let all = token_setup_migrations()
+    all.append_move(token_migrations(20))
+    all.append_move(username_migrations(50))
+    all
+}
+
+/// Ada signs in as "ada"; account 2 has no username.
+priv fn username_accounts() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let hashed = hash_password("long enough pass")?
+    let _ = sql"INSERT INTO users(name, email, password, username) VALUES('Ada', 'ada@example.com', $hashed, 'ada'), ('Bob', 'bob@example.com', $hashed, NULL)".exec()?
+}
+
+fn signing_in(who: str, password: str) -> str {
+    "_token=t&username=$who&password=$password"
+}
+
+fn joining(email: str, username: str) -> str {
+    "_token=t&name=Cy&email=$email&username=$username&password=long+enough+pass&password_confirmation=long+enough+pass"
+}
+
+fn tries(key: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM login_attempts WHERE email = $key".scalar<i64>()?
+}
+
+test "sign-in by a username, and registration asks for a free one" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, UsernamePages } {
+        let _ = sql.migrate(username_setup_migrations())?
+        username_accounts()?
+        let guest = headers_for(test_cookie(Session.new("t", TEST_EXPIRY)))
+        assert body_text(http.call(.Get, "/login")).contains("name=\"username\"")
+        assert body_text(http.call(.Get, "/register")).contains("name=\"username\"")
+        assert http.call(.Post, "/login", guest, signing_in("+ADA+", "long+enough+pass")).header("Location") is .Some(at) && at == "/"
+        // Neither the address nor no name signs anyone in.
+        assert http.call(.Post, "/login", guest, signing_in("ada%40example.com", "long+enough+pass")).header("Location") is .Some(back) && back == "/login"
+        assert http.call(.Post, "/login", guest, "_token=t&email=ada%40example.com&password=long+enough+pass").header("Location") is .Some(again) && again == "/login"
+        for taken in ["ADA", "a%40b", "a+b", "", "far-too-long-for-twenty-letters"] {
+            assert http.call(.Post, "/register", guest, joining("cy%40example.com", taken)).status == 303
+            assert sql"SELECT COUNT(*) FROM users".scalar<i64>()? == 2
+        }
+        assert http.call(.Post, "/register", guest, joining("cy%40example.com", "Cy.1")).status == 303
+        assert sql"SELECT username FROM users WHERE email = 'cy@example.com'".scalar<str>()? == "cy.1"
+        assert http.call(.Post, "/login", guest, signing_in("cy.1", "long+enough+pass")).header("Location") is .Some(home) && home == "/"
+    }
+}
+
+test "a username and the address of its account share one count of tries" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, UsernamePages } {
+        let _ = sql.migrate(username_setup_migrations())?
+        username_accounts()?
+        let guest = headers_for(test_cookie(Session.new("t", TEST_EXPIRY)))
+        let cost = username_config().hashing
+        for _ in 0..3 { assert http.call(.Post, "/login", guest, signing_in("ada", "guess")).status == 303 }
+        for _ in 0..2 { assert once("ada@example.com", "guess", cost)? is .Refused }
+        assert tries("ada@example.com")? == 5
+        assert http.call(.Post, "/login", guest, signing_in("ada", "long+enough+pass")).status == 429
+        assert once("Ada", "long enough pass", cost, "username")? is .Limited
+        // An unknown name is counted apart, even one that reads as an address.
+        for _ in 0..5 { assert once("eve", "guess", cost, "username")? is .Refused }
+        assert once("eve", "guess", cost, "username")? is .Limited
+        for _ in 0..5 { assert once("bob@example.com", "guess", cost, "username")? is .Refused }
+        assert tries("bob@example.com")? == 0
+        assert once("bob@example.com", "long enough pass", cost)? is .Right(_)
+        // A reset still frees the account.
+        let token = create_reset("ada@example.com")? ?? ""
+        assert reset_password("ada@example.com", token, "another long pass", cost)?
+        assert once("ada", "another long pass", cost, "username")? is .Right(_)
+    }
+}
+
+test "API tokens and basic authentication take the username" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, UsernamePages } {
+        let _ = sql.migrate(username_setup_migrations())?
+        username_accounts()?
+        let by_name = "{\"username\":\"ada\",\"password\":\"long enough pass\",\"device_name\":\"cli\"}"
+        assert http.call(.Post, "/api/tokens", "content-type: application/json\r\n", by_name).status == 201
+        let by_email = "{\"email\":\"ada@example.com\",\"password\":\"long enough pass\",\"device_name\":\"cli\"}"
+        assert http.call(.Post, "/api/tokens", "content-type: application/json\r\n", by_email).status == 422
+        assert body_text(http.call(.Get, "/api/basic", basic_header("ada:long enough pass"))).contains("Ada")
+        assert http.call(.Get, "/api/basic", basic_header("ada@example.com:long enough pass")).status == 401
+    }
+}
+
+test "PostgreSQL: sign-in by a username" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(url) = scratch_schema("marrow_t_usermodel_login")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer sql.pg.Pool.close(move pool)
+        provide { sql.pg.Pooled(pool), Postgres, UsernamePages } {
+            let _ = migrate(username_setup_migrations())?
+            username_accounts()?
+            let guest = headers_for(test_cookie(Session.new("t", TEST_EXPIRY)))
+            assert http.call(.Post, "/register", guest, joining("cy%40example.com", "ADA")).status == 303
+            assert http.call(.Post, "/register", guest, joining("cy%40example.com", "Cy")).status == 303
+            assert sql"SELECT username FROM users WHERE email = 'cy@example.com'".scalar<str>()? == "cy"
+            assert once("cy", "long enough pass", username_config().hashing, "username")? is .Right(_)
+            assert once("ada", "guess", username_config().hashing, "username")? is .Refused
+            assert tries("ada@example.com")? == 1
+        }
+    } }
+}

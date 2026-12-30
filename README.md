@@ -1025,7 +1025,7 @@ if name == "auth:key" {
 }
 ```
 
-`key_owner` is yours and returns `Option<marrow.User>`; `.None` is a 401. It works only under `/api/`, refuses another site's requests, counts the account's 60 requests a minute, and gives no scopes unless you pass them (`mut session, "posts:write"`). It does not limit wrong keys, so make them long and random and store a digest. There is one `users` table and one session guard.
+`key_owner` is yours and returns `Option<marrow.User>`; `.None` is a 401. It works only under `/api/`, refuses another site's requests, counts the account's 60 requests a minute, and gives no scopes unless you pass them (`mut session, "posts:write"`). Behind a trusted proxy (`SessionConfig.trust_proxy`), an address refused 20 times in a minute gets a 429 for every guarded request, right key or not, so people sharing that address wait too. Without one, visitors cannot be told apart and wrong keys are not limited: make keys long and random and store a digest. There is one `users` table and one session guard.
 
 ### API tokens
 
@@ -1067,6 +1067,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 ## Accounts and API
 
 - The register page can ask for more: list `marrow.RegisterField { name: "company", label: "Company" }` in `SessionConfig.register_fields` and add the column to `users` in a migration. Only listed fields are read, and never a column Marrow keeps (`role`, `id` and SQLite's `rowid` and `oid` among them). Pages of your own read them with `session.old("/register")`; editing them later is up to your app.
+- To sign in by a username in place of the email, as Laravel Rust's `#[auth(username)]`, set `config.login_field = .Some(marrow.RegisterField { name: "username", label: "Username", max: 40 })` and add `marrow.username_migrations(n)` to your migrations. The sign-in page, `POST /api/tokens` (its JSON field is then `username`) and `auth.basic` take the username only; give `marrow.once` the column too (`once(name, password, config.hashing, "username")`). Registration asks for name, email and the username. Usernames are letters, digits, `.`, `-` and `_`, and are saved and compared in lowercase. Tries are counted for the account, whichever name asked, and mail, verification and password reset still go by the email. Accounts made before have no username and cannot sign in with a password until you give them one; signed-in sessions, remember me and API tokens carry on. Registering says when a username is taken, as it does for an address. Changing a username is up to your app. A sign-in page of your own names its input `username` (what was typed is still `ScreenData.Login`'s `email`), and a registration page of your own adds that input.
 - To read columns you added to `users` as a type of your own, `@derive(sql.Row)` a struct and call `marrow.user_record<Member>(user, ["id", "company"])?`; `marrow.User` itself stays `id`, `name`, `email` and `role`.
 - Passwords are Argon2id (19 MiB, 2 passes), the only algorithm. `SessionConfig { hashing: marrow.hash_cost(), .. }` reads `ARGON_MEMORY` (KiB) and `ARGON_TIME` (new apps have it; earlier ones add it to `main.blood`); less than the default is ignored. Raise a cost and keep it raised: a hash costlier than new ones are tells by its timing that the account exists.
 
