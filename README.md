@@ -697,6 +697,8 @@ Nothing is cached unless you say so. Every response is `Cache-Control: private, 
 
 The home page of a new app and the list and record pages of generated resources are public pages.
 
+**Hidden files.** `marrow.public_file(req)` serves `public/` and answers 404 for any file or folder whose name starts with a dot, such as `.git` or a stray env file; `public/.well-known/` is served. Apps made earlier replace the `http.serve_file(..."public"...)` call in `app.blood` with it.
+
 **Assets.** `href="/file"` and `src="/file"` links to files in `public/` get `?v=<content hash>`. The server remembers each hash and reads a file again only when its size, times or inode change. That address is kept for a year (`immutable`); any other address is revalidated with its `ETag` (`304`).
 
 **Vite.** `marrow.vite_tags(["resources/js/app.js"])` anywhere in a page, public ones too, puts the entry's tags in the head: from `public/build/manifest.json` (its stylesheets, module script and preloads of its imports), or, while `public/hot` names a dev server on this machine, from that server, with hot reload. Configure Vite with `build: { outDir: "public/build", manifest: "manifest.json" }` and have the dev server write its address to `public/hot`, as `laravel-vite-plugin` does. The content security policy allows the dev server only when `APP_DEBUG` is on and `APP_HTTPS` is off (the `marrow.allow_vite` line in `app.blood`; apps made earlier copy it). Inline scripts, such as React's refresh preamble, stay blocked. Files under `public/build/assets/` are named after their content, so they get no `?v=`; they are revalidated, and `ASSET_URL` moves them too. Marrow does not install Node or Vite.
