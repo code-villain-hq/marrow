@@ -127,22 +127,42 @@ fn channel_level(name: str) -> Option<std.log.Level> fails { std.Malformed } {
 /// `LOG_DAILY_DAYS`, the `LOG_<CHANNEL>_LEVEL` of each channel, `LOG_QUERIES`,
 /// `LOG_SLOW_QUERIES_MS`, `LOG_SYSLOG_ADDR`, `TRACE_FILE`, `OTEL_SERVICE_NAME`,
 /// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`, and
-/// `OTEL_EXPORTER_OTLP_HEADERS`.
-pub fn log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, std.Overflow } {
-    let options = parse_log_options(setting("LOG_LEVEL", ""), setting("LOG_CHANNEL", ""), setting("LOG_FORMAT", ""), setting("LOG_PATH", ""), setting("LOG_DAILY_DAYS", ""))?
-    options.stderr_min = channel_level(setting("LOG_STDERR_LEVEL", ""))?
-    options.daily_min = channel_level(setting("LOG_DAILY_LEVEL", ""))?
-    options.single_min = channel_level(setting("LOG_SINGLE_LEVEL", ""))?
-    options.syslog_min = channel_level(setting("LOG_SYSLOG_LEVEL", ""))?
-    options.queries = setting("LOG_QUERIES", "") == "true"
+/// `OTEL_EXPORTER_OTLP_HEADERS` with `OTEL_EXPORTER_OTLP_TRACES_HEADERS`. A
+/// setting that cannot be read is named on stderr.
+pub fn log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.Overflow } {
+    let level = setting("LOG_LEVEL", "")
+    if !level.is_empty() && log_level(level) is .None { fail bad_log_setting("LOG_LEVEL") }
+    let channels = setting("LOG_CHANNEL", "")
+    try { let _ = parse_log_options("", channels, "", "", "")? } catch {
+        std.Malformed { .. } => { fail bad_log_setting("LOG_CHANNEL") }
+        std.Overflow { .. } => { fail bad_log_setting("LOG_CHANNEL") }
+    }
+    let days = setting("LOG_DAILY_DAYS", "")
+    try { let _ = parse_log_options("", "", "", "", days)? } catch {
+        std.Malformed { .. } => { fail bad_log_setting("LOG_DAILY_DAYS") }
+        std.Overflow { .. } => { fail bad_log_setting("LOG_DAILY_DAYS") }
+    }
+    let options = parse_log_options(level, channels, setting("LOG_FORMAT", ""), setting("LOG_PATH", ""), days)?
+    options.stderr_min = level_setting("LOG_STDERR_LEVEL")?
+    options.daily_min = level_setting("LOG_DAILY_LEVEL")?
+    options.single_min = level_setting("LOG_SINGLE_LEVEL")?
+    options.syslog_min = level_setting("LOG_SYSLOG_LEVEL")?
+    options.queries = log_flag("LOG_QUERIES", false)?
     let slow = setting("LOG_SLOW_QUERIES_MS", "")
-    if !slow.is_empty() { options.slow_ms = std.num.parse_u64(slow)? }
+    if !slow.is_empty() {
+        options.slow_ms = try { std.num.parse_u64(slow)? } catch {
+            std.Malformed { .. } => { fail bad_log_setting("LOG_SLOW_QUERIES_MS") }
+            std.Overflow { .. } => { fail bad_log_setting("LOG_SLOW_QUERIES_MS") }
+        }
+    }
     options.trace = setting("TRACE_FILE", "")
     options.service = setting("OTEL_SERVICE_NAME", "marrow")
     let server = setting("LOG_SYSLOG_ADDR", "")
     if !server.is_empty() {
         // Refused at start, not dropped line by line.
-        let _ = std.sys.SocketAddr.parse(server)?
+        try { let _ = std.sys.SocketAddr.parse(server)? } catch {
+            std.Malformed { .. } => { fail bad_log_setting("LOG_SYSLOG_ADDR") }
+        }
         options.syslog_to = server
         options.secrets = parse_keys(setting("APP_PREVIOUS_KEYS", ""))
         let key = setting("APP_KEY", "")
@@ -150,10 +170,35 @@ pub fn log_options() -> LogOptions needs { std.sys.Env, std.sys.Fs } fails { std
     }
     options.trace_url = traces_url(setting("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", ""), setting("OTEL_EXPORTER_OTLP_ENDPOINT", ""))?
     if !options.trace_url.is_empty() {
-        options.trace_headers = setting("OTEL_EXPORTER_OTLP_HEADERS", "")
+        // The traces ones come last, so that they win.
+        let headers: Vec<str> = []
+        for name in ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"] {
+            let list = setting(name, "")
+            if !list.is_empty() { headers.push(list) }
+        }
+        options.trace_headers = std.text.join(headers, ",")
         if options.trace.is_empty() { options.trace = SPOOL_FILE.clone() }
     }
     options
+}
+
+/// Says which setting stops the app, and gives the failure to stop it with.
+fn bad_log_setting(name: str) -> std.Malformed needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$name cannot be read")
+    std.Malformed { at: 0 }
+}
+
+fn level_setting(name: str) -> Option<std.log.Level> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
+    try { channel_level(setting(name, ""))? } catch {
+        std.Malformed { .. } => { fail bad_log_setting(name) }
+    }
+}
+
+/// `flag_setting` for the logging settings, whose callers stop on `Malformed`.
+fn log_flag(name: str, fallback: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
+    try { flag_setting(name, fallback)? } catch {
+        BadSetting { .. } => { fail bad_log_setting(name) }
+    }
 }
 
 /// Whether a channel with its own level `own`, or else `min`, takes `level`.
@@ -287,7 +332,10 @@ fn prune_logs(dir: str, keep: u64) needs { std.sys.Fs } fails { std.sys.IoError 
     let extra = names.len() - keep
     let at: u64 = 0
     while at < extra {
-        std.sys.Fs.remove("$dir/${names[at]}")?
+        // Another thread writing the day's first line may have removed it.
+        try { std.sys.Fs.remove("$dir/${names[at]}")? } catch {
+            std.sys.IoError { .. } => {}
+        }
         at += 1
     }
 }
