@@ -412,7 +412,7 @@ Install it (`blood toolchain install 0.0.28`), copy the new `vendor/marrow/` (st
 2. In `package.blood`, add `.Random` to the caps of `sql.sqlite`, and add `Dep { name: "tls", source: .Blood, caps: [.Fs] }`. With PostgreSQL also add `Dep { name: "crypto", source: .Blood }`.
 3. `blood pkg update`.
 4. In `main.blood`, provide `tls.Unaudited` before `http.Client.Live`, and with PostgreSQL `crypto.Unaudited` as well: `provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited, http.Client.Live, marrow.Events.Live } {`. These are the same pure-Blood implementations Blood used before without being asked; neither is audited. `tls.awslc` and `crypto.awslc` are the native alternatives.
-5. Add `tls.Tls` to every `needs` that names `std.sys.TlsRoots` (`serve_app`, `work` and the like in `main.blood`, and your own). `blood check` names any others.
+5. Add `tls.Tls` to every `needs` that names `std.sys.TlsRoots` (`serve_app`, `work`, `run_console`, `scheduled_failed` and the like in `main.blood`, and your own). With PostgreSQL also add `crypto.Crypto` to the `needs` of `build` and `build_on_postgres`. `blood check` names any others.
 6. In tests, provide `std.sys.Random.Fixed` before `sql.sqlite.Memory` where nothing else provides randomness, and `tls.Unaudited` wherever mail, outgoing HTTP or PostgreSQL is used.
 7. `http.serve_file` now answers 404 for names that start with a dot. Marrow's own file helpers behave as before. Where your code calls `http.serve_file` itself, pass `http.FileOptions { dotfiles: .WellKnown }` to keep serving `.well-known`.
 
