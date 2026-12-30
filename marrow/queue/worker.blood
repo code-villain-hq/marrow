@@ -15,22 +15,36 @@ pub struct Worker {
     pub max_time: i64 = 0
     /// Seconds a job without its own timeout may run; 0 is no limit.
     pub timeout: i64 = 0
+    /// Jobs to run at the same time.
+    pub concurrency: i64 = 1
+    /// The held connection whose jobs are worked, or "" for the default
+    /// database.
+    pub connection: str = ""
     /// Jobs taken so far.
     pub taken: i64 = 0
     pub started: i64 = 0
+    priv named: bool = false
 }
 
 /// The worker asked for by `queue:work` or `queue:drain` and its flags:
 /// `--queue=high,default`, `--stop-when-empty`, `--sleep=N`, `--max-jobs=N`,
 /// `--max-time=N` and `--timeout=N`. Any other argument, an empty queue name, or a number that is
 /// not one, is refused.
-pub fn worker(args: Vec<str>) -> Worker needs { std.sys.Clock } fails { std.Malformed } {
+///
+/// An app whose `main.blood` can run jobs side by side and work another
+/// connection says `pooled`, for `--concurrency=N` (1 to 64), and
+/// `--connection=NAME` or the name on its own; without it they are refused.
+pub fn worker(args: Vec<str>, pooled: bool = false) -> Worker needs { std.sys.Clock } fails { std.Malformed } {
     let drain = (args.get_cloned(0) ?? "") == "queue:drain"
     let made = Worker { stop_when_empty: drain, started: now_seconds() }
     for i in 1..args.len() {
         let arg = args[i].clone()
         if arg == "--stop-when-empty" {
             made.stop_when_empty = true
+            continue()
+        }
+        if pooled && !arg.starts_with("-") {
+            name_connection(mut made, arg, i)?
             continue()
         }
         let parts = arg.split("=")
@@ -46,6 +60,10 @@ pub fn worker(args: Vec<str>) -> Worker needs { std.sys.Clock } fails { std.Malf
             made.queues = named
             continue()
         }
+        if pooled && flag == "--connection" {
+            name_connection(mut made, value, i)?
+            continue()
+        }
         let number: i64 = try { std.num.parse_i64(value)? } catch {
             std.Overflow { .. } => fail std.Malformed { at: i }
             std.Malformed { .. } => fail std.Malformed { at: i }
@@ -59,9 +77,37 @@ pub fn worker(args: Vec<str>) -> Worker needs { std.sys.Clock } fails { std.Malf
             made.timeout = number
         } else if flag == "--max-time" {
             made.max_time = number
+        } else if pooled && flag == "--concurrency" && number >= 1 && number <= MAX_CONCURRENCY {
+            made.concurrency = number
         } else {
             fail std.Malformed { at: i }
         }
+    }
+    made
+}
+
+/// The most jobs one worker runs at once.
+const MAX_CONCURRENCY: i64 = 64
+
+/// Takes `name` as the connection to work. "database" and "default" are the
+/// default database, however it is written; one connection can be named.
+fn name_connection(mut made: Worker, name: str, at: u64) fails { std.Malformed } {
+    let default = name == "database" || name == "default"
+    if !default && !connection_name(name) { fail std.Malformed { at } }
+    let chosen = if default { "" } else { name.clone() }
+    if made.named && made.connection != chosen { fail std.Malformed { at } }
+    made.connection = chosen
+    made.named = true
+}
+
+/// What `queue:run <id>` was told: the connection its job is on.
+pub fn run_worker(args: Vec<str>) -> Worker fails { std.Malformed } {
+    let made = Worker {}
+    for i in 0..args.len() {
+        let start = "--connection="
+        if !args[i].starts_with(start) { continue() }
+        let name: view str = args[i][start.len()..]
+        name_connection(mut made, name.to_owned(), i)?
     }
     made
 }
@@ -118,6 +164,7 @@ pub fn run_isolated(job: Job, seconds: i64) needs { sql.Db, std.sys.Clock, std.s
         let command = std.sys.command(std.sys.Process.self_path()?)
         std.sys.arg(mut command, "queue:run")
         std.sys.arg(mut command, "$id")
+        if !job.connection.is_empty() { std.sys.arg(mut command, "--connection=${job.connection}") }
         command.stdout = .Inherit
         command.stderr = .Inherit
         std.sys.timeout(mut command, seconds.to_u64() * 1_000_000_000)
@@ -149,23 +196,48 @@ pub fn keep_reserved<T>(job: Job, run: () -> T, every_ms: i64 = HEARTBEAT_MS) ->
     let every = (if every_ms < 1 { 1 } else { every_ms }).to_u64() * 1_000_000
     defer done.close()
     scope {
+        let beat = fork { renew_until(done, id, attempts, every) }
+        defer {
+            done.notify_all()
+            std.tasks.Task.join_ok(move beat)
+        }
+        run()
+    }
+}
+
+/// `keep_reserved` for a job of the queue on the connection it came from: the
+/// reservation is renewed there, while `run` stays on the caller's database.
+@inline
+pub fn keep_reserved_on<T>(job: Job, run: () -> T, every_ms: i64 = HEARTBEAT_MS) -> T needs { sql.Db, Connections, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let done = std.sync.WaitFlag.new()
+    let id = job.id
+    let attempts = job.attempts
+    let connection = job.connection.clone()
+    let every = (if every_ms < 1 { 1 } else { every_ms }).to_u64() * 1_000_000
+    defer done.close()
+    scope {
         let beat = fork {
-            // Said once, however long the database is away.
-            let said = false
-            while !done.wait_timeout(every) {
-                try { renew_reservation(id, attempts)? } catch {
-                    e => {
-                        if !said { std.sys.Stdio.eprintln("job $id: its reservation could not be renewed: $e") }
-                        said = true
-                    }
-                }
-            }
+            provide { On(connection) } { renew_until(done, id, attempts, every) }
         }
         defer {
             done.notify_all()
             std.tasks.Task.join_ok(move beat)
         }
         run()
+    }
+}
+
+/// Renews the reservation every `every` nanoseconds until `done`.
+fn renew_until(done: std.sync.WaitFlag, id: i64, attempts: i64, every: u64) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    // Said once, however long the database is away.
+    let said = false
+    while !done.wait_timeout(every) {
+        try { renew_reservation(id, attempts)? } catch {
+            e => {
+                if !said { std.sys.Stdio.eprintln("job $id: its reservation could not be renewed: $e") }
+                said = true
+            }
+        }
     }
 }
 
@@ -179,7 +251,7 @@ fn renew_reservation(id: i64, attempts: i64) needs { sql.Db, std.sys.Clock } fai
 /// The job `queue:run` was started for, if a worker has it reserved.
 pub fn reserved_job(id: i64) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_seconds()
-    sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout FROM jobs WHERE id = $id AND attempts > 0 AND available > $now".query_opt<Job>()?
+    sql"SELECT id, name, payload, attempts, max_tries, backoff, unique_key, chain, batch, queue, timeout, '' AS connection FROM jobs WHERE id = $id AND attempts > 0 AND available > $now".query_opt<Job>()?
 }
 
 /// How long an idle worker waits before it looks again, in nanoseconds. At

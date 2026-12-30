@@ -190,6 +190,20 @@ pub fn run(name: str, ..) -> Option<http.Response> .. {
 
 The parameters are text, split at `,`. `parameters` answers `.None` for a bare `role`, which is then refused as an unknown name.
 
+A route's middleware may change what the rest of the request reads before letting it through. In a branch of `run`, which takes `mut req`:
+
+```blood
+if name == "lowercase" {
+    marrow.set_input(mut req, "email", std.text.lower(marrow.params(req).text("email")))
+    marrow.set_header(mut req, "X-Client", "web")
+    return .None
+}
+```
+
+`set_input` and `remove_input` change the field where it was sent, in the form, multipart or JSON body (top-level keys, as text) and in the query; a field not sent goes to the query of a GET or HEAD and the body of anything else. `set_header` and `remove_header` take headers by name, whatever its case. Path, method and route parameters stay, and CSRF and throttling before the middleware saw the request as sent. The changes end with `dispatch`, which calls `marrow.received(req)` and `marrow.restore`, so that the server gets its buffer back. `marrow make:middleware` writes `mut req` when `run` has it.
+
+Apps made earlier give `dispatch` (in `routes/web.blood` and `api.blood`), `run`, `api.handle` and their callers in `app.blood` `mut req: http.Request`, and add the two lines at the top of each `dispatch`, as in `starter/`.
+
 `middleware.after(name, req, mut session, response)` runs once the response is ready, for each of the route's middleware that let the request through, last first; return the response, changed or not. It is still before the response is sent: nothing runs after sending.
 
 - It sees redirects, `abort`s and refusals by later middleware, but not a failed database query (a 500), a CSRF refusal, or anything outside `dispatch`: sign-in routes, public pages and files.
@@ -1670,7 +1684,13 @@ Call `marrow.dispatch("report", payload, delay)?` from a handler, after the writ
 
 ### The worker
 
-`queue:work` runs jobs until it is told to stop; `queue:drain` stops once nothing is ready. SIGINT (Ctrl+C) and SIGTERM let the job in hand finish first; `kill -9` does not. Both take `--stop-when-empty`, `--sleep=3` (seconds between looks, 1 unless given), `--max-jobs=500` and `--max-time=3600`; a worker under a supervisor that restarts it can use the last two to start afresh now and then. Apps made earlier copy `work` and `run_job` from `starter/main.blood`. Under systemd set `KillMode=mixed`, or a stop also reaches the process of a job with a timeout: new apps ignore it there, apps made earlier copy the `queue:run` branch.
+`queue:work` runs jobs until it is told to stop; `queue:drain` stops once nothing is ready. SIGINT (Ctrl+C) and SIGTERM let the jobs in hand finish first; `kill -9` does not. Both take `--stop-when-empty`, `--sleep=3` (seconds between looks, 1 unless given), `--max-jobs=500` and `--max-time=3600`; a worker under a supervisor that restarts it can use the last two to start afresh now and then. Apps made earlier copy `work` and `run_job` from `starter/main.blood` (see [concurrency](#running-jobs-side-by-side)). Under systemd set `KillMode=mixed`, or a stop also reaches the process of a job with a timeout: new apps ignore it there, apps made earlier copy the `queue:run` branch.
+
+#### Running jobs side by side
+
+`queue:work --concurrency=4` (1 to 64, 1 unless given) runs up to four jobs at once, each on a thread of the worker with its own copy of the settings. `--max-jobs` counts them together, and `--stop-when-empty` waits for the jobs in hand, which may queue more. A stop or `queue:restart` lets every job in hand finish. A panic ends the whole worker, the other jobs with it, and they are taken again once their reservations lapse. A job with a timeout still runs in a process of its own. Your handlers share the database pool: SQLite has one writer, so writes take turns.
+
+`queue:work --connection=mail` (or `queue:work mail`) takes its jobs from [another database](#several-databases), named by `DB_MAIL_PATH`, or `DB_MAIL_CONNECTION=pgsql` with `DB_MAIL_URL`. Handlers still run on the app's own database; the reservation, retries, chains, batches, failed jobs and what `release_job`, `delete_job` and `fail_job_now` ask go to the connection, and a `dispatch` from a handler goes to the default queue. Migrate that database first: `DB_PATH=mail.db ./app migrate`. The worker reads `queue:restart` from the default database. The other `queue:` commands work on the default one; to look after a SQLite connection's, run them with `DB_PATH=mail.db`.
 
 **After a deploy**, `queue:restart` tells every worker on the database to stop once its job is done, so that the supervisor starts it on the new code. It does not start anything itself. A worker started after the command is not affected.
 
@@ -1716,7 +1736,7 @@ The jobs stay in the table until they run. A thread cannot share `std.sys.Env`, 
 
 **Sync.** `marrow.dispatch_or_run("report", "7", { job => jobs.handle(job) })?` queues the job, or, with `QUEUE_CONNECTION=sync`, runs it at once: no delay, one try, `marrow.SyncJobFailed` if it fails or calls `fail_job_now`, and nothing recorded. As in Laravel Rust, a job released, deleted or stopped by middleware is a successful dispatch and is not run again. Each sync run has its own negative `job.id` (0 without the `cache` table). Inside a transaction a sync one fails instead of running for writes not yet committed; call it from the `run` of `marrow.transaction` (`work.after_commit`). A plain `dispatch`, mail and notifications are still queued: Blood cannot keep the handler in a value for them to call.
 
-There is no Redis or SQS driver. A **queue connection** is another database that holds jobs, such as a second SQLite file: hold it as [below](#several-databases) under a name, migrate it with the queue's migrations (and `service_migrations`, for locks and the cache), and dispatch with `marrow.dispatch_on("mail", name, payload)`, or put any dispatch inside `provide { marrow.On("mail") } { .. }`. A dispatch there is not part of a transaction of the default database. `queue:work` does not choose a connection; `marrow.work_connection("mail", { job => jobs.handle(job) })?`, from a command of your own, runs what is ready and returns. It applies no per-job timeout, and a handler that calls `release_job` or `fail_job_now` must do so inside `provide { marrow.On("mail") }`.
+There is no Redis or SQS driver. A **queue connection** is another database that holds jobs, such as a second SQLite file: hold it as [below](#several-databases) under a name, migrate it with the queue's migrations (and `service_migrations`, for locks and the cache), and dispatch with `marrow.dispatch_on("mail", name, payload)`, or put any dispatch inside `provide { marrow.On("mail") } { .. }`. A dispatch there is not part of a transaction of the default database. `queue:work --connection=mail` works it ([above](#running-jobs-side-by-side)); `marrow.work_connection("mail", { job => jobs.handle(job) })?`, from a command of your own, runs what is ready and returns. It applies no per-job timeout, and a handler that calls `release_job` or `fail_job_now` must do so inside `provide { marrow.On("mail") }`.
 
 ### Job control: release, middleware, limits, events, pruning
 
