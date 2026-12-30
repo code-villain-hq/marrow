@@ -11,7 +11,7 @@ blood build app.main --release --opt 3 --lto full -o app
 ./app build
 ```
 
-The last two flags made requests about 15% faster than a plain `blood build`.
+The last two flags made requests about 15% faster than a plain `blood build`. `--lto full` is slow to rebuild: in a new app on a busy 12-CPU Mac, a rebuild after a one-line change took over 7 minutes with it and under 30 seconds with `--lto thin`, whose binary was 6% larger (times on an idle machine are much shorter). Use `thin` while you try things out on a release build. Request speed with `thin` has not been measured, so ship `full`.
 
 `./app build` needs no database. It writes fixed public pages to `dist/` and compiles `islands/` into `public/islands/`; for islands it needs `blood` on the `PATH` (or `BLOOD`) and `wasm-ld` (`BLOOD_WASM_LD`) on the build machine. It exits with an error if a page cannot be prebuilt.
 
