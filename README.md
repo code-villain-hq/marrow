@@ -1666,9 +1666,24 @@ let key: Vec<(str, sql.Val)> = [("student_id", sql.int(1)), ("course_id", sql.in
 let seat = marrow.query("enrollments").where_key(key).first<models.Enrollment>()?
 ```
 
-An empty key or a null in it fails with `sql.Error.Usage` rather than matching every row. `marrow.uuid()` and `marrow.ulid()` make text keys for such a table. Generated resources, and `latest`, cursors and relationships, still expect an integer `id`.
+An empty key or a null in it fails with `sql.Error.Usage` rather than matching every row. `marrow.uuid()` and `marrow.ulid()` make text keys for such a table. Generated resources take `primary=uuid` or `primary=ulid` (see [Text, UUID and ULID keys](#text-uuid-and-ulid-keys)).
 
 To read something beside the columns, `select_raw(sql"..", "name")` takes an expression with bound values and `select_sub(query, "name")` a subquery; `select_as` renames a column.
+
+### Text, UUID and ULID keys
+
+The loads, counts, links and pages that take `i64` have forms for other keys, on SQLite and PostgreSQL. Say the type: `load_keys<str, models.Comment>`. A callback gives an owned key, so clone it.
+
+```
+let comments = marrow.has_many(models.Comment.query(), "post_id")
+comments.load_keys<str, models.Comment>(ids, { c => c.post_id.clone() })?
+comments.of_key<str>(post.id.clone())
+models.Post.query().cursor_page_text<models.Post>(asked, 20, { p => p.id.clone() })?
+```
+
+Also `load_below_keys`, `load_linked` and `load_via` (two kinds of key), `load_with_pivot_linked`, `of_with_pivot_linked`, `Select.load_keys`, `count_keys`, `load_through_keys`, `chunk_by_key`, `cursor_window_text`, `sync_keys`, `sync_keys_with`, `toggle_keys`, `KeyTally`, `TextChoice` with `select_field_text`, `within_keys` and `next_number`. `Select.keyed_by("code")` names a key column other than `id`; put it in the model's `query()`, and `latest`, cursors and relationships use it. `cursor_page_by`, `update_or_create` and `next_id` still need a numbered `id`.
+
+**Generated resources** take `primary=uuid` (version 7) or `primary=ulid`: `marrow make:resource story title:string primary=uuid`. The `id` column is then text, made by the model when the record is saved, and both kinds sort by the time they were made. A later `story:references` or `make:pivot` sees the key in the model and uses text for that column, in routes, forms, the API, factories and tests; a pivot may link a text key to a numbered one, and its `sync` and `toggle` then return `marrow.KeyChanges`. Add `primary=` when the resource is made: an existing table is not converted. It cannot be combined with `route_key=`, and other names for the key, keys that are your own text and composite keys are not generated. The generated upload test is left out of a resource that points at a text key.
 
 ### Relationships
 
@@ -1785,7 +1800,7 @@ pub fn Post.prunable() -> Option<marrow.Select> { .Some(Post.query().where_eq("d
 
 ### UUID and ULID keys
 
-`marrow make:resource invoice total:integer number:ulid` gives each invoice a `number` that `create` fills (unless your code set it) and nothing changes afterwards. Forms never set it, the API sends it, and `models.Invoice.find_by_number(text)` reads by it. The primary key stays the integer `id`, which references and pivots use; with `route_key=number` the routes use the number instead (see [Route model binding](#route-model-binding)).
+`marrow make:resource invoice total:integer number:ulid` gives each invoice a `number` that `create` fills (unless your code set it) and nothing changes afterwards. Forms never set it, the API sends it, and `models.Invoice.find_by_number(text)` reads by it. The primary key stays `id`, which references and pivots use (an integer unless the resource was made with `primary=`); with `route_key=number` the routes use the number instead (see [Route model binding](#route-model-binding)).
 
 For a table of your own with a text primary key, `marrow.uuid()` (version 7) and `marrow.ulid()` make one. Both sort by time. The database supplies the time and random bits; treat them as names, not secrets.
 
