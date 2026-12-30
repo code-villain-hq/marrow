@@ -160,6 +160,8 @@ These also apply to an app made by a later Marrow than the first.
 - **Naming a route that does not exist now stops the app at start.** This covers `r.protect`, `max_body`, `without_csrf`, `cache_headers` and the `public_*` options; add the routes before the options that name them.
 - **`marrow.log_options` and `marrow.server_options` need `std.sys.Stdio`**, to name a setting they cannot read. A function of yours that lists its own `needs` and calls one must list it too.
 - **To have more failures reported** (optional; the old calls still work): in `app.blood` use `marrow.auth_reported` and `marrow.auth_api_reported` in place of `marrow.auth` and `marrow.auth_api_heard`; in `main.blood` copy `report_lost` and its call in `work_background`, and the `schedule:clear-cache` branch, from `starter/main.blood`.
+- **`first_or_create` and `update_or_create` no longer find a soft-deleted row** (`deleted_at`). They insert a new one, or fail with `sql.Error.UniqueViolation` where a unique index still holds the deleted one.
+- **Models made earlier keep their code.** In one with `timestamps`, add `.stamped()` to the query in `query()`, so that bulk `update`, `increment` and `delete` move `updated_at`. On PostgreSQL, add `marrow.lock_row("<table>", id)?` as the first line of `patched`, `rewritten`, `removed`, `revived`, `purged` and `pruned`. A handler that keeps an uploaded file needs the same line before it reads the old name.
 - The `APP_KEY` rule on a server and how `main.blood` reads yes/no settings changed too: see "`.env`, `APP_KEY` and mail on a server" and "Console and settings fixes" below.
 
 ## 5. `database/migrations.blood`

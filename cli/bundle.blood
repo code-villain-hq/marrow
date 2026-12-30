@@ -13863,7 +13863,8 @@ fn swap_table(name: str, next: str, create: str) needs { sql.Db } fails { sql.Er
     for field in stored_fields(table)? {
         if field.hidden != 0 { continue }
         for target in targets {
-            if target.name == field.name && target.hidden == 0 { kept.push(quoted_id(field.name)) }
+            // SQLite ignores case in names, and a change may spell one anew.
+            if target.hidden == 0 && std.text.ascii_lower_str(target.name) == std.text.ascii_lower_str(field.name) { kept.push(quoted_id(field.name)) }
         }
     }
     let columns = std.text.join(kept, ", ")
@@ -14020,7 +14021,10 @@ fn change_postgres(change: Change) needs { sql.Db } fails { sql.Error } {
     for clause in column.clauses {
         if clause.kind == "collate" { collate = " ${clause.text}" }
     }
-    run_statement("$alter TYPE ${change.kind}$collate USING CAST($name AS ${change.kind})")?
+    // An explicit cast to `CHAR(n)` cuts a longer value without a word; the
+    // assignment cast that applies without `USING` refuses it.
+    let using = if std.text.ascii_lower_str(change.kind).contains("char") { "" } else { " USING CAST($name AS ${change.kind})" }
+    run_statement("$alter TYPE ${change.kind}$collate$using")?
     let required = false
     for clause in column.clauses {
         if clause.kind == "not" { required = true }
@@ -15941,6 +15945,10 @@ pub fn database_status(error: sql.Error) -> u16 {
 // and the insert are one transaction, which SQLite runs one at a time and
 // which takes a lock on the table's name on PostgreSQL. A unique index on the
 // columns searched also holds against writes that do not come through here.
+//
+// In a table with `deleted_at` a soft-deleted row is not found, as in Laravel:
+// a new row is made, unless a unique index still holds the deleted one, which
+// is a `sql.Error.UniqueViolation`.
 
 /// The row, and whether this call inserted it.
 pub struct Found<T> {
@@ -15959,12 +15967,13 @@ pub struct Found<T> {
 /// `values` names one of its columns.
 pub fn first_or_create<T: sql.Row>(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)] = []) -> Found<T> needs { sql.Db } fails { sql.Error } {
     searchable(matching, values)?
+    let live = hides_deleted(table, matching, values)?
     // Most calls find the row, and need no write transaction for that.
-    if matching_row<T>(table, matching)? is .Some(record) { return Found { record, created: false } }
+    if matching_row<T>(table, matching, live)? is .Some(record) { return Found { record, created: false } }
     let created = sql.tx_write(|mut tx: sql.Tx| -> bool {
-        provide { sql.InTx(tx.id()) } { insert_unless_found(table, matching, values)? }
+        provide { sql.InTx(tx.id()) } { insert_unless_found(table, matching, values, live)? }
     })?
-    let .Some(record) = matching_row<T>(table, matching)? else { fail sql.Error.NotFound }
+    let .Some(record) = matching_row<T>(table, matching, live)? else { fail sql.Error.NotFound }
     Found { record, created }
 }
 
@@ -15972,9 +15981,10 @@ pub fn first_or_create<T: sql.Row>(table: str, matching: [(str, sql.Val)], value
 /// needs an `id`: of several rows that match, the lowest is changed.
 pub fn update_or_create<T: sql.Row>(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)] = []) -> Found<T> needs { sql.Db } fails { sql.Error } {
     searchable(matching, values)?
+    let live = hides_deleted(table, matching, values)?
     // Above 0 the id of the row changed, below it that of the row inserted.
     let marked = sql.tx_write(|mut tx: sql.Tx| -> i64 {
-        provide { sql.InTx(tx.id()) } { update_or_insert(table, matching, values)? }
+        provide { sql.InTx(tx.id()) } { update_or_insert(table, matching, values, live)? }
     })?
     let created = marked < 0
     let id = if created { -marked } else { marked }
@@ -15996,23 +16006,23 @@ fn searchable(matching: [(str, sql.Val)], values: [(str, sql.Val)]) fails { sql.
 }
 
 /// Whether a row was inserted.
-fn insert_unless_found(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)]) -> bool needs { sql.Db } fails { sql.Error } {
+fn insert_unless_found(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)], live: bool) -> bool needs { sql.Db } fails { sql.Error } {
     lock_for_transaction("first_or_create:$table")?
-    if rows_holding(table, matching)? > 0 { return false }
+    if rows_holding(table, matching, live)? > 0 { return false }
     if insert_row(table, matching, values)? { return true }
     // Another writer got there between the two, without the lock.
-    if rows_holding(table, matching)? > 0 { return false }
+    if rows_holding(table, matching, live)? > 0 { return false }
     fail sql.Error.UniqueViolation
 }
 
-fn update_or_insert(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
+fn update_or_insert(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)], live: bool) -> i64 needs { sql.Db } fails { sql.Error } {
     lock_for_transaction("first_or_create:$table")?
-    let held = lowest_id(table, matching)?
+    let held = lowest_id(table, matching, live)?
     if held is .None && insert_row(table, matching, values)? {
-        let .Some(made) = lowest_id(table, matching)? else { fail sql.Error.NotFound }
+        let .Some(made) = lowest_id(table, matching, live)? else { fail sql.Error.NotFound }
         return -made
     }
-    let .Some(id) = lowest_id(table, matching)? else { fail sql.Error.UniqueViolation }
+    let .Some(id) = lowest_id(table, matching, live)? else { fail sql.Error.UniqueViolation }
     if !values.is_empty() {
         let target = sql.ident(table)
         let changes: Vec<sql.Query> = []
@@ -16022,25 +16032,45 @@ fn update_or_insert(table: str, matching: [(str, sql.Val)], values: [(str, sql.V
             let bound = sql.bind(value.clone())
             changes.push(sql"$name = $bound")
         }
+        let given: Vec<str> = []
+        for list in [matching, values] {
+            for pair in list {
+                let (column, _) = pair
+                given.push(column.clone())
+            }
+        }
+        if stamps(table, given)? { changes.push(sql.frag("updated_at = CURRENT_TIMESTAMP")) }
         let assigned = sql.join_queries(changes, ", ")
         let _ = sql"UPDATE $target SET $assigned WHERE id = $id".exec()?
     }
     id
 }
 
-fn rows_holding(table: str, matching: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
+fn rows_holding(table: str, matching: [(str, sql.Val)], live: bool) -> i64 needs { sql.Db } fails { sql.Error } {
     let from = sql.ident(table)
-    let filter = holding(matching)
+    let filter = holding(matching, live)
     sql"SELECT COUNT(*) FROM $from $filter".scalar<i64>()?
 }
 
-fn lowest_id(table: str, matching: [(str, sql.Val)]) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+fn lowest_id(table: str, matching: [(str, sql.Val)], live: bool) -> Option<i64> needs { sql.Db } fails { sql.Error } {
     let from = sql.ident(table)
-    let filter = holding(matching)
+    let filter = holding(matching, live)
     sql"SELECT MIN(id) FROM $from $filter".scalar_opt<i64>()?
 }
 
-fn holding(matching: [(str, sql.Val)]) -> sql.Query {
+/// Whether the search leaves out soft-deleted rows: the table has
+/// `deleted_at`, and the caller does not speak of it.
+fn hides_deleted(table: str, matching: [(str, sql.Val)], values: [(str, sql.Val)]) -> bool needs { sql.Db } fails { sql.Error } {
+    for list in [matching, values] {
+        for pair in list {
+            let (column, _) = pair
+            if std.text.ascii_lower_str(column) == "deleted_at" { return false }
+        }
+    }
+    has_column(table, "deleted_at")?
+}
+
+fn holding(matching: [(str, sql.Val)], live: bool) -> sql.Query {
     let conditions: Vec<sql.Query> = []
     for pair in matching {
         let (column, value) = pair
@@ -16052,12 +16082,13 @@ fn holding(matching: [(str, sql.Val)]) -> sql.Query {
             conditions.push(sql"$name = $bound")
         }
     }
+    if live { conditions.push(sql.frag("deleted_at IS NULL")) }
     sql.where_all(conditions)
 }
 
-fn matching_row<T: sql.Row>(table: str, matching: [(str, sql.Val)]) -> Option<T> needs { sql.Db } fails { sql.Error } {
+fn matching_row<T: sql.Row>(table: str, matching: [(str, sql.Val)], live: bool) -> Option<T> needs { sql.Db } fails { sql.Error } {
     let from = sql.ident(table)
-    let filter = holding(matching)
+    let filter = holding(matching, live)
     sql"SELECT * FROM $from $filter LIMIT 1".query_opt<T>()?
 }
 
@@ -16528,26 +16559,40 @@ fn Select.load_filed<K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone,
     let narrowed = q.where_in(column, values)
     // Numbering the rows of each id would make every one distinct.
     if narrowed.distinct && (narrowed.limit is .Some(_) || narrowed.offset != 0) { fail sql.Error.Usage }
-    let tiebreak = column_ref("${narrowed.table}.${narrowed.key}")
-    narrowed.orders.push(sql.asc(tiebreak))
+    // A grouped query is grouped for each id on its own, so it needs groups
+    // for a `having` to be about.
+    let grouped_rows = !narrowed.groups.is_empty()
+    if !grouped_rows && !narrowed.havings.is_empty() { fail sql.Error.Usage }
+    // Read before the id joins the groups, which is not to be selected twice.
+    let columns = narrowed.selection()
+    let head = narrowed.head()
+    if grouped_rows {
+        // Rows are groups here, and have no key of their own to be sorted by.
+        for group in narrowed.groups { narrowed.orders.push(group.clone()) }
+        let groups: Vec<sql.Query> = [column_ref(column)]
+        for group in narrowed.groups { groups.push(group.clone()) }
+        narrowed.groups = groups
+    } else {
+        let tiebreak = column_ref("${narrowed.table}.${narrowed.key}")
+        narrowed.orders.push(sql.asc(tiebreak))
+    }
     // PostgreSQL cannot lock rows it has numbered.
     if !(narrowed.lock is .Open) && (narrowed.limit is .Some(_) || narrowed.offset != 0) { fail sql.Error.Usage }
-    let columns = narrowed.selection()
     let source = narrowed.source()
+    let grouping = narrowed.grouping()
     let parent = column_ref(column)
     let order = sql.order_by(narrowed.orders)
     let grouped: Vec<sql.Query> = [sql.asc(column_ref(column))]
     for part in narrowed.orders { grouped.push(part.clone()) }
     let rows = if narrowed.limit is .None && narrowed.offset == 0 {
         let sorted = sql.order_by(grouped)
-        let head = narrowed.head()
-        narrowed.locked(sql"$head $source $sorted").query_as<T>()?
+        narrowed.locked(sql"$head $source $grouping $sorted").query_as<T>()?
     } else {
         let past = narrowed.offset
         let take = narrowed.limit ?? (std.i64.MAX - past)
         let last = if take > std.i64.MAX - past { std.i64.MAX } else { past + take }
         let partition = column_ref(column)
-        sql"SELECT * FROM (SELECT $columns, $parent AS marrow_parent, ROW_NUMBER() OVER (PARTITION BY $partition $order) AS marrow_row $source) AS ranked WHERE marrow_row > $past AND marrow_row <= $last ORDER BY marrow_parent, marrow_row".query_as<T>()?
+        sql"SELECT * FROM (SELECT $columns, $parent AS marrow_parent, ROW_NUMBER() OVER (PARTITION BY $partition $order) AS marrow_row $source $grouping) AS ranked WHERE marrow_row > $past AND marrow_row <= $last ORDER BY marrow_parent, marrow_row".query_as<T>()?
     }
     filed<K, T>(rows, values, key)?
 }
@@ -17163,8 +17208,8 @@ pub fn model_column(columns: Vec<str>, at: u64) -> str { columns[at].clone() }
 
 /// `key` and `gone` are the columns of `id` and `deleted_at`; `gone` is empty
 /// for a model without soft deletes.
-pub fn model_query(table: str, key: str, gone: str) -> Select {
-    let q = query(table).keyed_by(key)
+pub fn model_query(table: str, key: str, gone: str, stamp: str = "") -> Select {
+    let q = query(table).keyed_by(key).stamped(stamp)
     if gone.is_empty() { q } else { q.gone_in(gone).soft_deleting() }
 }
 
@@ -17277,7 +17322,8 @@ pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan {
             table
         } else if method == "query" {
             return_type = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: select, args: [] })
-            quote { marrow.model_query($table, $key, $gone) }
+            let stamp = model_column_at(mut b, row, s.target, stamp_at)
+            quote { marrow.model_query($table, $key, $gone, $stamp) }
         } else if method == "find" {
             return_type = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: option, args: [me] })
             quote { marrow.model_find($table, $key, $gone, $arg)? }
@@ -17677,6 +17723,8 @@ pub struct Select {
     /// The column that marks a row deleted: `deleted_at`, unless a derived
     /// model names another.
     priv gone: str = "deleted_at"
+    /// The column that bulk writes set to now: empty for none.
+    priv stamp: str = ""
 }
 
 struct Scoped {
@@ -17905,6 +17953,15 @@ pub fn Select.skip_locked(move q: Select) -> Select {
     next
 }
 
+/// Holds the row of `table` with this `id` until the transaction ends, so that
+/// what is read of it next is still so when it is written. SQLite runs write
+/// transactions one at a time and needs no such thing.
+pub fn lock_row<K: sql.Param>(table: str, id: K) needs { sql.Db } fails { sql.Error } {
+    if !on_postgres() { return }
+    let from = sql.ident(table)
+    let _ = sql"SELECT COUNT(*) FROM (SELECT 1 FROM $from WHERE id = $id FOR UPDATE) AS held".scalar<i64>()?
+}
+
 /// The query with its lock, where the database has one.
 fn Select.locked(q: Select, move rows: sql.Query) -> sql.Query needs { sql.Db } {
     if q.lock is .Open || !on_postgres() { return rows }
@@ -18118,6 +18175,15 @@ fn Select.gone_in(move q: Select, column: str) -> Select {
     next
 }
 
+/// Makes `update`, `increment`, `decrement` and a soft `delete` set `column` to
+/// now, as Laravel does for a model's query. The query of a model with
+/// `updated_at` has it already; `marrow.query` alone writes what it is told.
+pub fn Select.stamped(move q: Select, column: str = "updated_at") -> Select {
+    let next = q
+    next.stamp = column.clone()
+    next
+}
+
 /// Soft-deleted rows too, of a query made with `soft_deleting`.
 pub fn Select.with_trashed(move q: Select) -> Select {
     let next = q
@@ -18323,7 +18389,16 @@ fn Select.counted(q: Select) -> i64 needs { sql.Db } fails { sql.Error } {
 }
 
 pub fn Select.exists(move q: Select) -> bool needs { sql.Db } fails { sql.Error } {
-    q.count()? > 0
+    let source = q.source()
+    let found = if q.groups.is_empty() && q.havings.is_empty() && !q.distinct {
+        sql"SELECT 1 $source"
+    } else {
+        let head = q.head()
+        let grouping = q.grouping()
+        sql"$head $source $grouping"
+    }
+    // The database stops at the first row.
+    sql"SELECT CASE WHEN EXISTS($found) THEN 1 ELSE 0 END".scalar<i64>()? != 0
 }
 
 /// `.None` when no row has a value in the column; the same for `min`, `max`
@@ -18411,7 +18486,8 @@ pub fn Select.sole<T: sql.Row + Clone>(move q: Select) -> T needs { sql.Db } fai
 
 /// Sets these columns in every matching row, in one statement, and returns how
 /// many rows matched. No columns change nothing. Like `increment`, it runs no
-/// hooks and leaves `updated_at` alone, and a query with anything but
+/// hooks; a `stamped` query also sets `updated_at`, unless `values` does. A
+/// query with anything but
 /// conditions fails, so that it never changes more rows than the query selects.
 /// Narrow by another table, a sort or a limit with `where_in_query`.
 ///
@@ -18424,7 +18500,24 @@ pub fn Select.update(move q: Select, values: [(str, sql.Val)]) -> i64 needs { sq
         let bound = sql.bind(value.clone())
         changes.push(sql"$name = $bound")
     }
+    let named = false
+    for pair in values {
+        let (column, _) = pair
+        if q.is_stamp(column) { named = true }
+    }
+    if !named && !changes.is_empty() { q.stamp_into(mut changes) }
     q.write(changes)?
+}
+
+fn Select.is_stamp(q: Select, column: str) -> bool {
+    !q.stamp.is_empty() && std.text.ascii_lower_str(q.stamp) == std.text.ascii_lower_str(column)
+}
+
+fn Select.stamp_into(q: Select, mut changes: Vec<sql.Query>) {
+    if q.stamp.is_empty() { return }
+    let name = sql.ident(q.stamp)
+    let now = sql.frag("CURRENT_TIMESTAMP")
+    changes.push(sql"$name = $now")
 }
 
 /// Deletes every matching row and returns how many, with no hooks. A query
@@ -18437,7 +18530,9 @@ pub fn Select.delete(move q: Select) -> i64 needs { sql.Db } fails { sql.Error }
     if !q.soft { return q.force_delete()? }
     let now = sql.frag("CURRENT_TIMESTAMP")
     let name = sql.ident(q.gone)
-    q.write([sql"$name = $now"])?
+    let changes: Vec<sql.Query> = [sql"$name = $now"]
+    q.stamp_into(mut changes)
+    q.write(changes)?
 }
 
 /// Removes the matching rows from the table, soft deletes or not. Global scopes
@@ -18460,8 +18555,8 @@ fn Select.write(move q: Select, changes: Vec<sql.Query>) -> i64 needs { sql.Db }
 }
 
 /// Adds `by` to `column` in every matching row, in one statement, so two at once
-/// both count. Returns how many rows matched. A null stays null, and no hook
-/// runs or `updated_at` changes. A query with anything but conditions fails.
+/// both count. Returns how many rows matched. A null stays null and no hook
+/// runs; a `stamped` query also sets `updated_at`. A query with anything but conditions fails.
 ///
 ///     marrow.query("posts").where_eq("id", id).increment("views")?
 pub fn Select.increment(move q: Select, column: str, by: i64 = 1) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -18477,7 +18572,9 @@ pub fn Select.decrement(move q: Select, column: str, by: i64 = 1) -> i64 needs {
 
 fn Select.change(move q: Select, column: str, value: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {
     let name = sql.ident(column)
-    q.write([sql"$name = $value"])?
+    let changes: Vec<sql.Query> = [sql"$name = $value"]
+    if !q.is_stamp(column) { q.stamp_into(mut changes) }
+    q.write(changes)?
 }
 
 /// Sets `updated_at` to now in every matching row and returns how many, as
@@ -18609,7 +18706,8 @@ pub fn next_id(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
 /// Inserts a row, or updates the one that already has the same values in
 /// `unique_by`, which needs a unique index or primary key. With no other
 /// column to change, the existing row is left alone. Returns how many rows
-/// were written.
+/// were written. A row that is changed in a table with `updated_at` gets the
+/// time, unless `row` gives one.
 ///
 ///     marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabled", sql.int(1))])?
 pub fn upsert(table: str, unique_by: [str], row: [(str, sql.Val)]) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -18631,6 +18729,14 @@ pub fn upsert(table: str, unique_by: [str], row: [(str, sql.Val)]) -> i64 needs 
             changes.push(sql"$name = excluded.$name")
         }
     }
+    if !changes.is_empty() {
+        let given: Vec<str> = []
+        for pair in row {
+            let (column, _) = pair
+            given.push(column.clone())
+        }
+        if stamps(table, given)? { changes.push(sql.frag("updated_at = CURRENT_TIMESTAMP")) }
+    }
     let target = sql.ident(table)
     let columns = sql.join_queries(names, ", ")
     let bound = sql.join_queries(values, ", ")
@@ -18642,6 +18748,14 @@ pub fn upsert(table: str, unique_by: [str], row: [(str, sql.Val)]) -> i64 needs 
         sql"DO UPDATE SET $assigned"
     }
     sql"INSERT INTO $target($columns) VALUES($bound) ON CONFLICT($conflict) $action".exec()?
+}
+
+/// Whether a write of the columns `given` should set `updated_at` as well.
+fn stamps(table: str, given: [str]) -> bool needs { sql.Db } fails { sql.Error } {
+    for column in given {
+        if std.text.ascii_lower_str(column) == "updated_at" { return false }
+    }
+    has_column(table, "updated_at")?
 }
 
 /// Inserts the rows that no unique index or primary key stands in the way of,
@@ -18715,7 +18829,8 @@ pub fn tally_text(tallies: [Tally], id: i64) -> str {
 /// The rows that belong to each of `ids` by `column`, in one query: the eager
 /// load of a has-many. `key` gives the id a row holds. An id with no row is
 /// left out. Narrow or sort the query first; `take` and `skip` apply to each id
-/// on its own, and rows need an `id`:
+/// on its own, and rows need an `id`. A query with `group_by` is grouped within
+/// each id, and must select `column`; a `having` without groups is refused:
 ///
 ///     let comments = marrow.query("comments").order_by_desc("id").take(3).load_by<models.Comment>("post_id", ids, { c => c.post_id })?
 ///
@@ -19939,7 +20054,9 @@ pub fn TableSpec.enumeration(move t: TableSpec, name: str, values: [str]) -> Tab
 /// one of the two is needed. A check written on the column goes unless given
 /// again (as by `enumeration`). `marrow.migrate` keeps the column's place, its
 /// indexes, unique constraint and foreign key, and every row. SQLite keeps a
-/// value the new type cannot hold as it is; PostgreSQL refuses the migration.
+/// value the new type cannot hold as it is; PostgreSQL refuses the migration,
+/// a text too long for a `char` included. A number with more decimal places
+/// than the new type keeps is rounded there.
 pub fn TableSpec.change(move t: TableSpec) -> TableSpec {
     t.last() { mut part => part.change = true }
 }
