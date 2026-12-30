@@ -98,7 +98,7 @@ Settings come from the environment or `.env`: `APP_ENV` (unset is `production`; 
 
 Form fields are trimmed of leading and trailing whitespace (Unicode spaces too) and NUL bytes, as Laravel's `TrimStrings` does, except `password`, `password_confirmation` and `current_password`, also in a group such as `user[password]`. JSON bodies are yours to trim. (This changed: earlier versions kept the spaces.)
 
-Sign-in is at `/register` and `/login`. **A resource is private unless you make it public**: `make:resource contact name:string` shows its records to signed-in visitors only and stores none of its pages, and `make:resource post title:string public` lets guests read it and builds its pages once for everyone. Every record has an owner (`user_id`). The model's [policy](#policies) decides who may see, make, edit and delete it: the owner or an admin changes it. Make an admin with `marrow user:admin ada@example.com`; the `admin` middleware limits a route to admins.
+Sign-in is at `/register` and `/login`. **A resource is private unless you make it public**: `make:resource contact name:string` shows its records to signed-in visitors only and stores none of its pages, and `make:resource post title:string public` lets guests read it and builds its pages once for everyone. Every record has an owner (`user_id`). The model's [policy](#policies) decides who may see, make, edit and delete it: the owner or an admin changes it. With `ownerless` (as for tags or categories) there is no `user_id`: admins make, change and delete, and factories take no owner (`Tag.factory(3)`). Make an admin with `marrow user:admin ada@example.com`; the `admin` middleware limits a route to admins.
 
 A `references` column also lists the new records on the parent's page. Generated lists and child lists show 20 records a page ([pagination](#pagination)). Edit `http/errors.blood` to change the 403, 404 and 500 pages.
 
@@ -1654,7 +1654,7 @@ let tag = marrow.first_or_create<models.Tag>("tags", [("name", sql.text("blood")
 let seat = marrow.update_or_create<models.Seat>("seats", [("user_id", sql.int(id))], [("row", sql.int(4))])?
 ```
 
-Calls that arrive at once make one row: the search and insert share a write transaction, with a lock on the table's name on PostgreSQL. Add a unique index on the columns you search too, which also holds against inserts made any other way. They run no model hooks; `update_or_create` sets `updated_at` on a row it writes.
+Calls that arrive at once make one row: the search and insert share a write transaction, with a lock on the table's name on PostgreSQL. Add a unique index on the columns you search too, which also holds against inserts made any other way. They run no model hooks (a generated model's `Tag.first_or_create([("name", sql.text("blood"))], record)` and `Tag.update_or_create(.., record, edit)` do); `update_or_create` sets `updated_at` on a row it writes.
 
 **Distinct.** `marrow.query("posts").select(["user_id"]).distinct()` leaves out repeated rows. `count`, `sum`, `min`, `max` and `avg` are then over the rows that remain. `load_by` refuses `distinct` with `take` or `skip`.
 
