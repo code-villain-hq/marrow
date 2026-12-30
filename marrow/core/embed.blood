@@ -11,6 +11,9 @@ const EMBEDDED_SOURCE: str = "embedded/files.blood"
 /// What `unpack` wrote last, so a newer binary replaces those files and leaves
 /// ones that were changed by hand.
 const UNPACKED: str = "storage/embedded.txt"
+/// The first line of `UNPACKED`. A record without it was written by a Marrow
+/// that also listed files it had only found, identical to its own.
+const UNPACKED_FORMAT: str = "v2\n"
 
 /// Whether a file or folder may be embedded. Hidden names and environment files
 /// (`.env`, `.env.*`, `*.env`), which hold secrets, never are.
@@ -106,16 +109,53 @@ pub fn embed_assets(clear: bool = false) -> Vec<str> needs { std.sys.Fs, std.sys
     written
 }
 
-/// The hash `unpack` recorded for `path`, or empty.
-fn unpacked_hash(manifest: str, path: str) -> str {
-    for line in manifest.lines() {
-        // A 16 character hash, a space, the path.
-        if line.len() > 17 && line.ends_with(" $path") && line.len() == path.len() + 17 {
-            let hash: view str = line[0..16]
-            return hash.to_owned()
+/// A line of the record: a 16 character hash, a space, the path. A `?` in
+/// place of the space marks a file that may not be the binary's own: a newer
+/// one may replace it, and never removes it.
+fn unpacked_line(line: str) -> Option<UnpackedLine> {
+    if line.len() <= 17 || (line.byte(16) != ' ' && line.byte(16) != '?') { return .None }
+    let hash: view str = line[0..16]
+    let path: view str = line[17..]
+    .Some(UnpackedLine { hash: hash.to_owned(), path: path.to_owned(), own: line.byte(16) == ' ' })
+}
+
+struct UnpackedLine {
+    hash: str
+    path: str
+    own: bool
+}
+
+fn UnpackedLine.line(r: UnpackedLine) -> str {
+    let mark = if r.own { " " } else { "?" }
+    "${r.hash}$mark${r.path}\n"
+}
+
+/// The record at `UNPACKED` in this version's form: every entry of an earlier
+/// one is marked `?`.
+fn read_unpacked() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(UNPACKED)? { return "" }
+    let read: Option<str> = try std.sys.Fs.read_text(UNPACKED)
+    let text = read ?? ""
+    if text.starts_with(UNPACKED_FORMAT) { return text }
+    let record = UNPACKED_FORMAT.clone()
+    for line in text.lines() {
+        if unpacked_line(line) is .Some(found) {
+            record.push(UnpackedLine { hash: found.hash, path: found.path, own: false }.line())
         }
     }
-    ""
+    record
+}
+
+/// The entries for `path`. There is more than one only when writing was cut
+/// short.
+fn unpacked_entries(record: str, path: str) -> Vec<UnpackedLine> {
+    let all: Vec<UnpackedLine> = []
+    for line in record.lines() {
+        if unpacked_line(line) is .Some(found) {
+            if found.path == path { all.push(found) }
+        }
+    }
+    all
 }
 
 /// Whether `path` is a file reached through no link below its first folder.
@@ -143,13 +183,11 @@ fn remove_dropped(manifest: str, files: Vec<(str, str)>) needs { std.sys.Fs } fa
     let carried: Set<str> = Set.new()
     for file in files { let _ = carried.insert(file.0.clone()) }
     for line in manifest.lines() {
-        // A 16 character hash, a space, the path.
-        if line.len() <= 17 || line.byte(16) != ' ' { continue }
-        let hash: view str = line[0..16]
-        let rest: view str = line[17..]
-        let path = rest.to_owned()
+        let .Some(entry) = unpacked_line(line) else { continue }
+        if !entry.own { continue }
+        let path = entry.path.clone()
         if carried.contains(path) || !unpackable(path) || !plain_file(path) { continue }
-        if fingerprint(std.sys.Fs.read(path)?.view_of()) != hash.to_owned() { continue }
+        if fingerprint(std.sys.Fs.read(path)?.view_of()) != entry.hash { continue }
         std.sys.Fs.remove(path)?
         // A file may take a folder's name in the newer binary.
         let folder = folder_of(path)
@@ -166,40 +204,58 @@ fn remove_dropped(manifest: str, files: Vec<(str, str)>) needs { std.sys.Fs } fa
 /// write, is left alone. Does nothing when nothing is embedded.
 pub fn unpack(files: Vec<(str, str)>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     if files.is_empty() { return 0 }
-    let manifest = ""
-    if std.sys.Fs.exists(UNPACKED)? {
-        let text: Option<str> = try std.sys.Fs.read_text(UNPACKED)
-        manifest = text ?? ""
-    }
     for file in files {
         if !unpackable(file.0) { fail std.Malformed { at: 0 } }
     }
+    let manifest = read_unpacked()?
     remove_dropped(manifest, files)?
-    let kept = ""
-    let count: u64 = 0
+    let kept = UNPACKED_FORMAT.clone()
+    let writes: Vec<(str, Vec<u8>)> = []
+    let intended = ""
     for file in files {
         let path = file.0.clone()
         let bytes = std.enc.base64_decode_vec(std.bytes.of_str(file.1), .Standard)?
         let wanted = fingerprint(bytes.view_of())
-        let before = unpacked_hash(manifest, path)
+        let before = unpacked_entries(manifest, path)
+        let own = UnpackedLine { hash: wanted.clone(), path: path.clone(), own: true }
         if std.sys.Fs.exists(path)? {
             let current = fingerprint(std.sys.Fs.read(path)?.view_of())
-            if current != wanted && current != before {
-                // Someone else's: remembered as it was, so it stays theirs.
-                if !before.is_empty() { kept.push("$before $path\n") }
-                continue
+            let match_own: Option<bool> = .None
+            for entry in before {
+                if entry.hash == current && (match_own is .None || entry.own) { match_own = .Some(entry.own) }
             }
             if current == wanted {
-                kept.push("$wanted $path\n")
+                // Found, not written: listed only if it was already.
+                if !before.is_empty() {
+                    own.own = match_own ?? before[0].own
+                    kept.push(own.line())
+                }
+                continue
+            }
+            if match_own is .None {
+                // Someone else's: remembered as it was, so it stays theirs.
+                for entry in before { kept.push(entry.line()) }
                 continue
             }
         }
-        std.sys.Fs.make_dir_all(folder_of(path))?
-        std.sys.Fs.write_atomic(path, bytes.view_of())?
-        kept.push("$wanted $path\n")
+        intended.push(own.line())
+        kept.push(own.line())
+        writes.push((path, bytes))
+    }
+    // Listed before they are written, so that a program stopped in between
+    // still knows them as its own.
+    if !writes.is_empty() {
+        std.sys.Fs.make_dir_all("storage")?
+        let early = if manifest.is_empty() { UNPACKED_FORMAT.clone() } else { manifest.clone() }
+        std.sys.Fs.write_atomic(UNPACKED, "$early$intended")?
+    }
+    let count: u64 = 0
+    for write in writes {
+        std.sys.Fs.make_dir_all(folder_of(write.0))?
+        std.sys.Fs.write_atomic(write.0, write.1.view_of())?
         count += 1
     }
-    if kept != manifest {
+    if !writes.is_empty() || kept != manifest {
         std.sys.Fs.make_dir_all("storage")?
         std.sys.Fs.write_atomic(UNPACKED, kept)?
     }

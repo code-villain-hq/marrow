@@ -914,7 +914,7 @@ A form's `FormRequest` may add `fn dont_flash() -> Vec<str> { ["card_number"] }`
 
 `TRACE_FILE=storage/logs/traces.jsonl` writes a span for each request and each of its statements, one line of OTLP JSON each, which the OpenTelemetry Collector's `otlpjsonfile` receiver reads; `OTEL_SERVICE_NAME` names the service. A request's `traceparent` header is continued, and log lines carry `trace_id`. Jobs (`marrow.begin_job_run`, `marrow.end_job_run`) and console commands (`marrow.begin_command`, `marrow.end_command`) each get a trace of their own, with their statements under it. A span names the command or the job and its queue, never arguments, payloads or error text.
 
-`OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` for a full URL) also sends the spans to a collector over OTLP/HTTP with JSON, with `OTEL_EXPORTER_OTLP_HEADERS=name=value,..`. No request or job waits for it: the spans wait in `TRACE_FILE` (default `storage/traces/spans.jsonl`), which the export takes and empties, and stay there while the collector is down (about the newest 20 MB are kept). Two processes exporting at once may send a span twice. Without an endpoint the file is kept and not rotated.
+`OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` for a full URL) also sends the spans to a collector over OTLP/HTTP with JSON, with `OTEL_EXPORTER_OTLP_HEADERS=name=value,..`. No request or job waits for it: the spans wait in `TRACE_FILE` (default `storage/traces/spans.jsonl`), which the export takes and empties, and stay there while the collector is down (about the newest 20 MB are kept). An export takes each file under a name of its own, so two processes do not send the same one (a file left by a process that died is taken over after a minute, and may then be sent twice), and goes on for a few seconds at most, leaving the rest for the next. `queue:work` exports between jobs, before it reserves the next. A long run of letters and digits in a span's `url.path` is blanked. Without an endpoint the file is kept and not rotated.
 
 ### Context
 
@@ -1005,7 +1005,23 @@ fn post_changes(id: i64, user: Option<marrow.User>) -> Option<marrow.Access> nee
     }
 ```
 
-`0` says which `{..}` of the path holds the id, counting from 0. A guest is refused before anything is looked up, a missing record is a 404, and `before` and `after` see the ability name given. Under another record, `/posts/{post}/comments/{id}`, give `1` for the comment and keep the handler's check that it belongs to the post.
+`0` says which `{..}` of the path holds the id, counting from 0. **With `route_key=`** the path holds the key instead: use `key_middleware`, which also takes a function from the key to the id, or a slug of digits would have the record with that id checked:
+
+```blood
+fn post_id(key: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    match models.Post.find_by_slug(key)? {
+        .Some(post) => .Some(post.id)
+        .None => .None
+    }
+}
+
+    // in `run`
+    if name == "can:update,post" {
+        return abilities.gate().key_middleware<sql.Error>(req, "posts.update", 0, mut session, post_id, post_changes)?
+    }
+```
+
+ A guest is refused before anything is looked up, a missing record is a 404, and `before` and `after` see the ability name given. Under another record, `/posts/{post}/comments/{id}`, give `1` for the comment and keep the handler's check that it belongs to the post.
 
 Apps made earlier add `http/abilities.blood` as in `starter/`, and the `can:` branch in `http/middleware/app.blood`; `role:` needs neither, and a `role:` branch of your own still comes first.
 
@@ -1045,7 +1061,7 @@ if name == "auth:key" {
 }
 ```
 
-`key_owner` is yours and returns `Option<marrow.User>`; `.None` is a 401. It works only under `/api/`, refuses another site's requests, counts the account's 60 requests a minute, and gives no scopes unless you pass them (`mut session, "posts:write"`). Behind a trusted proxy (`SessionConfig.trust_proxy`), an address refused 20 times in a minute gets a 429 for every guarded request, right key or not, so people sharing that address wait too. Without one, visitors cannot be told apart and wrong keys are not limited: make keys long and random and store a digest. There is one `users` table and one session guard.
+`key_owner` is yours and returns `Option<marrow.User>`; `.None` is a 401. It works only under `/api/`, refuses another site's requests, counts the account's 60 requests a minute, and gives no scopes unless you pass them (`mut session, "posts:write"`). Right keys use none of the limit for wrong ones. Behind a trusted proxy (`SessionConfig.trust_proxy`), an address refused 20 times in a minute gets a 429 for every guarded request, right key or not, so people sharing that address wait too. Without one, visitors cannot be told apart and wrong keys are not limited: make keys long and random and store a digest. There is one `users` table and one session guard.
 
 ### API tokens
 
@@ -1148,7 +1164,7 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 
 **Ticks.** `bootstrap.ticks()` names work the server does every so often on a thread of its own, and the `bootstrap.Ticking` layer does it: `marrow.Tick { name: "flush", every_ms: 10_000, immediately: false, at_shutdown: true }`. Every server process runs its own; for once across servers use the scheduler. An app that serves with `serve_broadcasting` runs no ticks. There is no `defer()`: Blood cannot run code after a response is sent, so queue a job.
 
-**One binary.** Views are compiled in already. `blood run -- embed` writes the files of `public/` and `lang/` into `embedded/files.blood`, so the next `blood build app.main -o app` carries them; hidden files (but for `public/.well-known/`), env files (`.env`, `.env.*`, `*.env`) and links are never taken, and `embed` names what it skipped. The program writes them out where it starts, replacing files it wrote itself, removing those it no longer carries, and leaving ones changed since (recorded in `storage/embedded.txt`; a program that carries nothing removes nothing). `embed --clear` empties it again; run `build` first if `public/islands/` should be included.
+**One binary.** Views are compiled in already. `blood run -- embed` writes the files of `public/` and `lang/` into `embedded/files.blood`, so the next `blood build app.main -o app` carries them; hidden files (but for `public/.well-known/`), env files (`.env`, `.env.*`, `*.env`) and links are never taken, and `embed` names what it skipped. The program writes them out where it starts, replacing files it wrote itself, removing those it no longer carries, and leaving ones changed since (recorded in `storage/embedded.txt`; a program that carries nothing removes nothing). A file it found already identical is not its own, so it is neither replaced nor removed later. A record written before this rule cannot tell the two apart: the files it lists are still replaced, but removed only after a newer program has written them. `embed --clear` empties it again; run `build` first if `public/islands/` should be included.
 
 Apps made earlier: copy `bootstrap/`, `configuration/` and `embedded/`, and the lines that use them from `main.blood`, `routes/web.blood` and `console/commands.blood`.
 
