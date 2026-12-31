@@ -1515,6 +1515,39 @@ Tokens start with `mt_`. Set `token_prefix` in the `SessionConfig` (and pass the
 - [API](#api) requests sign in with a bearer token.
 - Apps made earlier need `marrow.account_migrations(n)` and `marrow.verify_migrations(m)` in their migration list.
 
+### Your own users' table and columns
+
+An app can keep its accounts in a table and columns of other names, which is how Marrow goes onto a database that already has its users. A new app states them in one function, `configuration/users.blood`:
+
+```blood
+pub fn users() -> marrow.UserTable {
+    marrow.UserTable { table: "members", id: "member_id", name: "full_name", email: "email_address", password: "password_hash", role: "access_level", session_version: "revision", existing: true }
+}
+```
+
+Every name not given keeps its default (`users`, `id`, `name`, `email`, `password`, `role`, `session_version`). Say it before the first migration: it renames nothing. The function goes to three places, which `starter/` shows:
+
+- the migrations, as their last argument: `auth_migrations`, `role_migrations`, `account_migrations`, `verify_migrations`, `notification_migrations`, `two_factor_migrations`, `sign_in_migrations`, `locale_migrations` and `username_migrations`;
+- `SessionConfig.users`, set in `without_environment` of `app.blood`. The sign-in pages, the API, middleware, broadcasting and everything that takes a `Session` read it from there;
+- a call that takes neither a config nor a session, as its last argument: `set_role(email, role, [], users)`, `stored_email`, `user_by_id`, `user_by_email`, `user_record`, `account_id`, `account_disabled`, `disable_account`, `enable_account`, `delete_account`, `create_reset`, `reset_link_stands`, `reset_password`, `verified`, `verify_email`, `two_factor_enabled`, `enable_two_factor`, `disable_two_factor`, `regenerate_recovery_codes`, `token_user`, `token_session`, `once`, `user_locale`, `deliver_notification`, `errors.current_password` and `add_user` (for tests).
+
+A call that leaves it out asks the table `users`, so where there is another table of that name, look for these calls. Names come from your code only, never from a request: letters, digits and `_`, and none of the columns Marrow adds (`verified_at`, `verify_sent`, `totp_secret`, `totp_enabled`, `totp_last`, `locale`). A migration given any other name holds no statement that runs. `marrow make:resource` and `make:command` write tests and code that ask `configuration.users()`.
+
+A second guard takes the users' table, so as to refuse it, and columns of its own where its accounts have other names: `marrow.Guard.new("admin", "staff", "/admin/login", configuration.users(), marrow.UserTable { password: "secret", existing: true })`.
+
+**A database that already has accounts** needs `existing: true`, which makes the table only if it is missing and gives its email a unique index. Try it on a copy first, and check:
+
+- The key is an integer that the database numbers (`INTEGER PRIMARY KEY`, `SERIAL`, identity). UUID and text keys are not supported.
+- There is one column each for name, email and password, all text. A name split in two needs a column of your own.
+- No two accounts share an email, in any case of letters, or the index fails or sign-in takes the first.
+- Any other column that is `NOT NULL` has a default, or is a required `register_fields` entry; otherwise registration fails.
+- `role_migrations` adds the role column and `account_migrations` the session counter. If the table has a role column already, leave the `role_migrations` line out; its values must be `user`, `admin` or your own roles, and a null is read as `user`.
+- `verify_migrations` marks nobody verified. Carry your own mark over in a migration of yours: `UPDATE members SET verified_at = 1 WHERE confirmed_on IS NOT NULL`.
+- `$argon2id$` password hashes (PHP, Laravel) sign in and are replaced by Marrow's own. bcrypt and every other form are refused like a wrong password; those people use "Forgot your password?".
+- Marrow's other tables must not exist under their names already: `login_attempts`, `password_resets`, `api_tokens`, `user_sessions`, `recovery_codes`, `notifications`, `cache`, `jobs` and the rest of the migrations. A Laravel database has several of these: rename or drop them first.
+- The `unique` rule's ignored id is matched against a column named `id`. For the accounts' table use `unique_where` with a condition on your key.
+- After writing accounts with ids of your own on PostgreSQL, `marrow.sync_ids("members", "member_id")`.
+
 ## Limits and schedules
 
 - **Named limiters** hold several limits, per second, minute, hour or day, for each client or by a key of your own. In `http/middleware/app.blood`, above `route_middleware`:

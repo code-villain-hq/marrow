@@ -26,6 +26,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **An app made before Blood 0.0.28** also follows [Blood 0.0.28](#blood-0028) below, together with the steps here.
 
+**Your own users' table and columns** are opt-in (see the README): an app that says nothing keeps `users` and its columns, its migrations and its data, and needs no edit. Several public functions gained a last argument `users`, with that default, so only code that passes one of them around as a value needs a change. To use it in an app made before, add `configuration/users.blood` from `starter/`, pass `configuration.users()` where `starter/database/migrations.blood`, `app.blood`, `main.blood` and `console/commands.blood` do, and replace `INSERT INTO users` in tests with `marrow.add_user`. It names a table, it does not rename one: with data already under `users`, rename by a migration of your own first.
+
 **A second guard and breached passwords** are opt-in (see the README): nothing changes without them. Password hashes of the `$argon2id$` form, as PHP and Laravel write, can now be copied into `users.password`; each is replaced by Marrow's own at the next sign-in. bcrypt hashes cannot be read.
 
 **`model:prune`, `schedule:test`, `--connection`:** copy `console/pruning.blood` and, in `main.blood`, `on_queue_database`, `operate`, `test_schedule`, `prune_models`, their branches and `scheduled_failed` from a new app. A loop of your own around `ScheduleRun.finish` now also needs `std.sys.Env` and `std.sys.Fs`.

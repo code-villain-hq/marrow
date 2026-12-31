@@ -13,6 +13,13 @@ const GUARD_IDLE_SECONDS: i64 = 7200
 /// Which accounts a second sign-in is for.
 ///
 ///     pub fn admins() -> marrow.Guard { marrow.Guard.new("admin", "admins", "/admin/login") }
+///
+/// An app whose users' table is not called `users` gives its `UserTable` as
+/// `users`, so that the guard refuses that one. For accounts in a table with
+/// column names of its own, give them as `columns` (`role` and `table` there
+/// are not used):
+///
+///     marrow.Guard.new("admin", "staff", "/admin/login", configuration.users(), marrow.UserTable { password: "secret", existing: true })
 pub struct Guard {
     /// Lowercase letters, digits and `_`. It names the cookie.
     priv name: str
@@ -20,10 +27,14 @@ pub struct Guard {
     priv table: str
     /// Where `gate` sends those not signed in.
     priv login: str
+    /// The users' table, which the guard's is not.
+    priv users: str
+    /// What the accounts' columns are called.
+    priv columns: UserTable
 }
 
-pub fn Guard.new(name: str, table: str, login: str = "/login") -> Guard {
-    Guard { name: name.clone(), table: table.clone(), login: login.clone() }
+pub fn Guard.new(name: str, table: str, login: str = "/login", users: UserTable = UserTable {}, columns: UserTable = UserTable {}) -> Guard {
+    Guard { name: name.clone(), table: table.clone(), login: login.clone(), users: users.table.clone(), columns: columns.clone() }
 }
 
 /// An account of a guard. Deliberately not a `User`, so no policy takes it for
@@ -69,15 +80,46 @@ pub fn second_guard_migrations(first: i64) -> Vec<sql.Migration> {
 }
 
 /// The guard's table of accounts, as migration `version`. More columns come
-/// from migrations of your own.
+/// from migrations of your own. With `columns.existing` it is made only if it
+/// is missing and its email is given a unique index; it then needs the session
+/// counter too, an integer column that is not null and starts at 0.
 pub fn Guard.migration(g: Guard, version: i64) -> sql.Migration {
     let table = g.table.clone()
-    sql.Migration { version, name: "create_$table", up: "CREATE TABLE $table(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, session_version INTEGER NOT NULL DEFAULT 0)" }
+    let c = g.columns.clone()
+    let plain = c.id == "id" && c.name == "name" && c.email == "email" && c.password == "password" && c.session_version == "session_version" && !c.existing && table == std.text.ascii_lower_str(table)
+    let up = if plain {
+        "CREATE TABLE $table(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, session_version INTEGER NOT NULL DEFAULT 0)"
+    } else {
+        let made = "\"$table\"(\"${c.id}\" INTEGER PRIMARY KEY, \"${c.name}\" TEXT NOT NULL, \"${c.email}\" TEXT NOT NULL UNIQUE, \"${c.password}\" TEXT NOT NULL, \"${c.session_version}\" INTEGER NOT NULL DEFAULT 0)"
+        if c.existing {
+            "CREATE TABLE IF NOT EXISTS $made; CREATE UNIQUE INDEX IF NOT EXISTS \"${table}_email_unique_marrow\" ON \"$table\"(\"${c.email}\")"
+        } else {
+            "CREATE TABLE $made"
+        }
+    }
+    sql.Migration { version, name: "create_$table", up: if g.usable() { up.clone() } else { UNUSABLE.clone() } }
 }
 
 /// Whether the guard's names are ones it may be used with.
 fn Guard.usable(g: Guard) -> bool {
-    has_match(g.name, "^[a-z][a-z0-9_]{0,30}$") && has_match(g.table, "^[a-z_][a-z0-9_]{0,60}$") && g.table != "users"
+    has_match(g.name, "^[a-z][a-z0-9_]{0,30}$") && sql_name(g.table) && g.columns.valid() && g.apart("users") && g.apart(g.users)
+}
+
+/// Whether the guard's table is another than `table`, in any case.
+fn Guard.apart(g: Guard, table: str) -> bool {
+    std.text.ascii_lower_str(g.table) != std.text.ascii_lower_str(table)
+}
+
+/// The columns of a `GuardAccount`.
+fn Guard.account(g: Guard) -> sql.Query {
+    let c = g.columns.clone()
+    let table = sql.ident(g.table)
+    let id = c.key()
+    let name = c.label()
+    let email = c.mail()
+    let password = c.secret()
+    let counter = c.counter()
+    sql"$table.$id AS id, COALESCE($table.$name, '') AS name, COALESCE($table.$email, '') AS email, COALESCE($table.$password, '') AS password, $table.$counter AS session_version"
 }
 
 fn Guard.cookie_name(g: Guard) -> str { "marrow_guard_${g.name}" }
@@ -89,8 +131,8 @@ pub fn Guard.create(g: Guard, name: str, email: str, password: str, cost: HashCo
     if !g.usable() || !storable_email(address) || password.is_empty() { return .None }
     let table = sql.ident(g.table)
     let hashed = hash_password(password, cost)?
-    if sql"INSERT INTO $table(name, email, password) VALUES($name, $address, $hashed) ON CONFLICT(email) DO NOTHING".exec()? == 0 { return .None }
-    .Some(sql"SELECT id FROM $table WHERE email = $address".scalar<i64>()?)
+    if sql"INSERT INTO $table(${g.columns.label()}, ${g.columns.mail()}, ${g.columns.secret()}) VALUES($name, $address, $hashed) ON CONFLICT(${g.columns.mail()}) DO NOTHING".exec()? == 0 { return .None }
+    .Some(sql"SELECT ${g.columns.key()} FROM $table WHERE ${g.columns.mail()} = $address".scalar<i64>()?)
 }
 
 /// Changes an account's password, which ends its sign-ins.
@@ -98,7 +140,7 @@ pub fn Guard.set_password(g: Guard, id: i64, password: str, cost: HashCost = Has
     if !g.usable() || password.is_empty() { return false }
     let table = sql.ident(g.table)
     let hashed = hash_password(password, cost)?
-    if sql"UPDATE $table SET password = $hashed, session_version = session_version + 1 WHERE id = $id AND session_version >= 0".exec()? == 0 { return false }
+    if sql"UPDATE $table SET ${g.columns.secret()} = $hashed, ${g.columns.counter()} = ${g.columns.counter()} + 1 WHERE ${g.columns.key()} = $id AND ${g.columns.counter()} >= 0".exec()? == 0 { return false }
     g.forget_sign_ins(id)?
     true
 }
@@ -107,7 +149,7 @@ pub fn Guard.set_password(g: Guard, id: i64, password: str, cost: HashCost = Has
 pub fn Guard.disable(g: Guard, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
     if !g.usable() { return false }
     let table = sql.ident(g.table)
-    if sql"UPDATE $table SET session_version = -1 WHERE id = $id".exec()? == 0 { return false }
+    if sql"UPDATE $table SET ${g.columns.counter()} = -1 WHERE ${g.columns.key()} = $id".exec()? == 0 { return false }
     g.forget_sign_ins(id)?
     true
 }
@@ -138,7 +180,7 @@ pub fn Guard.attempt(g: Guard, req: http.Request, mut session: Session, email: s
 
 fn Guard.check_attempt(g: Guard, req: http.Request, mut session: Session, email: str, password: str) -> GuardAttempt needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError } {
     let .Some(links) = session.links else { return .Wrong }
-    if !g.usable() {
+    if !g.usable() || !g.apart(session.users.table) {
         std.sys.Stdio.eprintln("the guard `${g.name}` has a name or table it cannot use")
         return .Wrong
     }
@@ -151,7 +193,7 @@ fn Guard.check_attempt(g: Guard, req: http.Request, mut session: Session, email:
     let source = client_network(req, config)
     if !g.take_attempt(address, source, now)? { return .Limited }
     let table = sql.ident(g.table)
-    let found = sql"SELECT id, name, email, password, session_version FROM $table WHERE email = $address AND session_version >= 0".query_opt<GuardAccount>()?
+    let found = sql"SELECT ${g.account()} FROM $table WHERE ${g.columns.mail()} = $address AND ${g.columns.counter()} >= 0".query_opt<GuardAccount>()?
     let cost = HashCost { mem_kib: links.hashing.mem_kib, rounds: links.hashing.rounds }
     let stored = match found {
         .Some(account) => checkable(account.password, cost)
@@ -165,7 +207,7 @@ fn Guard.check_attempt(g: Guard, req: http.Request, mut session: Session, email:
         let hashed = hash_password(password, cost)?
         let id = account.id
         let old = account.password.clone()
-        let _ = sql"UPDATE $table SET password = $hashed WHERE id = $id AND password = $old".exec()?
+        let _ = sql"UPDATE $table SET ${g.columns.secret()} = $hashed WHERE ${g.columns.key()} = $id AND ${g.columns.secret()} = $old".exec()?
     }
     // A sign-in this browser already held for the guard ends.
     g.end(req, session)?
@@ -202,7 +244,7 @@ fn Guard.held(g: Guard, req: http.Request, session: Session) -> Option<GuardCook
     let .Some(links) = session.links else { return .None }
     // A throwaway session, of a route exempt from CSRF checks or of a token,
     // has no token: nothing a browser sends by itself is trusted there.
-    if !g.usable() || session.token().is_empty() || api_path(req) { return .None }
+    if !g.usable() || !g.apart(session.users.table) || session.token().is_empty() || api_path(req) { return .None }
     let name = g.cookie_name()
     let sent = http.Cookie.get(req.header("cookie") ?? "", name) ?? ""
     let .Some(plain) = open_with_keys(GUARD_LABEL, links.key, links.previous, name, sent) else { return .None }
@@ -223,7 +265,7 @@ pub fn Guard.user(g: Guard, req: http.Request, session: Session) -> Option<Guard
     if sql"SELECT COUNT(*) FROM guard_sessions WHERE sid = $sid AND guard = $guard AND account_id = $id AND created >= $oldest AND seen >= $idle".scalar<i64>()? == 0 { return .None }
     let table = sql.ident(g.table)
     let version = kept.version
-    let found = sql"SELECT id, name, email, password, session_version FROM $table WHERE id = $id AND session_version = $version AND session_version >= 0".query_opt<GuardAccount>()?
+    let found = sql"SELECT ${g.account()} FROM $table WHERE ${g.columns.key()} = $id AND ${g.columns.counter()} = $version AND ${g.columns.counter()} >= 0".query_opt<GuardAccount>()?
     let .Some(account) = found else { return .None }
     // Written at most once a minute.
     let stale = now - 60

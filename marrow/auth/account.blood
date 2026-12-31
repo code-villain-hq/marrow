@@ -12,7 +12,7 @@ fn account_page(user: User, session: Session, said: str, found: Errors, config: 
     let own: Vec<ShownField> = []
     if profile_fields(config) is .Some(fields) {
         for field in fields {
-            let value = account_value(user.id, field.name)?
+            let value = account_value(user.id, field.name, config.users)?
             more.push(text_field(field.name, session.t(field.label), value))
             own.push(ShownField { name: field.name.clone(), label: session.t(field.label), value: value.clone() })
         }
@@ -50,40 +50,40 @@ fn delete_account_page(session: Session) -> http.Response {
 
 /// Removes an account with its sign-ins, API tokens, reset link and recovery
 /// codes. The app's own rows go where their foreign key cascades.
-pub fn delete_account(id: i64) needs { sql.Db } fails { sql.Error } {
+pub fn delete_account(id: i64, users: UserTable = UserTable {}) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| {
         provide { sql.InTx(tx.id()) } {
             // The account's row first, as a password reset takes it, so that on
             // PostgreSQL the two cannot deadlock.
-            let _ = sql"UPDATE users SET session_version = session_version WHERE id = $id".exec()?
-            remove_account(id)?
+            let _ = sql"UPDATE ${users.from()} SET ${users.counter()} = ${users.counter()} WHERE ${users.key()} = $id".exec()?
+            remove_account(id, users)?
         }
     })?
 }
 
 /// `delete_account` for a signed-in request. False, removing nothing, when the
 /// account's session counter is no longer `version`.
-fn delete_account_while(id: i64, version: i64) -> bool needs { sql.Db } fails { sql.Error } {
+fn delete_account_while(id: i64, version: i64, users: UserTable = UserTable {}) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } {
             // Written rather than read, so that on PostgreSQL a reset waits.
-            if sql"UPDATE users SET session_version = $version WHERE id = $id AND session_version = $version".exec()? == 0 { false } else {
-                remove_account(id)?
+            if sql"UPDATE ${users.from()} SET ${users.counter()} = $version WHERE ${users.key()} = $id AND ${users.counter()} = $version".exec()? == 0 { false } else {
+                remove_account(id, users)?
                 true
             }
         }
     })?
 }
 
-fn remove_account(id: i64) needs { sql.Db } fails { sql.Error } {
-    let email = sql"SELECT email FROM users WHERE id = $id".scalar<str>()?
+fn remove_account(id: i64, users: UserTable = UserTable {}) needs { sql.Db } fails { sql.Error } {
+    let email = sql"SELECT COALESCE(${users.mail()}, '') FROM ${users.from()} WHERE ${users.key()} = $id".scalar<str>()?
     let plain = normalize_email(email)
     let _ = sql"DELETE FROM api_tokens WHERE user_id = $id".exec()?
     let _ = sql"DELETE FROM user_sessions WHERE user_id = $id".exec()?
     let _ = sql"DELETE FROM recovery_codes WHERE user_id = $id".exec()?
     let _ = sql"DELETE FROM password_resets WHERE email = $email".exec()?
     clear_attempts(plain)?
-    let _ = sql"DELETE FROM users WHERE id = $id".exec()?
+    let _ = sql"DELETE FROM ${users.from()} WHERE ${users.key()} = $id".exec()?
 }
 
 /// Wrong passwords a minute for a signed-in account, over every form that asks
@@ -92,19 +92,19 @@ const PASSWORD_GUESSES: i64 = 5
 
 /// Whether `password` is the account's, or `.None` when too many were wrong.
 /// A right one is not counted, so using the forms is never limited by this.
-fn guess_password(user: i64, password: str) -> Option<bool> needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+fn guess_password(user: i64, password: str, users: UserTable = UserTable {}) -> Option<bool> needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
     let key = "password:$user"
     // Counted before the check, which is slow: guesses that arrive meanwhile
     // must already see this one.
     if too_many(key, PASSWORD_GUESSES, 60)? { return .None }
-    if !password_matches(user, password)? { return .Some(false) }
+    if !password_matches(user, password, users)? { return .Some(false) }
     take_back(key)?
     .Some(true)
 }
 
-fn password_matches(user: i64, password: str) -> bool needs { sql.Db } fails { sql.Error, std.crypto.Argon2Error } {
+fn password_matches(user: i64, password: str, users: UserTable = UserTable {}) -> bool needs { sql.Db } fails { sql.Error, std.crypto.Argon2Error } {
     if password.is_empty() { return false }
-    let stored = sql"SELECT password FROM users WHERE id = $user".scalar<str>()?
+    let stored = sql"SELECT COALESCE(${users.secret()}, '') FROM ${users.from()} WHERE ${users.key()} = $user".scalar<str>()?
     verify_password(password, stored)?
 }
 
@@ -150,9 +150,9 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
         own.push((field.name.clone(), value.clone()))
     }
     let moved = email != user.email
-    if moved && two_factor_enabled(id)? { errors.add("email", EMAIL_LOCKED) }
+    if moved && two_factor_enabled(id, config.users)? { errors.add("email", EMAIL_LOCKED) }
     if moved && errors.is_empty() {
-        match guess_password(id, form.text("current_password"))? {
+        match guess_password(id, form.text("current_password"), config.users)? {
             .Some(right) => { if !right { errors.add("current_password", "is not right") } }
             .None => return too_many_attempts(session)
         }
@@ -172,11 +172,11 @@ fn update_profile(req: http.Request, mut session: Session, user: User, config: S
     let version = session.version()
     if !change_profile(user, version, name, email, config, session.locale(), own.view_of())? {
         if moved { take_back(changes)? }
-        if !version_stands(id, version)? { return to_login(req, mut session) }
-        let taken = taken_fields(own.view_of(), id)?
+        if !version_stands(id, version, config.users)? { return to_login(req, mut session) }
+        let taken = taken_fields(own.view_of(), id, config.users)?
         for field in taken { errors.add(field, "is already registered") }
         if moved || errors.is_empty() {
-            errors.add("email", if two_factor_enabled(id)? { EMAIL_LOCKED } else { "is already registered" })
+            errors.add("email", if two_factor_enabled(id, config.users)? { EMAIL_LOCKED } else { "is already registered" })
         }
         return account_page(user, session, "", errors, config)?
     }
@@ -197,7 +197,7 @@ fn change_profile(user: User, version: i64, name: str, email: str, config: Sessi
         sql.tx_write(|mut tx: sql.Tx| -> bool {
             provide { sql.InTx(tx.id()) } {
                 let saved = save_profile(user, version, name, email, config, locale)?
-                if saved { save_fields(user.id, own)? }
+                if saved { save_fields(user.id, own, config.users)? }
                 saved
             }
         })?
@@ -209,7 +209,7 @@ fn change_profile(user: User, version: i64, name: str, email: str, config: Sessi
 
 /// Writes the account's fields of your own, in the transaction that has just
 /// written its row.
-fn save_fields(id: i64, own: [(str, str)]) needs { sql.Db } fails { sql.Error } {
+fn save_fields(id: i64, own: [(str, str)], users: UserTable = UserTable {}) needs { sql.Db } fails { sql.Error } {
     if own.is_empty() { return }
     let sets: Vec<sql.Query> = []
     for pair in own {
@@ -218,21 +218,22 @@ fn save_fields(id: i64, own: [(str, str)]) needs { sql.Db } fails { sql.Error } 
         sets.push(sql"$field = $value")
     }
     let assigned = sql.join_queries(sets, ", ")
-    let _ = sql"UPDATE users SET $assigned WHERE id = $id".exec()?
+    let _ = sql"UPDATE ${users.from()} SET $assigned WHERE ${users.key()} = $id".exec()?
 }
 
 /// The writes of a profile change.
 fn save_profile(user: User, version: i64, name: str, email: str, config: SessionConfig, locale: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     let id = user.id
+    let users = config.users.clone()
     // An unchanged address is not written: `user` was read earlier, and writing
     // it back could undo a later change and keep that one's verification.
     if email == user.email {
-        if sql"UPDATE users SET name = $name WHERE id = $id AND session_version = $version".exec()? == 0 { return false }
+        if sql"UPDATE ${users.from()} SET ${users.label()} = $name WHERE ${users.key()} = $id AND ${users.counter()} = $version".exec()? == 0 { return false }
     } else {
-        if sql"SELECT COUNT(*) FROM users WHERE lower(email) = $email AND id != $id".scalar<i64>()? > 0 { return false }
-        let old = sql"SELECT email FROM users WHERE id = $id".scalar<str>()?
+        if sql"SELECT COUNT(*) FROM ${users.from()} WHERE lower(${users.mail()}) = $email AND ${users.key()} != $id".scalar<i64>()? > 0 { return false }
+        let old = sql"SELECT COALESCE(${users.mail()}, '') FROM ${users.from()} WHERE ${users.key()} = $id".scalar<str>()?
         // One statement, so two-factor sign-in cannot be turned on in between.
-        if sql"UPDATE users SET name = $name, email = $email, verified_at = 0, verify_sent = 0 WHERE id = $id AND totp_enabled = 0 AND session_version = $version".exec()? == 0 { return false }
+        if sql"UPDATE ${users.from()} SET ${users.label()} = $name, ${users.mail()} = $email, verified_at = 0, verify_sent = 0 WHERE ${users.key()} = $id AND totp_enabled = 0 AND ${users.counter()} = $version".exec()? == 0 { return false }
         // A reset link mailed to the old address must not outlive it.
         let _ = sql"DELETE FROM password_resets WHERE email = $old".exec()?
         send_account_mail(Mail { to: old.clone(), subject: config.languages.t(locale, "Your email address was changed"), body: config.languages.t(locale, "If this was not you, contact the site's owner.") }, config.queue_mail, config.key, config.print_mail)?
@@ -250,7 +251,7 @@ fn update_password(req: http.Request, mut session: Session, user: User, config: 
     errors.password("password", password, config.passwords)
     errors.confirmed("password", password, form.text("password_confirmation"))
     if errors.is_empty() {
-        match guess_password(id, form.text("current_password"))? {
+        match guess_password(id, form.text("current_password"), config.users)? {
             .Some(right) => { if !right { errors.add("current_password", "is not right") } }
             .None => return too_many_attempts(session)
         }
@@ -260,7 +261,7 @@ fn update_password(req: http.Request, mut session: Session, user: User, config: 
     let email = user.email
     let held = session.version()
     let saved = sql.tx_write(|mut tx: sql.Tx| -> Option<i64> {
-        provide { sql.InTx(tx.id()) } { save_password(id, held, email, hashed)? }
+        provide { sql.InTx(tx.id()) } { save_password(id, held, email, hashed, config.users)? }
     })?
     // Reset or changed elsewhere while this password was checked and hashed.
     let .Some(version) = saved else { return to_login(req, mut session) }
@@ -274,15 +275,15 @@ fn update_password(req: http.Request, mut session: Session, user: User, config: 
 /// The writes of a password change, run in one transaction. Returns the new
 /// session version, or `.None`, writing nothing, when the account's is no longer
 /// `held`, the one the request was signed in with.
-fn save_password(id: i64, held: i64, email: str, hashed: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
-    if sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE id = $id AND session_version = $held".exec()? == 0 { return .None }
+fn save_password(id: i64, held: i64, email: str, hashed: str, users: UserTable = UserTable {}) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if sql"UPDATE ${users.from()} SET ${users.secret()} = $hashed, ${users.counter()} = ${users.counter()} + 1 WHERE ${users.key()} = $id AND ${users.counter()} = $held".exec()? == 0 { return .None }
     let _ = sql"DELETE FROM user_sessions WHERE user_id = $id".exec()?
     let _ = sql"DELETE FROM api_tokens WHERE user_id = $id".exec()?
     let _ = sql"DELETE FROM password_resets WHERE email = $email".exec()?
-    .Some(sql"SELECT session_version FROM users WHERE id = $id".scalar<i64>()?)
+    .Some(sql"SELECT ${users.counter()} FROM ${users.from()} WHERE ${users.key()} = $id".scalar<i64>()?)
 }
 
 /// Whether the account's session counter is still `version`, read afresh.
-fn version_stands(id: i64, version: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"SELECT COUNT(*) FROM users WHERE id = $id AND session_version = $version".scalar<i64>()? > 0
+fn version_stands(id: i64, version: i64, users: UserTable = UserTable {}) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM ${users.from()} WHERE ${users.key()} = $id AND ${users.counter()} = $version".scalar<i64>()? > 0
 }

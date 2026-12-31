@@ -6,11 +6,13 @@ const RESET_PAUSE_SECONDS: i64 = 60
 
 /// The tables password reset and API tokens need, and the counter that lets a
 /// session be revoked. Uses versions `first` to `first + 2`.
-pub fn account_migrations(first: i64) -> Vec<sql.Migration> {
+pub fn account_migrations(first: i64, users: UserTable = UserTable {}) -> Vec<sql.Migration> {
+    let table = users.table_sql()
+    let counter = if users.plain() { "session_version" } else { "\"${users.session_version}\"" }
     [
-        sql.Migration { version: first, name: "add_session_version", up: "ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0" },
-        sql.Migration { version: first + 1, name: "create_password_resets", up: "CREATE TABLE password_resets(email TEXT PRIMARY KEY, hash TEXT NOT NULL, expires INTEGER NOT NULL)" },
-        sql.Migration { version: first + 2, name: "create_api_tokens", up: "CREATE TABLE api_tokens(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE)" },
+        sql.Migration { version: first, name: "add_session_version", up: users.script("ALTER TABLE $table ADD COLUMN $counter INTEGER NOT NULL DEFAULT 0") },
+        sql.Migration { version: first + 1, name: "create_password_resets", up: users.script("CREATE TABLE password_resets(email TEXT PRIMARY KEY, hash TEXT NOT NULL, expires INTEGER NOT NULL)") },
+        sql.Migration { version: first + 2, name: "create_api_tokens", up: users.script("CREATE TABLE api_tokens(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE)") },
     ]
 }
 
@@ -44,11 +46,11 @@ fn storable_email(email: str) -> bool { email.len() <= MAX_STORED_EMAIL_BYTES &&
 /// The address, as stored, of the account that `email` names, ignoring case
 /// and surrounding space. Accounts saved with capitals keep them, so where two
 /// differ only by case the one typed exactly wins.
-pub fn stored_email(email: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+pub fn stored_email(email: str, users: UserTable = UserTable {}) -> Option<str> needs { sql.Db } fails { sql.Error } {
     if !storable_email(email) { return .None }
     let typed = email.trim()
     let plain = normalize_email(email)
-    match sql"SELECT email FROM users WHERE lower(email) = $plain ORDER BY email = $typed DESC, id LIMIT 1".query_opt<EmailRow>()? {
+    match sql"SELECT ${users.mail()} AS email FROM ${users.from()} WHERE lower(${users.mail()}) = $plain ORDER BY ${users.mail()} = $typed DESC, ${users.key()} LIMIT 1".query_opt<EmailRow>()? {
         .Some(row) => .Some(row.email.clone())
         .None => .None
     }
@@ -57,13 +59,13 @@ pub fn stored_email(email: str) -> Option<str> needs { sql.Db } fails { sql.Erro
 /// A one-hour reset token for the account with this email. `.None` when there
 /// is no such account, its stored address is not a bare email address, or one
 /// was made less than a minute ago.
-pub fn create_reset(email: str) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
-    let stored = match stored_email(email)? {
+pub fn create_reset(email: str, users: UserTable = UserTable {}) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let stored = match stored_email(email, users)? {
         .Some(found) => found
         .None => return .None
     }
     if !email_address(stored) { return .None }
-    if sql"SELECT COUNT(*) FROM users WHERE email = $stored AND session_version >= 0".scalar<i64>()? == 0 { return .None }
+    if sql"SELECT COUNT(*) FROM ${users.from()} WHERE ${users.mail()} = $stored AND ${users.counter()} >= 0".scalar<i64>()? == 0 { return .None }
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let recent = now + RESET_SECONDS - RESET_PAUSE_SECONDS
     if sql"SELECT COUNT(*) FROM password_resets WHERE email = $stored AND expires > $recent".scalar<i64>()? > 0 { return .None }
@@ -76,46 +78,46 @@ pub fn create_reset(email: str) -> Option<str> needs { sql.Db, std.sys.Clock, st
 }
 
 /// Whether `token` is the live reset token of the account with this email.
-pub fn reset_link_stands(email: str, token: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn reset_link_stands(email: str, token: str, users: UserTable = UserTable {}) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let stored = match stored_email(email)? {
+    let stored = match stored_email(email, users)? {
         .Some(found) => found
         .None => return false
     }
     let hash = token_digest(token)
-    sql"SELECT COUNT(*) FROM password_resets WHERE email = $stored AND hash = $hash AND expires > $now AND EXISTS (SELECT 1 FROM users WHERE users.email = $stored AND users.session_version >= 0)".scalar<i64>()? > 0
+    sql"SELECT COUNT(*) FROM password_resets WHERE email = $stored AND hash = $hash AND expires > $now AND EXISTS (SELECT 1 FROM ${users.from()} WHERE ${users.mail()} = $stored AND ${users.counter()} >= 0)".scalar<i64>()? > 0
 }
 
 /// Sets a new password if `token` is this account's live reset token. The token
 /// is used up, every session of the account ends and its API tokens are removed.
 /// Two-factor sign-in stays on: it can only be turned on with a verified
 /// address. `cost` is the app's `SessionConfig.hashing`.
-pub fn reset_password(email: str, token: str, password: str, cost: HashCost) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+pub fn reset_password(email: str, token: str, password: str, cost: HashCost, users: UserTable = UserTable {}) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let stored = match stored_email(email)? {
+    let stored = match stored_email(email, users)? {
         .Some(found) => found
         .None => return false
     }
     let hash = token_digest(token)
-    if !reset_link_stands(email, token)? { return false }
+    if !reset_link_stands(email, token, users)? { return false }
     let hashed = hash_password(password, cost)?
     sql.tx_write(|mut tx: sql.Tx| -> bool {
-        provide { sql.InTx(tx.id()) } { use_reset(stored, hash, now, hashed)? }
+        provide { sql.InTx(tx.id()) } { use_reset(stored, hash, now, hashed, users)? }
     })?
 }
 
 /// The writes of a password reset, run in one transaction.
-fn use_reset(email: str, hash: str, now: i64, hashed: str) -> bool needs { sql.Db } fails { sql.Error } {
+fn use_reset(email: str, hash: str, now: i64, hashed: str, users: UserTable = UserTable {}) -> bool needs { sql.Db } fails { sql.Error } {
     // The account's row first, the order in which deleting, disabling and
     // changing an account take these rows: PostgreSQL would otherwise deadlock.
     // Written rather than read, so that it is held from here on.
-    if sql"UPDATE users SET session_version = session_version WHERE email = $email AND session_version >= 0".exec()? == 0 { return false }
+    if sql"UPDATE ${users.from()} SET ${users.counter()} = ${users.counter()} WHERE ${users.mail()} = $email AND ${users.counter()} >= 0".exec()? == 0 { return false }
     // The token is used up before the password, so one link cannot be used
     // twice at once.
     if sql"DELETE FROM password_resets WHERE email = $email AND hash = $hash AND expires > $now".exec()? == 0 { return false }
-    if sql"UPDATE users SET password = $hashed, session_version = session_version + 1 WHERE email = $email AND session_version >= 0".exec()? == 0 { return false }
-    let _ = sql"DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM users WHERE email = $email)".exec()?
-    let _ = sql"DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email = $email)".exec()?
+    if sql"UPDATE ${users.from()} SET ${users.secret()} = $hashed, ${users.counter()} = ${users.counter()} + 1 WHERE ${users.mail()} = $email AND ${users.counter()} >= 0".exec()? == 0 { return false }
+    let _ = sql"DELETE FROM api_tokens WHERE user_id IN (SELECT ${users.key()} FROM ${users.from()} WHERE ${users.mail()} = $email)".exec()?
+    let _ = sql"DELETE FROM user_sessions WHERE user_id IN (SELECT ${users.key()} FROM ${users.from()} WHERE ${users.mail()} = $email)".exec()?
     let plain = normalize_email(email)
     clear_attempts(plain)?
     true
@@ -123,24 +125,24 @@ fn use_reset(email: str, hash: str, now: i64, hashed: str) -> bool needs { sql.D
 
 /// The account with this id, or `.None` when there is none or it is disabled: a queued job or a scheduled task has
 /// a record's `user_id` and no session.
-pub fn user_by_id(id: i64) -> Option<User> needs { sql.Db } fails { sql.Error } {
-    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE id = $id AND session_version >= 0".query_opt<Account>()? {
+pub fn user_by_id(id: i64, users: UserTable = UserTable {}) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    match sql"SELECT ${users.account()} FROM ${users.from()} WHERE ${users.key()} = $id AND ${users.counter()} >= 0".query_opt<Account>()? {
         .Some(a) => .Some(a.user())
         .None => .None
     }
 }
 
 /// The account with this email, or `.None` when there is none or it is disabled.
-pub fn user_by_email(email: str) -> Option<User> needs { sql.Db } fails { sql.Error } {
-    let stored = stored_email(email)? ?? ""
-    match sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $stored AND session_version >= 0".query_opt<Account>()? {
+pub fn user_by_email(email: str, users: UserTable = UserTable {}) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    let stored = stored_email(email, users)? ?? ""
+    match sql"SELECT ${users.account()} FROM ${users.from()} WHERE ${users.mail()} = $stored AND ${users.counter()} >= 0".query_opt<Account>()? {
         .Some(a) => .Some(a.user())
         .None => .None
     }
 }
 
-/// The account of `user` as a type of your own: the columns of `users` you
-/// name, among them any your migrations added. `.None` when the account is gone.
+/// The account of `user` as a type of your own: the columns of the accounts'
+/// table you name, among them any your migrations added. `.None` when the account is gone.
 ///
 ///     @derive(sql.Row)
 ///     pub struct Member { pub id: i64, pub company: str }
@@ -148,12 +150,12 @@ pub fn user_by_email(email: str) -> Option<User> needs { sql.Db } fails { sql.Er
 ///     let member = marrow.user_record<Member>(user, ["id", "company"])?
 ///
 /// Take `user` from `current_user` or `signed_in`, which check the sign-in.
-pub fn user_record<T: sql.Row>(user: User, columns: [str]) -> Option<T> needs { sql.Db } fails { sql.Error } {
+pub fn user_record<T: sql.Row>(user: User, columns: [str], users: UserTable = UserTable {}) -> Option<T> needs { sql.Db } fails { sql.Error } {
     let named: Vec<sql.Query> = []
     for column in columns { named.push(sql.ident(column)) }
     let wanted = sql.join_queries(named, ", ")
     let id = user.id
-    sql"SELECT $wanted FROM users WHERE id = $id AND session_version >= 0".query_opt<T>()?
+    sql"SELECT $wanted FROM ${users.from()} WHERE ${users.key()} = $id AND ${users.counter()} >= 0".query_opt<T>()?
 }
 
 @derive(std.Json)

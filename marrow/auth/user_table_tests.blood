@@ -1,0 +1,282 @@
+namespace marrow
+
+// An app whose accounts are in a table of its own names, made before Marrow:
+// the same steps on SQLite and on PostgreSQL.
+
+fn members() -> UserTable {
+    UserTable { table: "Members", id: "member_id", name: "full_name", email: "email_address", password: "password_hash", role: "access_level", session_version: "revision", existing: true }
+}
+
+fn member_config() -> SessionConfig {
+    let config = testing_config()
+    config.users = members()
+    config.register_fields = [RegisterField { name: "company", label: "Company", required: false, profile: true }]
+    config
+}
+
+layer MemberPages: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth_routes(mut b)?
+        b.add(.Get, "/mine", 1)?
+        b.add(.Get, "/api/me", 2)?
+        b.add(.Get, "/verified", 3)?
+        b.add(.Get, "/admin", 4)?
+        b.add(.Post, "/staff/login", 5)?
+        b.add(.Get, "/staff", 6)?
+        b.add(.Get, "/api/by-token", 7)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let config = member_config()
+        let route = req.route_id()
+        try {
+            if (std.text.from_utf8_slice(req.path()) ?? "").starts_with("/api/") {
+                if auth_api(req, config) is .Some(answer) { return answer }
+                if route == 7 { return http.Response.text(200, "${token_user(req, config.users)?.map({ move u => u.id }) ?? 0}") }
+                let api = api_session(config)
+                if route_middleware(req, "token", mut api)? is .Some(refused) { return refused }
+                return created(ApiError { message: signed_in(api)?.name })
+            }
+            let session = Session.open(req, config)?
+            if route == 5 {
+                let form = params(req)
+                return match member_staff().attempt(req, mut session, form.text("email"), form.text("password"))? {
+                    .Right { cookie, .. } => session.save(redirect("/staff"), config).with_added_header("Set-Cookie", cookie)
+                    _ => forbidden()
+                }
+            }
+            if route == 6 { return member_staff().gate(req, session)? ?? http.Response.text(200, "staff") }
+            if !session.allows(req) { return forbidden() }
+            if auth(req, mut session, config) is .Some(answer) { return session.save(answer, config) }
+            let wanted = if route == 3 { "verified" } else if route == 4 { "role:admin" } else { "auth" }
+            if route_middleware(req, wanted, mut session)? is .Some(refused) { return session.save(refused, config) }
+            // A private record of account 1: its owner and admins read it.
+            let mine = if owns_or_admin(current_user(session)?, 1) { http.Response.text(200, "mine") } else { not_found() }
+            session.save(mine, config)
+        } catch {
+            Abort { status, message, errors } => abort_response(req, status, message, errors)
+            _ => server_error()
+        }
+    }
+}
+
+fn member_staff() -> Guard {
+    Guard.new("staff", "staff", "/staff/login", members(), UserTable { id: "staff_id", name: "nick", email: "login", password: "secret", session_version: "revision" })
+}
+
+fn member_migrations() -> Vec<sql.Migration> {
+    let users = members()
+    let all = auth_migrations(1, users)
+    all.append_move(service_migrations(3))
+    all.append_move(role_migrations(5, users))
+    all.append_move(account_migrations(6, users))
+    all.append_move(verify_migrations(9, users))
+    all.append_move(limit_migrations(11))
+    all.append_move(feature_migrations(13))
+    all.append_move(notification_migrations(14, users))
+    all.append_move(two_factor_migrations(15, users))
+    all.append_move(sign_in_migrations(19, users))
+    all.append_move(token_migrations(21))
+    all.append_move(locale_migrations(33, users))
+    all.append_move(second_guard_migrations(50))
+    all.push(member_staff().migration(52))
+    all
+}
+
+/// An "$argon2id$" hash as PHP and Laravel write it.
+fn imported_hash(password: str) -> str fails { std.crypto.Argon2Error } {
+    let secret: [u8] = password
+    let salt: [u8] = "sixteen byte sal"
+    let tag = std.crypto.argon2id(secret, salt, 19456, 2, 1, 32)?
+    let salt_text = std.enc.base64_str(salt, .StandardNoPad)
+    let tag_text = std.enc.base64_str(tag.view_of(), .StandardNoPad)
+    "$$argon2id$$v=19$$m=19456,t=2,p=1$$$salt_text$$$tag_text"
+}
+
+/// The table as the other application left it, with an account or two.
+fn old_members() needs { sql.Db } fails { sql.Error, std.crypto.Argon2Error } {
+    let key = if on_postgres() { sql.unsafe_raw("SERIAL PRIMARY KEY") } else { sql.unsafe_raw("INTEGER PRIMARY KEY") }
+    let _ = sql"CREATE TABLE \"Members\"(member_id $key, full_name VARCHAR(255), email_address VARCHAR(255) NOT NULL, password_hash VARCHAR(255), company TEXT, joined TEXT)".exec()?
+    let hashed = imported_hash("correct horse")?
+    let _ = sql"INSERT INTO \"Members\"(full_name, email_address, password_hash) VALUES('Ada', 'Ada@Example.com', $hashed), (NULL, 'social@example.com', NULL), ('Old', 'old@example.com', '$$2y$$10$$abcdefghijklmnopqrstuuKbmHoMBdTMu4ZJEkm4dBrj6MrG0kLSe')".exec()?
+}
+
+fn member_sign_in(email: str, password: str) -> http.Response needs { http.App, std.test.Asserts } {
+    call(.Post, "/login", acting_as(0), "_token=t&email=$email&password=$password")
+}
+
+/// Whether the answer sends on to `path`.
+fn redirects_to(response: http.Response, path: str) -> bool {
+    response.header("Location") is .Some(at) && at == path
+}
+
+fn member_steps() needs { sql.Db, http.App, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.test.Asserts } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error, std.crypto.AeadError } {
+    let users = members()
+    old_members()?
+    let _ = sql.migrate(member_migrations())?
+    // Nothing is left to run, and no table of the usual name was made.
+    assert sql.migrate(member_migrations())? == 0
+
+    // The account that was there signs in with the hash it had.
+    let old = member_sign_in("ada%40example.com", "correct+horse")
+    assert redirects_to(old, "/")
+    assert call(.Get, "/mine", headers_after(old)).status == 200
+    assert sql"SELECT password_hash FROM \"Members\" WHERE member_id = 1".scalar<str>()?.starts_with("argon2id:")
+    // One with no password, or one hashed another way, is refused as a wrong
+    // password is, until a reset gives it a new one.
+    assert redirects_to(member_sign_in("social%40example.com", ""), "/login")
+    assert redirects_to(member_sign_in("old%40example.com", "password"), "/login")
+    assert user_by_email("social@example.com", users)? is .Some(social) && social.name == "" && social.role == "user"
+
+    // Registration writes the app's columns.
+    let form = "_token=t&name=Bea&email=Bea%40example.com&company=Acme&password=long+enough+pass&password_confirmation=long+enough+pass"
+    let registered = call(.Post, "/register", acting_as(0), form)
+    assert registered.status == 303
+    let bea = account_id("bea@example.com", users)? ?? 0
+    assert bea > 3
+    assert sql"SELECT full_name FROM \"Members\" WHERE member_id = $bea".scalar<str>()? == "Bea"
+    assert sql"SELECT company FROM \"Members\" WHERE member_id = $bea".scalar<str>()? == "Acme"
+    assert call(.Post, "/register", acting_as(0), form).status == 303
+    assert sql"SELECT COUNT(*) FROM \"Members\"".scalar<i64>()? == 4
+    // A private record is its owner's: not Bea's, until she is an admin.
+    let as_bea = headers_after(registered)
+    assert call(.Get, "/mine", as_bea).status == 404
+    assert call(.Get, "/admin", as_bea).status == 403
+    assert set_role("bea@example.com", "admin", [], users)?
+    assert call(.Get, "/mine", as_bea).status == 200
+    assert call(.Get, "/admin", as_bea).status == 200
+    assert call(.Get, "/mine").status == 303
+
+    // Verification.
+    assert !verified(bea, users)?
+    assert redirects_to(call(.Get, "/verified", as_bea), "/verify")
+    let expires = std.sys.Clock.wall().ns / 1_000_000_000 + 60
+    let signature = verify_signature(member_config().key, bea, "bea@example.com", expires)
+    assert verify_email(member_config().key, bea, expires, signature, users)?
+    assert call(.Get, "/verified", as_bea).status == 200
+
+    // The profile page.
+    let page = body_text(call(.Get, "/account", as_bea))
+    assert page.contains("value=\"Bea\"") && page.contains("value=\"Acme\"")
+    let saved = call(.Post, "/account/profile", acting_as(bea), "_token=t&name=Beatrice&email=bea2%40example.com&company=Initech&current_password=long+enough+pass")
+    assert redirects_to(saved, "/account")
+    assert sql"SELECT full_name FROM \"Members\" WHERE member_id = $bea".scalar<str>()? == "Beatrice"
+    assert sql"SELECT email_address FROM \"Members\" WHERE member_id = $bea".scalar<str>()? == "bea2@example.com"
+    let changed = call(.Post, "/account/password", acting_as(bea), "_token=t&current_password=long+enough+pass&password=another+long+one&password_confirmation=another+long+one")
+    assert redirects_to(changed, "/account")
+    // The sign-in that changed it stays, and the one before it is over.
+    assert call(.Get, "/mine", headers_after(changed)).status == 200
+    assert call(.Get, "/mine", as_bea).status == 303
+
+    // A token, by password, and what it may then ask.
+    let made = call(.Post, "/api/tokens", "", "{\"email\":\"ada@example.com\",\"password\":\"correct horse\",\"device_name\":\"phone\"}")
+    assert made.status == 201
+    let token = try { std.json.decode<IssuedToken>(body_text(made))?.token.clone() } catch { std.json.Bad { .. } => "" }
+    let bearer_line = "Authorization: Bearer $token\r\n"
+    let me = call(.Get, "/api/me", bearer_line)
+    assert me.status == 201 && body_text(me).contains("Ada")
+    assert body_text(call(.Get, "/api/by-token", bearer_line)) == "1"
+    let spare = create_token(1, "spare")?
+    assert call(.Delete, "/api/tokens/current", "Authorization: Bearer $spare\r\n").status == 204
+
+    // A reset changes the password, ends sign-ins and removes tokens.
+    assert redirects_to(call(.Post, "/forgot", acting_as(0), "_token=t&email=ada%40example.com"), "/login")
+    let _ = sql"DELETE FROM password_resets".exec()?
+    let reset = create_reset("ada@example.com", users)? ?? ""
+    let reset_form = "_token=t&token=$reset&email=Ada%40Example.com&password=a+new+passphrase&password_confirmation=a+new+passphrase"
+    assert redirects_to(call(.Post, "/reset", acting_as(0), reset_form), "/login")
+    assert call(.Get, "/api/me", bearer_line).status == 401
+    assert call(.Get, "/mine", headers_after(old)).status == 303
+    let _ = sql"DELETE FROM login_attempts".exec()?
+    assert redirects_to(member_sign_in("ada%40example.com", "a+new+passphrase"), "/")
+    // And an account that had none gets one the same way.
+    let first = create_reset("old@example.com", users)? ?? ""
+    assert reset_password("old@example.com", first, "given by a reset", testing_cost(), users)?
+    assert redirects_to(member_sign_in("old%40example.com", "given+by+a+reset"), "/")
+
+    // Two-factor: the second step, with a recovery code.
+    let _ = sql"DELETE FROM login_attempts".exec()?
+    let codes = enable_two_factor(1, users)?
+    assert two_factor_enabled(1, users)?
+    let half = member_sign_in("ada%40example.com", "a+new+passphrase")
+    assert redirects_to(half, "/two-factor/challenge")
+    assert call(.Get, "/mine", headers_after(half)).status == 303
+    let code = codes[0].clone()
+    let asked = form_token("/two-factor/challenge", headers_after(half))
+    let through = call(.Post, "/two-factor/challenge", headers_after(half), "_token=$asked&code=$code")
+    assert redirects_to(through, "/")
+    assert call(.Get, "/mine", headers_after(through)).status == 200
+    let held = form_token("/two-factor", headers_after(through))
+    let off = call(.Post, "/two-factor/disable", headers_after(through), "_token=$held&password=a+new+passphrase")
+    assert redirects_to(off, "/two-factor") && !two_factor_enabled(1, users)?
+    notify(1, "hello")?
+    assert unread_count(1)? == 1
+
+    // Disabling and deleting.
+    assert disable_account(1, users)?
+    assert account_disabled(1, users)? && user_by_id(1, users)? is .None
+    assert call(.Get, "/mine", headers_after(off)).status == 303
+    assert enable_account(1, users)? && user_by_id(1, users)? is .Some(_)
+    delete_account(bea, users)?
+    assert user_by_id(bea, users)? is .None
+
+    // A second guard, on columns of its own, and never on the users' table.
+    assert member_staff().create("Sam", "Sam@Example.com", "staff password", testing_cost())? is .Some(_)
+    let entered = call(.Post, "/staff/login", acting_as(0), "_token=t&email=sam%40example.com&password=staff+password")
+    assert redirects_to(entered, "/staff")
+    let signed = "cookie: ${guard_cookie_of(entered, "marrow_guard_staff")}\r\n"
+    assert call(.Get, "/staff", signed).status == 200
+    assert call(.Get, "/staff").status == 303
+    assert call(.Get, "/mine", headers_after(entered)).status == 303
+    assert member_staff().set_password(1, "another staff one", testing_cost())?
+    assert call(.Get, "/staff", signed).status == 303
+    assert member_staff().disable(1)?
+    let taken = Guard.new("sneak", "members", "/", members())
+    assert taken.create("No", "no@example.com", "password", testing_cost())? is .None
+}
+
+/// The CSRF token of the form on the page a signed-in visitor gets.
+fn form_token(path: str, headers: str) -> str needs { http.App, std.test.Asserts } { body_token(body_text(call(.Get, path, headers))) }
+
+@tag("slow")
+test "an app's own users' table and columns, on SQLite" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, MemberPages } {
+        member_steps()?
+    }
+}
+
+@tag("slow")
+test "PostgreSQL: an app's own users' table and columns" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(pg_url) = scratch_schema("marrow_late_usertable")? else {
+            std.test.skip("no PostgreSQL: set MARROW_TEST_PG")
+            return
+        }
+        let pg_pool = sql.pg.Pool.open_url(pg_url)?
+        defer sql.pg.Pool.close(move pg_pool)
+        provide { sql.pg.Pooled(pg_pool), Postgres } { provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null, MemberPages } {
+        member_steps()?
+        drop_schema("marrow_late_usertable")?
+    } } } }
+}
+
+test "the names of a new app leave its migrations as they were" {
+    let made = auth_migrations(1)
+    assert made[0].up == "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL)"
+    assert role_migrations(5)[0].up == "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'"
+}
+
+test "a name that is not plain is never written into a statement" {
+    let bad = UserTable { table: "users; DROP TABLE posts" }
+    assert !bad.valid()
+    assert auth_migrations(1, bad)[0].up == UNUSABLE
+    assert !(UserTable { password: "a\"b" }).valid()
+    // A column may be neither another's nor one Marrow adds, in any case.
+    assert !(UserTable { name: "Email" }).valid()
+    assert !(UserTable { name: "Locale" }).valid()
+    assert members().valid()
+    // A registration field cannot write the role or the password under their
+    // other names.
+    assert !register_column("access_level", members()) && !register_column("password_hash", members())
+    assert register_column("company", members())
+}

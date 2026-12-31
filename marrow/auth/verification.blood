@@ -5,10 +5,11 @@ const VERIFY_SECONDS: i64 = 86400
 const RESEND_PAUSE_SECONDS: i64 = 60
 
 /// The columns email verification needs. Uses versions `first` and `first + 1`.
-pub fn verify_migrations(first: i64) -> Vec<sql.Migration> {
+pub fn verify_migrations(first: i64, users: UserTable = UserTable {}) -> Vec<sql.Migration> {
+    let table = users.table_sql()
     [
-        sql.Migration { version: first, name: "add_verified_at", up: "ALTER TABLE users ADD COLUMN verified_at INTEGER NOT NULL DEFAULT 0" },
-        sql.Migration { version: first + 1, name: "add_verify_sent", up: "ALTER TABLE users ADD COLUMN verify_sent INTEGER NOT NULL DEFAULT 0" },
+        sql.Migration { version: first, name: "add_verified_at", up: users.script("ALTER TABLE $table ADD COLUMN verified_at INTEGER NOT NULL DEFAULT 0") },
+        sql.Migration { version: first + 1, name: "add_verify_sent", up: users.script("ALTER TABLE $table ADD COLUMN verify_sent INTEGER NOT NULL DEFAULT 0") },
     ]
 }
 
@@ -19,8 +20,8 @@ pub fn verify_signature(key: str, id: i64, email: str, expires: i64) -> str {
     std.enc.hex_str(mac)
 }
 
-pub fn verified(user: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"SELECT COUNT(*) FROM users WHERE id = $user AND verified_at > 0".scalar<i64>()? > 0
+pub fn verified(user: i64, users: UserTable = UserTable {}) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM ${users.from()} WHERE ${users.key()} = $user AND verified_at > 0".scalar<i64>()? > 0
 }
 
 /// Mails the signed-in user a verification link, at most once a minute, in
@@ -43,11 +44,11 @@ const RESENDS: i64 = 3
 /// `send_verification` for the "Send it again" button: false when the account
 /// has asked too often.
 fn resend_verification(user: User, config: SessionConfig, locale: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
-    if verified(user.id)? { return true }
+    if verified(user.id, config.users)? { return true }
     let key = "verify:${user.id}"
     if too_many(key, RESENDS, 3600)? {
         // Within the pause nothing would be sent anyway.
-        return sent_lately(user.id)?
+        return sent_lately(user.id, config.users)?
     }
     // Only a mail that went out counts.
     if !mail_verification(user, config, locale)? { take_back(key)? }
@@ -55,9 +56,9 @@ fn resend_verification(user: User, config: SessionConfig, locale: str) -> bool n
 }
 
 /// Whether a link was mailed within the pause.
-fn sent_lately(user: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn sent_lately(user: i64, users: UserTable = UserTable {}) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let since = std.sys.Clock.wall().ns / 1_000_000_000 - RESEND_PAUSE_SECONDS
-    sql"SELECT COUNT(*) FROM users WHERE id = $user AND verify_sent > 0 AND verify_sent > $since".scalar<i64>()? > 0
+    sql"SELECT COUNT(*) FROM ${users.from()} WHERE ${users.key()} = $user AND verify_sent > 0 AND verify_sent > $since".scalar<i64>()? > 0
 }
 
 /// The writes of a verification mail, run in one transaction, so a link that
@@ -68,7 +69,7 @@ fn store_verification(user: User, config: SessionConfig, locale: str) -> bool ne
     let since = now - RESEND_PAUSE_SECONDS
     // Never 0, which means no mail was sent.
     let sent = std.num.max(now, 1)
-    if sql"UPDATE users SET verify_sent = $sent WHERE id = $id AND verified_at = 0 AND (verify_sent = 0 OR verify_sent <= $since)".exec()? == 0 { return false }
+    if sql"UPDATE ${config.users.from()} SET verify_sent = $sent WHERE ${config.users.key()} = $id AND verified_at = 0 AND (verify_sent = 0 OR verify_sent <= $since)".exec()? == 0 { return false }
     let expires = now + VERIFY_SECONDS
     let signature = verify_signature(config.key, id, user.email, expires)
     let link = "${config.url}/verify?id=$id&expires=$expires&signature=$signature"
@@ -77,28 +78,28 @@ fn store_verification(user: User, config: SessionConfig, locale: str) -> bool ne
 }
 
 /// Marks the account verified if the link is genuine and still in time.
-pub fn verify_email(key: str, id: i64, expires: i64, signature: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn verify_email(key: str, id: i64, expires: i64, signature: str, users: UserTable = UserTable {}) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     if expires < now { return false }
-    let email = match sql"SELECT email FROM users WHERE id = $id".query_opt<EmailRow>()? {
+    let email = match sql"SELECT COALESCE(${users.mail()}, '') AS email FROM ${users.from()} WHERE ${users.key()} = $id".query_opt<EmailRow>()? {
         .Some(row) => row.email.clone()
         .None => return false
     }
     if !std.crypto.ct_eq(verify_signature(key, id, email, expires), signature) { return false }
-    mark_verified(id, email, std.num.max(now, 1))?
+    mark_verified(id, email, std.num.max(now, 1), users)?
 }
 
 /// Records that the address a link was checked against is verified. False when
 /// the account has another address by now.
-fn mark_verified(id: i64, email: str, at: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE users SET verified_at = $at WHERE id = $id AND email = $email AND verified_at = 0".exec()?
-    sql"SELECT COUNT(*) FROM users WHERE id = $id AND email = $email AND verified_at > 0".scalar<i64>()? > 0
+fn mark_verified(id: i64, email: str, at: i64, users: UserTable = UserTable {}) -> bool needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE ${users.from()} SET verified_at = $at WHERE ${users.key()} = $id AND ${users.mail()} = $email AND verified_at = 0".exec()?
+    sql"SELECT COUNT(*) FROM ${users.from()} WHERE ${users.key()} = $id AND ${users.mail()} = $email AND verified_at > 0".scalar<i64>()? > 0
 }
 
 /// `verify_email` for a link mailed before the app key was replaced.
-fn verify_earlier(previous: Vec<str>, id: i64, expires: i64, signature: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn verify_earlier(previous: Vec<str>, id: i64, expires: i64, signature: str, users: UserTable = UserTable {}) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     for key in previous {
-        if verify_email(key, id, expires, signature)? { return true }
+        if verify_email(key, id, expires, signature, users)? { return true }
     }
     false
 }

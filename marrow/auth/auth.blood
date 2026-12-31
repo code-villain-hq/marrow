@@ -38,26 +38,28 @@ pub fn owns_or_admin(user: Option<User>, owner: i64) -> bool {
 }
 
 /// Adds the role column, as migration `version`.
-pub fn role_migrations(version: i64) -> Vec<sql.Migration> {
+pub fn role_migrations(version: i64, users: UserTable = UserTable {}) -> Vec<sql.Migration> {
+    let table = users.table_sql()
+    let role = if users.plain() { "role" } else { "\"${users.role}\"" }
     [
-        sql.Migration { version, name: "add_user_role", up: "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'" },
+        sql.Migration { version, name: "add_user_role", up: users.script("ALTER TABLE $table ADD COLUMN $role TEXT NOT NULL DEFAULT 'user'") },
     ]
 }
 
 /// Sets an account's role: "user", "admin" or one of the app's own `roles`.
 /// False when no account has that email or the role is none of those, so a
 /// mistyped role is not saved.
-pub fn set_role(email: str, role: str, roles: [str] = []) -> bool needs { sql.Db } fails { sql.Error } {
+pub fn set_role(email: str, role: str, roles: [str] = [], users: UserTable = UserTable {}) -> bool needs { sql.Db } fails { sql.Error } {
     let known = role == "user" || role == "admin"
     for own in roles {
         if !role.is_empty() && own == role { known = true }
     }
     if !known { return false }
-    let stored = match stored_email(email)? {
+    let stored = match stored_email(email, users)? {
         .Some(found) => found
         .None => return false
     }
-    let _ = sql"UPDATE users SET role = $role WHERE email = $stored".exec()?
+    let _ = sql"UPDATE ${users.from()} SET ${users.kind()} = $role WHERE ${users.mail()} = $stored".exec()?
     true
 }
 
@@ -75,18 +77,31 @@ fn Account.user(a: Account) -> User {
     User { id: a.id, name: a.name.clone(), email: a.email.clone(), role: a.role.clone() }
 }
 
-/// The tables sign-in needs, using versions `first` and `first + 1`.
-pub fn auth_migrations(first: i64) -> Vec<sql.Migration> {
+/// The tables sign-in needs, using versions `first` and `first + 1`. With
+/// `users.existing` the accounts' table is made only if it is missing, and its
+/// email is given a unique index, which fails while two accounts share one.
+pub fn auth_migrations(first: i64, users: UserTable = UserTable {}) -> Vec<sql.Migration> {
+    let table = users.table_sql()
+    let id = users.id_sql()
+    let name = if users.plain() { "name" } else { "\"${users.name}\"" }
+    let email = if users.plain() { "email" } else { "\"${users.email}\"" }
+    let password = if users.plain() { "password" } else { "\"${users.password}\"" }
+    let columns = "$table($id INTEGER PRIMARY KEY, $name TEXT NOT NULL, $email TEXT NOT NULL UNIQUE, $password TEXT NOT NULL)"
+    let made = if users.existing {
+        "CREATE TABLE IF NOT EXISTS $columns; CREATE UNIQUE INDEX IF NOT EXISTS \"${users.table}_email_unique_marrow\" ON $table($email)"
+    } else {
+        "CREATE TABLE $columns"
+    }
     [
         sql.Migration {
             version: first,
             name: "create_users",
-            up: "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL)",
+            up: users.script(made.clone()),
         },
         sql.Migration {
             version: first + 1,
             name: "create_login_attempts",
-            up: "CREATE TABLE login_attempts(email TEXT NOT NULL, at INTEGER NOT NULL)",
+            up: users.script("CREATE TABLE login_attempts(email TEXT NOT NULL, at INTEGER NOT NULL)"),
         },
     ]
 }
@@ -264,7 +279,7 @@ fn auth_route(req: http.Request, mut session: Session, config: SessionConfig) ->
         }
         if confirm_middleware(req, CONFIRM, mut session) is .Some(asked) { return .Some(asked) }
         if route == AUTH + 29 { return .Some(delete_account_page(session)) }
-        if !delete_account_while(user.id, session.version())? { return .Some(to_login(req, mut session)) }
+        if !delete_account_while(user.id, session.version(), config.users)? { return .Some(to_login(req, mut session)) }
         session.logout()?
         session.events.push(AuthEvent.LoggedOut { user: user.id })
         session.flash("Your account has been deleted.")
@@ -312,7 +327,7 @@ fn too_many_attempts(session: Session) -> http.Response {
 pub fn current_user(session: Session) -> Option<User> needs { sql.Db } fails { sql.Error } {
     let id = session.user_id()
     if id == 0 || !sign_in_stands(session)? { return .None }
-    match sql"/* marrow:once user */ SELECT id, name, email, password, role, session_version FROM users WHERE id = $id AND session_version >= 0".query_opt<Account>()? {
+    match sql"/* marrow:once user */ SELECT ${session.users.account()} FROM ${session.users.from()} WHERE ${session.users.key()} = $id AND ${session.users.counter()} >= 0".query_opt<Account>()? {
         // A password reset raises the counter, which ends older sessions.
         .Some(a) => if a.session_version == session.version() { .Some(a.user()) } else { .None }
         .None => .None
@@ -378,8 +393,12 @@ fn login_form(mut session: Session, config: SessionConfig) -> http.Response {
 }
 
 fn register(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    if !config.users.valid() {
+        std.sys.Stdio.eprintln("`SessionConfig.users` has a name that cannot be used")
+        return server_error()
+    }
     for field in config.register_fields {
-        if !register_column(field.name) {
+        if !register_column(field.name, config.users) {
             std.sys.Stdio.eprintln("`${field.name}` cannot be a registration field")
             return server_error()
         }
@@ -390,7 +409,7 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
         for other in listed {
             if other.name == field.name { twice = true }
         }
-        if twice || !register_column(field.name) {
+        if twice || !register_column(field.name, config.users) {
             std.sys.Stdio.eprintln("`${field.name}` cannot be the sign-in field")
             return server_error()
         }
@@ -426,15 +445,15 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
         kept.push(field.name.clone())
     }
     if errors.is_empty() {
-        if stored_email(email)? is .Some { errors.add("email", "is already registered") }
+        if stored_email(email, config.users)? is .Some { errors.add("email", "is already registered") }
         if config.login_field is .Some(field) {
-            if account_by_login(field.name, username)? is .Some { errors.add(field.name, "is already registered") }
+            if account_by_login(field.name, username, config.users)? is .Some { errors.add(field.name, "is already registered") }
         }
     }
     if !errors.is_empty() { return back(req, mut session, "/register", kept.view_of(), errors) }
     let hashed = hash_password(password, config.hashing)?
     // Another request may have taken the address since it was checked.
-    let columns: Vec<sql.Query> = [sql.ident("name"), sql.ident("email"), sql.ident("password")]
+    let columns: Vec<sql.Query> = [config.users.label(), config.users.mail(), config.users.secret()]
     let values: Vec<sql.Query> = [sql"$name", sql"$email", sql"$hashed"]
     for field in config.register_fields {
         if !field.register { continue }
@@ -451,25 +470,25 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
     // With a sign-in field or one of your own, its unique index can refuse the
     // row too.
     let insert = if config.login_field is .Some || !own.is_empty() {
-        sql"INSERT INTO users($into) VALUES($bound) ON CONFLICT DO NOTHING"
+        sql"INSERT INTO ${config.users.from()}($into) VALUES($bound) ON CONFLICT DO NOTHING"
     } else {
-        sql"INSERT INTO users($into) VALUES($bound) ON CONFLICT(email) DO NOTHING"
+        sql"INSERT INTO ${config.users.from()}($into) VALUES($bound) ON CONFLICT(${config.users.mail()}) DO NOTHING"
     }
     if insert.exec()? == 0 {
-        if stored_email(email)? is .Some {
+        if stored_email(email, config.users)? is .Some {
             errors.add("email", "is already registered")
         } else {
             if config.login_field is .Some(field) { own.push((field.name.clone(), username.clone())) }
-            let taken = taken_fields(own.view_of(), 0)?
+            let taken = taken_fields(own.view_of(), 0, config.users)?
             for name in taken { errors.add(name, "is already registered") }
             if errors.is_empty() { errors.add("email", "is already registered") }
         }
         return back(req, mut session, "/register", kept.view_of(), errors)
     }
-    let id = sql"SELECT id FROM users WHERE email = $email".scalar<i64>()?
+    let id = sql"SELECT ${config.users.key()} FROM ${config.users.from()} WHERE ${config.users.mail()} = $email".scalar<i64>()?
     session.events.push(AuthEvent.Registered { user: id })
     if config.sign_in_when is .Some(condition) {
-        if !meets_condition(id, condition)? {
+        if !meets_condition(id, condition, config.users)? {
             send_verification(User { id, name: name.clone(), email: email.clone(), role: "user" }, config, session.locale())?
             session.flash("Your account has been made. You cannot sign in with it yet.")
             return redirect("/login")
@@ -484,7 +503,7 @@ fn register(req: http.Request, mut session: Session, config: SessionConfig) -> h
 
 fn login(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     if config.login_field is .Some(field) {
-        if !register_column(field.name) {
+        if !register_column(field.name, config.users) {
             std.sys.Stdio.eprintln("`${field.name}` cannot be the sign-in field")
             return server_error()
         }
@@ -492,7 +511,7 @@ fn login(req: http.Request, mut session: Session, config: SessionConfig) -> http
     let form = params(req)
     let remember = form.text("remember") == "on"
     let column = sign_in_field(config)
-    match check_password(form.text(column), form.text("password"), remember, config.hashing, mut session.events, login_column(config), client_network(req, config), config.sign_in_when)? {
+    match check_password(form.text(column), form.text("password"), remember, config.hashing, mut session.events, login_column(config), client_network(req, config), config.sign_in_when, config.users)? {
         .Limited => too_many_attempts(session)
         .Wrong => {
             let errors = Errors.new()
@@ -500,7 +519,7 @@ fn login(req: http.Request, mut session: Session, config: SessionConfig) -> http
             back(req, mut session, "/login", [column], errors)
         }
         .Right(found) => {
-            if two_factor_enabled(found.id)? {
+            if two_factor_enabled(found.id, config.users)? {
                 let until = std.sys.Clock.wall().ns / 1_000_000_000 + CHALLENGE_SECONDS
                 session.challenge(found.id, found.session_version, remember, until)
                 session.events.push(AuthEvent.TwoFactorChallenged { user: found.id })
@@ -524,10 +543,10 @@ enum Attempt {
 /// Checks a password, for the sign-in page and for API token sign-in alike, so
 /// both count against the same limit. A right one replaces a hash made at another
 /// cost.
-fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "", from: str = "", when: Option<sql.Query> = .None) -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
-    let found = verify_credentials(typed, password, remember, cost, true, mut heard, column, from, when)?
+fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut heard: Vec<AuthEvent>, column: str = "", from: str = "", when: Option<sql.Query> = .None, users: UserTable = UserTable {}) -> Attempt needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let found = verify_credentials(typed, password, remember, cost, true, mut heard, column, from, when, users)?
     if found is .Right(account) {
-        if needs_rehash(account.password, cost) { rehash_password(account.id, password, account.password, cost)? }
+        if needs_rehash(account.password, cost) { rehash_password(account.id, password, account.password, cost, users)? }
     }
     found
 }
@@ -536,7 +555,7 @@ fn check_password(typed: str, password: str, remember: bool, cost: HashCost, mut
 /// a right password; without it only this try is taken back. "auth.basic" sends
 /// the password with every request, and must not clear the count of someone
 /// else's guesses each time.
-priv fn verify_credentials(typed: str, password: str, remember: bool, cost: HashCost, forget: bool, mut heard: Vec<AuthEvent>, column: str = "", from: str = "", when: Option<sql.Query> = .None) -> Attempt needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
+priv fn verify_credentials(typed: str, password: str, remember: bool, cost: HashCost, forget: bool, mut heard: Vec<AuthEvent>, column: str = "", from: str = "", when: Option<sql.Query> = .None, users: UserTable = UserTable {}) -> Attempt needs { sql.Db, std.sys.Clock } fails { sql.Error, std.crypto.Argon2Error } {
     // No account can have such an address, and PostgreSQL would fail the
     // request that looked for it or counted the try.
     if !storable_email(typed) {
@@ -549,7 +568,7 @@ priv fn verify_credentials(typed: str, password: str, remember: bool, cost: Hash
     let email = if column.is_empty() {
         plain.clone()
     } else {
-        match account_by_login(column, plain)? {
+        match account_by_login(column, plain, users)? {
             .Some(found) => normalize_email(found.email)
             // Holds a space, so it is no account's address.
             .None => "no account $plain"
@@ -567,10 +586,10 @@ priv fn verify_credentials(typed: str, password: str, remember: bool, cost: Hash
     }
     heard.push(AuthEvent.AttemptingLogin { login: typed.clone(), remember })
     let account = if column.is_empty() {
-        let known = stored_email(typed)? ?? ""
-        sql"SELECT id, name, email, password, role, session_version FROM users WHERE email = $known".query_opt<Account>()?
+        let known = stored_email(typed, users)? ?? ""
+        sql"SELECT ${users.account()} FROM ${users.from()} WHERE ${users.mail()} = $known".query_opt<Account>()?
     } else {
-        account_by_login(column, plain)?
+        account_by_login(column, plain, users)?
     }
     // A disabled account is taken for one that does not exist: the same answer
     // after the same work.
@@ -583,7 +602,7 @@ priv fn verify_credentials(typed: str, password: str, remember: bool, cost: Hash
             .Some(found) => found.id
             .None => 0
         }
-        if !meets_condition(id, condition)? { account = .None }
+        if !meets_condition(id, condition, users)? { account = .None }
     }
     let stored = match account {
         .Some(found) => checkable(found.password, cost)
@@ -610,8 +629,8 @@ priv fn verify_credentials(typed: str, password: str, remember: bool, cost: Hash
 }
 
 /// Whether the account's row passes `SessionConfig.sign_in_when`.
-fn meets_condition(id: i64, condition: sql.Query) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"SELECT COUNT(*) FROM users WHERE id = $id AND ($condition)".scalar<i64>()? > 0
+fn meets_condition(id: i64, condition: sql.Query, users: UserTable = UserTable {}) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM ${users.from()} WHERE ${users.key()} = $id AND ($condition)".scalar<i64>()? > 0
 }
 
 /// Removes one try made at `now`, and only one.
@@ -631,9 +650,9 @@ fn take_back_attempt(email: str, now: i64) needs { sql.Db } fails { sql.Error } 
 
 /// Stores the password that was just checked at today's cost, unless it has
 /// been changed meanwhile. Sessions and tokens stay: the password is the same.
-fn rehash_password(id: i64, password: str, old: str, cost: HashCost) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+fn rehash_password(id: i64, password: str, old: str, cost: HashCost, users: UserTable = UserTable {}) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     let hashed = hash_password(password, cost)?
-    let _ = sql"UPDATE users SET password = $hashed WHERE id = $id AND password = $old".exec()?
+    let _ = sql"UPDATE ${users.from()} SET ${users.secret()} = $hashed WHERE ${users.key()} = $id AND ${users.secret()} = $old".exec()?
 }
 
 /// What tries are kept under: the account's address and, when the client can
@@ -681,12 +700,12 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
         .None => return to_login(req, mut session)
     }
     let route = req.route_id()
-    let enabled = two_factor_enabled(user.id)?
+    let enabled = two_factor_enabled(user.id, config.users)?
     if route != AUTH + 13 {
         let id = user.id
         let version = session.version()
         let form = params(req)
-        let right = match guess_password(id, form.text("password"))? {
+        let right = match guess_password(id, form.text("password"), config.users)? {
             .Some(answer) => answer
             .None => return too_many_attempts(session)
         }
@@ -695,7 +714,7 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
             return redirect("/two-factor")
         }
         if route == AUTH + 15 {
-            if !disable_two_factor_while(id, version)? { return to_login(req, mut session) }
+            if !disable_two_factor_while(id, version, config.users)? { return to_login(req, mut session) }
             sign_in(req, mut session, id, version + 1, session.remembered())?
             session.events.push(AuthEvent.TwoFactorDisabled { user: id })
             session.events.push(AuthEvent.OtherDevicesLoggedOut { user: id })
@@ -703,7 +722,7 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
             return redirect("/two-factor")
         }
         if route == AUTH + 31 {
-            return match regenerate_codes_while(id, version)? {
+            return match regenerate_codes_while(id, version, config.users)? {
                 .Some(codes) => {
                     session.events.push(AuthEvent.RecoveryCodesGenerated { user: id })
                     recovery_codes_page(session, "New recovery codes", codes)
@@ -711,7 +730,7 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
                 .None => redirect("/two-factor")
             }
         }
-        if enabled || !verified(id)? { return redirect("/two-factor") }
+        if enabled || !verified(id, config.users)? { return redirect("/two-factor") }
         // Only a try at a code counts against the sign-in step's limit: a
         // cookie alone must not be able to use up the owner's tries.
         if codes_limited(mut session.events, id)? { return too_many_attempts(session) }
@@ -719,7 +738,7 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
             session.flash("That code is not right. Check your device's clock.")
             return redirect("/two-factor")
         }
-        let .Some(codes) = enable_while_verified(id, version)? else { return redirect("/two-factor") }
+        let .Some(codes) = enable_while_verified(id, version, config.users)? else { return redirect("/two-factor") }
         session.events.push(AuthEvent.TwoFactorEnabled { user: id })
         session.events.push(AuthEvent.RecoveryCodesGenerated { user: id })
         return recovery_codes_page(session, "Two-factor sign-in is on", codes)
@@ -743,7 +762,7 @@ fn two_factor_route(req: http.Request, mut session: Session, config: SessionConf
         return session.screen(200, "Two-factor sign-in", ScreenData.TwoFactorOn { codes_left: left }, body, Errors.new(), said)
     }
     // Turned on only with a proven address, so a password reset can leave it on.
-    if !verified(user.id)? {
+    if !verified(user.id, config.users)? {
         let why = session.t("Verify your email address before turning on two-factor sign-in.")
         let again = session.t("Send the verification link")
         let body = html"""
@@ -786,7 +805,7 @@ fn challenge_route(req: http.Request, mut session: Session, config: SessionConfi
     let id = session.pending(now)
     if id == 0 { return redirect("/login") }
     // Reset, changed or disabled since the password was given.
-    if !version_stands(id, session.version())? { return redirect("/login") }
+    if !version_stands(id, session.version(), config.users)? { return redirect("/login") }
     if req.route_id() == AUTH + 16 {
         let said = session.take_notice()
         let flash = notice(said)
@@ -829,8 +848,8 @@ fn verify(req: http.Request, mut session: Session, config: SessionConfig) -> htt
             session.flash("That verification link is for another account.")
             return redirect("/verify")
         }
-        let already = verified(id)?
-        if verify_email(config.key, id, expires, signature)? || verify_earlier(config.previous_keys, id, expires, signature)? {
+        let already = verified(id, config.users)?
+        if verify_email(config.key, id, expires, signature, config.users)? || verify_earlier(config.previous_keys, id, expires, signature, config.users)? {
             if !already { session.events.push(AuthEvent.EmailVerified { user: id }) }
             session.flash("Email address verified.")
             return redirect(session.take_intended("/"))
@@ -864,15 +883,15 @@ fn forgot_form(mut session: Session) -> http.Response {
 }
 
 fn forgot(req: http.Request, mut session: Session, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno } {
-    let email = stored_email(params(req).text("email"))? ?? ""
-    if create_reset(email)? is .Some(token) {
+    let email = stored_email(params(req).text("email"), config.users)? ?? ""
+    if create_reset(email, config.users)? is .Some(token) {
         let link = "${config.url}/reset?token=$token&email=${escape_segment(email)}"
-        let account = user_by_email(email)?
+        let account = user_by_email(email, config.users)?
         // The account's language, else the visitor's. An app without
         // `locale_migrations` has none to read.
         let locale = session.locale()
         if account is .Some(user) {
-            let chosen = try { user_locale(user.id)? } catch {
+            let chosen = try { user_locale(user.id, config.users)? } catch {
                 _ => ""
             }
             if !chosen.is_empty() { locale = chosen }
@@ -889,7 +908,7 @@ fn reset_form(req: http.Request, mut session: Session) -> http.Response needs { 
     let token = query_value(req, "token")
     let email = query_value(req, "email")
     // A dead link is refused before a new password is typed into it.
-    if !reset_link_stands(email, token)? {
+    if !reset_link_stands(email, token, session.users)? {
         session.flash("That reset link is invalid or has expired.")
         return redirect("/forgot")
     }
@@ -919,11 +938,11 @@ fn reset(req: http.Request, mut session: Session, config: SessionConfig) -> http
     errors.password("password", password, config.passwords)
     errors.confirmed("password", password, form.text("password_confirmation"))
     if !errors.is_empty() { return back(req, mut session, reset_path(token, email), [], errors) }
-    if !reset_password(email, token, password, config.hashing)? {
+    if !reset_password(email, token, password, config.hashing, config.users)? {
         session.flash("That reset link is invalid or has expired.")
         return redirect("/forgot")
     }
-    if user_by_email(email)? is .Some(user) { session.events.push(AuthEvent.PasswordReset { user: user.id }) }
+    if user_by_email(email, config.users)? is .Some(user) { session.events.push(AuthEvent.PasswordReset { user: user.id }) }
     session.flash("Password changed. Sign in with the new one.")
     redirect("/login")
 }
@@ -974,8 +993,8 @@ fn sign_in_field(config: SessionConfig) -> str {
 /// The account whose `column` holds `name`, which the caller has trimmed and
 /// lowercased. Nothing but a valid username is looked up, so an empty one or
 /// an address never matches.
-fn account_by_login(column: str, name: str) -> Option<Account> needs { sql.Db } fails { sql.Error } {
-    if !register_column(column) || !valid_username(name) { return .None }
+fn account_by_login(column: str, name: str, users: UserTable = UserTable {}) -> Option<Account> needs { sql.Db } fails { sql.Error } {
+    if !register_column(column, users) || !valid_username(name) { return .None }
     let field = sql.ident(column)
-    sql"SELECT id, name, email, password, role, session_version FROM users WHERE $field = $name ORDER BY id LIMIT 1".query_opt<Account>()?
+    sql"SELECT ${users.account()} FROM ${users.from()} WHERE $field = $name ORDER BY ${users.key()} LIMIT 1".query_opt<Account>()?
 }

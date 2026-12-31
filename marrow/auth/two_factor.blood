@@ -5,12 +5,14 @@ const CHALLENGE_SECONDS: i64 = 300
 
 /// The columns and table two-factor sign-in needs. Uses versions `first` to
 /// `first + 3`.
-pub fn two_factor_migrations(first: i64) -> Vec<sql.Migration> {
+pub fn two_factor_migrations(first: i64, users: UserTable = UserTable {}) -> Vec<sql.Migration> {
+    let table = users.table_sql()
+    let id = users.id_sql()
     [
-        sql.Migration { version: first, name: "add_totp_secret", up: "ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''" },
-        sql.Migration { version: first + 1, name: "add_totp_enabled", up: "ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0" },
-        sql.Migration { version: first + 2, name: "add_totp_last", up: "ALTER TABLE users ADD COLUMN totp_last INTEGER NOT NULL DEFAULT 0" },
-        sql.Migration { version: first + 3, name: "create_recovery_codes", up: "CREATE TABLE recovery_codes(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, hash TEXT NOT NULL)" },
+        sql.Migration { version: first, name: "add_totp_secret", up: users.script("ALTER TABLE $table ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''") },
+        sql.Migration { version: first + 1, name: "add_totp_enabled", up: users.script("ALTER TABLE $table ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0") },
+        sql.Migration { version: first + 2, name: "add_totp_last", up: users.script("ALTER TABLE $table ADD COLUMN totp_last INTEGER NOT NULL DEFAULT 0") },
+        sql.Migration { version: first + 3, name: "create_recovery_codes", up: users.script("CREATE TABLE recovery_codes(user_id INTEGER NOT NULL REFERENCES $table($id) ON DELETE CASCADE, hash TEXT NOT NULL)") },
     ]
 }
 
@@ -99,7 +101,7 @@ fn read_secret(user: i64, stored: str, config: SessionConfig) -> Option<str> nee
     }
     let mark: view str = stored[0..stored.len() - body.len()]
     let sealed = "${mark.to_owned()}${seal_secret(user, secret, config)?}"
-    let _ = sql"UPDATE users SET totp_secret = $sealed WHERE id = $user AND totp_secret = $stored".exec()?
+    let _ = sql"UPDATE ${config.users.from()} SET totp_secret = $sealed WHERE ${config.users.key()} = $user AND totp_secret = $stored".exec()?
     .Some(secret)
 }
 
@@ -110,12 +112,12 @@ pub struct TotpRow {
     pub totp_last: i64
 }
 
-fn totp_row(user: i64) -> Option<TotpRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT totp_secret, totp_enabled, totp_last FROM users WHERE id = $user".query_opt<TotpRow>()?
+fn totp_row(user: i64, users: UserTable = UserTable {}) -> Option<TotpRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT totp_secret, totp_enabled, totp_last FROM ${users.from()} WHERE ${users.key()} = $user".query_opt<TotpRow>()?
 }
 
-pub fn two_factor_enabled(user: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    match totp_row(user)? {
+pub fn two_factor_enabled(user: i64, users: UserTable = UserTable {}) -> bool needs { sql.Db } fails { sql.Error } {
+    match totp_row(user, users)? {
         .Some(row) => row.totp_enabled == 1
         .None => false
     }
@@ -125,7 +127,7 @@ pub fn two_factor_enabled(user: i64) -> bool needs { sql.Db } fails { sql.Error 
 /// the session counter `version`. One that no longer opens, or was made under
 /// another counter, is replaced, but only while two-factor sign-in is off.
 fn totp_secret(user: i64, config: SessionConfig, version: i64 = 0) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
-    let stored = match totp_row(user)? {
+    let stored = match totp_row(user, config.users)? {
         .Some(row) => row.totp_secret.clone()
         .None => ""
     }
@@ -133,7 +135,7 @@ fn totp_secret(user: i64, config: SessionConfig, version: i64 = 0) -> str needs 
     if stored.starts_with(mark) && read_secret(user, stored, config)? is .Some(found) { return found }
     let secret = random_hex(20)?
     let sealed = "$mark${seal_secret(user, secret, config)?}"
-    let _ = sql"UPDATE users SET totp_secret = $sealed WHERE id = $user AND totp_enabled = 0 AND totp_secret = $stored".exec()?
+    let _ = sql"UPDATE ${config.users.from()} SET totp_secret = $sealed WHERE ${config.users.key()} = $user AND totp_enabled = 0 AND totp_secret = $stored".exec()?
     secret
 }
 
@@ -142,12 +144,12 @@ fn totp_secret(user: i64, config: SessionConfig, version: i64 = 0) -> str needs 
 /// that cannot be read accepts no code, nor does one still being set up that was
 /// made before the account's session counter last rose.
 pub fn check_totp(user: i64, code: str, config: SessionConfig) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.AeadError } {
-    let row = match totp_row(user)? {
+    let row = match totp_row(user, config.users)? {
         .Some(found) => found
         .None => return false
     }
     if row.totp_enabled == 0 {
-        let version = sql"SELECT session_version FROM users WHERE id = $user".scalar<i64>()?
+        let version = sql"SELECT ${config.users.counter()} FROM ${config.users.from()} WHERE ${config.users.key()} = $user".scalar<i64>()?
         if !row.totp_secret.starts_with(setup_mark(version)) { return false }
     }
     let secret = match read_secret(user, row.totp_secret, config)? {
@@ -159,15 +161,15 @@ pub fn check_totp(user: i64, code: str, config: SessionConfig) -> bool needs { s
     for drift in 0i64..3 {
         let step = now + drift - 1
         if step <= row.totp_last || !std.crypto.ct_eq(totp_code(key.view_of(), step), code) { continue }
-        return sql"UPDATE users SET totp_last = $step WHERE id = $user AND totp_last < $step".exec()? == 1
+        return sql"UPDATE ${config.users.from()} SET totp_last = $step WHERE ${config.users.key()} = $user AND totp_last < $step".exec()? == 1
     }
     false
 }
 
 /// Turns two-factor sign-in on and returns eight recovery codes, shown once.
-pub fn enable_two_factor(user: i64) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+pub fn enable_two_factor(user: i64, users: UserTable = UserTable {}) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     sql.tx_write(|mut tx: sql.Tx| -> Vec<str> {
-        provide { sql.InTx(tx.id()) } { store_two_factor(user)? }
+        provide { sql.InTx(tx.id()) } { store_two_factor(user, users)? }
     })?
 }
 
@@ -175,42 +177,42 @@ pub fn enable_two_factor(user: i64) -> Vec<str> needs { sql.Db, std.sys.Random }
 /// verified or the account's session counter is no longer `version`. One
 /// statement checks and writes, so neither an address changed nor a password
 /// reset made at the same time can end up behind the second step.
-fn enable_while_verified(user: i64, version: i64) -> Option<Vec<str>> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+fn enable_while_verified(user: i64, version: i64, users: UserTable = UserTable {}) -> Option<Vec<str>> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     sql.tx_write(|mut tx: sql.Tx| -> Option<Vec<str>> {
         provide { sql.InTx(tx.id()) } {
             lock_for_transaction("recovery:$user")?
-            if sql"UPDATE users SET totp_enabled = 1 WHERE id = $user AND verified_at > 0 AND session_version = $version".exec()? == 0 { .None } else { .Some(replace_recovery_codes(user)?) }
+            if sql"UPDATE ${users.from()} SET totp_enabled = 1 WHERE ${users.key()} = $user AND verified_at > 0 AND ${users.counter()} = $version".exec()? == 0 { .None } else { .Some(replace_recovery_codes(user)?) }
         }
     })?
 }
 
 /// The writes of turning two-factor sign-in on, run in one transaction.
-fn store_two_factor(user: i64) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+fn store_two_factor(user: i64, users: UserTable = UserTable {}) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     lock_for_transaction("recovery:$user")?
     let codes = replace_recovery_codes(user)?
-    let _ = sql"UPDATE users SET totp_enabled = 1 WHERE id = $user".exec()?
+    let _ = sql"UPDATE ${users.from()} SET totp_enabled = 1 WHERE ${users.key()} = $user".exec()?
     codes
 }
 
 /// New recovery codes in place of the old ones, which stop working. `.None`,
 /// changing nothing, while two-factor sign-in is off.
-pub fn regenerate_recovery_codes(user: i64) -> Option<Vec<str>> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+pub fn regenerate_recovery_codes(user: i64, users: UserTable = UserTable {}) -> Option<Vec<str>> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     sql.tx_write(|mut tx: sql.Tx| -> Option<Vec<str>> {
         provide { sql.InTx(tx.id()) } {
             lock_for_transaction("recovery:$user")?
-            if two_factor_enabled(user)? { .Some(replace_recovery_codes(user)?) } else { .None }
+            if two_factor_enabled(user, users)? { .Some(replace_recovery_codes(user)?) } else { .None }
         }
     })?
 }
 
 /// `regenerate_recovery_codes` for a signed-in request: also `.None` when the
 /// account's session counter is no longer `version`.
-fn regenerate_codes_while(user: i64, version: i64) -> Option<Vec<str>> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+fn regenerate_codes_while(user: i64, version: i64, users: UserTable = UserTable {}) -> Option<Vec<str>> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     sql.tx_write(|mut tx: sql.Tx| -> Option<Vec<str>> {
         provide { sql.InTx(tx.id()) } {
             lock_for_transaction("recovery:$user")?
             // Written rather than read, so that on PostgreSQL a reset waits.
-            if sql"UPDATE users SET totp_enabled = 1 WHERE id = $user AND totp_enabled = 1 AND session_version = $version".exec()? == 0 { .None } else { .Some(replace_recovery_codes(user)?) }
+            if sql"UPDATE ${users.from()} SET totp_enabled = 1 WHERE ${users.key()} = $user AND totp_enabled = 1 AND ${users.counter()} = $version".exec()? == 0 { .None } else { .Some(replace_recovery_codes(user)?) }
         }
     })?
 }
@@ -227,20 +229,20 @@ fn replace_recovery_codes(user: i64) -> Vec<str> needs { sql.Db, std.sys.Random 
     codes
 }
 
-pub fn disable_two_factor(user: i64) needs { sql.Db } fails { sql.Error } {
+pub fn disable_two_factor(user: i64, users: UserTable = UserTable {}) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        provide { sql.InTx(tx.id()) } { clear_two_factor(user)? }
+        provide { sql.InTx(tx.id()) } { clear_two_factor(user, users)? }
     })?
 }
 
 /// Turns two-factor sign-in off and ends every sign-in, for a signed-in request.
 /// False, changing nothing, when the account's session counter is no longer
 /// `version`.
-fn disable_two_factor_while(user: i64, version: i64) -> bool needs { sql.Db } fails { sql.Error } {
+fn disable_two_factor_while(user: i64, version: i64, users: UserTable = UserTable {}) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } {
-            if !end_every_sign_in(user, version)? { false } else {
-                clear_two_factor(user)?
+            if !end_every_sign_in(user, version, users)? { false } else {
+                clear_two_factor(user, users)?
                 true
             }
         }
@@ -248,9 +250,9 @@ fn disable_two_factor_while(user: i64, version: i64) -> bool needs { sql.Db } fa
 }
 
 /// The writes of turning two-factor sign-in off, run in one transaction.
-fn clear_two_factor(user: i64) needs { sql.Db } fails { sql.Error } {
+fn clear_two_factor(user: i64, users: UserTable = UserTable {}) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM recovery_codes WHERE user_id = $user".exec()?
-    let _ = sql"UPDATE users SET totp_enabled = 0, totp_secret = '', totp_last = 0 WHERE id = $user".exec()?
+    let _ = sql"UPDATE ${users.from()} SET totp_enabled = 0, totp_secret = '', totp_last = 0 WHERE ${users.key()} = $user".exec()?
 }
 
 /// A code from the app, or a recovery code, which is used up.
