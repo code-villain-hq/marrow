@@ -1199,7 +1199,7 @@ all.append_move(marrow.second_guard_migrations(40))
 all.push(admins().migration(43))
 
 // A seeder or console command.
-let _ = admins().create("Grace", "grace@example.com", password, config.hashing)?
+let _ = admins().create("Grace", "grace@example.com", password, marrow.hash_cost())?
 
 // Your sign-in route (a POST), and your middleware.
 match admins().attempt(req, mut session, email, password)? {
@@ -1214,7 +1214,7 @@ let who = admins().user(req, session)?    // Option<marrow.GuardUser>
 let cleared = admins().sign_out(req, mut session)?   // send as Set-Cookie
 ```
 
-`attempt` fails only with `sql.Error` and `std.os.Errno`; `create` and `set_password` also with `std.crypto.Argon2Error`. A guard's sign-in is never a user's: `current_user`, "auth", "admin" and policies do not see it, and a user's session does not pass `gate`. It works on web routes only, not under `/api/` nor on routes exempt from CSRF checks. It ends after 2 hours unused or 90 days, and with `sign_out`, `set_password` or `disable`. Signing out of one leaves the other. With `require_sign_in`, list the guard's paths as open, `r.require_sign_in(["/admin", "/admin/*"])`, or they ask for a user's sign-in first; each then needs its own "auth:admin". The guard has no built-in pages, registration, password reset, "remember me" or two-factor step: an admin who needs a second factor should stay a user with a role.
+`attempt` fails only with `sql.Error` and `std.os.Errno`; `create` and `set_password` also with `std.crypto.Argon2Error`. `create` answers `.None` when the address is taken. In a seeder, add `std.sys.Random`, `std.sys.Env` and `std.sys.Fs` to the `needs` of `seed` and `call`, and catch the errors there, as `seed` fails only with `sql.Error`: `let _ = admins().create(..) catch { _ => .None }`. A guard's sign-in is never a user's: `current_user`, "auth", "admin" and policies do not see it, and a user's session does not pass `gate`. It works on web routes only, not under `/api/` nor on routes exempt from CSRF checks. It ends after 2 hours unused or 90 days, and with `sign_out`, `set_password` or `disable`. Signing out of one leaves the other. With `require_sign_in`, list the guard's paths as open, `r.require_sign_in(["/admin", "/admin/*"])`, or they ask for a user's sign-in first; each then needs its own "auth:admin". The guard has no built-in pages, registration, password reset, "remember me" or two-factor step: an admin who needs a second factor should stay a user with a role.
 
 ### Debug page
 
