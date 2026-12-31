@@ -1003,7 +1003,7 @@ A page with [islands](#islands) is swapped only when `public/islands.js` is the 
 
 ## Islands
 
-A part of a page can run in the browser as Blood compiled to WebAssembly. What it shows is written once, in `ui/`, and called by both the server (for the first HTML) and the browser (after every change); what it does is in `islands/<name>/`.
+Pages are rendered by the server; make an island only of the part that must answer at once, like a list that is dragged or a box that filters as you type. It runs in the browser as Blood compiled to WebAssembly. What it shows is written once, in `ui/`, and called by both the server (for the first HTML) and the browser (after every change); what it does is in `islands/<name>/`.
 
 ```bash
 marrow make:island counter
@@ -1021,15 +1021,19 @@ While developing, `marrow dev` compiles them, and again after you change one or 
 ./app build --fast     # quicker to compile, about twice the size
 ```
 
-`make:island` writes `ui/counter.blood` (the `@derive(std.Json)` props and the render function), `islands/counter/` (the event logic), `public/islands.js`, and adds `ui` and the island to `package.blood` and `workspace.blood`. `ui/` is compiled for both sides, so it cannot depend on Marrow. The props are printed into the page: never put a secret there, nor anything about one visitor on a public page. `marrow.island(name, props, fallback)` still passes text. The server HTML stays if JavaScript or the module fails, and only a page with an island loads `/islands.js`, preloads the module and allows `'wasm-unsafe-eval'`. An island inside a lazy part is not started.
+`make:island` writes `ui/counter.blood` (the `@derive(std.Json)` props and the render function), `islands/counter/` (the event logic), `public/islands.js`, and adds `ui` and the island to `package.blood` and `workspace.blood`. `ui/` is compiled for both sides, so it cannot depend on Marrow or on the app.
+
+**Components in islands.** `make:island` moves the [components](#components) that do not need Marrow (`alert`, `button`, `card`, `dialog`, `table`, those that are there) into `resources/views/components/shared/`, a package of their own that the app and `ui/` both depend on. The namespace stays `components`, so no view changes. It also adds `components.labelled(label, control)` there: `field` and the inputs take `marrow.Errors`, so an island writes its own control. Put a component of your own in `shared/` to use it in an island; it cannot depend on Marrow.
+
+The props are printed into the page: never put a secret there, nor anything about one visitor on a public page. `marrow.island(name, props, fallback)` still passes text. The server HTML stays if JavaScript or the module fails, and only a page with an island loads `/islands.js`, preloads the module and allows `'wasm-unsafe-eval'`. An island inside a lazy part is not started.
 
 **`wasm-ld`.** Building an island needs it; an app without `islands/` does not. It comes with LLVM (`brew install lld`, `apt install lld`), and rustup ships one at `~/.rustup/toolchains/<host>/lib/rustlib/<target>/bin/gcc-ld/wasm-ld`. When it is not on `PATH` and `BLOOD_WASM_LD` is unset, `marrow dev` and `marrow build` use rustup's; `BLOOD_WASM_LD` names another. Marrow downloads nothing. A build that is refused says why on stderr, such as an island that did not compile.
 
 **Options** of `island_with`: `load` (`.Load`, `.Idle` or `.Visible`), `subscribe` and `events` (broadcasting), `resync`, `tick_ms`. `resync` is a path the loader fetches each time the stream opens, the first time too, so that nothing sent while it was closed is missed. Its answer can arrive after newer events, so number your changes. [examples/emoji-grid](examples/emoji-grid) is a whole app built this way: a grid everyone shares and sees change live.
 
-An app's `public/islands.js` is written once. Copies made before `resync` was fetched on the first open keep the old behaviour: delete the file and write it again with `make:island` (or copy the one in the example) if you have not changed it.
+An app's `public/islands.js` is written once. Older copies match elements by position, know no drag or keys, and may not fetch `resync` on the first open: delete the file and write it again with `make:island` (or copy the one in an example) if you have not changed it.
 
-**What the island exports.** `island_mount(island, props) -> handle`; `island_event(island, handle, msg, value)` for a click, typing, a change or a form submit on an element with `data-msg="n"` (`value` is the control's value, the form's fields, or `data-arg`); and, when wanted, `island_receive(island, handle, name, data)` for everything that arrives from outside:
+**What the island exports.** `island_mount(island, props) -> handle`; `island_event(island, handle, msg, value)` for a click, typing, a change or a form submit on an element with `data-msg="n"` (`value` is the control's value, the form's fields, or `data-arg`), and for keys and drops (below); and, when wanted, `island_receive(island, handle, name, data)` for everything that arrives from outside:
 
 | `name` | When |
 |---|---|
@@ -1037,7 +1041,18 @@ An app's `public/islands.js` is written once. Copies made before `resync` was fe
 | `reply:<status>:<path>` | the answer to `send`; status 0 when it did not arrive |
 | `page:visible`, `page:hidden`, `page:leave`, `page:tick` | the page and the clock |
 
-**What it can call**, declared as `extern service` functions: `dom_patch(island, html)` changes the island's elements, keeping those that stay (matched by position, so a reordered list moves content between elements); `dom_send(island, flags, method, path, body)` sends a request to this site, form encoded, with the CSRF token unless `flags` is 1 (a route `without_csrf`), and 2 lets it outlive the page; `dom_now()` is the time in milliseconds. `std.sys.Clock` and `std.sys.Random` did not link for wasm in Blood 0.0.26 (not rechecked on 0.0.28).
+**What it can call**, declared as `extern service` functions: `dom_patch(island, html)` changes the island's elements (below); `dom_send(island, flags, method, path, body)` sends a request to this site, form encoded, with the CSRF token unless `flags` is 1 (a route `without_csrf`), and 2 lets it outlive the page; `dom_now()` is the time in milliseconds. `std.sys.Clock` and `std.sys.Random` did not link for wasm in Blood 0.0.26 (not rechecked on 0.0.28).
+
+**Keys and drag and drop.** Both are attributes in the markup, and the value is JSON to decode with `std.json`:
+
+| Markup | `event` gets |
+|---|---|
+| `data-shortcuts="Alt+ArrowUp Delete" data-onshortcut="4"` | message 4 with `{"key":"Alt+ArrowUp","arg":<data-arg>}`. Modifiers are written `Ctrl+`, `Meta+`, `Alt+`, `Shift+` in that order, the key as `KeyboardEvent.key` (`Space` for the space bar). Keys typed into a field or pressed on a button inside the element are left alone |
+| `draggable="true" data-drag="7"` dropped on `data-drop="3"` | message 3 with `{"item":"7","target":<data-arg of the drop>,"after":false}`; `after` is the far half, below the middle, or right of it with `data-axis="x"` |
+
+Native drag and drop does not work by touch in every browser and cannot be done with the keyboard, so give a list shortcuts or buttons as well.
+
+**What a redraw keeps.** Give the items of a list `data-key` (or `id`): their elements move with them, with focus, caret and what was typed; the rest are matched in order. A control keeps what the visitor made of it until the render says something else than the render before, so to empty a field, hold its text in the state (`data-msg`) and render `""`, or give it a new `data-key`. A control without `data-msg`, which the island never hears of, also keeps it while it has focus. A `<details>` or `<dialog>` stays as the visitor left it until the render changes its `open`.
 
 A page that is shared holds no CSRF token, so the loader asks `/_token` before its first write: it answers only this site's scripts, and gives a guest a session. Live updates need `serve_broadcasting` (see [Broadcasting](#broadcasting)).
 

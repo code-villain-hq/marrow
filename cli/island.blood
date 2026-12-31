@@ -2,8 +2,9 @@ namespace marrow_cli
 
 /// Adds a WebAssembly island to the app here: a counter to start from. What it
 /// shows is one function in `ui/`, which the server and the browser both call;
-/// what it does is in `islands/<name>/`.
-pub fn make_island(name: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// what it does is in `islands/<name>/`. The app's components that do not need
+/// Marrow move where `ui/` can use them too.
+pub fn make_island(name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Refused } {
     if !valid_identifier(name) { fail Refused { reason: name_fault(name, "counter") } }
     if !std.sys.Fs.exists("routes/web.blood")? { fail Refused { reason: "run this in the folder of a Marrow app" } }
     let folder = "islands/$name"
@@ -25,7 +26,68 @@ pub fn make_island(name: str) needs { std.sys.Fs } fails { std.sys.IoError, Refu
     if !std.sys.Fs.exists("public/islands.js")? { std.sys.Fs.write_atomic("public/islands.js", island_loader())? }
     std.sys.Fs.write_atomic("package.blood", wired_app)?
     std.sys.Fs.write_atomic("workspace.blood", wired_workspace)?
+    share_components()?
 }
+
+/// Where the components that are compiled for the browser too live: a package
+/// of their own, in the same `components` namespace, so that no view changes.
+const SHARED: str = "resources/views/components/shared"
+
+/// Moves the components a new app has that do not need Marrow into `SHARED`,
+/// adds `labelled` there, and lets the app and `ui/` depend on the package. A
+/// component of one of these names that uses Marrow stays where it is.
+pub fn share_components() needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Refused } {
+    if !std.sys.Fs.exists(COMPONENTS)? { return }
+    let app = depend_on_components(std.sys.Fs.read_text("package.blood")?)
+    let view = depend_on_components(std.sys.Fs.read_text("ui/package.blood")?)
+    let workspace = std.sys.Fs.read_text("workspace.blood")?
+    if !workspace.contains("\"$SHARED\"") { workspace = workspace.replace("members: [", "members: [\"$SHARED\", ") }
+    if app.is_empty() || view.is_empty() || !workspace.contains("\"$SHARED\"") {
+        fail Refused { reason: "to share the components, package.blood and ui/package.blood need a `deps: [` list and workspace.blood a `members: [` list" }
+    }
+    std.sys.Fs.make_dir_all(SHARED)?
+    for name in ["alert", "button", "card", "dialog", "table"] {
+        let from = "$COMPONENTS/$name.blood"
+        let to = "$SHARED/$name.blood"
+        if !std.sys.Fs.exists(from)? || std.sys.Fs.exists(to)? { continue }
+        let text = std.sys.Fs.read_text(from)?
+        if has_code(text, "marrow.") { continue }
+        std.sys.Fs.write_atomic(to, text)?
+        std.sys.Fs.remove(from)?
+    }
+    if !std.sys.Fs.exists("$SHARED/package.blood")? { std.sys.Fs.write_atomic("$SHARED/package.blood", SHARED_PACKAGE)? }
+    if !component_exists("labelled")? { std.sys.Fs.write_atomic("$SHARED/labelled.blood", LABELLED)? }
+    std.sys.Fs.write_atomic("package.blood", app)?
+    std.sys.Fs.write_atomic("ui/package.blood", view)?
+    std.sys.Fs.write_atomic("workspace.blood", workspace)?
+}
+
+/// A `package.blood` with the dependency on `SHARED`, or "" when it has no list.
+fn depend_on_components(package: str) -> str {
+    if package.contains("Dep { name: \"components\" }") { return package.clone() }
+    if package.contains("deps: [\n") { return package.replace("deps: [\n", "deps: [\n        Dep { name: \"components\" }\n") }
+    if package.contains("deps: [") { return package.replace("deps: [", "deps: [ Dep { name: \"components\" },") }
+    ""
+}
+
+const SHARED_PACKAGE: str = r##"// The components that do not need marrow. The server and islands use them, so
+// this package is compiled for the browser too.
+Package {
+    name: "components"
+    deps: [ Dep { name: "html", source: .Blood } ]
+}
+"##
+
+const LABELLED: str = r##"namespace components
+
+/// A label around a control of your own, as `field` draws it, for islands,
+/// which have no `marrow.Errors`. `problem` is what is wrong, or nothing.
+pub fn labelled(label: str, control: html.Html, problem: html.Html = html.Html.empty()) -> html.Html {
+    html"""
+        <label class="field">$label$control$problem</label>
+        """
+}
+"##
 
 /// `package.blood` with the dependency on `ui/`, or "" when it has no list.
 fn island_deps(package: str) -> str {
@@ -119,7 +181,10 @@ fn draw(island: u32, state: ui.__Name__) needs { Dom } {
 }
 
 // A click, input, change or submit on an element with `data-msg="n"`. `value`
-// is the control's value, a form's fields, or else its `data-arg`.
+// is the control's value, a form's fields, or else its `data-arg`. A key named
+// by `data-shortcuts` (with `data-onshortcut="n"`) gives `{"key":..,"arg":..}`,
+// and a `data-drag` dropped on `data-drop="n"` gives
+// `{"item":..,"target":..,"after":..}`. Give the items of a list `data-key`.
 @export("island_event") pub fn event(island: u32, handle: u64, msg: u32, value: [u8]) -> bool needs { Dom } {
     std.hot.try_with_box_mut(handle, |mut state: ui.__Name__| {
         if msg == 1u32 { state.count = state.count + 1 }
@@ -138,25 +203,105 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 let token;
 
-// Makes `old`'s children look like `next`'s, keeping every node it can, so a
-// focused input stays the same element. Children are matched by position.
+// Makes `old`'s children look like `next`'s, keeping every node it can. An
+// element with `data-key` or `id` is followed to its new place; the others are
+// matched in order.
 function morph(old, next) {
-  const have = [...old.childNodes], want = [...next.childNodes];
-  want.forEach((to, i) => {
-    const from = have[i];
-    if (!from) old.appendChild(to);
-    else if (from.nodeName !== to.nodeName) old.replaceChild(to, from);
-    else if (from.nodeType !== 1) { if (from.nodeValue !== to.nodeValue) from.nodeValue = to.nodeValue; }
-    else {
-      for (const a of [...from.attributes]) if (!to.hasAttribute(a.name)) from.removeAttribute(a.name);
-      for (const a of to.attributes) if (from.getAttribute(a.name) !== a.value) from.setAttribute(a.name, a.value);
-      const value = to.value;
-      morph(from, to);
-      if (from.type === 'checkbox' || from.type === 'radio') from.checked = from.hasAttribute('checked');
-      else if (/^(INPUT|TEXTAREA|SELECT)$/.test(from.nodeName) && from.type !== 'file' && from.value !== value) from.value = value;
+  const key = node => node.nodeType === 1 ? node.getAttribute('data-key') || node.id : '';
+  const keyed = new Map(), rest = [];
+  for (const node of old.childNodes) {
+    if (key(node)) keyed.set(`${node.nodeName} ${key(node)}`, node);
+    else rest.push(node);
+  }
+  // Listed now: a new node leaves `next` as it goes in.
+  const wanted = [...next.childNodes];
+  wanted.forEach((to, i) => {
+    let from;
+    if (key(to)) {
+      from = keyed.get(`${to.nodeName} ${key(to)}`);
+      keyed.delete(`${to.nodeName} ${key(to)}`);
+    } else {
+      const at = rest.findIndex(node => node.nodeName === to.nodeName);
+      if (at >= 0) from = rest.splice(at, 1)[0];
     }
+    if (from) update(from, to);
+    else {
+      from = to;
+      remember(to);
+    }
+    const there = old.childNodes[i] || null;
+    if (there === from) return;
+    // `moveBefore` keeps focus and scroll where the browser has it.
+    if (old.moveBefore && from.parentNode === old) old.moveBefore(from, there);
+    else old.insertBefore(from, there);
   });
-  have.slice(want.length).forEach(node => node.remove());
+  while (old.childNodes.length > wanted.length) old.lastChild.remove();
+}
+
+// What the last render said of each `<details>` and `<dialog>`, to tell it
+// from what the visitor did since.
+function remember(root) {
+  if (root.nodeType !== 1) return;
+  for (const node of [root, ...root.querySelectorAll('details, dialog')]) node.marrowOpen = node.hasAttribute('open');
+}
+
+// A control keeps what the visitor made of it until a render says something
+// else than the render before. One without `data-msg`, which the island never
+// hears of, also keeps it while the visitor is in it.
+function update(from, to) {
+  if (from.nodeType !== 1) {
+    if (from.nodeValue !== to.nodeValue) from.nodeValue = to.nodeValue;
+    return;
+  }
+  const control = /^(INPUT|TEXTAREA|SELECT)$/.test(from.nodeName) && from.type !== 'file';
+  const toggle = from.type === 'checkbox' || from.type === 'radio';
+  const select = from.nodeName === 'SELECT';
+  const rendered = node => select ? JSON.stringify([...node.options].filter(o => o.defaultSelected).map(o => o.value))
+    : toggle ? node.defaultChecked : node.defaultValue;
+  const shown = node => select ? JSON.stringify([...node.selectedOptions].map(o => o.value))
+    : toggle ? node.checked : node.value;
+  const set = (node, value) => {
+    if (select) {
+      const chosen = JSON.parse(value);
+      for (const option of node.options) option.selected = chosen.includes(option.value);
+      if (!chosen.length && !node.multiple && node.options.length) node.selectedIndex = 0;
+    } else if (toggle) node.checked = value;
+    else if (node.value !== value) node.value = value;
+  };
+  let before, live, after;
+  if (control) {
+    [before, live] = [rendered(from), shown(from)];
+    // As a browser would show `to`: with no `selected`, the first option.
+    after = select && rendered(to) === '[]' ? shown(to) : rendered(to);
+    if (select && before === '[]') before = JSON.stringify([...from.options].slice(0, from.multiple ? 0 : 1).map(o => o.value));
+  }
+  const opened = from.nodeName === 'DETAILS' || from.nodeName === 'DIALOG';
+  const open = from.hasAttribute('open');
+  for (const a of [...from.attributes]) if (!to.hasAttribute(a.name)) from.removeAttribute(a.name);
+  for (const a of to.attributes) if (from.getAttribute(a.name) !== a.value) from.setAttribute(a.name, a.value);
+  if (opened) {
+    const wanted = to.hasAttribute('open');
+    from.toggleAttribute('open', wanted === from.marrowOpen ? open : wanted);
+    from.marrowOpen = wanted;
+  }
+  morph(from, to);
+  if (control) {
+    const mine = from === document.activeElement && !from.dataset.msg && live !== before;
+    set(from, after === before || mine ? live : after);
+  }
+}
+
+// `morph`, with the focus and caret put back where a move took them.
+function patch(element, next) {
+  const held = document.activeElement;
+  const inside = held && element !== held && element.contains(held);
+  let caret;
+  try { if (inside && held.selectionStart !== null) caret = [held.selectionStart, held.selectionEnd, held.selectionDirection]; } catch {}
+  morph(element, next);
+  if (inside && held.isConnected && document.activeElement !== held) {
+    held.focus({ preventScroll: true });
+    try { if (caret) held.setSelectionRange(...caret); } catch {}
+  }
 }
 
 async function csrf(fresh) {
@@ -218,7 +363,7 @@ async function load(url, places) {
     dom_patch: (id, at, length) => {
       const next = document.createElement('template');
       next.innerHTML = text(at, length);
-      morph(places[id].element, next.content);
+      patch(places[id].element, next.content);
     },
     dom_send: (id, flags, ...at) => {
       // Read now: the memory is only lent for this call.
@@ -238,9 +383,10 @@ function mount(module, places, id, signal) {
   const element = place.element;
   place.handle = lend([element.dataset.props], (...at) => wasm.island_mount(id, ...at));
   if (!place.handle) return;
-  const send = (target, value) => {
-    if (wasm.island_event) lend([value], (...at) => wasm.island_event(id, place.handle, Number(target.dataset.msg), ...at));
+  const send = (target, value, msg = target.dataset.msg) => {
+    if (place.handle && wasm.island_event) lend([value], (...at) => wasm.island_event(id, place.handle, Number(msg), ...at));
   };
+  remember(element);
   const control = target => /^(INPUT|TEXTAREA|SELECT)$/.test(target.nodeName);
   const value = target => target.type === 'checkbox' ? String(target.checked) : target.value;
   // Anything typed while the module was loading.
@@ -260,6 +406,58 @@ function mount(module, places, id, signal) {
     if (!event.target.dataset.msg) return;
     event.preventDefault();
     send(event.target, new URLSearchParams(new FormData(event.target)).toString());
+  });
+
+  // The nearest element inside the island matching `selector`. A drag can start
+  // on text, which has no `closest`.
+  const near = (node, selector) => {
+    const found = (node.closest ? node : node.parentElement)?.closest(selector);
+    return found && element.contains(found) ? found : null;
+  };
+  // Keys: `data-shortcuts="Alt+ArrowUp Delete"` with `data-onshortcut="n"`.
+  element.addEventListener('keydown', event => {
+    const target = near(event.target, '[data-onshortcut]');
+    if (!target || event.isComposing) return;
+    // Typing in a field and pressing a button inside are theirs.
+    if (event.target !== target && event.target.matches('input, textarea, select, button, a, summary, [contenteditable]')) return;
+    const key = (event.ctrlKey ? 'Ctrl+' : '') + (event.metaKey ? 'Meta+' : '') + (event.altKey ? 'Alt+' : '')
+      + (event.shiftKey ? 'Shift+' : '') + (event.key === ' ' ? 'Space' : event.key);
+    if (!(target.dataset.shortcuts || '').split(' ').includes(key)) return;
+    event.preventDefault();
+    send(target, JSON.stringify({ key, arg: target.dataset.arg || '' }), target.dataset.onshortcut);
+  });
+  // Drag and drop: `draggable="true" data-drag="x"` onto `data-drop="n"`.
+  let dragged = null;
+  element.addEventListener('dragstart', event => {
+    const source = near(event.target, '[data-drag]');
+    if (!source) return;
+    dragged = source.dataset.drag;
+    event.dataTransfer.effectAllowed = 'move';
+    // Firefox drags nothing without data.
+    event.dataTransfer.setData('text/plain', dragged);
+  });
+  element.addEventListener('dragover', event => {
+    if (dragged !== null && near(event.target, '[data-drop]')) event.preventDefault();
+  });
+  element.addEventListener('drop', event => {
+    const zone = dragged !== null && near(event.target, '[data-drop]');
+    if (!zone) return;
+    event.preventDefault();
+    const box = zone.getBoundingClientRect();
+    const after = zone.dataset.axis === 'x' ? event.clientX > box.left + box.width / 2 : event.clientY > box.top + box.height / 2;
+    const item = dragged;
+    dragged = null;
+    send(zone, JSON.stringify({ item, target: zone.dataset.arg || '', after }), zone.dataset.drop);
+  });
+  element.addEventListener('dragend', () => { dragged = null; });
+  // Selecting text in a field must not drag the row around it.
+  element.addEventListener('pointerdown', event => {
+    const source = control(event.target) && near(event.target, '[data-drag]');
+    if (!source) return;
+    source.draggable = false;
+    const back = () => { source.draggable = true; };
+    addEventListener('pointerup', back, { once: true });
+    addEventListener('pointercancel', back, { once: true });
   });
 
   const { subscribe, events, resync, tick } = element.dataset;
