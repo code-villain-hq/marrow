@@ -22,6 +22,8 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **Drop-downs, whole resources, list rows** (all optional): a `<select>` or `<optgroup>` written in `html"..."` with `$options` inside renders empty, so use `marrow.select_box` and `marrow.option_group`. `r.protect_resource("bookings", "admin")` replaces a loop of `r.protect` over a resource's route names. Newly generated list pages title a row by text or a date, and otherwise as "Membership 3"; views generated earlier are yours and stay, so change their `<li>` if they show bare numbers.
 
+**Components** (optional until you generate a resource): copy in the newer `vendor/marrow/`, then `marrow install:components` adds `resources/views/components/` and its styles at the end of `public/app.css`, over nothing you have. `make:resource` now builds its pages from them (and runs that step in an app without the folder). Views generated earlier are yours and stay.
+
 **Error messages read with labels:** a form's list of errors now says "Title can't be blank" and "Category can't be blank" where it said `title` and `category_id`, and a test that looks for the old text needs the new one. `FieldError.field` and `message`, and the JSON answers, are unchanged, except that text which is no number at all is now told "must be a whole number" without the range. Pages and handlers generated earlier are yours and keep their raw names.
 
 **An app made before Blood 0.0.28** also follows [Blood 0.0.28](#blood-0028) below, together with the steps here.

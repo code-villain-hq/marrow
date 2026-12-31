@@ -5,7 +5,7 @@ A small Rails/Laravel-style web framework written in Blood. It is not at parity 
 ## Contents
 
 - **Start:** [Install](#install) · [Your first app](#your-first-app) · [Commands](#commands) · [`marrow dev`](#developing-with-marrow-dev) · [In an app](#in-an-app) · [Layout](#layout) · [Adding a resource](#adding-a-resource) · [Generators](#generators) · [Command arguments and prompts](#command-arguments-and-prompts)
-- **Routes, requests and responses:** [Routing](#routing) · [Query strings and JSON bodies](#query-strings-and-json-bodies) · [Content negotiation](#content-negotiation) · [Redirects with data, old input and form helpers](#redirects-with-data-old-input-and-form-helpers) · [Cookies](#cookies) · [Content-Security-Policy](#content-security-policy) · [Shared view data and fragments](#shared-view-data-and-fragments) · [Downloads](#downloads) · [Cache headers](#cache-headers) · [CORS](#cors) · [Trusted hosts](#trusted-hosts) · [Body limits and proxies](#body-limits-and-proxies) · [Errors and validation](#errors-and-validation)
+- **Routes, requests and responses:** [Routing](#routing) · [Query strings and JSON bodies](#query-strings-and-json-bodies) · [Content negotiation](#content-negotiation) · [Redirects with data, old input and form helpers](#redirects-with-data-old-input-and-form-helpers) · [Cookies](#cookies) · [Content-Security-Policy](#content-security-policy) · [Shared view data and fragments](#shared-view-data-and-fragments) · [Components](#components) · [Downloads](#downloads) · [Cache headers](#cache-headers) · [CORS](#cors) · [Trusted hosts](#trusted-hosts) · [Body limits and proxies](#body-limits-and-proxies) · [Errors and validation](#errors-and-validation)
 - **Pages:** [Caching and public pages](#caching-and-public-pages) · [Prebuild and prefetch](#prebuild-and-prefetch) · [Instant navigation](#instant-navigation) · [Islands](#islands) · [Your own markup for the built-in pages](#your-own-markup-for-the-built-in-pages) · [Account page and styles](#account-page-and-styles)
 - **Database:** [PostgreSQL](#postgresql) · [Generated resources](#generated-resources) · [Pagination](#pagination) · [Models written by hand](#models-written-by-hand) · [Queries and scopes](#queries-and-scopes) · [Transactions](#transactions) · [Writes that arrive at once](#writes-that-arrive-at-once) · [Migrations and failed jobs](#migrations-and-failed-jobs) · [Schema builder](#schema-builder) · [Factories and seeders](#factories-and-seeders)
 - **Accounts and security:** [Policies](#policies) · [API](#api) · [Accounts and API](#accounts-and-api) · [Authentication events](#authentication-events) · [Two-factor and notifications](#two-factor-and-notifications) · [Sessions and CSRF](#sessions-and-csrf) · [Encryption and key rotation](#encryption-and-key-rotation)
@@ -2104,6 +2104,49 @@ pub fn order(mut flow: marrow.Flow) -> str needs { sql.Db, std.sys.Clock } {
 
 For steps inside a job of your own, `marrow.step_result` and `marrow.finish_step` let a retried job skip the finished ones. They need `marrow.workflow_migrations(n)`.
 
+## Components
+
+A component is a function that returns `html.Html`, and what Blade calls a slot is an argument of that type. A new app has these in `resources/views/components/`, yours to edit; their styles are at the end of `public/app.css`, over the layout's colors, so they follow light and dark.
+
+| Call | Makes |
+|---|---|
+| `components.button("Save")`, `button_link("New post", url)` | a button or a link like one; a last argument `"secondary"` or `"danger"` |
+| `components.input("title", "Title", value, errors)` | a label, its control and the error; also `textarea`, `checkbox`, `select`, and `field` around a control of your own |
+| `components.card(body, "Title", footer)` | a box; title and footer are optional |
+| `components.table(["Name", ""], rows)` | a table of your `<tr>`s, or "Nothing here yet." |
+| `components.alert(html"Saved.", "success")` | a message; `"error"` is announced at once |
+| `components.dialog("help", "Help", "Keyboard", body)` | a button that opens `body` over the page, with no JavaScript |
+
+```blood
+let body = html"""
+    <p>$count unread</p>
+    """
+let more = components.button_link("Open inbox", "/inbox")
+html"""
+    <h1>Home</h1>${components.card(body, "Messages", more)}
+    """
+```
+
+`marrow make:component price_tag` adds one of your own:
+
+```blood
+namespace components
+
+pub fn price_tag(label: str, amount: str, note: html.Html = html.Html.empty()) -> html.Html {
+    html"""
+        <p class="price">$label: <strong>$amount</strong> $note</p>
+        """
+}
+```
+
+What to know when writing one:
+
+- **Content** goes where you write `$body`: a `str` is escaped, `html.Html` is put in as markup, and a `Vec<html.Html>` is put in one after another. Arguments go by position; one with a default may be left out.
+- **An attribute that is only sometimes there** is `html.flag("required", needed)` or `html.attr_if("class", "late", late)`, written inside the tag: `<input name="$name"${html.flag("required", needed)}>`.
+- **`<select>`, `<optgroup>`, `<template>`, `<svg>` and `<math>`:** `html"..."` silently leaves out any `html.Html` you put inside them. Write `${marrow.select_box(name, options)}` (and `marrow.option_group`) instead, or `components.select`.
+
+`marrow make:resource` builds its pages from these, and adds them to an app that has no `resources/views/components/`. `marrow install:components` adds the files and styles an app lacks, and never writes over a file.
+
 ## Account page and styles
 
 - `/account` changes name, email and password.
@@ -2130,7 +2173,7 @@ marrow make:resource event title:string venue:references:nullable done:boolean d
 - `api` also adds a JSON API at `/api/<names>`: `GET` and `POST` on the list, `GET`, `PUT` and `DELETE` on one record, behind the `token` middleware, with the same validation and policies as the pages, and a test of it. `PUT` replaces the whole record. The API has no `deleted_at` or timestamp fields. Apps made earlier need a `// marrow:api` line in `routes/api.blood`, above its final 404.
 - Times are UTC, stored as `YYYY-MM-DD HH:MM:SS`; the form says so and does not convert from the visitor's time zone.
 - With `timestamps`, `update` moves `updated_at` and leaves `created_at` alone, whatever the struct holds. (This changed: new models have no `revise`, and older ones keep theirs.)
-- A boolean cannot be nullable or unique, and SQL keywords such as `order` or `on` cannot name columns, and neither can `html` or `marrow` in `make:resource`, whose views call those modules. A default may not contain quotes, backslashes, `$`, braces, `;`, `?` or `__`.
+- A boolean cannot be nullable or unique, and SQL keywords such as `order` or `on` cannot name columns, and neither can `html`, `marrow` or `components` in `make:resource`, whose views call those modules. A default may not contain quotes, backslashes, `$`, braces, `;`, `?` or `__`.
 
 ### Decimal, float, enum and JSON columns
 
@@ -2671,6 +2714,7 @@ Run in the app's folder. None overwrites a file, and a name is lowercase letters
 | `marrow make:job send_report` | `jobs/send_report.blood` and its line in `jobs/handle.blood`; a job may read the database, send mail (`marrow.user_by_id(record.user_id)` gives the owner's address) and use files |
 | `marrow make:event OrderShipped` | the variant, listener list and `event:list` row in `events/listeners.blood` |
 | `marrow make:listener send_receipt OrderShipped` | `events/send_receipt.blood`, its branch of `listen` and its place in the event's list |
+| `marrow make:component price_tag` | `resources/views/components/price_tag.blood`: see [Components](#components) |
 | `marrow make:mail welcome` | `mail/welcome.blood`: `mail.welcome(address)` returns a `marrow.Mail` |
 | `marrow make:policy reports.view` | an ability in `policies/`, defined in `http/abilities.blood` |
 | `marrow make:route posts.archive '/posts/{year:integer}/{slug}'` | a route in `routes/web.blood` and `http/handlers/posts_archive.blood` |
