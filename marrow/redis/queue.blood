@@ -1,0 +1,210 @@
+namespace marrow
+
+// A queue of jobs in Redis or Valkey, beside the database one. Each named queue
+// has a list of ids ready to run, sorted sets of those delayed and reserved by
+// the time each is due, and hashes of payloads, tries and failures. The name is
+// a hash tag, so that a cluster would keep them together. Every change is one
+// script, so a job is never in two places or in none.
+
+/// `Job.connection` of a job from Redis.
+const REDIS_JOB: str = "redis:queue"
+
+@derive(std.Json)
+struct RedisPayload {
+    name: str
+    payload: str
+    tries: i64
+    backoff: str
+}
+
+/// A job that used up its tries.
+pub struct RedisFailedJob {
+    pub id: i64
+    pub name: str
+    pub payload: str
+    pub error: str
+}
+
+const REDIS_PUSH: str = "local id = redis.call('incr', KEYS[1]) redis.call('hset', KEYS[4], id, ARGV[1]) if ARGV[2] == '' then redis.call('rpush', KEYS[2], id) else redis.call('zadd', KEYS[3], ARGV[2], id) end return id"
+
+/// Due delayed jobs become ready; then a job whose reservation lapsed, or else
+/// the oldest ready one, is reserved until `ARGV[2]`.
+const REDIS_RESERVE: str = "local due = redis.call('zrangebyscore', KEYS[2], '-inf', ARGV[1], 'limit', 0, 100) if #due > 0 then redis.call('zremrangebyrank', KEYS[2], 0, #due - 1) for _, one in ipairs(due) do redis.call('rpush', KEYS[1], one) end end local id = redis.call('zrangebyscore', KEYS[3], '-inf', ARGV[1], 'limit', 0, 1)[1] if not id then id = redis.call('lpop', KEYS[1]) end if not id then return false end redis.call('zadd', KEYS[3], ARGV[2], id) return {id, redis.call('hincrby', KEYS[5], id, 1), redis.call('hget', KEYS[4], id)}"
+
+/// Every script for a reserved job leaves it alone unless this run still has it.
+const REDIS_OWNED: str = "if redis.call('hget', KEYS[2], ARGV[1]) ~= ARGV[2] or not redis.call('zscore', KEYS[1], ARGV[1]) then return 0 end "
+
+const REDIS_RENEW: str = "redis.call('zadd', KEYS[1], ARGV[3], ARGV[1]) return 1"
+
+const REDIS_DELETE: str = "redis.call('zrem', KEYS[1], ARGV[1]) redis.call('hdel', KEYS[2], ARGV[1]) redis.call('hdel', KEYS[3], ARGV[1]) return 1"
+
+const REDIS_RELEASE: str = "redis.call('zrem', KEYS[1], ARGV[1]) if ARGV[3] == '' then redis.call('rpush', KEYS[4], ARGV[1]) else redis.call('zadd', KEYS[5], ARGV[3], ARGV[1]) end return 1"
+
+const REDIS_FAIL: str = "redis.call('zrem', KEYS[1], ARGV[1]) redis.call('hdel', KEYS[2], ARGV[1]) redis.call('hset', KEYS[4], ARGV[1], redis.call('hget', KEYS[3], ARGV[1]) or '') redis.call('hset', KEYS[5], ARGV[1], ARGV[3]) redis.call('hdel', KEYS[3], ARGV[1]) return 1"
+
+const REDIS_SIZE: str = "return redis.call('llen', KEYS[1]) + redis.call('zcard', KEYS[2]) + redis.call('zcard', KEYS[3])"
+
+const REDIS_FAILED: str = "local all = {} for _, id in ipairs(redis.call('hkeys', KEYS[1])) do all[#all + 1] = id all[#all + 1] = redis.call('hget', KEYS[1], id) all[#all + 1] = redis.call('hget', KEYS[2], id) or '' end return all"
+
+const REDIS_RETRY: str = "local ids = redis.call('hkeys', KEYS[1]) for _, id in ipairs(ids) do redis.call('hset', KEYS[3], id, redis.call('hget', KEYS[1], id)) redis.call('rpush', KEYS[4], id) redis.call('hdel', KEYS[5], id) end redis.call('del', KEYS[1], KEYS[2]) return #ids"
+
+fn redis_key(server: RedisServer, queue: str, part: str) -> str { "${server.queue_prefix}{$queue}$part" }
+
+fn redis_eval(server: RedisServer, script: str, keys: [str], args: [str]) -> redis.Value needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    let command: Vec<str> = ["EVAL", script.clone(), "${keys.len()}"]
+    for key in keys { command.push(key.clone()) }
+    for arg in args { command.push(arg.clone()) }
+    redis_command(server, command.view_of())?
+}
+
+/// Queues a job in Redis. `options` may set `delay`, `tries`, `backoff` and
+/// `queue`; the rest belong to the database queue and are refused. A dispatch
+/// is not part of a database transaction: inside one, queue it with
+/// `work.after_commit`. Returns the job's id, which is its queue's own.
+pub fn redis_dispatch(server: RedisServer, name: str, payload: str, options: JobOptions = JobOptions {}) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    if options.timeout != 0 || options.retry_for != 0 || options.max_exceptions != 0 || !options.context.is_empty() {
+        fail RedisFailed { message: "the Redis queue takes delay, tries, backoff and queue only" }
+    }
+    let waits: Vec<str> = []
+    for wait in options.backoff { waits.push("$wait") }
+    let kept = RedisPayload { name: name.clone(), payload: payload.clone(), tries: if options.tries < 1 { 1 } else { options.tries }, backoff: std.text.join(waits, ",") }
+    let queue = options.queue.clone()
+    let at = if options.delay > 0 { "${now_seconds() + options.delay}" } else { "" }
+    let keys = [redis_key(server, queue, ":ids"), redis_key(server, queue, ""), redis_key(server, queue, ":delayed"), redis_key(server, queue, ":payloads")]
+    redis_number(redis_eval(server, REDIS_PUSH, keys, [std.json.encode(kept), at])?)?
+}
+
+/// Takes the oldest ready job of `queue`, hiding it from other workers for five
+/// minutes. One whose worker died on its last try is failed instead.
+pub fn redis_reserve(server: RedisServer, queue: str = "default") -> Option<Job> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    loop {
+        let now = now_seconds()
+        let keys = [redis_key(server, queue, ""), redis_key(server, queue, ":delayed"), redis_key(server, queue, ":reserved"), redis_key(server, queue, ":payloads"), redis_key(server, queue, ":attempts")]
+        let answer = redis_eval(server, REDIS_RESERVE, keys, ["$now", "${now + RESERVE_SECONDS}"])?
+        if answer is .Null || answer is .Bool(_) { return .None }
+        let parts = redis_list(move answer)?
+        if parts.len() != 3 { fail redis_unexpected() }
+        let id = redis_number(parts[0].clone())?
+        let attempts = redis_number(parts[1].clone())?
+        let text = redis_text(parts[2].clone())? ?? ""
+        let read: Option<RedisPayload> = try { .Some(std.json.decode<RedisPayload>(text)?) } catch { std.json.Bad { .. } => .None }
+        let job = match move read {
+            .Some(kept) => Job { id, name: kept.name.clone(), payload: kept.payload.clone(), attempts, max_tries: kept.tries, backoff: kept.backoff.clone(), unique_key: "", chain: "", batch: 0, queue: queue.clone(), timeout: 0, connection: REDIS_JOB }
+            .None => Job { id, name: "", payload: "", attempts, max_tries: 0, backoff: "", unique_key: "", chain: "", batch: 0, queue: queue.clone(), timeout: 0, connection: REDIS_JOB }
+        }
+        if attempts <= job.max_tries { return .Some(job) }
+        let why = if job.max_tries == 0 { "its payload cannot be read" } else { "its worker stopped before it finished" }
+        let _ = redis_owned(server, job, REDIS_FAIL, why)?
+    }
+}
+
+/// Runs `script` for `job` if this run still has it. Every such script takes
+/// the reserved set, the attempts and the payloads first.
+fn redis_owned(server: RedisServer, job: Job, script: str, extra: str) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    let queue = job.queue.clone()
+    let keys: Vec<str> = [redis_key(server, queue, ":reserved"), redis_key(server, queue, ":attempts"), redis_key(server, queue, ":payloads")]
+    if script == REDIS_FAIL {
+        keys.push(redis_key(server, queue, ":failed"))
+        keys.push(redis_key(server, queue, ":errors"))
+    } else if script == REDIS_RELEASE {
+        keys.push(redis_key(server, queue, ""))
+        keys.push(redis_key(server, queue, ":delayed"))
+    }
+    redis_number(redis_eval(server, "$REDIS_OWNED$script", keys.view_of(), ["${job.id}", "${job.attempts}", extra.clone()])?)? == 1
+}
+
+/// Records how a run ended: the job is removed when `error` is `.None`, and
+/// otherwise tried again while it has tries left, then kept as failed. A run
+/// that outlived its reservation records nothing, and this says `false`.
+pub fn redis_settle(server: RedisServer, job: Job, error: Option<str>) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    let .Some(reason) = error else { return redis_owned(server, job, REDIS_DELETE, "")? }
+    if job.attempts >= job.max_tries { return redis_owned(server, job, REDIS_FAIL, reason)? }
+    let wait = retry_delay(job)
+    let at = if wait > 0 { "${now_seconds() + wait}" } else { "" }
+    redis_owned(server, job, REDIS_RELEASE, at)?
+}
+
+/// Renews the reservation every `every` nanoseconds until `done`.
+fn redis_renew_until(server: RedisServer, job: Job, done: std.sync.WaitFlag, every: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } {
+    let said = false
+    while !done.wait_timeout(every) {
+        try { let _ = redis_owned(server, job, REDIS_RENEW, "${now_seconds() + RESERVE_SECONDS}")? } catch {
+            e => {
+                if !said { std.sys.Stdio.eprintln("job ${job.id}: its reservation could not be renewed: ${e.message}") }
+                said = true
+            }
+        }
+    }
+}
+
+/// Runs the ready jobs of `queues`, the first named first, until none are left
+/// or `max_jobs` were run, and returns how many. `handle` gives the error of a
+/// job that failed. The reservation is renewed while a job runs. A job is run
+/// at least once: if its outcome cannot be recorded, it comes back.
+///
+///     let ran = marrow.redis_work(server, { job => jobs.handle(job) })?
+@inline
+pub fn redis_work(server: RedisServer, handle: (Job) -> Option<str>, queues: Vec<str> = ["default"], max_jobs: i64 = 0) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { RedisFailed } {
+    let ran: i64 = 0
+    while max_jobs < 1 || ran < max_jobs {
+        let next: Option<Job> = .None
+        for queue in queues {
+            next = redis_reserve(server, queue)?
+            if next.is_some() { break }
+        }
+        let .Some(job) = next else { break }
+        let done = std.sync.WaitFlag.new()
+        defer done.close()
+        let ended = scope {
+            let beat = fork { redis_renew_until(server, job, done, HEARTBEAT_MS.to_u64() * 1_000_000) }
+            defer {
+                done.notify_all()
+                std.tasks.Task.join_ok(move beat)
+            }
+            handle(job.clone())
+        }
+        let _ = redis_settle(server, job, ended)?
+        ran += 1
+    }
+    ran
+}
+
+/// The jobs of `queue` that wait, are delayed or are running.
+pub fn redis_queue_size(server: RedisServer, queue: str = "default") -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    let keys = [redis_key(server, queue, ""), redis_key(server, queue, ":delayed"), redis_key(server, queue, ":reserved")]
+    redis_number(redis_eval(server, REDIS_SIZE, keys, [])?)?
+}
+
+/// The jobs of `queue` that used up their tries. They are kept in Redis, so the
+/// `queue:failed` commands, which read the database, do not list them.
+pub fn redis_failed_jobs(server: RedisServer, queue: str = "default") -> Vec<RedisFailedJob> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    let keys = [redis_key(server, queue, ":failed"), redis_key(server, queue, ":errors")]
+    let flat = redis_list(redis_eval(server, REDIS_FAILED, keys, [])?)?
+    let jobs: Vec<RedisFailedJob> = []
+    loop (i: u64 = 0) {
+        if i + 2 >= flat.len() { break }
+        let id = redis_number(flat[i].clone())?
+        let text = redis_text(flat[i + 1].clone())? ?? ""
+        let error = redis_text(flat[i + 2].clone())? ?? ""
+        let read: Option<RedisPayload> = try { .Some(std.json.decode<RedisPayload>(text)?) } catch { std.json.Bad { .. } => .None }
+        match move read {
+            .Some(kept) => jobs.push(RedisFailedJob { id, name: kept.name.clone(), payload: kept.payload.clone(), error })
+            .None => jobs.push(RedisFailedJob { id, name: "", payload: text, error })
+        }
+        continue(i + 3)
+    }
+    jobs
+}
+
+/// Gives every failed job of `queue` its tries again. Returns how many.
+pub fn redis_retry_failed(server: RedisServer, queue: str = "default") -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    let keys = [redis_key(server, queue, ":failed"), redis_key(server, queue, ":errors"), redis_key(server, queue, ":payloads"), redis_key(server, queue, ""), redis_key(server, queue, ":attempts")]
+    redis_number(redis_eval(server, REDIS_RETRY, keys, [])?)?
+}
+
+/// Deletes every job of `queue`, failed ones too.
+pub fn redis_clear_queue(server: RedisServer, queue: str = "default") needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    let command: Vec<str> = ["DEL"]
+    for part in ["", ":delayed", ":reserved", ":payloads", ":attempts", ":failed", ":errors"] { command.push(redis_key(server, queue, part)) }
+    let _ = redis_command(server, command.view_of())?
+}

@@ -651,7 +651,33 @@ Also `cache_add` (only if absent), `cache_pull`, `cache_has`, `cache_touch`, `ca
 
 **Memo and once.** `let memo = marrow.cache_memo()` in a handler or job reads each key from the database once; `memo.put`, `forget`, `increment` and the rest are read back afresh. `let plans: marrow.Once<str> = marrow.once_values()` then `plans.get("team:4", { => load_plan(4) })` makes a value once. Both live in your variable, so nothing carries over to another request.
 
-**Stores.** `marrow.CacheStore` is a service (`get`, `put`, `add`, `increment`, `forget`, `flush`, and `marrow.stored_remember`) with layers you choose: `marrow.DatabaseStore`, `marrow.MemoryStore(10000)` (this process only, at most that many entries, empty after a restart) or one you write for another backend, which reports `marrow.CacheFailed`. `provide { marrow.DatabaseStore, marrow.MemoryFallback(1000) }` answers from memory while the database store fails; `forget` and `flush` still fail then. To use a store in handlers, provide it in `serve_app` around `App.Web` and add `marrow.CacheStore` to the `needs` of what reaches it (tests that provide `App.Web` need a store too). The `cache_*` functions, locks and rate limits always use the database. There is no Redis store.
+**Stores.** `marrow.CacheStore` is a service (`get`, `put`, `add`, `increment`, `forget`, `flush`, and `marrow.stored_remember`) with layers you choose: `marrow.DatabaseStore`, `marrow.MemoryStore(10000)` (this process only, at most that many entries, empty after a restart) or one you write for another backend, which reports `marrow.CacheFailed`. `provide { marrow.DatabaseStore, marrow.MemoryFallback(1000) }` answers from memory while the database store fails; `forget` and `flush` still fail then. `marrow.RedisStore` keeps them in [Redis or Valkey](#redis-and-valkey). To use a store in handlers, provide it in `serve_app` around `App.Web` and add `marrow.CacheStore` to the `needs` of what reaches it (tests that provide `App.Web` need a store too). The `cache_*` functions, locks and rate limits always use the database.
+
+## Redis and Valkey
+
+A cache store and a queue on a Redis or Valkey server, beside the database ones. Nothing uses them unless you say so. The client is Blood's early `redis` package, and its TLS is unaudited.
+
+```blood
+let server = marrow.open_redis()?          // REDIS_URL, else redis://127.0.0.1:6379
+defer marrow.close_redis(move server)
+provide { marrow.RedisStore(server), marrow.MemoryFallback(1000) } { .. }   // the second is optional
+```
+
+The address is `redis://[user:password@]host[:port][/database]`; a password belongs in `REDIS_URL`, not in code. `rediss://` uses TLS and checks the certificate against the system's authorities, or against the PEM file named by `REDIS_CA_FILE` (`?tls=verify-full` also refuses an IP address). Connecting gives up after a second and a command after five (`?connect_timeout_ms=`, `read_timeout_ms=`, `write_timeout_ms=`). Connections are opened when needed, kept, checked with a `PING` after a second idle and replaced once the server has closed them. While the server is away each call fails at once or at the time limit, with `marrow.CacheFailed` or `marrow.RedisFailed`; a command is never sent twice. The server needs `tls.Tls` provided, as mail does.
+
+**Cache.** `marrow.RedisStore(server)` is a `marrow.CacheStore`. Keys start with `REDIS_CACHE_PREFIX` (`marrow_cache:`), and `flush` removes only those, unlike Laravel's, which empties the whole database. `cache_*`, locks, rate limits and `cache:clear` still use the app's database.
+
+**Queue.**
+
+```blood
+marrow.redis_dispatch(server, "report", "7")?
+marrow.redis_dispatch(server, "report", "8", marrow.JobOptions { delay: 60, tries: 5, backoff: [10, 60], queue: "high" })?
+let ran = marrow.redis_work(server, { job => jobs.handle(job) }, ["high", "default"])?
+```
+
+`redis_work` runs what is ready and returns, so call it in a loop with a pause from a [command of your own](#console-commands). A running job's reservation is renewed, a job whose worker dies comes back after five minutes, and a job is run at least once. Failed jobs stay in Redis: `redis_failed_jobs`, `redis_retry_failed`, `redis_clear_queue` and `redis_queue_size`. Keys start with `REDIS_QUEUE_PREFIX` (`queues:`). Give the server `maxmemory-policy noeviction` and persistence if jobs must not be lost, and keep a cache that may evict on another server.
+
+It does less than the database queue: there are no unique or debounced jobs, chains, batches, job context, timeouts, `retry_for`, `max_exceptions`, pausing or queue events; `release_job`, `delete_job` and `fail_job_now` fail on a Redis job; the `queue:*` commands, `QUEUE_CONNECTION`, mail and notifications stay on the database. A dispatch is not part of a database transaction, so inside one use `work.after_commit`. There is no cluster or Sentinel support.
 
 ## Notifications
 
@@ -1912,7 +1938,7 @@ The jobs stay in the table until they run. A thread cannot share `std.sys.Env`, 
 
 **Sync.** `marrow.dispatch_or_run("report", "7", { job => jobs.handle(job) })?` queues the job, or, with `QUEUE_CONNECTION=sync`, runs it at once: no delay, one try, `marrow.SyncJobFailed` if it fails or calls `fail_job_now`, and nothing recorded. As in Laravel Rust, a job released, deleted or stopped by middleware is a successful dispatch and is not run again. Each sync run has its own negative `job.id` (0 without the `cache` table). Inside a transaction a sync one fails instead of running for writes not yet committed; call it from the `run` of `marrow.transaction` (`work.after_commit`). A plain `dispatch`, mail and notifications are still queued: Blood cannot keep the handler in a value for them to call.
 
-There is no Redis or SQS driver. A **queue connection** is another database that holds jobs, such as a second SQLite file: hold it as [below](#several-databases) under a name, migrate it with the queue's migrations (and `service_migrations`, for locks and the cache), and dispatch with `marrow.dispatch_on("mail", name, payload)`, or put any dispatch inside `provide { marrow.On("mail") } { .. }`. A dispatch there is not part of a transaction of the default database. `queue:work --connection=mail` works it ([above](#running-jobs-side-by-side)); `marrow.work_connection("mail", { job => jobs.handle(job) })?`, from a command of your own, runs what is ready and returns. It applies no per-job timeout, and a handler that calls `release_job` or `fail_job_now` must do so inside `provide { marrow.On("mail") }`.
+There is no SQS driver, and [Redis](#redis-and-valkey) has a queue of its own. A **queue connection** is another database that holds jobs, such as a second SQLite file: hold it as [below](#several-databases) under a name, migrate it with the queue's migrations (and `service_migrations`, for locks and the cache), and dispatch with `marrow.dispatch_on("mail", name, payload)`, or put any dispatch inside `provide { marrow.On("mail") } { .. }`. A dispatch there is not part of a transaction of the default database. `queue:work --connection=mail` works it ([above](#running-jobs-side-by-side)); `marrow.work_connection("mail", { job => jobs.handle(job) })?`, from a command of your own, runs what is ready and returns. It applies no per-job timeout, and a handler that calls `release_job` or `fail_job_now` must do so inside `provide { marrow.On("mail") }`.
 
 ### Job control: release, middleware, limits, events, pruning
 

@@ -1,0 +1,303 @@
+namespace marrow
+
+// The Redis store and queue against a server that is down or silent, everywhere,
+// and against a real Redis or Valkey only when a variable names it:
+//
+//     MARROW_TEST_REDIS='redis://:password@127.0.0.1:6379' blood test
+//     MARROW_TEST_REDIS_TLS='rediss://:password@localhost:6380' MARROW_TEST_REDIS_CA=ca.pem blood test
+//
+// Each test puts a prefix no other run has before its keys and removes them.
+
+/// The server `name` names, with prefixes of its own, or `.None` when unset.
+fn scratch_redis(name: str = "MARROW_TEST_REDIS") -> Option<RedisServer> needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { RedisFailed, std.os.Errno } {
+    let .Some(url) = std.sys.Env.var_non_empty(name) else { return .None }
+    let mark = random_hex(8)?
+    let server = open_redis(url, std.sys.Env.var("MARROW_TEST_REDIS_CA") ?? "")?
+    server.cache_prefix = "marrow_test:$mark:cache:"
+    server.queue_prefix = "marrow_test:$mark:queue:"
+    .Some(move server)
+}
+
+/// A port nothing listens on: one just given back.
+fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+fn opens(url: str, ca_file: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, tls.Tls } {
+    match try open_redis(url, ca_file) {
+        .Ok(server) => { close_redis(move server); true }
+        .Err(_) => false
+    }
+}
+
+test "a Redis server that is down fails the store, and memory can stand in" {
+    provide { tls.Unaudited, std.sys.Host } { provide { std.sys.Stdio.Null } {
+        let port = free_port()?
+        let server = open_redis("redis://127.0.0.1:$port")?
+        defer close_redis(move server)
+        provide { RedisStore(server) } {
+            assert (try CacheStore.get("a")).is_err()
+            assert (try CacheStore.put("a", "1", 60)).is_err()
+            assert (try CacheStore.flush()).is_err()
+            provide { MemoryFallback(10) } {
+                CacheStore.put("a", "1", 60)?
+                assert CacheStore.get("a")? is .Some(v) && v == "1"
+                assert CacheStore.increment("n", 60, 2)? == 2
+            }
+        }
+        assert (try redis_dispatch(server, "send", "1")).is_err()
+    } }
+}
+
+test "a Redis server that does not answer is given up on" {
+    provide { tls.Unaudited, std.sys.Host } {
+        // The system accepts the connection, and nothing ever answers on it.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let server = open_redis("redis://127.0.0.1:$port?connect_timeout_ms=300")?
+        defer close_redis(move server)
+        let before = std.sys.Clock.now()
+        assert (try redis_command(server, ["PING"])).is_err()
+        assert std.sys.Clock.now() - before < 5_000_000_000
+    }
+}
+
+test "Redis addresses and job options that cannot be used are refused" {
+    provide { tls.Unaudited, std.sys.Host } {
+        assert !opens("http://127.0.0.1", "")
+        assert !opens("redis://127.0.0.1", "/no/such/ca.pem")
+        let server = open_redis("redis://127.0.0.1:1")?
+        defer close_redis(move server)
+        let refused: str = try { let _ = redis_dispatch(server, "a", "", JobOptions { timeout: 5 })?; "" } catch { e => e.message.clone() }
+        assert refused.contains("delay, tries, backoff and queue")
+    }
+}
+
+test "Redis: the cache store puts, adds, counts, forgets and flushes its own keys" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host } {
+        let .Some(server) = scratch_redis()? else {
+            std.test.skip("no Redis: set MARROW_TEST_REDIS")
+            return
+        }
+        defer close_redis(move server)
+        let other = "marrow_test:outside:${random_hex(8)?}"
+        let _ = redis_command(server, ["SET", other.clone(), "kept", "EX", "60"])?
+        provide { RedisStore(server) } {
+            assert CacheStore.get("a")? is .None
+            CacheStore.put("a", "one\r\ntwo é", 60)?
+            assert CacheStore.get("a")? is .Some(v) && v == "one\r\ntwo é"
+            assert !CacheStore.add("a", "2", 60)?
+            assert CacheStore.add("b", "2", 60)?
+            assert !CacheStore.add("c", "3", 0)?
+            assert CacheStore.get("c")? is .None
+            CacheStore.put("b", "3", 0)?
+            assert CacheStore.get("b")? is .None
+            assert CacheStore.increment("n", 60, 1)? == 1
+            assert CacheStore.increment("n", 60, 5)? == 6
+            assert CacheStore.increment("n", 60, -7)? == -1
+            // Past what a script's number holds exactly.
+            assert CacheStore.increment("big", 60, 9_007_199_254_740_993)? == 9_007_199_254_740_993
+            assert CacheStore.increment("big", 60, 2)? == 9_007_199_254_740_995
+            assert (try CacheStore.increment("a", 60, 1)).is_err()
+            CacheStore.forget("a")?
+            assert CacheStore.get("a")? is .None
+            CacheStore.put("brief", "x", 1)?
+            std.sys.Clock.sleep(std.time.millis(1200))
+            assert CacheStore.get("brief")? is .None
+            for i in 0..1200 { CacheStore.put("many:$i", "x", 60)? }
+            CacheStore.flush()?
+            assert CacheStore.get("n")? is .None
+            for i in 0..1200 { assert CacheStore.get("many:$i")? is .None }
+        }
+        assert redis_text(redis_command(server, ["GET", other.clone()])?)? is .Some(v) && v == "kept"
+        let _ = redis_command(server, ["DEL", other.clone()])?
+    }
+}
+
+test "Redis: jobs are delayed, run, tried again, failed and retried" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null, std.sys.Clock.Test, sql.sqlite.Memory } {
+        let .Some(server) = scratch_redis()? else {
+            std.test.skip("no Redis: set MARROW_TEST_REDIS")
+            return
+        }
+        defer close_redis(move server)
+        let _ = redis_dispatch(server, "later", "l", JobOptions { delay: 60 })?
+        let _ = redis_dispatch(server, "good", "g")?
+        let _ = redis_dispatch(server, "bad", "b", JobOptions { tries: 2, backoff: [30] })?
+        let _ = redis_dispatch(server, "urgent", "u", JobOptions { queue: "high" })?
+        assert redis_queue_size(server)? == 3
+        let order: Vec<str> = []
+        let ran = redis_work(server, { job => {
+            order.push(job.name.clone())
+            // A handler uses the database, which no other thread is given.
+            assert (try sql"SELECT 1".scalar<i64>()).is_ok()
+            if job.name == "bad" { .Some("it broke") } else { .None }
+        } }, ["high", "default"])?
+        assert ran == 3
+        assert order[0] == "urgent" && order[1] == "good" && order[2] == "bad"
+        // The delayed one and the one waiting to be tried again.
+        assert redis_queue_size(server)? == 2
+        assert redis_reserve(server)? is .None
+        std.sys.Clock.Test.advance(std.time.seconds(31))
+        let .Some(again) = redis_reserve(server)? else { assert false; return }
+        assert again.name == "bad" && again.payload == "b" && again.attempts == 2
+        assert redis_settle(server, again, .Some("broke again"))?
+        let failed = redis_failed_jobs(server)?
+        assert failed.len() == 1 && failed[0].name == "bad" && failed[0].error == "broke again" && failed[0].payload == "b"
+        assert redis_retry_failed(server)? == 1
+        assert redis_failed_jobs(server)?.is_empty()
+        let .Some(retried) = redis_reserve(server)? else { assert false; return }
+        assert retried.name == "bad" && retried.attempts == 1
+        assert redis_settle(server, retried, .None)?
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        assert redis_work(server, { _ => .None })? == 1
+        assert redis_queue_size(server)? == 0
+        redis_clear_queue(server)?
+        redis_clear_queue(server, "high")?
+        let _ = redis_command(server, ["DEL", "${server.queue_prefix}{default}:ids", "${server.queue_prefix}{high}:ids"])?
+    } }
+}
+
+test "Redis: a job whose worker stopped comes back, and only its new run settles it" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host } { provide { std.sys.Clock.Test } {
+        let .Some(server) = scratch_redis()? else {
+            std.test.skip("no Redis: set MARROW_TEST_REDIS")
+            return
+        }
+        defer close_redis(move server)
+        let _ = redis_dispatch(server, "once", "o", JobOptions { tries: 2 })?
+        let .Some(first) = redis_reserve(server)? else { assert false; return }
+        assert redis_reserve(server)? is .None
+        std.sys.Clock.Test.advance(std.time.seconds(301))
+        let .Some(second) = redis_reserve(server)? else { assert false; return }
+        assert second.id == first.id && second.attempts == 2
+        assert !redis_settle(server, first, .None)?
+        assert !redis_settle(server, first, .Some("late"))?
+        assert redis_queue_size(server)? == 1
+        // Renewing keeps it from other workers.
+        std.sys.Clock.Test.advance(std.time.seconds(200))
+        assert redis_owned(server, second, REDIS_RENEW, "${now_seconds() + 300}")?
+        std.sys.Clock.Test.advance(std.time.seconds(200))
+        assert redis_reserve(server)? is .None
+        assert redis_queue_size(server)? == 1
+        assert redis_failed_jobs(server)?.is_empty()
+        // Its last try is lost too, so it is failed rather than run again.
+        std.sys.Clock.Test.advance(std.time.seconds(301))
+        assert redis_reserve(server)? is .None
+        let failed = redis_failed_jobs(server)?
+        assert failed.len() == 1 && failed[0].error == "its worker stopped before it finished"
+        redis_clear_queue(server)?
+        let _ = redis_command(server, ["DEL", "${server.queue_prefix}{default}:ids"])?
+    } }
+}
+
+test "a job from Redis cannot be released in the database, whose ids are its own" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let job = Job { id: 1, name: "a", payload: "", attempts: 1, max_tries: 3, backoff: "", unique_key: "", chain: "", batch: 0, connection: REDIS_JOB }
+        assert (try release_job(job)).is_err()
+        assert (try fail_job_now(job, "no")).is_err()
+    }
+}
+
+test "Redis: a connection the server closed is replaced, and a wrong password is refused" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host } { provide { std.sys.Clock.Test } {
+        let .Some(server) = scratch_redis()? else {
+            std.test.skip("no Redis: set MARROW_TEST_REDIS")
+            return
+        }
+        defer close_redis(move server)
+        let before = redis_number(redis_command(server, ["CLIENT", "ID"])?)?
+        assert redis_number(redis_command(server, ["CLIENT", "ID"])?)? == before
+        let _ = redis_command(server, ["CLIENT", "KILL", "ID", "$before", "SKIPME", "no"])?
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert redis_number(redis_command(server, ["CLIENT", "ID"])?)? != before
+        // Closed a moment ago: the command that finds out fails, the next works.
+        let now = redis_number(redis_command(server, ["CLIENT", "ID"])?)?
+        let _ = redis_command(server, ["CLIENT", "KILL", "ID", "$now", "SKIPME", "no"])?
+        assert (try redis_command(server, ["PING"])).is_err()
+        assert redis_text(redis_command(server, ["PING"])?)? is .Some(v) && v == "PONG"
+
+        let url = std.sys.Env.var("MARROW_TEST_REDIS") ?? ""
+        if url.contains("@") {
+            let wrong = open_redis(url.replace("@", "wrong@"))?
+            defer close_redis(move wrong)
+            let refused: str = try { let _ = redis_command(wrong, ["PING"])?; "" } catch { e => e.message.clone() }
+            assert refused.contains("cannot connect") && !refused.contains("wrong@")
+        }
+    } }
+}
+
+test "Redis over TLS: the certificate is checked and commands work" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host } {
+        let .Some(server) = scratch_redis("MARROW_TEST_REDIS_TLS")? else {
+            std.test.skip("no Redis with TLS: set MARROW_TEST_REDIS_TLS")
+            return
+        }
+        defer close_redis(move server)
+        assert redis_text(redis_command(server, ["PING"])?)? is .Some(v) && v == "PONG"
+        provide { RedisStore(server) } {
+            CacheStore.put("a", "over TLS", 30)?
+            assert CacheStore.get("a")? is .Some(v) && v == "over TLS"
+            CacheStore.flush()?
+        }
+        // The system's authorities did not sign it.
+        let url = std.sys.Env.var("MARROW_TEST_REDIS_TLS") ?? ""
+        if !(std.sys.Env.var("MARROW_TEST_REDIS_CA") ?? "").is_empty() {
+            let config = redis.Config.from_url(url)?
+            let accepted = match try redis.Client.connect(config) {
+                .Ok(client) => { client.close(); true }
+                .Err(_) => false
+            }
+            assert !accepted
+        }
+    }
+}
+
+fn count_up(server: RedisServer, key: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    for _ in 0..50 {
+        try { let _ = redis_increment(server, key, 60, 1)? } catch { _ => return }
+    }
+}
+
+test "Redis: threads share the connections, and a running job stays reserved" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Null } {
+        let .Some(server) = scratch_redis()? else {
+            std.test.skip("no Redis: set MARROW_TEST_REDIS")
+            return
+        }
+        defer close_redis(move server)
+        scope {
+            let a = fork { count_up(server, "shared") }
+            let b = fork { count_up(server, "shared") }
+            let c = fork { count_up(server, "shared") }
+            count_up(server, "shared")
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+            std.tasks.Task.join_ok(move c)
+        }
+        assert redis_get(server, "shared")? is .Some(v) && v == "200"
+        redis_flush(server)?
+
+        let _ = redis_dispatch(server, "long", "")?
+        let .Some(job) = redis_reserve(server)? else { assert false; return }
+        // As if the reservation were about to end.
+        let reserved = "${server.queue_prefix}{default}:reserved"
+        let _ = redis_command(server, ["ZADD", reserved.clone(), "1", "${job.id}"])?
+        let done = std.sync.WaitFlag.new()
+        defer done.close()
+        scope {
+            let beat = fork { redis_renew_until(server, job, done, 20_000_000) }
+            std.sys.Clock.sleep(std.time.millis(200))
+            done.notify_all()
+            std.tasks.Task.join_ok(move beat)
+        }
+        let score = redis_command(server, ["ZSCORE", reserved.clone(), "${job.id}"])?
+        let .Double(until) = score else { assert false; return }
+        assert until.to_i64() > now_seconds() + 200
+        redis_clear_queue(server)?
+        let _ = redis_command(server, ["DEL", "${server.queue_prefix}{default}:ids"])?
+    } }
+}

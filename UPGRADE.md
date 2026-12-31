@@ -12,6 +12,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
+**Redis and Valkey** (optional, see the README): Marrow now depends on Blood's `redis` package, so after copying in a newer `vendor/marrow/` run `blood pkg lock` in the app, or `blood check` stops with "`redis` exceeds its package.blood edge". Nothing else changes: the cache and queue stay on the database.
+
 **Your own frame, flash on your own pages, shared files** (all optional): for `frame()`, copy it from `starter/app.blood` with the `session.use_frame(frame())` line, pass `frame()` as the last argument of `marrow.public_response`, and pass `app.frame()` to `marrow.prebuild` in `main.blood`. Without these an app looks as before. In handlers, `session.page(..)` in place of `marrow.page(..)` shows the flash message and sign-out without JavaScript; newly generated forms use it. In a generated `file` handler, add `marrow.serve_upload`'s third argument (`!models.X.sees_none(.None) && record.can_view(.None).allowed()`) to let shared caches keep files anyone may see; unchanged code stays `private, no-store`. A 409 or 422 a handler answered as text is now the `message` of the JSON a script gets.
 
 **No "API tokens" link in an app without an API:** in `app.blood`, end `without_environment` with `bare.for_routes(routes.table())` in place of `bare`, as a new app does (or set `api_tokens: false` in the `SessionConfig` of `main.blood`). Without the edit the menu shows the link, as before. Tables and page links are now styled by the built-in layout, and the links are in `<nav class="pages">`; a test that looked for a bare `<nav>` around them needs the class.

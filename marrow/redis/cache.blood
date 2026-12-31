@@ -1,0 +1,86 @@
+namespace marrow
+
+/// Adds, or starts a counter that lasts `ARGV[2]` seconds. The total is read
+/// back as text, as a script's numbers lose precision past 2^53.
+const REDIS_INCREMENT: str = "if redis.call('exists', KEYS[1]) == 0 then if tonumber(ARGV[2]) > 0 then redis.call('set', KEYS[1], ARGV[1], 'EX', ARGV[2]) end return ARGV[1] end redis.call('incrby', KEYS[1], ARGV[1]) return redis.call('get', KEYS[1])"
+
+/// The application cache in Redis or Valkey:
+/// `provide { marrow.RedisStore(server) } { .. }`. While the server is away
+/// every call fails with `CacheFailed`; `MemoryFallback` can stand in.
+/// The `cache_*` functions, locks and rate limits stay in the database.
+pub layer RedisStore(server: RedisServer): CacheStore needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    fn get(key: str) -> Option<str> fails { CacheFailed } {
+        try { redis_get(server, key)? } catch { e => fail CacheFailed { message: e.message.clone() } }
+    }
+    fn put(key: str, value: str, seconds: i64) fails { CacheFailed } {
+        try { redis_put(server, key, value, seconds)? } catch { e => fail CacheFailed { message: e.message.clone() } }
+    }
+    fn add(key: str, value: str, seconds: i64) -> bool fails { CacheFailed } {
+        try { redis_add(server, key, value, seconds)? } catch { e => fail CacheFailed { message: e.message.clone() } }
+    }
+    fn increment(key: str, seconds: i64, by: i64) -> i64 fails { CacheFailed } {
+        try { redis_increment(server, key, seconds, by)? } catch { e => fail CacheFailed { message: e.message.clone() } }
+    }
+    fn forget(key: str) fails { CacheFailed } {
+        try { redis_forget(server, key)? } catch { e => fail CacheFailed { message: e.message.clone() } }
+    }
+    fn flush() fails { CacheFailed } {
+        try { redis_flush(server)? } catch { e => fail CacheFailed { message: e.message.clone() } }
+    }
+}
+
+fn redis_get(server: RedisServer, key: str) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    let name = "${server.cache_prefix}$key"
+    redis_text(redis_command(server, ["GET", name])?)?
+}
+
+fn redis_put(server: RedisServer, key: str, value: str, seconds: i64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    let name = "${server.cache_prefix}$key"
+    let _ = if seconds > 0 {
+        redis_command(server, ["SET", name, value.clone(), "EX", "$seconds"])?
+    } else {
+        redis_command(server, ["DEL", name])?
+    }
+}
+
+fn redis_add(server: RedisServer, key: str, value: str, seconds: i64) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    if seconds <= 0 { return false }
+    let name = "${server.cache_prefix}$key"
+    !(redis_command(server, ["SET", name, value.clone(), "EX", "$seconds", "NX"])? is .Null)
+}
+
+fn redis_increment(server: RedisServer, key: str, seconds: i64, by: i64) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    let name = "${server.cache_prefix}$key"
+    redis_number(redis_command(server, ["EVAL", REDIS_INCREMENT, "1", name, "$by", "$seconds"])?)?
+}
+
+fn redis_forget(server: RedisServer, key: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    let name = "${server.cache_prefix}$key"
+    let _ = redis_command(server, ["DEL", name])?
+}
+
+/// `text` as a `SCAN` pattern that matches only itself.
+fn redis_literal(text: str) -> str {
+    text.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\[").replace("]", "\\]")
+}
+
+/// Removes the keys under the cache's prefix and no others, so that jobs and
+/// other apps on the server are left.
+fn redis_flush(server: RedisServer) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    let pattern = "${redis_literal(server.cache_prefix)}*"
+    let cursor = "0"
+    loop {
+        let page = redis_list(redis_command(server, ["SCAN", cursor.clone(), "MATCH", pattern.clone(), "COUNT", "500"])?)?
+        if page.len() != 2 { fail redis_unexpected() }
+        let keys = redis_list(page[1].clone())?
+        if !keys.is_empty() {
+            let remove: Vec<str> = ["DEL"]
+            for key in keys {
+                if redis_text(key.clone())? is .Some(name) { remove.push(name.clone()) }
+            }
+            let _ = redis_command(server, remove.view_of())?
+        }
+        cursor = redis_text(page[0].clone())? ?? "0"
+        if cursor == "0" { break }
+    }
+}

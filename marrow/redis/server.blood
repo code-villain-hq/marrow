@@ -1,0 +1,170 @@
+namespace marrow
+
+// A Redis or Valkey server, for `RedisStore` and the Redis queue.
+
+/// A Redis command did not work: the server could not be reached, did not answer
+/// in time or refused it.
+@derive(Show)
+pub struct RedisFailed {
+    pub message: str
+}
+
+/// Connections kept open between commands.
+const REDIS_IDLE: u64 = 8
+
+/// A kept connection is asked for a `PING` once it has been idle this long, in
+/// seconds: the server may have closed it or been restarted.
+const REDIS_CHECK_AFTER: i64 = 1
+
+linear struct IdleRedis {
+    client: redis.Client
+    since: i64
+}
+
+/// Where the server is, and the connections to it, opened as they are needed and
+/// shared by the threads it is lent to. Make one with `open_redis` and end it
+/// with `close_redis`.
+pub struct RedisServer {
+    priv config: redis.Config
+    priv ca_pem: str
+    priv idle: std.sync.Shared<std.sync.Mutex<std.Vec<IdleRedis>>>
+    /// What `RedisStore` puts before its keys. `flush` removes only these.
+    pub cache_prefix: str
+    /// What the queue puts before its keys.
+    pub queue_prefix: str
+}
+
+/// The server at `url`, or at `REDIS_URL`, or on this machine.
+/// `redis://[user:password@]host[:port][/database]`, and `rediss://` for TLS.
+/// Unless the address says otherwise, connecting gives up after a second and a
+/// command after five (`?connect_timeout_ms=`, `read_timeout_ms=` and
+/// `write_timeout_ms=`; 0 is no limit). `ca_file`, or `REDIS_CA_FILE`, is a PEM
+/// file of the authorities to trust instead of the system's. Nothing connects
+/// until the first command.
+pub fn open_redis(url: str = "", ca_file: str = "") -> RedisServer needs { std.sys.Env, std.sys.Fs } fails { RedisFailed } {
+    let address = if url.is_empty() { setting("REDIS_URL", "redis://127.0.0.1:6379") } else { url.clone() }
+    let config = try { redis.Config.from_url(address)? } catch { e => fail RedisFailed { message: "the Redis address is not valid: $e" } }
+    if !address.contains("connect_timeout_ms=") { config.connect_timeout_ms = 1_000 }
+    if !address.contains("read_timeout_ms=") { config.read_timeout_ms = 5_000 }
+    if !address.contains("write_timeout_ms=") { config.write_timeout_ms = 5_000 }
+    let file = if ca_file.is_empty() { setting("REDIS_CA_FILE", "") } else { ca_file.clone() }
+    let ca_pem = if file.is_empty() { "" } else {
+        try { std.sys.Fs.read_text(file)? } catch {
+            std.sys.IoError { .. } => fail RedisFailed { message: "the Redis CA file cannot be read" }
+            std.Malformed { .. } => fail RedisFailed { message: "the Redis CA file is not a PEM file" }
+        }
+    }
+    let cache_prefix = setting("REDIS_CACHE_PREFIX", "marrow_cache:")
+    let queue_prefix = setting("REDIS_QUEUE_PREFIX", "queues:")
+    if cache_prefix.is_empty() { fail RedisFailed { message: "REDIS_CACHE_PREFIX must not be empty, or cache:clear would remove everything" } }
+    let none: std.Vec<IdleRedis> = std.Vec.new_linear<IdleRedis>()
+    RedisServer { config, ca_pem, idle: std.sync.Shared.new_mutex<std.Vec<IdleRedis>>(move none), cache_prefix, queue_prefix }
+}
+
+fn redis_take_idle(server: RedisServer) -> Option<IdleRedis> {
+    std.sync.Shared.with_mutex(server.idle, |mut all: std.Vec<IdleRedis>| -> Option<IdleRedis> {
+        try { .Some(std.Vec.pop_linear(mut all)?) } catch { std.NotFound { .. } => .None }
+    })
+}
+
+/// Keeps `held` for the next command, or hands it back when enough are kept.
+fn redis_keep_idle(server: RedisServer, move held: IdleRedis) -> Option<IdleRedis> {
+    std.sync.Shared.with_mutex(server.idle, |mut all: std.Vec<IdleRedis>| -> Option<IdleRedis> {
+        if std.Vec.len_linear(all) >= REDIS_IDLE { return .Some(move held) }
+        std.Vec.push_linear(mut all, move held)
+        .None
+    })
+}
+
+fn redis_hang_up(move held: IdleRedis) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let IdleRedis { client, .. } = move held
+    client.close()
+}
+
+fn redis_drop_idle(server: RedisServer) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    loop {
+        match redis_take_idle(server) {
+            .Some(held) => redis_hang_up(move held)
+            .None => break
+        }
+    }
+}
+
+/// Closes the connections kept open, and the server with them.
+pub fn close_redis(move server: RedisServer) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let RedisServer { idle, .. } = move server
+    std.sync.Shared.release_mutex_with(move idle, |move all: std.Vec<IdleRedis>| {
+        std.Vec.drain_with(move all, |move held: IdleRedis| { redis_hang_up(move held) })
+    })
+}
+
+fn redis_connect(server: RedisServer) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    if server.ca_pem.is_empty() || server.config.tls is .Disable {
+        try { redis.Client.connect(server.config)? } catch { e => fail RedisFailed { message: "cannot connect to Redis: $e" } }
+    } else {
+        let roots = try { tls.TrustStore.from_pem(std.bytes.of_str(server.ca_pem))? } catch { _ => fail RedisFailed { message: "the Redis CA file holds no usable certificate" } }
+        try { redis.Client.connect_with_roots(server.config, move roots)? } catch { e => fail RedisFailed { message: "cannot connect to Redis: $e" } }
+    }
+}
+
+/// A kept connection that still answers, or none.
+fn redis_kept_client(server: RedisServer, now: i64) -> Option<redis.Client> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let .Some(held) = redis_take_idle(server) else { return .None }
+    let IdleRedis { client, since } = move held
+    if now - since < REDIS_CHECK_AFTER { return .Some(move client) }
+    let alive = try { let _ = client.ping()?; true } catch { _ => false }
+    if alive { return .Some(move client) }
+    client.close()
+    // The others were opened to the same server.
+    redis_drop_idle(server)
+    .None
+}
+
+/// Sends one command. It is never sent twice: a command whose answer was lost
+/// may have been carried out.
+pub fn redis_command(server: RedisServer, args: [str]) -> redis.Value needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let client = match redis_kept_client(server, now) {
+        .Some(kept) => kept
+        .None => redis_connect(server)?
+    }
+    let answered: Result<redis.Value, str> = try { .Ok(client.cmd_strs(args)?) } catch { e => .Err("$e") }
+    if client.is_closed() {
+        client.close()
+        redis_drop_idle(server)
+    } else if redis_keep_idle(server, IdleRedis { client: move client, since: now }) is .Some(spare) {
+        redis_hang_up(move spare)
+    }
+    match move answered {
+        .Ok(value) => value
+        .Err(message) => fail RedisFailed { message: "Redis: $message" }
+    }
+}
+
+fn redis_unexpected() -> RedisFailed { RedisFailed { message: "Redis answered with something unexpected" } }
+
+fn redis_text(move value: redis.Value) -> Option<str> fails { RedisFailed } {
+    match move value {
+        .Null => .None
+        .SimpleString(text) => .Some(text)
+        .Bulk(bytes) => .Some(try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail RedisFailed { message: "a value in Redis is not text" } })
+        .Int(number) => .Some("$number")
+        _ => fail redis_unexpected()
+    }
+}
+
+fn redis_number(move value: redis.Value) -> i64 fails { RedisFailed } {
+    let .Some(text) = redis_text(move value)? else { fail redis_unexpected() }
+    try { std.num.parse_i64(text)? } catch {
+        std.Malformed { .. } => fail redis_unexpected()
+        std.Overflow { .. } => fail redis_unexpected()
+    }
+}
+
+fn redis_list(move value: redis.Value) -> Vec<redis.Value> fails { RedisFailed } {
+    match move value {
+        .Array(items) => items
+        .Set(items) => items
+        _ => fail redis_unexpected()
+    }
+}
