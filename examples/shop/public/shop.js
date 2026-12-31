@@ -4,9 +4,8 @@
   const root = document.documentElement;
   root.classList.add('js');
 
-  const drawer = document.getElementById('cart-drawer');
-  const body = drawer?.querySelector('[data-drawer-body]');
-  const badge = document.querySelector('[data-cart-count]');
+  // Those of the page shown: `page` sets them.
+  let drawer, body, badge;
   // Each cart request waits for the one before: the cart is in a cookie, so two
   // at once would each save over the other.
   let queue = Promise.resolve();
@@ -54,22 +53,15 @@
     }
   }
 
-  if (drawer) cartRequest('/cart/drawer').catch(() => {});
-  // On the cart page itself the link stays a link.
-  if (drawer && typeof drawer.showModal === 'function' && location.pathname !== '/cart') {
-    document.addEventListener('click', event => {
-      const link = event.target.closest('[data-cart-open]');
-      if (!link || event.metaKey || event.ctrlKey || event.shiftKey) return;
-      event.preventDefault();
-      openDrawer(link);
-      cartRequest('/cart/drawer').catch(() => { location.href = link.href; });
-    });
-    drawer.addEventListener('click', event => {
-      // A click on the backdrop lands on the dialog itself.
-      if (event.target === drawer || event.target.closest('[data-drawer-close]')) drawer.close();
-    });
-    drawer.addEventListener('close', () => opener?.focus?.());
-  }
+  document.addEventListener('click', event => {
+    const link = event.target.closest('[data-cart-open]');
+    // On the cart page itself the link stays a link.
+    if (!link || event.metaKey || event.ctrlKey || event.shiftKey || location.pathname === '/cart') return;
+    if (typeof drawer?.showModal !== 'function') return;
+    event.preventDefault();
+    openDrawer(link);
+    cartRequest('/cart/drawer').catch(() => { location.href = link.href; });
+  });
 
   // Quantity steppers.
   function limit(input) {
@@ -135,7 +127,6 @@
   }
   const checked = form => Array.from(form.elements).filter(f => f.willValidate && f.type !== 'hidden');
   const quiet = () => document.querySelectorAll('form[data-validate]').forEach(form => { form.noValidate = true; });
-  quiet();
   // Parts fetched after this ran, and the drawer's rows, have forms too.
   document.addEventListener('marrow:part', quiet);
   document.addEventListener('focusout', event => {
@@ -177,49 +168,70 @@
   });
   addEventListener('pageshow', () => document.querySelectorAll('form[data-sent]').forEach(f => delete f.dataset.sent));
 
-  // Filters apply as they are chosen; typing still waits for Enter or Apply.
-  const filters = document.querySelector('[data-filters]');
-  if (filters) {
-    filters.classList.add('auto');
-    filters.addEventListener('change', event => {
-      if (event.target.matches('select, input[type="checkbox"]')) filters.requestSubmit();
-    });
-    filters.addEventListener('submit', event => {
-      // Leave unset filters out of the address.
-      event.preventDefault();
-      const query = new URLSearchParams(new FormData(filters));
-      for (const [key, value] of Array.from(query)) {
-        if (value === '' || (key === 'sort' && value === 'newest')) query.delete(key);
-      }
-      const rest = query.toString();
-      location.assign(filters.getAttribute('action') + (rest ? `?${rest}` : ''));
-    });
-  }
+  // What is set up anew on each page Marrow shows.
+  function page() {
+    drawer = document.getElementById('cart-drawer');
+    body = drawer?.querySelector('[data-drawer-body]');
+    badge = document.querySelector('[data-cart-count]');
+    quiet();
+    if (drawer) {
+      cartRequest('/cart/drawer').catch(() => {});
+      drawer.addEventListener('click', event => {
+        // A click on the backdrop lands on the dialog itself.
+        if (event.target === drawer || event.target.closest('[data-drawer-close]')) drawer.close();
+      });
+      drawer.addEventListener('close', () => opener?.focus?.());
+    }
 
-  // The gallery: thumbnails change the large picture; arrows move along them.
-  const gallery = document.querySelector('[data-gallery]');
-  if (gallery) {
-    const main = gallery.querySelector('[data-main]');
-    const thumbs = Array.from(gallery.querySelectorAll('[data-thumb]'));
-    const pick = thumb => {
-      main.src = thumb.getAttribute('href');
-      main.alt = thumb.querySelector('img').alt;
-      thumbs.forEach(t => t === thumb ? t.setAttribute('aria-current', 'true') : t.removeAttribute('aria-current'));
-    };
-    gallery.addEventListener('click', event => {
-      const thumb = event.target.closest('[data-thumb]');
-      if (!thumb || event.metaKey || event.ctrlKey || event.shiftKey) return;
-      event.preventDefault();
-      pick(thumb);
-    });
-    gallery.addEventListener('keydown', event => {
-      const at = thumbs.indexOf(event.target.closest('[data-thumb]'));
-      const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
-      if (at < 0 || !step) return;
-      event.preventDefault();
-      const next = thumbs[(at + step + thumbs.length) % thumbs.length];
-      next.focus();
-      pick(next);
-    });
+    // Filters apply as they are chosen; typing still waits for Enter or Apply.
+    const filters = document.querySelector('[data-filters]');
+    if (filters) {
+      filters.classList.add('auto');
+      filters.addEventListener('change', event => {
+        if (event.target.matches('select, input[type="checkbox"]')) filters.requestSubmit();
+      });
+      filters.addEventListener('submit', event => {
+        // Leave unset filters out of the address.
+        event.preventDefault();
+        const query = new URLSearchParams(new FormData(filters));
+        for (const [key, value] of Array.from(query)) {
+          if (value === '' || (key === 'sort' && value === 'newest')) query.delete(key);
+        }
+        const rest = query.toString();
+        const address = filters.getAttribute('action') + (rest ? `?${rest}` : '');
+        if (window.Marrow) window.Marrow.visit(address);
+        else location.assign(address);
+      });
+    }
+
+    // The gallery: thumbnails change the large picture; arrows move along them.
+    const gallery = document.querySelector('[data-gallery]');
+    if (gallery) {
+      const main = gallery.querySelector('[data-main]');
+      const thumbs = Array.from(gallery.querySelectorAll('[data-thumb]'));
+      const pick = thumb => {
+        main.src = thumb.getAttribute('href');
+        main.alt = thumb.querySelector('img').alt;
+        thumbs.forEach(t => t === thumb ? t.setAttribute('aria-current', 'true') : t.removeAttribute('aria-current'));
+      };
+      gallery.addEventListener('click', event => {
+        const thumb = event.target.closest('[data-thumb]');
+        if (!thumb || event.metaKey || event.ctrlKey || event.shiftKey) return;
+        event.preventDefault();
+        pick(thumb);
+      });
+      gallery.addEventListener('keydown', event => {
+        const at = thumbs.indexOf(event.target.closest('[data-thumb]'));
+        const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+        if (at < 0 || !step) return;
+        event.preventDefault();
+        const next = thumbs[(at + step + thumbs.length) % thumbs.length];
+        next.focus();
+        pick(next);
+      });
+    }
   }
+  page();
+  // Marrow swaps pages in without running this file again.
+  document.addEventListener('marrow:navigated', page);
 })();

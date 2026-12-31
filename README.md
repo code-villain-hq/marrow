@@ -6,7 +6,7 @@ A small Rails/Laravel-style web framework written in Blood. It is not at parity 
 
 - **Start:** [Install](#install) · [Your first app](#your-first-app) · [Commands](#commands) · [`marrow dev`](#developing-with-marrow-dev) · [In an app](#in-an-app) · [Layout](#layout) · [Adding a resource](#adding-a-resource) · [Generators](#generators) · [Command arguments and prompts](#command-arguments-and-prompts)
 - **Routes, requests and responses:** [Routing](#routing) · [Query strings and JSON bodies](#query-strings-and-json-bodies) · [Content negotiation](#content-negotiation) · [Redirects with data, old input and form helpers](#redirects-with-data-old-input-and-form-helpers) · [Cookies](#cookies) · [Content-Security-Policy](#content-security-policy) · [Shared view data and fragments](#shared-view-data-and-fragments) · [Downloads](#downloads) · [Cache headers](#cache-headers) · [CORS](#cors) · [Trusted hosts](#trusted-hosts) · [Body limits and proxies](#body-limits-and-proxies) · [Errors and validation](#errors-and-validation)
-- **Pages:** [Caching and public pages](#caching-and-public-pages) · [Prebuild and prefetch](#prebuild-and-prefetch) · [Islands](#islands) · [Your own markup for the built-in pages](#your-own-markup-for-the-built-in-pages) · [Account page and styles](#account-page-and-styles)
+- **Pages:** [Caching and public pages](#caching-and-public-pages) · [Prebuild and prefetch](#prebuild-and-prefetch) · [Instant navigation](#instant-navigation) · [Islands](#islands) · [Your own markup for the built-in pages](#your-own-markup-for-the-built-in-pages) · [Account page and styles](#account-page-and-styles)
 - **Database:** [PostgreSQL](#postgresql) · [Generated resources](#generated-resources) · [Pagination](#pagination) · [Models written by hand](#models-written-by-hand) · [Queries and scopes](#queries-and-scopes) · [Transactions](#transactions) · [Writes that arrive at once](#writes-that-arrive-at-once) · [Migrations and failed jobs](#migrations-and-failed-jobs) · [Schema builder](#schema-builder) · [Factories and seeders](#factories-and-seeders)
 - **Accounts and security:** [Policies](#policies) · [API](#api) · [Accounts and API](#accounts-and-api) · [Authentication events](#authentication-events) · [Two-factor and notifications](#two-factor-and-notifications) · [Sessions and CSRF](#sessions-and-csrf) · [Encryption and key rotation](#encryption-and-key-rotation)
 - **Services:** [File storage](#file-storage) · [Sending mail](#sending-mail) · [Mail extras](#mail-extras) · [Application cache](#application-cache) · [Notifications](#notifications) · [Events](#events) · [Broadcasting](#broadcasting) · [Limits and schedules](#limits-and-schedules) · [Workflows](#workflows) · [Flags, commands, pages and languages](#flags-commands-pages-and-languages) · [Settings, packages, ticks and one binary](#settings-packages-ticks-and-one-binary)
@@ -957,7 +957,30 @@ It also compiles `islands/`. `serve` reads the pages back from `dist/` (`dist/ma
 
 `dist/static/` holds the fixed pages as a signed-out visitor sees them, for a proxy or CDN to serve (see [DEPLOY.md](DEPLOY.md)). The rest of `dist/` is for `serve` alone.
 
-Stylesheets are also named in a `Link: rel=preload` header. A page with `marrow.js` also lists, in a `meta` tag, which of the pages it links to are public ones with a fixed address; pointing at such a link fetches it. The browser still asks the server before showing it (`max-age=0`), which answers `304` without the page again.
+Stylesheets are also named in a `Link: rel=preload` header. Without [instant navigation](#instant-navigation), a page with `marrow.js` also lists, in a `meta` tag, which of the pages it links to are public ones with a fixed address; pointing at such a link fetches it. The browser still asks the server before showing it (`max-age=0`), which answers `304` without the page again.
+
+## Instant navigation
+
+`r.instant_navigation()` in `table()` of `routes/web.blood`, on in new apps, makes server-rendered pages feel immediate, with no Node and no build step. Every page gets `public/marrow.js`, which:
+
+- fetches a page when the pointer or keyboard focus reaches its link, signed-in pages too, and shows it at the click without asking again;
+- swaps pages in for links and `GET` and `POST` forms (redirects, messages, errors with typed input kept, file uploads, downloads) without loading the document again, with the title, head, scroll position, focus, back and forward, and the title said to a screen reader;
+- loads the document as usual for anything it cannot swap: another site, a file, a `_blank` target, a page with another Content-Security-Policy, a newer build of a script or stylesheet, an error without the script, or no connection.
+
+Without JavaScript nothing changes. **Opt out** with `data-no-navigate` on a link, a form or an element around them, and only of fetching ahead with `data-no-prefetch`.
+
+**A fetch ahead** is a `GET` with a `Marrow-Prefetch` header. It sends no cookie back: when the page would have changed the session (a waiting message, typed input, a new CSRF token) the answer is an empty `204` and the page is asked for at the click. What a handler writes to the database on a `GET` it still does: check `marrow.is_prefetch(req)` there, or mark the link `data-no-prefetch`. Signed links and `/logout` are never fetched ahead. A fetch counts against rate limits like any request. Pages fetched ahead are kept in the page's memory only (private ones are `no-store`), for 10 seconds at most, and are dropped by any write, in this tab or another. Back and forward ask the server again.
+
+**Your own scripts.** The document stays while the `<body>` is replaced, so:
+
+- A script in the body runs again on every visit. One that listens on `document` or `window` would then listen twice: give it `data-navigate-once`, and set up what belongs to one page again on `marrow:navigated`. Scripts in the head run once.
+- `DOMContentLoaded` and `load` do not fire again. Run your setup when the script runs and again on `marrow:navigated`, which does not fire on the first load.
+- Close streams and clear timers of the page being left on `marrow:navigating`.
+- `marrow:navigate` fires before a visit (`detail.url`), and cancelling it stops it. `marrow:error` fires when a form got no answer; cancel it to show your own message.
+- `window.Marrow.visit(url)` goes to a page the same way. A form your script handles (`preventDefault`) is left alone, and `form.submit()` loads the document as usual.
+- Put styles and scripts in files: a page with a CSP nonce is always loaded anew.
+
+A page with [islands](#islands) is swapped only when `public/islands.js` is the current one, and between pages with the same policy; otherwise the document is loaded.
 
 ## Islands
 

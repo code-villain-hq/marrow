@@ -1,0 +1,87 @@
+namespace marrow
+
+/// Pages that feel fast without a build step. `marrow.js` is put on every page:
+/// it fetches a page when its link is pointed at or focused, and swaps pages in
+/// for links and forms without loading the document again. Without JavaScript
+/// everything works as it did. Call it on the table itself, not on a group.
+pub fn Routes.instant_navigation(mut r: Routes) { r.instant = true }
+
+/// Whether `marrow.js` asks for this page to show in the place of another.
+fn is_navigation(req: http.Request) -> bool { req.header("marrow-navigate") is .Some(_) }
+
+/// Whether `marrow.js` asks for this page before anyone does.
+fn is_hover_fetch(req: http.Request) -> bool { req.header("marrow-prefetch") is .Some(_) }
+
+/// The answer to a fetch ahead that could not be given without changing what
+/// the visitor has: a message or typed input used up, a session or cookie made.
+/// The page is asked for again when it is wanted.
+fn not_ahead() -> http.Response {
+    http.Response.empty(204).with_header("Cache-Control", "private, no-store").with_header("Marrow-Prefetch", "refused")
+}
+
+/// `Session.save` for a fetch ahead, which must leave the visitor as it found
+/// them: no cookie is sent, and a page that needed one is not given.
+fn Session.kept_ahead(s: Session, move response: http.Response) -> http.Response {
+    if response.header("Set-Cookie") is .Some(_) || (std.json.encode(s.data) != s.request.ahead && s.worth_keeping(response)) {
+        return not_ahead()
+    }
+    if is_public(response) { response } else { response.with_header("Cache-Control", "private, no-store") }
+}
+
+/// Whether a fetch ahead would use up the message waiting for this visitor.
+fn message_waits(req: http.Request, config: SessionConfig) -> bool needs { std.sys.Clock } {
+    if !is_hover_fetch(req) || !has_identity(req) { return false }
+    match Session.load(req, config, std.sys.Clock.wall().ns / 1_000_000_000) {
+        .Some(found) => found.waiting()
+        .None => false
+    }
+}
+
+/// What a page needs of the document showing it. A document keeps the content
+/// security policy it was loaded with, so one whose page needs another is
+/// loaded anew.
+fn page_needs(response: http.Response, text: str) -> str {
+    let policy = response.header("Content-Security-Policy") ?? ""
+    let islands = if text.contains("<div data-island=\"") { "islands" } else { "" }
+    fingerprint(std.bytes.of_str("$policy|$islands").view_of())
+}
+
+/// Whether a redirect leaves this site, which a script's request cannot follow.
+fn leaves_site(req: http.Request, location: str) -> bool {
+    let after = if location.starts_with("//") {
+        2u64
+    } else if location.starts_with("https://") {
+        8u64
+    } else if location.starts_with("http://") {
+        7u64
+    } else {
+        return false
+    }
+    let rest: view str = location[after..]
+    let host = req.header("host") ?? ""
+    let other = rest.to_owned()
+    !(other == host || other.starts_with("$host/") || other.starts_with("$host?"))
+}
+
+/// What instant navigation does to a response: a redirect to another site is
+/// named for the script to go to, and a page gets the script. A page that needs
+/// a new document is not sent to be swapped in, and nothing is used up for it.
+fn navigable(req: http.Request, move response: http.Response) -> http.Response {
+    if response.status >= 300 && response.status < 400 {
+        let location = response.header("Location") ?? ""
+        if !is_navigation(req) || !leaves_site(req, location) { return response }
+        response.status = 204
+        return without_header(response, "location:").with_header("Marrow-Location", location).with_header("Cache-Control", "private, no-store")
+    }
+    if response.status == 304 || !is_html(response) { return response }
+    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+    if !text.contains("</head>") || text.contains("<meta name=\"marrow-navigate\"") { return response }
+    let needs_of_page = page_needs(response, text)
+    let shown = req.header("marrow-navigate") ?? ""
+    if req.method() == .Get && !shown.is_empty() && shown != needs_of_page {
+        return without_header(http.Response.empty(204), "set-cookie:").with_header("Marrow-Reload", "1").with_header("Cache-Control", "private, no-store")
+    }
+    let script = if text.contains("<script src=\"/marrow.js") { "" } else { "<script src=\"/marrow.js\" defer></script>\n" }
+    response.body = .Text(text.replace("</head>", "<meta name=\"marrow-navigate\" content=\"$needs_of_page\">\n$script</head>"))
+    response
+}
