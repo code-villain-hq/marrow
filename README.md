@@ -57,7 +57,7 @@ Run these in the app's folder. `marrow help` lists them all, grouped.
 
 | Command | What it does |
 |---|---|
-| `marrow new <name>` | create an app (run it anywhere) |
+| `marrow new <name>` | create an app (run it anywhere); `--no-accounts` for [one nobody signs in to](#apps-without-accounts) |
 | `marrow dev` | run the app and queue worker, rebuilding as you edit |
 | `marrow test` | run the tests; `marrow test -k register` runs those whose name holds the word |
 | `marrow build` | release binary `./app`, islands and public pages; takes several minutes (`--thin` is quicker); see [DEPLOY.md](DEPLOY.md) |
@@ -107,6 +107,14 @@ Sign-in is at `/register` and `/login`. **A resource is private unless you say o
 | `public` | anyone | the owner and admins | the same; its pages are built once for everyone |
 
 So `make:resource contact name:string` is each user's own contacts, and `make:resource post title:string public` a blog. Every record has an owner (`user_id`). The model's [policy](#policies) decides who may see, make, edit and delete it. A private model also has `readable_by`, which narrows its list in the database: change it together with `can_view` if you share records some other way. A value of a `:unique` column is unique among everyone's records, so "is already taken" can tell that another user has it. With `ownerless` (as for tags or categories) there is no `user_id`: admins make, change and delete, factories take no owner (`Tag.factory(3)`), and signed-in users read unless you say `public`, or `private` for admins alone. Make an admin with `marrow user:admin ada@example.com`; the `admin` middleware limits a route to admins.
+
+With `anyone`, every visitor reads, creates, changes and deletes, signed in or not: no `user_id`, a policy that allows all of it, and `r.guest_writes("notes")` after the resource's line, which takes `auth` off its routes. Writes still need their CSRF token. (`public ownerless` is different: everyone reads, admins write.)
+
+### Apps without accounts
+
+`marrow new board --no-accounts` makes an app with no sign-up or sign-in. Its routes say `r.without_accounts()`, `web` registers `marrow.broadcast_routes` in place of `marrow.auth_routes`, and pages show no account menu. Add its resources with `anyone`; `make:resource` refuses the rest, and a route that asks for a sign-in refuses the table. To add accounts later, undo those two lines; the users' table is migrated already.
+
+An app is also taken to have no accounts when `web` serves no `GET /login` (`config.for_sign_in(move web)` in `app.blood`). `auth` then answers 500 and says why on standard error, instead of redirecting to a missing page.
 
 **Only some actions.** As Laravel's `only` and `except`, `--only=index,show` or `--except=destroy` (also without `--`) picks among `index`, `create`, `store`, `show`, `edit`, `update` and `destroy`. An action left out gets no route, handler, view, URL function or test, the pages do not link to it, and the routes say so with `r.only` or `r.except`. `create` needs `store`, and `edit` needs `update`. With `api` the same choice applies to the JSON routes. A write whose page was left out returns to the list, or to `/`.
 
@@ -754,12 +762,23 @@ pub layer App.Channels: marrow.Channels needs { sql.Db } {
 
 3. In `serve_app` in `main.blood`, call `provide { App.Channels } { marrow.serve_broadcasting(options, config, .Some(signals))? }` instead of the `marrow.serve_ticking` line (`bootstrap.ticks()` then never runs). An app with public channels only provides `marrow.Channels.Refuse`.
 
-Send with `marrow.broadcast("news", "posted", json)?` or `marrow.broadcast_private("orders.7", "shipped", json)?`, from a handler or a queued job. Inside a transaction it is sent only if the transaction commits. Listen in the page:
+Send with `marrow.broadcast("news", "posted", json)?` or `marrow.broadcast_private("orders.7", "shipped", json)?`, from a handler or a queued job. Inside a transaction it is sent only if the transaction commits. Listen in the page with `public/channels.js`, loaded before your own script:
+
+```html
+<script src="/channels.js" defer></script>
+<script src="/app.js" defer></script>
+```
 
 ```js
-const stream = new EventSource("/broadcasting?channel=news,private-orders.7");
-stream.addEventListener("shipped", (e) => { const { channel, data } = JSON.parse(e.data); });
+Marrow.channel("board")
+    .listen("card.moved", (card) => move(card))
+    .reload(() => load())
+    .error((event) => showOffline());
+Marrow.private("orders.7").listen("shipped", (order) => {});
+Marrow.leave("board");
 ```
+
+`data` that is JSON arrives parsed. Messages sent while a page is not connected are not sent again, so `reload` runs each time the stream opens (and once if it is refused): fetch the current state there. A refused or lost stream is retried with growing pauses, and leaving the page under [instant navigation](#instant-navigation) leaves its channels. Without the helper it is an `EventSource` on `/broadcasting?channel=board,private-orders.7`, whose events are `{channel, data}`.
 
 The request's log line shows what was sent: 200 for a stream that opened, or the refusal's status. Apps that only call `marrow.serve` answer 501.
 
@@ -2110,8 +2129,8 @@ A component is a function that returns `html.Html`, and what Blade calls a slot 
 
 | Call | Makes |
 |---|---|
-| `components.button("Save")`, `button_link("New post", url)` | a button or a link like one; a last argument `"secondary"` or `"danger"` |
-| `components.input("title", "Title", value, errors)` | a label, its control and the error; also `textarea`, `checkbox`, `select`, and `field` around a control of your own |
+| `components.button("Save")`, `button_link("New post", url)` | a button or a link like one; a last argument `"secondary"` or `"danger"`, then `html.Attrs` for `name`, `value`, `data-*` or `aria-*` |
+| `components.input("title", "Title", value, errors)` | a label, its control and the error; also `textarea`, `checkbox`, `select`, and `field` around a control of your own. Their last argument is `html.Attrs`, for `required`, `maxlength` and the rest |
 | `components.card(body, "Title", footer)` | a box; title and footer are optional |
 | `components.table(["Name", ""], rows)` | a table of your `<tr>`s, or "Nothing here yet." |
 | `components.alert(html"Saved.", "success")` | a message; `"error"` is announced at once |
@@ -2729,7 +2748,7 @@ Apps made earlier get `help` by copying the `marrow.help_for` lines from `starte
 This part is for working on Marrow itself, in this repository; an app needs none of it.
 
 - `marrow/`: the framework: routing, validation, views, sessions and CSRF, accounts, database, cache, queues, scheduling, mail and testing.
-- `cli/` and `starter/`: the `marrow` command and the files `marrow new` writes.
+- `cli/`, `starter/` and `stubs/`: the `marrow` command, the files `marrow new` writes, and what `--no-accounts` writes in their place.
 - `blog/`: an example app: a `Post` model on SQLite, a controller, views, migrations and tests.
 
 ```bash

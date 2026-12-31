@@ -479,7 +479,7 @@
     }
   });
 
-  window.Marrow = { visit: url => visit(url), forget };
+  window.Marrow = Object.assign(window.Marrow || {}, { visit: url => visit(url), forget });
   history.replaceState({ ...history.state, marrow: { x: scrollX, y: scrollY } }, '');
   load();
 })();

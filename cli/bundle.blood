@@ -140,8 +140,12 @@ fn without_environment(config: marrow.SessionConfig) -> marrow.SessionConfig {
     bare.environment = []
     // The users' table and its columns: configuration/users.blood.
     bare.users = configuration.users()
-    // The account menu links to API tokens only if a route takes one.
-    bare.for_routes(routes.table())
+    // The account menu links to API tokens only if a route takes one, and
+    // there is none of it when `routes.web` has no sign-in.
+    let web = http.RouterBuilder.new()
+    // A table that is refused is said so when the server starts.
+    let _ = try routes.web(mut web)
+    bare.for_routes(routes.table()).for_sign_in(move web)
 }
 
 /// `answer` inside the global middleware of http/middleware.
@@ -1765,6 +1769,114 @@ a.button { display: inline-block; margin: .25rem 0; padding: .5rem 1.1rem; font-
 dialog { width: min(30rem, 100% - 2rem); padding: var(--gap); color: var(--text); background: var(--page); border: 1px solid var(--line); border-radius: var(--radius); }
 dialog::backdrop { background: rgb(0 0 0 / .4); }
 "## },
+        File { path: "public/channels.js", text: r##"// Listens to broadcasts (marrow.broadcast), as Laravel Echo does. Load it
+// before your own script:
+//
+//   <script src="/channels.js" defer></script>
+//   <script src="/board.js" defer></script>
+//
+//   Marrow.channel('board.1')            // or Marrow.private('board.1')
+//     .listen('card.moved', data => ...)
+//     .reload(() => ...)                 // fetch the current state again
+//     .error(() => ...);                 // refused: it keeps trying
+//
+// What is sent while a stream is closed is lost, so `reload` runs every time
+// one opens, the first included, and once when one is refused. Channels are
+// left when instant navigation shows another page.
+(() => {
+  if (window.Marrow?.channel) return;
+
+  // The server's limit on the channels of one stream.
+  const MOST = 8;
+  const channels = new Map();
+  let streams = [];
+  let pending = false;
+  let retry = 0;
+  let timer = 0;
+
+  function connect() {
+    pending = false;
+    clearTimeout(timer);
+    for (const stream of streams) stream.close();
+    streams = [];
+    const names = Array.from(channels.keys());
+    for (let at = 0; at < names.length; at += MOST) open(names.slice(at, at + MOST));
+  }
+
+  function open(names) {
+    const source = new EventSource('/broadcasting?channel=' + names.map(encodeURIComponent).join(','));
+    const joined = () => names.map(name => channels.get(name)).filter(Boolean);
+    const heard = new Set();
+    const hear = event => {
+      if (heard.has(event)) return;
+      heard.add(event);
+      source.addEventListener(event, message => {
+        const sent = JSON.parse(message.data);
+        const channel = channels.get(sent.channel);
+        let data = sent.data;
+        try { data = JSON.parse(data); } catch { /* plain text */ }
+        for (const handler of channel?.events.get(event) ?? []) handler(data);
+      });
+    };
+    for (const channel of joined()) for (const event of channel.events.keys()) hear(event);
+    source.addEventListener('open', () => {
+      retry = 0;
+      for (const channel of joined()) for (const handler of channel.reloads) handler();
+    });
+    source.addEventListener('error', () => {
+      // A dropped stream is opened again by the browser. A refused one is not.
+      if (source.readyState !== EventSource.CLOSED) return;
+      for (const channel of joined()) {
+        for (const handler of channel.errors) handler();
+        if (retry === 0) for (const handler of channel.reloads) handler();
+      }
+      clearTimeout(timer);
+      timer = setTimeout(connect, Math.min(1000 * 2 ** retry++, 30000));
+    });
+    streams.push({ close: () => source.close(), hear: (name, event) => names.includes(name) && hear(event) });
+  }
+
+  // Once, after the script has said all it listens to.
+  function soon() {
+    if (pending) return;
+    pending = true;
+    queueMicrotask(connect);
+  }
+
+  function join(name) {
+    if (!channels.has(name)) {
+      channels.set(name, { events: new Map(), reloads: [], errors: [] });
+      soon();
+    }
+    const channel = channels.get(name);
+    const handle = {
+      listen(event, handler) {
+        if (!channel.events.has(event)) channel.events.set(event, []);
+        channel.events.get(event).push(handler);
+        for (const stream of streams) stream.hear(name, event);
+        return handle;
+      },
+      reload(handler) { channel.reloads.push(handler); return handle; },
+      error(handler) { channel.errors.push(handler); return handle; },
+      leave() { channels.delete(name); soon(); },
+    };
+    return handle;
+  }
+
+  function leaveAll() {
+    if (!channels.size) return;
+    channels.clear();
+    soon();
+  }
+
+  document.addEventListener('marrow:navigating', leaveAll);
+  window.Marrow = Object.assign(window.Marrow || {}, {
+    channel: name => join(name),
+    private: name => join('private-' + name),
+    leave: name => { channels.delete(name); channels.delete('private-' + name); soon(); },
+  });
+})();
+"## },
         File { path: "public/marrow.js", text: r##"// Marrow's page script: it fetches the lazy parts of a page (marrow.lazy) and,
 // with `r.instant_navigation()`, swaps pages in for links and forms. Without it
 // lazy parts keep their fallback and every link and form works as usual.
@@ -2246,7 +2358,7 @@ dialog::backdrop { background: rgb(0 0 0 / .4); }
     }
   });
 
-  window.Marrow = { visit: url => visit(url), forget };
+  window.Marrow = Object.assign(window.Marrow || {}, { visit: url => visit(url), forget });
   history.replaceState({ ...history.state, marrow: { x: scrollX, y: scrollY } }, '');
   load();
 })();
@@ -2281,16 +2393,21 @@ pub fn alert(message: html.Html, kind: str = "") -> html.Html {
 // them. Their styles are at the end of public/app.css.
 
 /// A button that submits its form. `kind` is "", "secondary" or "danger".
-pub fn button(label: str, kind: str = "") -> html.Html {
+/// `attrs` are more attributes, merged as Laravel's `$attributes`:
+///
+///     components.button("Archive", "", html.Attrs.new().set("name", "intent").set("value", "archive").data("card", "3").aria("label", "Archive the card"))
+pub fn button(label: str, kind: str = "", attrs: html.Attrs = html.Attrs.new()) -> html.Html {
+    let all = html.Attrs.new().class("button").class(kind).merge(attrs)
     html"""
-        <button class="button $kind">$label</button>
+        <button $all>$label</button>
         """
 }
 
 /// A link that looks like `button`.
-pub fn button_link(label: str, href: str, kind: str = "") -> html.Html {
+pub fn button_link(label: str, href: str, kind: str = "", attrs: html.Attrs = html.Attrs.new()) -> html.Html {
+    let all = html.Attrs.new().class("button").class(kind).merge(attrs)
     html"""
-        <a class="button $kind" href="$href">$label</a>
+        <a $all href="$href">$label</a>
         """
 }
 "## },
@@ -2339,33 +2456,36 @@ pub fn field(name: str, label: str, control: html.Html, errors: marrow.Errors = 
         """
 }
 
-/// A field of one line. `kind` is the input's type; a password is never filled in.
-pub fn input(name: str, label: str, value: str, errors: marrow.Errors = marrow.Errors.new(), kind: str = "text", step: str = "") -> html.Html {
+/// A field of one line. `kind` is the input's type; a password is never filled
+/// in. `attrs` are more attributes of the control, for every field here:
+///
+///     components.input("title", "Title", title, errors, "text", "", html.Attrs.new().flag("required").set("maxlength", "80"))
+pub fn input(name: str, label: str, value: str, errors: marrow.Errors = marrow.Errors.new(), kind: str = "text", step: str = "", attrs: html.Attrs = html.Attrs.new()) -> html.Html {
     let shown = if kind == "password" { "" } else { value.clone() }
     let steps = html.attr_if("step", step, !step.is_empty())
     let marked = invalid(name, errors)
     field(name, label, html"""
-        <input type="$kind"${steps} name="$name" value="$shown"${marked}>
+        <input type="$kind"${steps} name="$name" value="$shown"${marked}$attrs>
         """, errors)
 }
 
-pub fn textarea(name: str, label: str, value: str, errors: marrow.Errors = marrow.Errors.new()) -> html.Html {
+pub fn textarea(name: str, label: str, value: str, errors: marrow.Errors = marrow.Errors.new(), attrs: html.Attrs = html.Attrs.new()) -> html.Html {
     let marked = invalid(name, errors)
     field(name, label, html"""
-        <textarea name="$name" rows="6"${marked}>$value</textarea>
+        <textarea name="$name" rows="6"${marked}$attrs>$value</textarea>
         """, errors)
 }
 
-pub fn checkbox(name: str, label: str, checked: bool, errors: marrow.Errors = marrow.Errors.new()) -> html.Html {
+pub fn checkbox(name: str, label: str, checked: bool, errors: marrow.Errors = marrow.Errors.new(), attrs: html.Attrs = html.Attrs.new()) -> html.Html {
     let ticked = html.flag("checked", checked)
     let marked = invalid(name, errors)
     html"""
-        <label class="field"><input type="checkbox" name="$name"${ticked}${marked}> $label${problem(name, errors)}</label>
+        <label class="field"><input type="checkbox" name="$name"${ticked}${marked}$attrs> $label${problem(name, errors)}</label>
         """
 }
 
 /// A drop-down with `value` selected. For records, pass `choices(records)`.
-pub fn select(name: str, label: str, value: str, options: Vec<marrow.TextChoice>, errors: marrow.Errors = marrow.Errors.new()) -> html.Html {
+pub fn select(name: str, label: str, value: str, options: Vec<marrow.TextChoice>, errors: marrow.Errors = marrow.Errors.new(), attrs: html.Attrs = html.Attrs.new()) -> html.Html {
     let items: Vec<html.Html> = [html"""
         <option value="">Choose one</option>
         """]
@@ -2377,7 +2497,7 @@ pub fn select(name: str, label: str, value: str, options: Vec<marrow.TextChoice>
     }
     // `html"..."` leaves markup out of a `<select>`; `select_box` puts it in.
     let wrong = !problem(name, errors).is_empty()
-    field(name, label, marrow.select_box(name, items, false, wrong), errors)
+    field(name, label, marrow.select_box(name, items, false, wrong, attrs), errors)
 }
 
 /// Records as the options of `select`.
@@ -3203,7 +3323,7 @@ fn Gate.record_access<E>(g: Gate, req: http.Request, ability: str, id: Option<i6
 pub fn access_middleware(req: http.Request, access: Access, mut session: Session) -> Option<http.Response> needs { sql.Db } fails { sql.Error } {
     if current_user(session)? is .None {
         session.flash("Sign in first.")
-        return .Some(refusal(req, mut session, redirect("/login")))
+        return .Some(if session.accounts { refusal(req, mut session, redirect("/login")) } else { forbidden() })
     }
     match access {
         .Allow => .None
@@ -6470,6 +6590,8 @@ pub fn auth_api_reported(req: http.Request, config: SessionConfig, mut heard: Ve
 
 /// The token routes, with why a 500 was answered put in `failed`.
 fn token_routes(req: http.Request, config: SessionConfig, mut heard: Vec<AuthEvent>, mut failed: str) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    // `POST /api/tokens` signs in, which an app without accounts does not do.
+    if !config.accounts { return .None }
     let path = std.text.from_utf8_slice(req.path()) ?? ""
     if req.route_id() == AUTH + 32 && req.method() == .Delete && path == "/api/tokens/current" {
         return try { .Some(revoke_current(req, config.users)?) } catch {
@@ -11127,7 +11249,7 @@ pub fn prebuild(r: Routes, pages: fn(Visit) -> Option<PublicPage>, build: str, f
                 .Inline(_, _) => { joined = true }
             }
         }
-        let response = stamped(public_document(page, html.Html.concat(markup.view_of()), shared_menu(page.account), html.Html.empty(), framing))
+        let response = stamped(public_document(page, html.Html.concat(markup.view_of()), shared_menu(page.account, r.accounts), html.Html.empty(), framing))
         if personal(response) { refuse_build("$path holds something meant for one visitor")? }
         let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
         // Nor does a page behind `require_sign_in`: a file server asks nobody
@@ -27898,6 +28020,11 @@ fn add_islands(text: str) -> Option<str> {
 ///
 /// A name nothing handles refuses the request, so a typo cannot open a route.
 pub fn middleware(name: str, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    // Sending the visitor to a `/login` that is not there would say nothing.
+    if !session.accounts && asks_sign_in(name) {
+        std.sys.Stdio.eprintln("the middleware \"$name\" needs sign-in, and this app has none: `marrow.auth_routes` is not registered. Add `marrow.auth_routes(mut b)?` to `web` in routes/web.blood, or take \"$name\" off the route (`r.guest_writes` for a resource)")
+        return .Some(server_error())
+    }
     if name == "auth" {
         if current_user(session)? is .Some(_) { return .None }
         session.flash("Sign in first.")
@@ -29041,7 +29168,8 @@ pub enum AccountMenu {
 }
 
 /// The menu of the copy everyone is given.
-fn shared_menu(menu: AccountMenu) -> html.Html {
+fn shared_menu(menu: AccountMenu, accounts: bool = true) -> html.Html {
+    if !accounts { return html.Html.empty() }
     let out = account_links(.None, "")
     match menu {
         .Lazy => html"<div data-account data-part=\"/_account\">$out</div>"
@@ -29052,7 +29180,7 @@ fn shared_menu(menu: AccountMenu) -> html.Html {
 
 /// The menu of a response made for one visitor.
 fn private_menu(menu: AccountMenu, user: Option<User>, session: Session) -> html.Html {
-    if menu is .Hidden { return html.Html.empty() }
+    if menu is .Hidden || !session.accounts { return html.Html.empty() }
     let out = account_links(user, session.token(), session.api_tokens)
     html"<div data-account>$out</div>"
 }
@@ -29289,7 +29417,7 @@ pub fn Session.page_with(mut s: Session, status: u16, meta: Meta, body: html.Htm
             <form method="post" action="/logout">$csrf<button>Sign out</button></form>
             """
     }
-    let account = html"<div data-account data-part=\"/_account\">$links</div>"
+    let account = if s.accounts { html"<div data-account data-part=\"/_account\">$links</div>" } else { html.Html.empty() }
     let flash = notice(s.take_notice())
     framed_page(status, meta, true, account, flash, body, s.framing)
 }
@@ -29500,7 +29628,7 @@ fn shared_document(req: http.Request, table: Routes, visit: Visit, cache: PageCa
         .None => false
     }
     if body is .Some(shared) && !own {
-        let response = cache.stamped(public_document(page, shared, shared_menu(page.account), html.Html.empty(), framing))
+        let response = cache.stamped(public_document(page, shared, shared_menu(page.account, config.accounts), html.Html.empty(), framing))
         let answer = revalidated(req, response, config, table.shared_seconds(visit.route))
         return if page.account is .Inline { answer.with_header("Vary", "Cookie") } else { answer }
     }
@@ -29521,7 +29649,8 @@ fn shared_document(req: http.Request, table: Routes, visit: Visit, cache: PageCa
 /// Never stored.
 pub fn account_fragment(req: http.Request, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let session = Session.open(req, config)?
-    let menu = account_links(current_user(session)?, session.token(), session.api_tokens)
+    // A page from before the app gave up accounts may still ask.
+    let menu = if config.accounts { account_links(current_user(session)?, session.token(), session.api_tokens) } else { html.Html.empty() }
     let response = http.Response.html(200, menu).with_header("Cache-Control", "private, no-store").with_header("Vary", "Cookie").with_header("X-Robots-Tag", "noindex")
     // Reading a page keeps a session alive.
     session.save(response, config)
@@ -30717,7 +30846,8 @@ pub fn route_list(table: Routes, args: Vec<str>) -> str {
     let method = std.text.lower(option(args, "--method="))
     let verbose = args.contains("-v") || args.contains("--middleware")
     let found: Vec<RouteInfo> = []
-    for source in [table.describe(), auth_table().describe(), built_in_table().describe()] {
+    let sign_in = if table.accounts { auth_table().describe() } else { [] }
+    for source in [table.describe(), sign_in, built_in_table().describe()] {
         for row in source {
             if !path.is_empty() && !row.uri.contains(path) { continue }
             if !name.is_empty() && !row.name.contains(name) { continue }
@@ -31092,7 +31222,7 @@ const REFUSED: str = "the routes are refused: "
 /// the group with the name prefix `prefix`.
 fn Routes.misnamed_message(r: Routes, option: str, name: str, prefix: str) -> str {
     let group = if prefix.is_empty() { "" } else { " in the group `$prefix`" }
-    if option == "protect_reads" || option == "protect_resource" {
+    if option == "protect_reads" || option == "protect_resource" || option == "guest_writes" {
         return "`$option` found no resource named $name$group${r.resource_hint(name)}"
     }
     "`$option` found no route named $name$group${r.route_hint(option, name, prefix)}"
@@ -31408,6 +31538,8 @@ pub struct Routes {
     /// The app's own middleware names, from `own_middleware`. Without them a
     /// name cannot be checked before a request asks for its route.
     pub own: Option<Vec<str>> = .None
+    /// False after `without_accounts`: the app has no sign-in.
+    pub accounts: bool = true
 }
 
 pub fn Routes.new() -> Routes { Routes { list: [] } }
@@ -31714,6 +31846,12 @@ pub fn Routes.routed(r: Routes, name: str) -> bool {
     false
 }
 
+/// Whether the middleware `name` lets through only someone signed in.
+pub fn asks_sign_in(name: str) -> bool {
+    name == "auth" || name == "admin" || name == "verified" || name == "token" || name == "stateful" || name == "auth.basic"
+        || name == "password.confirm" || name.starts_with("password.confirm:") || name.starts_with("role:") || name.starts_with("scope:")
+}
+
 /// Whether any route asks for an API token: with "token", "stateful" or
 /// "scope:<name>".
 pub fn Routes.takes_tokens(r: Routes) -> bool {
@@ -31767,6 +31905,30 @@ pub fn Routes.protect_resource(mut r: Routes, resource: str, middleware: str) {
     }
     // A mistyped resource would leave it open.
     if !found { r.misnamed.push(("protect_resource", resource.clone(), "")) }
+}
+
+/// Says the app has no accounts, so no `marrow.auth_routes` either. No page
+/// has a sign-in menu, `route:list` lists no sign-in routes, and the table is
+/// refused when a route asks for someone signed in.
+pub fn Routes.without_accounts(mut r: Routes) { r.accounts = false }
+
+/// Lets visitors who are not signed in write to the resource `resource`: takes
+/// "auth" off its routes. CSRF tokens are still asked for, and the model's
+/// policy still decides. Call it below the line that adds the resource.
+/// `make:resource .. anyone` writes both.
+pub fn Routes.guest_writes(mut r: Routes, resource: str) {
+    let nested = ".$resource"
+    let found = false
+    for i in 0..r.list.len() {
+        if r.list[i].resource != resource && !r.list[i].resource.ends_with(nested) { continue }
+        found = true
+        let kept: Vec<str> = []
+        for name in r.list[i].middleware {
+            if name != "auth" { kept.push(name.clone()) }
+        }
+        r.list[i].middleware = kept
+    }
+    if !found { r.misnamed.push(("guest_writes", resource.clone(), "")) }
 }
 
 /// Sets the largest request body, in bytes, of every route with this name,
@@ -31876,6 +32038,21 @@ fn Routes.check_table(r: Routes) fails { http.RouteConflict } {
     }
     r.check_middleware()?
     r.check_clashes()?
+    r.check_accounts()?
+}
+
+/// A route that asks for a sign-in would send visitors to a `/login` that an
+/// app without accounts does not have.
+fn Routes.check_accounts(r: Routes) fails { http.RouteConflict } {
+    if r.accounts { return }
+    if r.wall is .Some(_) { fail http.RouteConflict.InvalidPattern { index: 0, path: "`require_sign_in` asks everyone to sign in, and this app has no accounts (`without_accounts`)", reason: TABLE_MISTAKE } }
+    for i in 0..r.list.len() {
+        for name in r.middleware(r.list[i].id) {
+            if !asks_sign_in(name) { continue }
+            let why = "the route ${r.list[i].pattern} has the middleware \"$name\", which needs sign-in, and this app has no accounts (`without_accounts`): for a resource that anyone may write to, call `r.guest_writes(..)` below it; to add accounts, remove `without_accounts` and call `marrow.auth_routes` in `web`"
+            fail http.RouteConflict.InvalidPattern { index: i, path: why, reason: TABLE_MISTAKE }
+        }
+    }
 }
 
 /// `register` without its checks, for a table that has passed them.
@@ -33315,6 +33492,9 @@ pub struct SessionConfig {
     /// Whether the account menu links to `/tokens`. `for_routes` turns it off
     /// for an app with no route that takes a token.
     pub api_tokens: bool = true
+    /// False for an app without sign-in: no page has an account menu, and
+    /// "auth" answers that there is none. `for_routes` and `for_sign_in` set it.
+    pub accounts: bool = true
     /// What the register, reset and account pages ask of a new password.
     pub passwords: PasswordRule = PasswordRule {}
     /// What new password hashes cost: see `marrow.hash_cost`. Raise it, never
@@ -33358,7 +33538,29 @@ pub struct SessionConfig {
 pub fn SessionConfig.for_routes(c: SessionConfig, r: Routes) -> SessionConfig {
     let out = c.clone()
     out.api_tokens = c.api_tokens && (!c.token_scopes.is_empty() || r.takes_tokens())
+    out.accounts = c.accounts && r.accounts
     out
+}
+
+/// This config with `accounts` turned off when `web`, the routes the app's
+/// `web` added, has no `GET /login`: neither `auth_routes` nor a sign-in page
+/// of its own. Adding one tells, so `web` is not for serving afterwards.
+pub fn SessionConfig.for_sign_in(c: SessionConfig, move web: http.RouterBuilder) -> SessionConfig {
+    let out = c.clone()
+    out.accounts = c.accounts && login_taken(move web)
+    out
+}
+
+/// Whether `GET /login` is a route of `web` already: the router then refuses a
+/// second one when it is compiled.
+fn login_taken(move web: http.RouterBuilder) -> bool {
+    try {
+        web.add(.Get, "/login", 0)?
+        let _ = web.compile()?
+        false
+    } catch {
+        _ => true
+    }
 }
 
 /// One submitted field, kept so a form can be filled in again.
@@ -33411,6 +33613,8 @@ pub struct Session {
     priv forwarded_host: bool = false
     /// `SessionConfig.api_tokens`. Never saved.
     priv api_tokens: bool = true
+    /// `SessionConfig.accounts`. Never saved.
+    priv accounts: bool = true
     /// The time the session was made or read, which a sign-in's age is judged
     /// against. 0 for a guest's or a token's. Never saved.
     priv seen: i64 = 0
@@ -33477,6 +33681,7 @@ pub fn Session.guest() -> Session { Session { data: SessionData { token: "", exp
 /// URLs for the "signed" middleware.
 pub fn api_session(config: SessionConfig) -> Session {
     let session = Session.guest()
+    session.accounts = config.accounts
     session.trust_links(config)
     session
 }
@@ -33580,6 +33785,7 @@ pub fn Session.open(req: http.Request, config: SessionConfig) -> Session needs {
     }
     session.forwarded_host = config.forwarded.host
     session.api_tokens = config.api_tokens
+    session.accounts = config.accounts
     // For a guard of your own, which reads the keys from here.
     session.trust_links(config)
     session.known = config.languages.names()
@@ -34103,7 +34309,7 @@ fn open_to_guests(req: http.Request, path: str, open: Vec<str>) -> bool needs { 
     if path == "/api/tokens" && req.method() == .Post { return true }
     // Only a file that is there, at an address no route claims: a missing one
     // would reach a fallback route, and a route is asked before the file.
-    let files: Vec<str> = ["/app.css", "/marrow.js", "/robots.txt", "/favicon.ico"]
+    let files: Vec<str> = ["/app.css", "/marrow.js", "/channels.js", "/robots.txt", "/favicon.ico"]
     if (files.contains(path) || path.starts_with(GUEST_BUILT)) && (req.method() == .Get || req.method() == .Head) && http.unmatched_response(req) is .Some(_) && has_public_file(req) { return true }
     listed_open(path, open)
 }
@@ -36166,9 +36372,9 @@ pub fn select_field_text(name: str, label: str, value: str, choices: Vec<TextCho
 /// `<select>` or `<optgroup>`, so write `$box` where you want it, never a
 /// `<select>` with `$options` inside. For records, use `select_field`.
 /// `invalid` marks it as the field that is wrong.
-pub fn select_box(name: str, options: Vec<html.Html>, required: bool = false, invalid: bool = false) -> html.Html {
+pub fn select_box(name: str, options: Vec<html.Html>, required: bool = false, invalid: bool = false, attrs: html.Attrs = html.Attrs.new()) -> html.Html {
     let empty = html"""
-        <select name="$name"${html.flag("required", required)}${html.attr_if("aria-invalid", "true", invalid)}></select>
+        <select name="$name"${html.flag("required", required)}${html.attr_if("aria-invalid", "true", invalid)}$attrs></select>
         """
     put_inside(empty, "</select>", options)
 }
@@ -48581,6 +48787,182 @@ pub fn finish_step(run: str, step: str, result: str = "") needs { sql.Db } fails
 /// Drops a run's records, once it is complete.
 pub fn forget_run(run: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM workflow_steps WHERE run = $run".exec()?
+}
+"## },
+    ]
+}
+
+/// What `new --no-accounts` puts in place of the starter's files.
+pub fn no_accounts_bundle() -> Vec<File> {
+    [
+        File { path: "README.md", text: r##"# A Marrow app
+
+This app has no accounts: nobody signs up or in (`r.without_accounts()` in `routes/web.blood`). Add resources with `anyone`, so that every visitor may write to them.
+
+Needs Blood 0.0.28 (`blood toolchain install 0.0.28`). `workspace.blood` names it, so `blood` switches to it by itself; other versions may not build it.
+
+Run these in this folder:
+
+```bash
+marrow dev
+```
+
+Then open http://localhost:3000. `marrow dev` runs the server and queue worker, and rebuilds and restarts them when you change the source. The first build takes a few minutes; later ones are quicker.
+
+| Command | What it does |
+|---|---|
+| `marrow dev` | run the app, rebuilding as you edit |
+| `marrow test` | run the tests (`marrow test -k register` for those whose name holds the word) |
+| `marrow migrate` | apply new migrations (`dev` does this itself) |
+| `marrow make:resource comment author:string body:text anyone` | add a model, pages, routes and tests |
+| `marrow build` | release binary `./app` with its islands and public pages (several minutes) |
+| `marrow <name>` | any command of this app: `marrow list` names them |
+| `marrow help` | every command, grouped |
+
+`marrow` is built once from the Marrow repository (see its `README.md`, which also documents the framework). The `blood` commands keep working too.
+
+To keep sessions across restarts, run `marrow key:generate` once: it writes `APP_KEY` to `.env`.
+
+To put the app online, see `DEPLOY.md` in the Marrow repository.
+
+- `routes/web.blood`: named URL patterns and which handler answers each (`/up` is the health check); build paths with `routes.url(name, args)`
+- `routes/api.blood`: the JSON API under `/api/`; its routes are open, as bearer tokens belong to accounts
+- `http/middleware/app.blood`: checks that run before a route
+- `http/errors.blood`: error pages
+- `http/abilities.blood`: named abilities, which the policies of models ask
+- `http/handlers/`: one module per resource. To send mail from a handler, queue a job: see "Using more in a handler" in Marrow's README
+- `models/`: table structs, queries, validation
+- `database/migrations.blood`: the list of migrations
+- `database/seeders.blood`: what `db:seed` runs
+- `bootstrap/`, `configuration/`: what is set up at start, and typed settings
+- `tests/`: the app's tests
+- `resources/views/`: one module per resource
+- `vendor/marrow/`: the framework
+- `public/`: files served as they are
+- public pages: the home page and the lists and record pages of generated resources are built once and served to everyone, with each visitor's message and buttons added per request. Opt in your own with `r.fixed_page(name)` or `r.data_page(name, .{ reads: ["posts"] })` (the tables it reads) in `routes/web.blood`; `marrow build` prebuilds the fixed ones into `dist/`
+- `islands/`: WebAssembly islands, from `marrow make:island <name>`
+- `jobs/handle.blood`: queued jobs
+- `events/listeners.blood`: the app's events and who listens to them
+- `console/schedule.blood`, `console/commands.blood`: scheduled work and your own commands
+
+Other commands: `marrow migrate:status`, `migrate:rollback [--step=N]`, `migrate:refresh --force`, `db:seed [name]`, `queue:work`, `queue:drain`, `schedule:run`, `schedule:list`. `marrow help <command>` says what one takes. On a server there is no `marrow`: the binary takes the same names, as `./app migrate`.
+
+`APP_ENV` unset counts as `production`, where `db:seed`, `migrate:rollback` and `queue:flush` ask or need `--force`. `marrow new` wrote `APP_ENV=local` to `.env`, which git ignores: add that line again on another development machine, and never on a server.
+
+Add a resource with `marrow make:resource comment author:string body:text rating:integer anyone`. Use `post:references` to point at another resource, add `cursor` to page its list by cursor and `soft_deletes` to keep deleted rows. Models have `factory(count)` for tests and seeders.
+
+Settings come from the environment or `.env`: `APP_KEY`, `APP_PORT`, `APP_HTTPS` (unset, on when `APP_URL` starts with `https://`), `APP_TRUST_PROXY` (behind your own proxy, limits sign-in forms by client address), `HSTS_MAX_AGE` (off unless set), `DB_PATH`, `HTTP_ALLOW` (your own services that handlers may call, such as `http://127.0.0.1:4100`; other outgoing requests go to public HTTPS only). SQLite is used unless `DB_CONNECTION=pgsql` and `DB_URL=postgres://user:password@host:5432/database` are set. Each generated model has a policy (`can_view`, `can_create`, `can_change`, `can_delete`); with `anyone` they all allow every visitor, so put your rules there. CSRF tokens are asked of every write.
+
+To add accounts later: remove `r.without_accounts()` from `routes/web.blood` and put `marrow.auth_routes(mut b)?` in place of `marrow.broadcast_routes(mut b)?` in `web`. The users' table is migrated already.
+"## },
+        File { path: "tests/access_tests.blood", text: r##"namespace app
+
+/// A mistyped route name or middleware refuses the whole table, and so does a
+/// route that asks for a sign-in, which this app does not have.
+test "the route table is served" {
+    assert marrow.route_problem(routes.table()) == ""
+}
+
+test "nobody is asked to sign in, and there is nowhere to" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        for path in ["/login", "/register", "/account"] {
+            assert marrow.call(.Get, path).status == 404
+        }
+        assert marrow.body_text(marrow.call(.Get, "/_account")).is_empty()
+        assert !marrow.body_text(marrow.call(.Get, "/")).contains("data-account")
+    }
+}
+"## },
+        File { path: "tests/assets_tests.blood", text: r##"namespace app
+
+test "assets are fingerprinted, kept for a year by that address, and revalidated otherwise" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        std.sys.Fs.make_dir_all("public")?
+        std.sys.write_text("public/app.css", "body { color: black }")?
+        let version = marrow.asset_version("app.css")
+        assert marrow.body_text(marrow.call(.Get, "/")).contains("href=\"/app.css?v=$version\"")
+
+        let fresh = marrow.call(.Get, "/app.css?v=$version")
+        assert fresh.status == 200
+        assert fresh.header("Cache-Control") is .Some(forever) && forever == "public, max-age=31536000, immutable"
+        let stale = marrow.call(.Get, "/app.css?v=0000000000000000")
+        assert stale.header("Cache-Control") is .Some(check) && check == "public, max-age=0, must-revalidate"
+        let tag = stale.header("ETag") ?? ""
+        assert !tag.is_empty()
+        let again = marrow.call(.Get, "/app.css", "if-none-match: $tag\r\n")
+        assert again.status == 304
+
+        // An error page is made for one visitor, and is not to be kept.
+        assert marrow.call(.Get, "/nope").header("Cache-Control") is .Some(m) && m == "private, no-store"
+    }
+}
+"## },
+        File { path: "tests/client_tests.blood", text: r##"namespace app
+
+test "a command writes what it found" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Random.Fixed, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let _ = marrow.migrate(database.migrations())?
+        assert commands.run("users:count")?
+        marrow.assert_error_output("0 user(s)")
+        marrow.assert_output_missing("user")
+    }
+}
+"## },
+        File { path: "tests/home_tests.blood", text: r##"namespace app
+
+test "the home page answers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        assert marrow.call(.Get, "/").status == 200
+        assert marrow.call(.Get, "/up").status == 200
+        assert marrow.call(.Get, "/nope").status == 404
+    }
+}
+
+test "API clients get errors as JSON" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        let missing = marrow.call(.Get, "/nope", "accept: application/json\r\n")
+        assert missing.status == 404
+        assert marrow.body_text(missing) == "{\"message\":\"Not Found\"}"
+        assert marrow.body_text(marrow.call(.Get, "/nope")).contains("There is nothing at this address.")
+    }
+}
+
+test "error pages follow the visitor's language" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("lang")?
+        std.sys.write_text("lang/pl.txt", "Not found=Nie znaleziono")?
+        let config = marrow.testing_config()
+        config.languages = marrow.languages(["en", "pl"])
+        let _ = marrow.migrate(database.migrations())?
+        provide { App.Web(config) } {
+            let missing = marrow.client().header("accept-language", "pl").get("/nope")
+            let _ = missing.assert_not_found().assert_see("lang=\"pl\"").assert_see("Nie znaleziono")
+            let _ = marrow.client().get("/nope").assert_see("There is nothing at this address.")
+        }
+    }
+}
+"## },
+        File { path: "tests/pages_tests.blood", text: r##"namespace app
+
+test "public pages set no cookie and are the same for everyone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        let _ = marrow.migrate(database.migrations())?
+        // The home and about pages, and the list of each resource.
+        assert marrow.warm(routes.table()) >= 2
+        for path in ["/", "/about"] {
+            let page = marrow.call(.Get, path)
+            assert page.status == 200
+            assert page.header("Set-Cookie") is .None
+            assert page.header("Cache-Control") is .Some(c) && c == "public, max-age=0, must-revalidate"
+        }
+        // Pages are given the script that swaps them in and fetches them ahead.
+        let _ = marrow.client().get("/").assert_see("name=\"marrow-navigate\"", false)
+        let _ = marrow.tested(marrow.call(.Get, "/")).assert_view(views.home.index())
+    }
 }
 "## },
     ]
