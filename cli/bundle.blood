@@ -7515,24 +7515,24 @@ fn dismiss(move stream: http.Duplex, code: u16) needs { std.sys.Net, tls.Tls } {
 }
 
 /// Holds every WebSocket of the process until the server stops.
-fn socket_thread(arrivals: std.sync.Mutex<Vec<Arrival>>, places: std.sync.Mutex<StreamPlaces>, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, secret: str) needs { sql.Db, Channels, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } {
-    try { run_sockets(arrivals, places, stop, failed, secret)? } catch {
+fn socket_thread(stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, secret: str) needs { Listeners, sql.Db, Channels, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } {
+    try { run_sockets(stop, failed, secret)? } catch {
         std.sys.IoError { kind, path } => thread_failed("broadcasting sockets: $kind $path", stop, failed)
     }
 }
 
-fn run_sockets(arrivals: std.sync.Mutex<Vec<Arrival>>, places: std.sync.Mutex<StreamPlaces>, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, secret: str) needs { sql.Db, Channels, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } fails { std.sys.IoError } {
+fn run_sockets(stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, secret: str) needs { Listeners, sql.Db, Channels, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     let wires = Vec.new_linear<Wire>()
     let hub = Hub { secret: secret.clone() }
     let events: Vec<std.sys.PollEvent> = []
     let busy = false
     while !stopping(stop) {
-        let new: Vec<Arrival> = arrivals.with { mut held => std.mem.replace(mut held, Vec.new<Arrival>()) }
+        let new = Listeners.arrivals()
         let now_ms = std.sys.Clock.now() / 1_000_000
         for arrival in new {
             // Reserved at the handshake, unless that was too long ago.
-            let admitted = claim_place(places, arrival.token)
+            let admitted = Listeners.claim(arrival.token)
             let nonce = try { std.bytes.load_u64_be(std.sys.Random.bytes(8)?.view_of(), 0) } catch {
                 std.os.Errno { .. } => now_ms
             }
@@ -7556,7 +7556,7 @@ fn run_sockets(arrivals: std.sync.Mutex<Vec<Arrival>>, places: std.sync.Mutex<St
                 e => {
                     std.sys.Stdio.eprintln("broadcasting: cannot watch a connection: $e")
                     hub.drop_peer(key)
-                    free_place(places, arrival.who.user)
+                    Listeners.free(arrival.who.user)
                     dismiss(move stream, 1011)
                 }
             }
@@ -7588,7 +7588,7 @@ fn run_sockets(arrivals: std.sync.Mutex<Vec<Arrival>>, places: std.sync.Mutex<St
                         total -= behind
                         http.Duplex.close(move stream)
                         hub.drop_peer(key)
-                        free_place(places, user)
+                        Listeners.free(user)
                         continue
                     }
                     if open.behind > 0 || open.part.more { busy = true }
@@ -7597,7 +7597,7 @@ fn run_sockets(arrivals: std.sync.Mutex<Vec<Arrival>>, places: std.sync.Mutex<St
                 // Closing the descriptor takes it off the poller.
                 .None => {
                     hub.drop_peer(key)
-                    free_place(places, user)
+                    Listeners.free(user)
                 }
             }
         }
@@ -7605,7 +7605,7 @@ fn run_sockets(arrivals: std.sync.Mutex<Vec<Arrival>>, places: std.sync.Mutex<St
     }
     for wire in move wires {
         let Wire { key: _, user, stream, rx: _, tx: _, part: _, mark_ms: _, moved: _, behind: _ } = move wire
-        free_place(places, user)
+        Listeners.free(user)
         dismiss(move stream, 1001)
     }
     std.sys.Poll.close(mut poller)?
@@ -7735,6 +7735,48 @@ fn free_place(places: std.sync.Mutex<StreamPlaces>, user: i64) {
             }
         }
     }
+}
+
+/// The places, and the WebSockets waiting for their thread, which every thread
+/// uses. A service holds them because Blood 0.0.28 refuses a layer that borrows
+/// a lock from another thread as soon as a service it can call forks, as
+/// `http.Client.Live` does: `blood check` passes and `blood build` says
+/// `worker_violation`.
+shareable service Listeners {
+    fn take(user: i64, most: u64, per_user: u64) -> bool
+    fn reserve(user: i64, most: u64, per_user: u64, now_ms: u64) -> Option<u64>
+    fn claim(token: u64) -> bool
+    fn release(token: u64)
+    fn free(user: i64)
+    fn expire(now_ms: u64)
+    /// Hands a connection to the thread of the WebSockets.
+    fn arrive(move arrival: Arrival)
+    /// The connections handed over since the last call.
+    fn arrivals() -> Vec<Arrival>
+}
+
+layer Listeners.Shared: Listeners {
+    let places: std.sync.Mutex<StreamPlaces> = std.sync.Mutex.new(StreamPlaces {})
+    let waiting: std.sync.Mutex<Vec<Arrival>> = std.sync.Mutex.new(Vec.new<Arrival>())
+
+    fn take(user: i64, most: u64, per_user: u64) -> bool { take_place(places, user, most, per_user) }
+
+    fn reserve(user: i64, most: u64, per_user: u64, now_ms: u64) -> Option<u64> { reserve_place(places, user, most, per_user, now_ms) }
+
+    fn claim(token: u64) -> bool { claim_place(places, token) }
+
+    fn release(token: u64) { release_place(places, token) }
+
+    fn free(user: i64) { free_place(places, user) }
+
+    fn expire(now_ms: u64) { expire_places(places, now_ms) }
+
+    fn arrive(move arrival: Arrival) {
+        let kept = arrival
+        waiting.with { mut held => held.push(move kept) }
+    }
+
+    fn arrivals() -> Vec<Arrival> { waiting.with { mut held => std.mem.replace(mut held, Vec.new<Arrival>()) } }
 }
 
 /// One open stream.
@@ -7948,7 +7990,7 @@ struct ThreadStreams {
     cursor: BroadcastCursor = BroadcastCursor {}
 }
 
-layer Streams.Here(places: view std.sync.Mutex<StreamPlaces>, most: u64): Streams needs { sql.Db, Channels, std.sys.Clock, std.sys.Stdio } {
+layer Streams.Here(most: u64): Streams needs { Listeners, sql.Db, Channels, std.sys.Clock, std.sys.Stdio } {
     let held: std.sync.Mutex<ThreadStreams> = std.sync.Mutex.new(ThreadStreams {})
 
     fn room() -> bool { held.with { t => t.open.len() < most } }
@@ -7972,7 +8014,7 @@ layer Streams.Here(places: view std.sync.Mutex<StreamPlaces>, most: u64): Stream
             t.open = kept
             user
         }
-        if gone is .Some(user) { free_place(places, user) }
+        if gone is .Some(user) { Listeners.free(user) }
     }
 
     fn due(now_ms: u64) -> Vec<StreamSend> {
@@ -7998,7 +8040,7 @@ struct Shaken {
 /// WebSocket handshake and authorization answered for socket.blood. It logs the
 /// request when `options` says to, with the status sent: `RequestLog` below it
 /// saw only the mark.
-layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlaces>, arrivals: view std.sync.Mutex<Vec<Arrival>>, most: u64, per_user: u64, options: ServerOptions): http.Exchange needs { http.App, Streams, Channels, sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+layer Broadcasting(config: SessionConfig, most: u64, per_user: u64, options: ServerOptions): http.Exchange needs { http.App, Listeners, Streams, Channels, sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     /// Handshakes answered but not yet handed over, by connection slot.
     let pending: std.sync.Mutex<Map<u32, Shaken>> = std.sync.Mutex.new(Map.new<u32, Shaken>())
     let flights: FileFlights = FileFlights.new()
@@ -8033,7 +8075,7 @@ layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlac
             if options.log_requests { log_request(options.log, id, method, path, signed.status, started, "") }
             return http.Outcome.Reply(signed.with_header(REQUEST_ID, id))
         }
-        expire_places(places, std.sys.Clock.now() / 1_000_000)
+        Listeners.expire(std.sys.Clock.now() / 1_000_000)
         if socket {
             let shake = try { socket_handshake(meta.conn_id, req, path, config)? } catch {
                 e => {
@@ -8046,7 +8088,7 @@ layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlac
                 .Accepted { accept, who } => {
                     // The place is taken now, so that handshakes cannot
                     // outrun the socket thread.
-                    match reserve_place(places, who.user, most, per_user, std.sys.Clock.now() / 1_000_000) {
+                    match Listeners.reserve(who.user, most, per_user, std.sys.Clock.now() / 1_000_000) {
                         .None => (503, "")
                         .Some(token) => {
                             let kept = Shaken { who: who.clone(), token }
@@ -8056,7 +8098,7 @@ layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlac
                                 before
                             }
                             // An earlier handshake on this slot that never handed over.
-                            if before is .Some(stale) { release_place(places, stale.token) }
+                            if before is .Some(stale) { Listeners.release(stale.token) }
                             (101, accept.clone())
                         }
                     }
@@ -8080,7 +8122,7 @@ layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlac
                 }
             } {
                 .Opened(stream) => {
-                    if !Streams.room() || !take_place(places, stream.user, most, per_user) { .Some(503) } else {
+                    if !Streams.room() || !Listeners.take(stream.user, most, per_user) { .Some(503) } else {
                         Streams.add(move stream)
                         .None
                     }
@@ -8104,7 +8146,7 @@ layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlac
         if shaken.who.id != meta.conn_id { return .Some(move detached) }
         let (_, fd, early) = http.DetachedConn.into_raw(move detached)
         let arrival = Arrival { fd, early, who: shaken.who.clone(), token: shaken.token }
-        arrivals.with { mut held => held.push(arrival.clone()) }
+        Listeners.arrive(move arrival)
         .None
     }
 
@@ -32164,21 +32206,19 @@ pub fn serve_broadcasting(options: ServerOptions, config: SessionConfig, move si
     defer std.sys.Net.close(move listener) ?? ()
     let stop = std.sync.Atomic.new<bool>(false)
     let failed = std.sync.Atomic.new<bool>(false)
-    let places = std.sync.Mutex.new(StreamPlaces {})
     std.sys.Stdio.eprintln("serving on http://localhost:${options.port} with ${options.threads} thread(s), broadcasting")
     // WebSockets are handed from the serving threads to one of their own.
-    let arrivals = std.sync.Mutex.new(Vec.new<Arrival>())
-    scope {
-        let sockets = fork { socket_thread(arrivals, places, stop, failed, socket_secret(config)) }
-        provide { PasswordGate(options.password_hashes, password_places(options.password_hashes, options.threads), config_clients(config)) } {
-            provide { RequestLog(options.log_requests, options.log, true) } {
-                broadcast_threads(listener, options, config, 0, stop, failed, places, arrivals, watcher)
+    provide { Listeners.Shared } {
+        scope {
+            let sockets = fork { socket_thread(stop, failed, socket_secret(config)) }
+            provide { PasswordGate(options.password_hashes, password_places(options.password_hashes, options.threads), config_clients(config)) } {
+                provide { RequestLog(options.log_requests, options.log, true) } {
+                    broadcast_threads(listener, options, config, 0, stop, failed, watcher)
+                }
             }
+            std.tasks.Task.join_ok(move sockets)
         }
-        std.tasks.Task.join_ok(move sockets)
     }
-    let _ = std.sync.Mutex.into_inner(move arrivals)
-    let _ = std.sync.Mutex.into_inner(move places)
     std.sys.Signals.close(move watcher) ?? ()
     std.sys.Stdio.eprintln("stopped")
     check_threads(failed)?
@@ -32193,26 +32233,26 @@ fn config_clients(config: SessionConfig) -> Clients {
 /// The streams and WebSockets that may be open at once.
 fn most_listeners(options: ServerOptions) -> u64 { std.num.min(options.broadcast_connections, std.num.max(options.max_connections / 2, 1)) }
 
-fn broadcast_threads(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, started: u64, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, arrivals: std.sync.Mutex<Vec<Arrival>>, watcher: std.sys.SignalWatcher) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+fn broadcast_threads(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, started: u64, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, watcher: std.sys.SignalWatcher) needs { http.App, Listeners, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
     if started >= options.threads {
         wait_for_stop(stop, failed, watcher)
         return
     }
     scope {
-        let thread = fork { broadcast_thread(listener, options, config, stop, failed, places, arrivals) }
-        broadcast_threads(listener, options, config, started + 1, stop, failed, places, arrivals, watcher)
+        let thread = fork { broadcast_thread(listener, options, config, stop, failed) }
+        broadcast_threads(listener, options, config, started + 1, stop, failed, watcher)
         std.tasks.Task.join_ok(move thread)
     }
 }
 
-fn broadcast_thread(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, places: std.sync.Mutex<StreamPlaces>, arrivals: std.sync.Mutex<Vec<Arrival>>) needs { http.App, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+fn broadcast_thread(listener: std.os.Fd, options: ServerOptions, config: SessionConfig, stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>) needs { http.App, Listeners, Channels, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
     let most = most_listeners(options)
     // Never all of a thread's connections: it would stop accepting requests.
     let here = std.num.min(most, std.num.max(options.per_thread() / 2, 1))
     try {
         provide {
-            Streams.Here(places, here),
-            Broadcasting(config, places, arrivals, most, options.broadcast_per_user, options),
+            Streams.Here(here),
+            Broadcasting(config, most, options.broadcast_per_user, options),
             BroadcastTicks(stop),
             http.SseHub.Memory(http.SseHubConfig {}),
             http.WorkerLane.None,

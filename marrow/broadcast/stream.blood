@@ -124,6 +124,48 @@ fn free_place(places: std.sync.Mutex<StreamPlaces>, user: i64) {
     }
 }
 
+/// The places, and the WebSockets waiting for their thread, which every thread
+/// uses. A service holds them because Blood 0.0.28 refuses a layer that borrows
+/// a lock from another thread as soon as a service it can call forks, as
+/// `http.Client.Live` does: `blood check` passes and `blood build` says
+/// `worker_violation`.
+shareable service Listeners {
+    fn take(user: i64, most: u64, per_user: u64) -> bool
+    fn reserve(user: i64, most: u64, per_user: u64, now_ms: u64) -> Option<u64>
+    fn claim(token: u64) -> bool
+    fn release(token: u64)
+    fn free(user: i64)
+    fn expire(now_ms: u64)
+    /// Hands a connection to the thread of the WebSockets.
+    fn arrive(move arrival: Arrival)
+    /// The connections handed over since the last call.
+    fn arrivals() -> Vec<Arrival>
+}
+
+layer Listeners.Shared: Listeners {
+    let places: std.sync.Mutex<StreamPlaces> = std.sync.Mutex.new(StreamPlaces {})
+    let waiting: std.sync.Mutex<Vec<Arrival>> = std.sync.Mutex.new(Vec.new<Arrival>())
+
+    fn take(user: i64, most: u64, per_user: u64) -> bool { take_place(places, user, most, per_user) }
+
+    fn reserve(user: i64, most: u64, per_user: u64, now_ms: u64) -> Option<u64> { reserve_place(places, user, most, per_user, now_ms) }
+
+    fn claim(token: u64) -> bool { claim_place(places, token) }
+
+    fn release(token: u64) { release_place(places, token) }
+
+    fn free(user: i64) { free_place(places, user) }
+
+    fn expire(now_ms: u64) { expire_places(places, now_ms) }
+
+    fn arrive(move arrival: Arrival) {
+        let kept = arrival
+        waiting.with { mut held => held.push(move kept) }
+    }
+
+    fn arrivals() -> Vec<Arrival> { waiting.with { mut held => std.mem.replace(mut held, Vec.new<Arrival>()) } }
+}
+
 /// One open stream.
 struct Listening {
     id: http.ConnId
@@ -335,7 +377,7 @@ struct ThreadStreams {
     cursor: BroadcastCursor = BroadcastCursor {}
 }
 
-layer Streams.Here(places: view std.sync.Mutex<StreamPlaces>, most: u64): Streams needs { sql.Db, Channels, std.sys.Clock, std.sys.Stdio } {
+layer Streams.Here(most: u64): Streams needs { Listeners, sql.Db, Channels, std.sys.Clock, std.sys.Stdio } {
     let held: std.sync.Mutex<ThreadStreams> = std.sync.Mutex.new(ThreadStreams {})
 
     fn room() -> bool { held.with { t => t.open.len() < most } }
@@ -359,7 +401,7 @@ layer Streams.Here(places: view std.sync.Mutex<StreamPlaces>, most: u64): Stream
             t.open = kept
             user
         }
-        if gone is .Some(user) { free_place(places, user) }
+        if gone is .Some(user) { Listeners.free(user) }
     }
 
     fn due(now_ms: u64) -> Vec<StreamSend> {
@@ -385,7 +427,7 @@ struct Shaken {
 /// WebSocket handshake and authorization answered for socket.blood. It logs the
 /// request when `options` says to, with the status sent: `RequestLog` below it
 /// saw only the mark.
-layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlaces>, arrivals: view std.sync.Mutex<Vec<Arrival>>, most: u64, per_user: u64, options: ServerOptions): http.Exchange needs { http.App, Streams, Channels, sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+layer Broadcasting(config: SessionConfig, most: u64, per_user: u64, options: ServerOptions): http.Exchange needs { http.App, Listeners, Streams, Channels, sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     /// Handshakes answered but not yet handed over, by connection slot.
     let pending: std.sync.Mutex<Map<u32, Shaken>> = std.sync.Mutex.new(Map.new<u32, Shaken>())
     let flights: FileFlights = FileFlights.new()
@@ -420,7 +462,7 @@ layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlac
             if options.log_requests { log_request(options.log, id, method, path, signed.status, started, "") }
             return http.Outcome.Reply(signed.with_header(REQUEST_ID, id))
         }
-        expire_places(places, std.sys.Clock.now() / 1_000_000)
+        Listeners.expire(std.sys.Clock.now() / 1_000_000)
         if socket {
             let shake = try { socket_handshake(meta.conn_id, req, path, config)? } catch {
                 e => {
@@ -433,7 +475,7 @@ layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlac
                 .Accepted { accept, who } => {
                     // The place is taken now, so that handshakes cannot
                     // outrun the socket thread.
-                    match reserve_place(places, who.user, most, per_user, std.sys.Clock.now() / 1_000_000) {
+                    match Listeners.reserve(who.user, most, per_user, std.sys.Clock.now() / 1_000_000) {
                         .None => (503, "")
                         .Some(token) => {
                             let kept = Shaken { who: who.clone(), token }
@@ -443,7 +485,7 @@ layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlac
                                 before
                             }
                             // An earlier handshake on this slot that never handed over.
-                            if before is .Some(stale) { release_place(places, stale.token) }
+                            if before is .Some(stale) { Listeners.release(stale.token) }
                             (101, accept.clone())
                         }
                     }
@@ -467,7 +509,7 @@ layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlac
                 }
             } {
                 .Opened(stream) => {
-                    if !Streams.room() || !take_place(places, stream.user, most, per_user) { .Some(503) } else {
+                    if !Streams.room() || !Listeners.take(stream.user, most, per_user) { .Some(503) } else {
                         Streams.add(move stream)
                         .None
                     }
@@ -491,7 +533,7 @@ layer Broadcasting(config: SessionConfig, places: view std.sync.Mutex<StreamPlac
         if shaken.who.id != meta.conn_id { return .Some(move detached) }
         let (_, fd, early) = http.DetachedConn.into_raw(move detached)
         let arrival = Arrival { fd, early, who: shaken.who.clone(), token: shaken.token }
-        arrivals.with { mut held => held.push(arrival.clone()) }
+        Listeners.arrive(move arrival)
         .None
     }
 

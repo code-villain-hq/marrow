@@ -728,8 +728,6 @@ pub layer App.Channels: marrow.Channels needs { sql.Db } {
 
 3. In `serve_app` in `main.blood`, call `provide { App.Channels } { marrow.serve_broadcasting(options, config, .Some(signals))? }` instead of the `marrow.serve_ticking` line (`bootstrap.ticks()` then never runs). An app with public channels only provides `marrow.Channels.Refuse`.
 
-   **The web app of a broadcasting app cannot call other services.** Blood (0.0.28) refuses to build `serve_broadcasting` for an app that needs `http.Client`: `blood check` passes, then `blood build` says `worker_violation ... http.compile_exchange`. So in the same step delete `http.Client, ` from the `needs` lists in `app.blood`, `routes/` and `events/listeners.blood`, and from any handler of yours. Make outgoing calls from queued jobs instead: `jobs/handle.blood` and console commands keep `http.Client`, and a job can `marrow.broadcast` the answer to the page. A listener that calls a service must be queued. `examples/check-broadcast.sh` builds a new app set up this way.
-
 Send with `marrow.broadcast("news", "posted", json)?` or `marrow.broadcast_private("orders.7", "shipped", json)?`, from a handler or a queued job. Inside a transaction it is sent only if the transaction commits. Listen in the page:
 
 ```js
