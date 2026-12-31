@@ -573,3 +573,7 @@ A `marrow.listener` now waits for the transaction around the dispatch to commit,
 - In `marrow.transaction`: copy `dispatch_in` and `run_held` from `starter/events/listeners.blood`, call `events.dispatch_in(mut work, event)`, and give the payloads named `marrow.LISTENER_JOB` to `events.run_held` in the transaction's last closure. A closure that leaves them out runs nothing for them, so check every transaction that dispatches.
 - In `sql.tx_write`: dispatch after it returns.
 - To keep the old behaviour: name the listener with `marrow.at_dispatch_listener`.
+
+## A new app's `.gitignore`
+
+- **`.gitignore` left part of Marrow out of the repository.** Its line `storage/` also matched `vendor/marrow/storage/`, so a fresh clone did not build. Change it to `/storage/`, then `git add vendor/marrow/storage` and commit.
