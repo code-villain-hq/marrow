@@ -574,6 +574,7 @@ A `marrow.listener` now waits for the transaction around the dispatch to commit,
 - In `sql.tx_write`: dispatch after it returns.
 - To keep the old behaviour: name the listener with `marrow.at_dispatch_listener`.
 
-## A new app's `.gitignore`
+## Files to check after `require_sign_in`, and `.gitignore`
 
 - **`.gitignore` left part of Marrow out of the repository.** Its line `storage/` also matched `vendor/marrow/storage/`, so a fresh clone did not build. Change it to `/storage/`, then `git add vendor/marrow/storage` and commit.
+- **A closed app's public pages were written for the proxy.** With `require_sign_in`, `marrow build` put fixed pages in `dist/static/` although guests may not open them, and a proxy serving that folder handed them to anyone. Copy in the newer `vendor/marrow/` and build again, which removes those files.
