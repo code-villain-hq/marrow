@@ -6,6 +6,15 @@ Blood is pre-alpha and its cryptography is unaudited. Read [PARITY.md](PARITY.md
 
 Build with Blood 0.0.28, on the same operating system and CPU type as the server (cross-building has not been tried).
 
+Linux needs Clang 16 or newer and its linker, `lld`, on the build machine; the server needs neither. Check `clang --version`: on Debian 12 (bookworm) `apt install clang` gives version 14, which is too old. There, install `clang-19 lld-19` and put them first on the path:
+
+```bash
+apt install clang-19 lld-19
+export PATH="/usr/lib/llvm-19/bin:$PATH"
+```
+
+A release build made this way on Debian 12 arm64 has been run; x86-64 has not been tried. Build on the server's distribution or an older one, as the binary uses its C library.
+
 In the app's folder:
 
 ```bash
@@ -50,7 +59,7 @@ The server listens on localhost only. Put a reverse proxy that terminates HTTPS 
 - Allow memory for sign-ins: each password being checked takes about 64 MiB (less if you lower `ARGON_MEMORY`), and it is not all given back. At most `PASSWORD_HASHES` requests with a password are handled at once, by default one per CPU and at most 8, so allow up to about 600 MB. A few more wait; the rest are answered 503. Without `APP_TRUST_PROXY=true` one client can fill these places and shut out every sign-in from a browser that has not signed in before; set it, and limit connections and requests per address in the proxy. The places kept for returning browsers do not hold against someone who registers a few accounts of their own: behind the proxy they also need several addresses (see [Serving](README.md#serving)), without it they do not. Limit registrations in the proxy too. On a small server lower `PASSWORD_HASHES` first: it costs sign-ins per second, not strength.
 - One serving process uses several CPUs through its threads; there is no need to start several. This has been measured on macOS only.
 - `./app queue:work` delivers queued mail and jobs. Keep it running with your process supervisor, set to restart it when it exits. On SIGTERM it finishes the job in hand first, so give the supervisor's stop timeout more than your longest job (systemd: `TimeoutStopSec`). After deploying a new build run `./app queue:restart`: each worker stops after its job and the supervisor starts the new one (systemd: `Restart=always`).
-- Cron, once a minute: `* * * * * cd /path/to/app && ./app schedule:run`
+- Cron, once a minute: `* * * * * cd /path/to/app && ./app schedule:run`. Without cron, keep `./app schedule:work` running under the supervisor instead, one of them for the app.
 - Failed jobs and expired cache entries stay until removed, and the new app's schedule does neither. Add daily cron lines (or scheduled tasks): `cd /path/to/app && ./app queue:prune-failed --hours=168` and `cd /path/to/app && ./app cache:prune`; if you use batches, also `./app queue:prune-batches`.
 - With `APP_URL` set, a health check must send that host, or `/up` answers 400: `curl -fsS -H 'Host: example.com' http://127.0.0.1:3000/up`.
 - `./app user:admin you@example.com` makes the first administrator, after you register.
@@ -58,6 +67,16 @@ The server listens on localhost only. Put a reverse proxy that terminates HTTPS 
 ### If it panics
 
 A panic in a request handler, or in a job the server's own worker runs, ends the server (exit status 101) and drops every open connection; Blood cannot catch it. Overflowing integer arithmetic, division by zero, an index out of bounds, a bad string slice and a false `assert` all panic (see [Logging](README.md#logging)). Use typed errors and checked access in handlers, and have a supervisor restart the server and the workers. Until it is back the proxy answers 502. `queue:work` ends the same way, and its jobs are taken again once their reservations lapse.
+
+### Containers
+
+Tried with a Docker-compatible runtime on arm64, on Debian 12, with a small test proxy; not with Compose, Kubernetes or nginx.
+
+- The app listens on `127.0.0.1` inside its container, so publishing its port (`-p 3000:3000`) reaches nothing. Give the proxy and the app one network namespace: publish the proxy's port and start the others with `--network container:<proxy>` (Compose: `network_mode: "service:proxy"`; Kubernetes: containers of one pod). When the proxy's container is restarted or replaced, restart those that joined it.
+- Run `./app`, `./app queue:work` and `./app schedule:work` as three containers with a restart policy, sharing the folder as a volume. Commands run in any of them: `docker exec <app> ./app migrate:status`.
+- Start them with `--init` (Compose: `init: true`). Without it the program is process 1, which ignores signals it does not handle, such as a `kill -9` from inside the container.
+- A SQLite database, `storage/` and `.env`, if you use one, must be on the volume, or they go with the container.
+- Give the worker a stop timeout longer than your longest job (`--stop-timeout`).
 
 ### systemd
 
