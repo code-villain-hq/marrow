@@ -1745,9 +1745,16 @@ fn run_job(job: marrow.Job) needs { sql.Db, http.Client, marrow.Connections, std
 body { max-width: 60rem; }
 */
 "## },
-        File { path: "public/marrow.js", text: r##"// Fetches the lazy parts of a page: see marrow.lazy. Without this script each
-// keeps its fallback. Nothing here is trusted by the server.
+        File { path: "public/marrow.js", text: r##"// Marrow's page script: it fetches the lazy parts of a page (marrow.lazy) and,
+// with `r.instant_navigation()`, swaps pages in for links and forms. Without it
+// lazy parts keep their fallback and every link and form works as usual.
+// Nothing here is trusted by the server.
 (() => {
+  if (window.marrowLoaded) return;
+  window.marrowLoaded = true;
+
+  // --- Lazy parts -------------------------------------------------------------
+
   const places = () => Array.from(document.querySelectorAll('[data-part]'));
   const signedIn = () => document.cookie.split('; ').includes('marrow_signed_in=1');
   const fallbacks = new WeakMap();
@@ -1765,6 +1772,7 @@ body { max-width: 60rem; }
 
   async function load() {
     const mine = ++round;
+    for (const place of places()) if (!fallbacks.has(place)) fallbacks.set(place, place.innerHTML);
     // One at a time: a guest's first part makes the session the next one uses.
     for (const place of places()) {
       const url = place.dataset.part;
@@ -1786,26 +1794,6 @@ body { max-width: 60rem; }
     }
   }
 
-  // A link to one of the pages the server listed is fetched as soon as it is
-  // pointed at. They are public pages: fetching one changes nothing.
-  const listed = document.querySelector('meta[name="marrow-prefetch"]')?.content.split(' ') ?? [];
-  const fetched = new Set();
-  function ahead(event) {
-    const link = event.target.closest?.('a[href]');
-    const path = link?.getAttribute('href');
-    if (!path || !listed.includes(path) || fetched.has(path)) return;
-    fetched.add(path);
-    const hint = document.createElement('link');
-    hint.rel = 'prefetch';
-    hint.href = path;
-    document.head.append(hint);
-  }
-  addEventListener('pointerover', ahead, { passive: true });
-  addEventListener('touchstart', ahead, { passive: true });
-
-  for (const place of places()) fallbacks.set(place, place.innerHTML);
-  load();
-
   // Back from the browser's memory, perhaps after signing out: start again.
   addEventListener('pageshow', event => {
     if (!event.persisted) return;
@@ -1813,6 +1801,434 @@ body { max-width: 60rem; }
     for (const place of places()) place.innerHTML = fallbacks.get(place) ?? '';
     load();
   });
+
+  const needs = root => root.querySelector('meta[name="marrow-navigate"]')?.content;
+
+  // --- Without instant navigation ---------------------------------------------
+
+  if (needs(document) === undefined) {
+    // A link to one of the public pages the server listed is fetched as soon
+    // as it is pointed at.
+    const listed = document.querySelector('meta[name="marrow-prefetch"]')?.content.split(' ') ?? [];
+    const fetched = new Set();
+    const ahead = event => {
+      const path = event.target.closest?.('a[href]')?.getAttribute('href');
+      if (!path || !listed.includes(path) || fetched.has(path)) return;
+      fetched.add(path);
+      const hint = document.createElement('link');
+      hint.rel = 'prefetch';
+      hint.href = path;
+      document.head.append(hint);
+    };
+    addEventListener('pointerover', ahead, { passive: true });
+    addEventListener('touchstart', ahead, { passive: true });
+    load();
+    return;
+  }
+
+  // --- Fetching ahead ---------------------------------------------------------
+
+  // Pages fetched ahead are held here only, for a few seconds, and are dropped
+  // by any write, in this tab or another.
+  const FRESH_MS = 10000;
+  const ahead = new Map();
+  const forget = () => ahead.clear();
+  const wrote = () => {
+    forget();
+    try { localStorage.setItem('marrow:wrote', String(Date.now())); } catch { /* no storage */ }
+  };
+  addEventListener('storage', event => { if (event.key === 'marrow:wrote') forget(); });
+  addEventListener('submit', forget, true);
+
+  const reads = method => ['GET', 'HEAD', 'OPTIONS'].includes(String(method || 'GET').toUpperCase());
+  const plainFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    if (reads(init?.method ?? input?.method)) return plainFetch(input, init);
+    wrote();
+    return plainFetch(input, init).finally(wrote);
+  };
+  const open = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (method, ...rest) {
+    if (!reads(method)) {
+      wrote();
+      this.addEventListener('loadend', wrote);
+    }
+    return open.call(this, method, ...rest);
+  };
+
+  async function ask(url, init = {}, early = false) {
+    const headers = { Accept: 'text/html,application/xhtml+xml', 'Marrow-Navigate': needs(document) ?? '' };
+    if (early) headers['Marrow-Prefetch'] = '1';
+    const response = await plainFetch(url, { credentials: 'same-origin', ...init, headers });
+    const type = response.headers.get('content-type') || '';
+    const file = /^\s*attachment/i.test(response.headers.get('content-disposition') || '');
+    const markup = !file && type.startsWith('text/html') ? await response.text() : null;
+    return { response, markup, file, asked: url };
+  }
+
+  const key = url => url.pathname + url.search;
+  // The address of the page shown.
+  let shown = location.pathname + location.search;
+
+  function early(url) {
+    const at = key(url);
+    const held = ahead.get(at);
+    if (at === shown || (held && Date.now() - held.at < FRESH_MS) || navigator.connection?.saveData) return;
+    const stop = new AbortController();
+    const page = ask(url, { signal: stop.signal }, true).then(found => {
+      const { response, markup } = found;
+      // A redirect or a refusal is asked for again, when it is wanted.
+      if (markup !== null && response.status === 200 && !response.redirected) return found;
+      stop.abort();
+      return null;
+    }).catch(() => null);
+    ahead.set(at, { page, at: Date.now() });
+    if (ahead.size > 10) ahead.delete(ahead.keys().next().value);
+  }
+
+  async function takeEarly(url) {
+    const held = ahead.get(key(url));
+    ahead.delete(key(url));
+    return held && Date.now() - held.at < FRESH_MS ? held.page : null;
+  }
+
+  // The address of a link this script follows, or null for the browser's own.
+  function followed(link) {
+    if (!link || link.closest('[data-no-navigate]') || link.hasAttribute('download')) return null;
+    const target = link.getAttribute('target');
+    const href = link.getAttribute('href');
+    if ((target && target !== '_self') || typeof href !== 'string' || href.startsWith('#')) return null;
+    const url = new URL(href, document.baseURI);
+    if (url.origin !== location.origin) return null;
+    // A name with an extension is a file.
+    if (/\.[a-z0-9]{1,8}$/i.test(url.pathname)) return null;
+    return url;
+  }
+
+  // Signed links do something when opened, and are never fetched ahead.
+  const mayFetch = (link, url) => url && !link.closest('[data-no-prefetch]') &&
+    !url.searchParams.has('signature') && url.pathname !== '/logout';
+
+  let hover = 0;
+  const point = event => {
+    const link = event.target.closest?.('a[href]');
+    const url = link && followed(link);
+    clearTimeout(hover);
+    if (!mayFetch(link, url)) return;
+    // A pointer only passing over asks for nothing.
+    if (event.type === 'pointerover') hover = setTimeout(early, 65, url);
+    else early(url);
+  };
+  addEventListener('pointerover', point, { passive: true });
+  addEventListener('pointerout', () => clearTimeout(hover), { passive: true });
+  addEventListener('focusin', point);
+  addEventListener('touchstart', point, { passive: true });
+
+  // --- Showing a page ---------------------------------------------------------
+
+  const emit = (name, detail = {}, cancelable = false) =>
+    document.dispatchEvent(new CustomEvent(`marrow:${name}`, { detail, cancelable }));
+
+  let turn = 0;
+  let stopping = null;
+  const ran = new Set(Array.from(document.scripts, script => script.getAttribute('src')));
+  const own = new WeakSet(document.head.children);
+
+  // Says the new page's title to a screen reader.
+  const status = document.createElement('div');
+  status.setAttribute('role', 'status');
+  Object.assign(status.style, { position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap' });
+  document.body.append(status);
+
+  const bar = document.createElement('div');
+  bar.setAttribute('aria-hidden', 'true');
+  Object.assign(bar.style, { position: 'fixed', top: '0', left: '0', height: '2px', width: '0', background: '#3b82f6', zIndex: '2147483647', transition: 'width 8s cubic-bezier(.1,.8,.2,1)' });
+  let waiting = 0;
+  function busy(on) {
+    clearTimeout(waiting);
+    bar.remove();
+    bar.style.width = '0';
+    if (!on) return;
+    waiting = setTimeout(() => {
+      document.documentElement.append(bar);
+      bar.getBoundingClientRect();
+      bar.style.width = '90%';
+    }, 150);
+  }
+
+  // Loads the document itself. Going back, the address is already there.
+  function leave(url, how) {
+    if (how.back) location.reload();
+    else location.assign(url);
+  }
+
+  const savePlace = () => history.replaceState({ ...history.state, marrow: { x: scrollX, y: scrollY } }, '');
+  let saving = 0;
+  addEventListener('scroll', () => {
+    clearTimeout(saving);
+    saving = setTimeout(savePlace, 120);
+  }, { passive: true });
+  // The browser restores the scrolling of a document it loads itself.
+  addEventListener('pagehide', () => { history.scrollRestoration = 'auto'; });
+
+  // Whether the script or stylesheet of a new page is another version of one
+  // already here, as after a deploy.
+  function outdated(next) {
+    const versions = root => new Map(Array.from(root.querySelectorAll('link[rel="stylesheet"][href], script[src]'), tag => {
+      const url = new URL(tag.getAttribute('href') ?? tag.getAttribute('src'), location.href);
+      return [url.origin + url.pathname, url.search];
+    }));
+    const have = versions(document);
+    return Array.from(versions(next)).some(([path, version]) => version && have.get(path) && have.get(path) !== version);
+  }
+
+  // Adds what the new head has and this one lacks, waits for new stylesheets,
+  // and gives what takes the rest away.
+  async function headFor(next) {
+    const have = Array.from(document.head.children);
+    const loading = [];
+    const kept = new Set();
+    let after = null;
+    for (const wanted of Array.from(next.head.children)) {
+      if (wanted.tagName === 'SCRIPT' || wanted.tagName === 'NOSCRIPT') continue;
+      let tag = have.find(old => !kept.has(old) && old.outerHTML === wanted.outerHTML);
+      if (!tag) {
+        tag = document.importNode(wanted, true);
+        if (tag.matches('link[rel="stylesheet"]')) {
+          loading.push(new Promise(done => {
+            tag.onload = tag.onerror = done;
+            setTimeout(done, 3000);
+          }));
+        }
+        if (after) after.after(tag);
+        else document.head.prepend(tag);
+        own.add(tag);
+      }
+      kept.add(tag);
+      after = tag;
+    }
+    await Promise.all(loading);
+    // What scripts added to the head stays.
+    return () => {
+      for (const tag of have) if (own.has(tag) && !kept.has(tag) && tag.tagName !== 'SCRIPT') tag.remove();
+    };
+  }
+
+  // Scripts of a swapped page do not run by themselves. Those in the body run
+  // on every visit, unless marked data-navigate-once; those in the head once.
+  function run(script, inHead) {
+    const type = (script.getAttribute('type') || '').toLowerCase();
+    if (type && type !== 'module' && type !== 'text/javascript') return;
+    const src = script.getAttribute('src');
+    if (src !== null) {
+      const once = inHead || script.hasAttribute('data-navigate-once') || src.split('?')[0] === '/marrow.js';
+      if (once && ran.has(src)) return;
+      ran.add(src);
+    }
+    const again = document.createElement('script');
+    for (const { name, value } of script.attributes) again.setAttribute(name, value);
+    again.async = false;
+    again.textContent = script.textContent;
+    if (inHead) document.head.append(again);
+    else script.replaceWith(again);
+  }
+
+  async function show(next, mine) {
+    const dropOld = await headFor(next);
+    if (mine !== turn) return false;
+    emit('navigating');
+    dropOld();
+    for (const name of ['lang', 'dir']) {
+      const value = next.documentElement.getAttribute(name);
+      if (value === null) document.documentElement.removeAttribute(name);
+      else document.documentElement.setAttribute(name, value);
+    }
+    next.body.querySelectorAll('noscript').forEach(tag => tag.remove());
+    const scripts = Array.from(next.body.querySelectorAll('script'));
+    document.body.replaceWith(document.adoptNode(next.body));
+    for (const script of next.head.querySelectorAll('script[src]')) run(script, true);
+    for (const script of scripts) run(script, false);
+    document.body.append(status);
+    return true;
+  }
+
+  function settle(url, how) {
+    const body = document.body;
+    const focus = body.querySelector('[autofocus]') || (how.sent && body.querySelector('[aria-invalid="true"]')) ||
+      body.querySelector('main') || body.querySelector('h1') || body;
+    if (!focus.matches('a[href], button, input, select, textarea, [tabindex]')) focus.setAttribute('tabindex', '-1');
+    focus.focus({ preventScroll: true });
+    const anchor = url.hash && document.getElementById(decodeURIComponent(url.hash.slice(1)));
+    if (how.place) scrollTo({ left: how.place.x, top: how.place.y, behavior: 'instant' });
+    else if (anchor) anchor.scrollIntoView({ behavior: 'instant' });
+    else scrollTo({ left: 0, top: 0, behavior: 'instant' });
+    status.textContent = '';
+    setTimeout(() => { status.textContent = document.title; }, 100);
+  }
+
+  // Does with an answer what the browser would. `how.sent` is a form's post,
+  // which is never sent a second time.
+  async function answer(found, how, mine) {
+    const { response, markup, file, asked } = found;
+    const elsewhere = response.headers.get('marrow-location');
+    if (elsewhere) return location.assign(elsewhere);
+    const url = new URL(response.url || asked, location.href);
+    if (!response.redirected) url.hash = new URL(asked, location.href).hash;
+    if (response.headers.get('marrow-reload')) return leave(url, how);
+    if (response.status === 204) return;
+    // Whether asking for `url` again does no harm.
+    const again = !how.sent || response.redirected;
+    if (file) {
+      if (!how.sent) return leave(url, how);
+      const name = /filename="?([^";]+)/i.exec(response.headers.get('content-disposition'))?.[1];
+      const save = document.createElement('a');
+      save.href = URL.createObjectURL(await response.blob());
+      save.download = name || '';
+      save.click();
+      setTimeout(() => URL.revokeObjectURL(save.href), 60000);
+      return;
+    }
+    if (markup === null) {
+      if (again) return leave(url, how);
+      const text = document.createElement('pre');
+      text.textContent = await response.text();
+      document.body.replaceChildren(text);
+      return;
+    }
+    const next = new DOMParser().parseFromString(markup, 'text/html');
+    const islands = next.querySelector('link[data-island-module]') || document.querySelector('link[data-island-module]');
+    // What a swap cannot do, a new document does.
+    if (again && (needs(next) !== needs(document) || outdated(next) || (islands && !window.marrowIslands))) {
+      return leave(url, how);
+    }
+    savePlace();
+    if (!await show(next, mine)) return;
+    // A page a post was answered with keeps the address of the form's page.
+    if (again) {
+      history.scrollRestoration = 'manual';
+      if (!how.back) history[key(url) === shown ? 'replaceState' : 'pushState']({ marrow: { x: 0, y: 0 } }, '', url);
+      // Going back was redirected, as after signing out.
+      else if (response.redirected) history.replaceState(history.state, '', url);
+      shown = key(url);
+    }
+    settle(url, how);
+    load();
+    emit('navigated', { url: url.href });
+  }
+
+  async function visit(address, how = {}) {
+    const url = new URL(address, document.baseURI);
+    if (url.origin !== location.origin) return location.assign(url);
+    if (!emit('navigate', { url: url.href }, true)) return;
+    const mine = ++turn;
+    stopping?.abort();
+    stopping = new AbortController();
+    clearTimeout(hover);
+    busy(true);
+    try {
+      let found = how.back ? null : await takeEarly(url);
+      if (!found) found = await ask(url, { signal: stopping.signal });
+      if (mine !== turn) return;
+      found.asked = url;
+      await answer(found, how, mine);
+    } catch (error) {
+      if (mine !== turn) return;
+      console.error(error);
+      leave(url, how);
+    } finally {
+      if (mine === turn) busy(false);
+    }
+  }
+
+  addEventListener('click', event => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const link = event.target.closest?.('a[href]');
+    if (!link || link.isContentEditable) return;
+    const url = followed(link);
+    // A link to a place on this page scrolls, as always.
+    if (!url || (url.hash && key(url) === shown)) return;
+    event.preventDefault();
+    savePlace();
+    visit(url);
+  });
+
+  addEventListener('popstate', event => {
+    const here = location.pathname + location.search;
+    const place = event.state?.marrow;
+    if (here === shown) {
+      if (place) scrollTo({ left: place.x, top: place.y, behavior: 'instant' });
+      return;
+    }
+    // Asked for again, so nothing from before a sign-out is shown.
+    visit(location.href, { back: true, place });
+  });
+
+  // --- Forms ------------------------------------------------------------------
+
+  // The fields as a browser posts them: line breaks as CRLF, a file by name.
+  function fields(data) {
+    const query = new URLSearchParams();
+    for (const [name, value] of data) {
+      query.append(name, typeof value === 'string' ? value.replace(/\r?\n/g, '\r\n') : value.name);
+    }
+    return query;
+  }
+
+  async function post(form, button, url, body) {
+    if (form.getAttribute('aria-busy') === 'true') return;
+    const mine = ++turn;
+    stopping?.abort();
+    form.setAttribute('aria-busy', 'true');
+    form.querySelectorAll('[data-marrow-failed]').forEach(note => note.remove());
+    const held = button && !button.disabled;
+    if (held) button.disabled = true;
+    busy(true);
+    wrote();
+    try {
+      const found = await ask(url, { method: 'POST', body });
+      wrote();
+      if (mine === turn) await answer(found, { sent: true }, mine);
+    } catch (error) {
+      console.error(error);
+      // Perhaps the server got it: sending again is for the visitor to choose.
+      if (mine !== turn || !emit('error', { url: url.href }, true)) return;
+      const note = document.createElement('p');
+      note.setAttribute('role', 'alert');
+      note.setAttribute('data-marrow-failed', '');
+      note.textContent = 'No answer from the server. Check whether it was saved before sending again.';
+      form.prepend(note);
+    } finally {
+      if (mine === turn) busy(false);
+      form.removeAttribute('aria-busy');
+      if (held) button.disabled = false;
+    }
+  }
+
+  // After the page's own handlers, which may have dealt with it.
+  addEventListener('submit', event => {
+    const form = event.target;
+    const button = event.submitter;
+    if (event.defaultPrevented || form.closest('[data-no-navigate]') || button?.closest('[data-no-navigate]')) return;
+    const attr = name => button?.getAttribute(`form${name}`) ?? form.getAttribute(name);
+    const method = (attr('method') || 'get').toLowerCase();
+    const target = attr('target');
+    if ((method !== 'get' && method !== 'post') || (target && target !== '_self')) return;
+    const url = new URL(attr('action') || location.href, document.baseURI);
+    if (url.origin !== location.origin) return;
+    const data = new FormData(form, button);
+    event.preventDefault();
+    if (method === 'get') {
+      url.search = fields(data).toString();
+      savePlace();
+      visit(url);
+    } else {
+      post(form, button, url, attr('enctype') === 'multipart/form-data' ? data : fields(data));
+    }
+  });
+
+  window.Marrow = { visit: url => visit(url), forget };
+  history.replaceState({ ...history.state, marrow: { x: scrollX, y: scrollY } }, '');
+  load();
 })();
 "## },
         File { path: "public/robots.txt", text: r##"User-agent: *
@@ -1927,6 +2343,9 @@ pub fn table() -> marrow.Routes {
     let r = marrow.Routes.new()
     r.get("home", "/", HOME)
     r.get("health", "/up", HEALTH)
+    // Links and forms swap pages in, and a page is fetched when its link is
+    // pointed at. Everything works without JavaScript too.
+    r.instant_navigation()
     // Sign-in for the whole app. Guests then get only sign-up, sign-in,
     // password reset, two-factor, what those pages load and the paths named:
     // r.require_sign_in(["/up"])
@@ -2295,10 +2714,8 @@ test "reading pages sets no cookie; only public ones may be kept" {
         assert home.header("Set-Cookie") is .None
         assert home.header("Cache-Control") is .Some(h) && h == "public, max-age=0, must-revalidate"
 
-        // While the home page links to it, the script may fetch it ahead.
-        if views.home.index().into_str().contains("href=\"/about\"") {
-            let _ = marrow.client().get("/").assert_see("name=\"marrow-prefetch\"", false)
-        }
+        // Pages are given the script that swaps them in and fetches them ahead.
+        let _ = marrow.client().get("/").assert_see("name=\"marrow-navigate\"", false)
 
         let about = marrow.call(.Get, "/about")
         assert about.status == 200
@@ -2322,6 +2739,14 @@ test "reading pages sets no cookie; only public ones may be kept" {
         assert marrow.body_text(menu).contains("Signed in as Ada.")
         assert menu.header("Cache-Control") is .Some(n) && n == "private, no-store"
         assert marrow.call(.Get, "/_account").header("Set-Cookie") is .None
+
+        // A fetch ahead leaves the visitor as they were: it sends no cookie.
+        let early = marrow.call(.Get, "/account", "${marrow.headers_after(mine)}marrow-prefetch: 1\r\n")
+        assert early.status == 200 && early.header("Set-Cookie") is .None
+        assert early.header("Cache-Control") is .Some(e) && e == "private, no-store"
+        // Nor is a page given ahead that would have to start a session.
+        let unasked = marrow.call(.Get, "/login", "marrow-prefetch: 1\r\n")
+        assert unasked.status == 204 && unasked.header("Set-Cookie") is .None
     }
 }
 
@@ -25240,6 +25665,8 @@ struct RequestState {
     /// The device cookie a sign-in of this request leaves, or empty.
     device: str = ""
     shared: Vec<Field> = []
+    /// What a fetch ahead found in the session; empty for any other request.
+    ahead: str = ""
 }
 
 fn request_state(config: SessionConfig) -> RequestState needs { std.sys.Random } fails { std.os.Errno } {
@@ -26529,6 +26956,7 @@ fn linked(text: str, tag: str) -> Vec<str> {
 /// and, for `marrow.js` to fetch when a link is pointed at, which of the pages
 /// this one links to are public ones.
 pub fn hinted(req: http.Request, r: Routes, move response: http.Response) -> http.Response {
+    if r.instant { response = navigable(req, response) }
     if response.status != 200 || !is_html(response) { return response }
     let (sheets, page) = match response.body {
         .Text(text) => page_hints(req, r, text)
@@ -26545,6 +26973,8 @@ pub fn hinted(req: http.Request, r: Routes, move response: http.Response) -> htt
 fn page_hints(req: http.Request, r: Routes, text: str) -> (Vec<str>, Option<str>) {
     let sheets = linked(text, "<link rel=\"stylesheet\" href=\"")
     let here = std.text.from_utf8_slice(req.path()) ?? ""
+    // With instant navigation the script fetches any page ahead itself.
+    if r.instant { return (sheets, .None) }
     let ahead: Vec<str> = []
     for path in linked(text, "<a href=\"") {
         if ahead.len() >= MAX_PREFETCH { break }
@@ -27359,6 +27789,94 @@ pub fn is_public(response: http.Response) -> bool {
 pub fn no_wider_cache(was_public: bool, move response: http.Response) -> http.Response {
     if was_public || !is_public(response) { return response }
     response.with_header("Cache-Control", "private, no-store")
+}
+"## },
+        File { path: "vendor/marrow/http/navigation.blood", text: r##"namespace marrow
+
+/// Pages that feel fast without a build step. `marrow.js` is put on every page:
+/// it fetches a page when its link is pointed at or focused, and swaps pages in
+/// for links and forms without loading the document again. Without JavaScript
+/// everything works as it did. Call it on the table itself, not on a group.
+pub fn Routes.instant_navigation(mut r: Routes) { r.instant = true }
+
+/// Whether `marrow.js` asks for this page to show in the place of another.
+fn is_navigation(req: http.Request) -> bool { req.header("marrow-navigate") is .Some(_) }
+
+/// Whether `marrow.js` asks for this page before anyone does.
+fn is_hover_fetch(req: http.Request) -> bool { req.header("marrow-prefetch") is .Some(_) }
+
+/// The answer to a fetch ahead that could not be given without changing what
+/// the visitor has: a message or typed input used up, a session or cookie made.
+/// The page is asked for again when it is wanted.
+fn not_ahead() -> http.Response {
+    http.Response.empty(204).with_header("Cache-Control", "private, no-store").with_header("Marrow-Prefetch", "refused")
+}
+
+/// `Session.save` for a fetch ahead, which must leave the visitor as it found
+/// them: no cookie is sent, and a page that needed one is not given.
+fn Session.kept_ahead(s: Session, move response: http.Response) -> http.Response {
+    if response.header("Set-Cookie") is .Some(_) || (std.json.encode(s.data) != s.request.ahead && s.worth_keeping(response)) {
+        return not_ahead()
+    }
+    if is_public(response) { response } else { response.with_header("Cache-Control", "private, no-store") }
+}
+
+/// Whether a fetch ahead would use up the message waiting for this visitor.
+fn message_waits(req: http.Request, config: SessionConfig) -> bool needs { std.sys.Clock } {
+    if !is_hover_fetch(req) || !has_identity(req) { return false }
+    match Session.load(req, config, std.sys.Clock.wall().ns / 1_000_000_000) {
+        .Some(found) => found.waiting()
+        .None => false
+    }
+}
+
+/// What a page needs of the document showing it. A document keeps the content
+/// security policy it was loaded with, so one whose page needs another is
+/// loaded anew.
+fn page_needs(response: http.Response, text: str) -> str {
+    let policy = response.header("Content-Security-Policy") ?? ""
+    let islands = if text.contains("<div data-island=\"") { "islands" } else { "" }
+    fingerprint(std.bytes.of_str("$policy|$islands").view_of())
+}
+
+/// Whether a redirect leaves this site, which a script's request cannot follow.
+fn leaves_site(req: http.Request, location: str) -> bool {
+    let after = if location.starts_with("//") {
+        2u64
+    } else if location.starts_with("https://") {
+        8u64
+    } else if location.starts_with("http://") {
+        7u64
+    } else {
+        return false
+    }
+    let rest: view str = location[after..]
+    let host = req.header("host") ?? ""
+    let other = rest.to_owned()
+    !(other == host || other.starts_with("$host/") || other.starts_with("$host?"))
+}
+
+/// What instant navigation does to a response: a redirect to another site is
+/// named for the script to go to, and a page gets the script. A page that needs
+/// a new document is not sent to be swapped in, and nothing is used up for it.
+fn navigable(req: http.Request, move response: http.Response) -> http.Response {
+    if response.status >= 300 && response.status < 400 {
+        let location = response.header("Location") ?? ""
+        if !is_navigation(req) || !leaves_site(req, location) { return response }
+        response.status = 204
+        return without_header(response, "location:").with_header("Marrow-Location", location).with_header("Cache-Control", "private, no-store")
+    }
+    if response.status == 304 || !is_html(response) { return response }
+    let text = std.text.from_utf8_slice(response.body.as_bytes()) ?? ""
+    if !text.contains("</head>") || text.contains("<meta name=\"marrow-navigate\"") { return response }
+    let needs_of_page = page_needs(response, text)
+    let shown = req.header("marrow-navigate") ?? ""
+    if req.method() == .Get && !shown.is_empty() && shown != needs_of_page {
+        return without_header(http.Response.empty(204), "set-cookie:").with_header("Marrow-Reload", "1").with_header("Cache-Control", "private, no-store")
+    }
+    let script = if text.contains("<script src=\"/marrow.js") { "" } else { "<script src=\"/marrow.js\" defer></script>\n" }
+    response.body = .Text(text.replace("</head>", "<meta name=\"marrow-navigate\" content=\"$needs_of_page\">\n$script</head>"))
+    response
 }
 "## },
         File { path: "vendor/marrow/http/pagination.blood", text: r##"namespace marrow
@@ -28707,7 +29225,7 @@ fn personal_response(req: http.Request, table: Routes, visit: Visit, cache: Page
     let bare = req.header("marrow-part") is .Some(_)
     // Another site can make a browser ask for this address, but cannot set the
     // header: that must not use up what a form was sent.
-    let ahead = is_prefetch(req) || (!bare && (req.header("sec-fetch-dest") ?? "document") != "document")
+    let ahead = is_prefetch(req) || (!bare && !is_navigation(req) && (req.header("sec-fetch-dest") ?? "document") != "document")
     let viewer = viewer_for(mut session, user, table.form_of(visit.route), ahead)
     let .Some(shown) = Pages.personal(visit, viewer)? else { return not_found() }
     let response = if bare {
@@ -28730,7 +29248,7 @@ pub fn has_identity(req: http.Request) -> bool {
 /// Whether the browser is fetching ahead, before anyone asked to see the page.
 pub fn is_prefetch(req: http.Request) -> bool {
     let purpose = req.header("sec-purpose") ?? req.header("purpose") ?? ""
-    purpose.starts_with("prefetch")
+    purpose.starts_with("prefetch") || is_hover_fetch(req)
 }
 
 /// Whether an `If-None-Match` list names `tag`. Weak and strong forms match,
@@ -28760,6 +29278,7 @@ fn public_tag(body: [u8], asset_url: str) -> str {
 /// it too, unless the response has to be their own: then it is the same shared
 /// part under their menu and message, `private, no-store`.
 pub fn public_response(req: http.Request, table: Routes, visit: Visit, cache: PageCache, config: SessionConfig, framing: Option<fn(Frame) -> html.Html> = .None) -> http.Response needs { Pages, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    if message_waits(req, config) { return not_ahead() }
     let policy = table.policy(visit.route)
     if policy.kind == .PersonalPart { return personal_response(req, table, visit, cache, config, framing)? }
     let page = match cache.fetch(visit, policy)? {
@@ -30705,6 +31224,8 @@ pub struct Routes {
     pub groups: Vec<(str, Vec<str>)> = []
     /// Set by `require_sign_in`: the paths a guest may open besides sign-in's.
     pub wall: Option<Vec<str>> = .None
+    /// Set by `instant_navigation`.
+    pub instant: bool = false
     /// The app's own middleware names, from `own_middleware`. Without them a
     /// name cannot be checked before a request asks for its route.
     pub own: Option<Vec<str>> = .None
@@ -31104,6 +31625,7 @@ pub fn Routes.group(mut r: Routes, path: str, name: str, middleware: [str], inne
     for one in inner.misnamed { r.misnamed.push((one.0.clone(), one.1.clone(), "$name${one.2}")) }
     for one in inner.groups { r.middleware_group(one.0, one.1.view_of()) }
     if inner.wall is .Some(_) { r.refused.push("require_sign_in belongs on the table itself, not on a group of it") }
+    if inner.instant { r.refused.push("instant_navigation belongs on the table itself, not on a group of it") }
     if inner.own is .Some(names) { r.own_middleware(names.view_of()) }
     // `/` and a closing `/` add nothing, and would double the pattern's own.
     let base = trim_slashes(path)
@@ -32885,6 +33407,9 @@ pub fn Session.open(req: http.Request, config: SessionConfig) -> Session needs {
     session.phrases = config.languages.pick(req, session.data.locale)
     session.local_debug = may_debug(req, config)
     session.request = request_state(config)?
+    // To see afterwards that a fetch ahead changed nothing. A new session is
+    // never the same: a page that shows its token cannot be given ahead.
+    if is_hover_fetch(req) { session.request.ahead = if session.stored { std.json.encode(session.data) } else { "new" } }
     session
 }
 
@@ -32926,7 +33451,10 @@ fn Session.signed_cookie(s: Session, config: SessionConfig) -> Option<str> {
 /// Adds the session cookie to a response, when there is something to keep: a
 /// visitor who only reads gets no cookie. Queued cookies are added either way.
 pub fn Session.save(s: Session, move response: http.Response, config: SessionConfig) -> http.Response needs { std.sys.Random } {
+    // `marrow.js` loads this page anew: what it would use up stays.
+    if response.header("Marrow-Reload") is .Some(_) { return response }
     let queued = s.with_queued(response, config)
+    if !s.request.ahead.is_empty() { return s.kept_ahead(queued) }
     if !s.worth_keeping(queued) { return queued }
     let saved = match s.cookie(config) {
         .Some(cookie) => s.with_signed_in_mark(queued.with_added_header("Set-Cookie", cookie), config)
@@ -33199,6 +33727,7 @@ pub fn Session.remember_page(mut s: Session, req: http.Request) {
 fn is_page_visit(req: http.Request) -> bool {
     if req.method() != .Get || wants_json(req) || is_prefetch(req) { return false }
     if (req.header("x-requested-with") ?? "") == "XMLHttpRequest" { return false }
+    if is_navigation(req) { return true }
     // Browsers say what a request is for, over HTTPS and on localhost.
     let dest = req.header("sec-fetch-dest") ?? ""
     if !dest.is_empty() { return dest == "document" || dest == "iframe" || dest == "frame" }
