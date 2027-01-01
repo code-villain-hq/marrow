@@ -14,6 +14,7 @@ printf 'APP_ENV=local\n' > .env    # only if there is no .env yet
 marrow key:generate                # once: stay signed in across restarts
 marrow migrate
 marrow db:seed                     # products, pictures and two accounts
+marrow products:fill               # optional: 50 made-up products more
 marrow dev                         # server and queue worker
 ```
 

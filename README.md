@@ -2595,7 +2595,7 @@ marrow make:resource post title:string body:text soft_deletes
 
 `delete` then sets `deleted_at` and keeps the row. A deleted record is gone from `find`, the list, search and counts, its own pages (404), parents' lists and counts, `post()` accessors and drop-downs of parents, pivot lists, and the cached public pages.
 
-- `models.Post.restore(id)` brings it back, running the `restoring` (may refuse) and `restored` hooks. `trashed()` and `find_trashed(id)` read deleted records, `force_delete(id)` removes the row. None has a route or page; add your own.
+- `models.Post.restore(id)` brings it back, running the `restoring` (may refuse) and `restored` hooks. `trashed()` and `find_trashed(id)` read deleted records, `force_delete(id)` removes the row. A resource that can delete also gets `POST /posts/{id}/restore` (`posts.restore`), for whoever may delete the record (`models.Post.restorable(id, user)`). No generated page lists deleted records or links to it; add your own, as `routes.url("posts.restore", ["$id"])` in a form with the CSRF field.
 - `models.Post.query()` leaves deleted rows out by itself; `.with_trashed()` and `.only_trashed()` bring them back. **`marrow.query("posts")` and your own SQL still see them.** This includes API routes you write. (`marrow.query("posts").without_trashed()` works too.)
 - Records that belong to a deleted one stay, without the link to it. The database's cascade happens only on `force_delete`.
 - A deleted record still holds its `:unique` values.
