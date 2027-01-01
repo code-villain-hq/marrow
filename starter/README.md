@@ -1,6 +1,6 @@
 # A Marrow app
 
-Needs Blood 0.0.28 (`blood toolchain install 0.0.28`). `workspace.blood` names it, so `blood` switches to it by itself; other versions may not build it.
+Needs Blood 0.0.30 (`blood toolchain install 0.0.30`). `workspace.blood` names it, so `blood` switches to it by itself; other versions may not build it.
 
 Run these in this folder:
 

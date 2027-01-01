@@ -15,13 +15,13 @@ A small Rails/Laravel-style web framework written in Blood. It is not at parity 
 
 ## Install
 
-Marrow needs Blood 0.0.28. Get `blood` from [its repository](https://github.com/anomalyco/blood), then:
+Marrow needs Blood 0.0.30. Get `blood` from [its repository](https://github.com/anomalyco/blood), then:
 
 ```bash
-blood toolchain install 0.0.28
+blood toolchain install 0.0.30
 ```
 
-Then build the `marrow` command once, from a clone of this repository (its `workspace.blood` selects 0.0.28):
+Then build the `marrow` command once, from a clone of this repository (its `workspace.blood` selects 0.0.30):
 
 ```bash
 blood build marrow_cli.main -o ~/.blood/bin/marrow
@@ -1683,7 +1683,7 @@ out.verbose("3 rows")        // only with -v
 
 - Options: `--days=7`, `--days 7`, `-d 7`, `-d7`; flags join as `-wx`; `tag=*` is read into a `Vec<str>` field. `-h` is always help.
 - `marrow.output` gives `line`, `info`, `success`, `warn`, `error` (shown even with `-q`), `verbose` (`-v`), `very_verbose` (`-vv`), `debug` (`-vvv`) and `paint`. `NO_COLOR`, `TERM=dumb`, `--ansi` and `--no-ansi` are honoured. It needs `std.sys.Env`.
-- Prompts: `ask`, `secret`, `confirm` and `choice` also read a line from a pipe. `multiline`, `multiselect`, `search` and `autocomplete` (Tab completes; needs `std.sys.Tty`) give their default at once when input is not a terminal. Menus are numbered; there are no arrow keys.
+- Prompts: `ask`, `secret`, `confirm` and `choice` also read a line from a pipe. `multiline`, `multiselect`, `search` and `autocomplete` (Tab completes; needs `std.sys.Tty` and `std.sys.Fs`) give their default at once when input is not a terminal. Menus are numbered; there are no arrow keys.
 - `marrow.progress_bar(total)`, and `marrow.spinner("Importing")` for work of unknown length; the spinner turns when you call `tick()`.
 - `marrow.trap()` catches Ctrl+C and SIGTERM so the command can stop between steps (`trap.caught()`); needs `std.sys.Signals`.
 - `marrow.isolate("report:send")` returns `.None` while another run holds the command's cache lock (`service_migrations`).
@@ -2011,7 +2011,7 @@ Needs `marrow.queue_migrations(n)` (two versions); apps made earlier must add it
 - A worker has a job for 5 minutes, renewed every 15 seconds while it runs (`marrow.keep_reserved(job, { => .. })` in `run_job`), so a long job is not run a second time. Apps made earlier copy `run_job`, `record_background` and their `std.tasks.Tasks` needs from `starter/main.blood`; without it, and in `work_connection`, a job with no timeout that passes 5 minutes is run again. A job whose worker dies is taken again after 5 minutes; if that was its last try, the next worker to look fails it, which frees its unique claim and counts it against its batch.
 - `marrow.lock(name, seconds)` returns an owner token or `.None`; `release_lock(name, owner)`, `force_release_lock(name)`.
 
-Needs Blood 0.0.28 (`blood toolchain install 0.0.28`). Each app names it in `workspace.blood` (`toolchain: "0.0.28"`), and `blood` switches to it by itself, so the default toolchain and `BLOOD_TOOLCHAIN` need not be set.
+Needs Blood 0.0.30 (`blood toolchain install 0.0.30`). Each app names it in `workspace.blood` (`toolchain: "0.0.30"`), and `blood` switches to it by itself, so the default toolchain and `BLOOD_TOOLCHAIN` need not be set.
 
 See [DEPLOY.md](DEPLOY.md) to put an app online.
 

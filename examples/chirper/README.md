@@ -4,7 +4,7 @@ A small message board, the app of Laravel's Chirper tutorial written with Marrow
 
 ## Run it
 
-Needs Blood 0.0.28 and the `marrow` command (see [the root README](../../README.md#install)). From this folder:
+Needs Blood 0.0.30 and the `marrow` command (see [the root README](../../README.md#install)). From this folder:
 
 ```bash
 mkdir -p vendor/marrow

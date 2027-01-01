@@ -4,7 +4,7 @@ A small fake flight service, to stand in for a real one when building against it
 
 ## Run it
 
-Needs Blood 0.0.28. From this folder:
+Needs Blood 0.0.30. From this folder:
 
 ```bash
 blood run flight_api.main

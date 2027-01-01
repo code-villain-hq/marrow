@@ -16,7 +16,7 @@ pub fn bundle() -> Vec<File> {
 "## },
         File { path: "README.md", text: r##"# A Marrow app
 
-Needs Blood 0.0.28 (`blood toolchain install 0.0.28`). `workspace.blood` names it, so `blood` switches to it by itself; other versions may not build it.
+Needs Blood 0.0.30 (`blood toolchain install 0.0.30`). `workspace.blood` names it, so `blood` switches to it by itself; other versions may not build it.
 
 Run these in this folder:
 
@@ -3075,7 +3075,7 @@ test "the home page is served from memory, with each visitor's own menu and mess
 }
 "## },
         File { path: "workspace.blood", text: r##"Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: [".", "vendor/marrow"]
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
@@ -8169,8 +8169,8 @@ const SOCKET_BUSY_NS: u64 = 5_000_000
 const SOCKET_READ_BYTES: u64 = 16_384
 
 /// A connection a serving thread has upgraded.
-struct Arrival {
-    fd: i32
+linear struct Arrival {
+    fd: std.os.Fd
     /// What it sent right behind the handshake.
     early: std.bytes.Bytes
     who: Listening
@@ -8460,37 +8460,40 @@ fn run_sockets(stop: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, secre
     while !stopping(stop) {
         let new = Listeners.arrivals()
         let now_ms = std.sys.Clock.now() / 1_000_000
-        for arrival in new {
+        while !new.is_empty() {
+            let Arrival { fd, early, who, token } = new.pop_linear() ?? break
             // Reserved at the handshake, unless that was too long ago.
-            let admitted = Listeners.claim(arrival.token)
+            let admitted = Listeners.claim(token)
             let nonce = try { std.bytes.load_u64_be(std.sys.Random.bytes(8)?.view_of(), 0) } catch {
                 std.os.Errno { .. } => now_ms
             }
-            let fd = std.os.from_raw(arrival.fd)
             std.sys.Net.set_nonblocking(fd, true) ?? ()
-            let stream = http.Duplex.from_fd(arrival.who.id, move fd, arrival.early.clone())
+            let stream = http.Duplex.from_fd(who.id, move fd, move early)
             if !admitted {
                 // 4100 to 4199: try again, after a pause.
                 dismiss(move stream, 4100)
                 continue
             }
-            let key = hub.open(arrival.who, nonce, now_ms)
+            let user = who.user
+            let key = hub.open(who, nonce, now_ms)
             try {
                 std.sys.Poll.register(mut poller, http.Duplex.fd(stream), std.sys.Token { raw: key }, std.sys.Interest.of(.Readable))?
                 let rx = std.bytes.Bytes.new()
                 let tx = std.bytes.Bytes.new()
                 let early = http.Duplex.buffered_len(stream)
                 let (stream, _) = http.Duplex.read(move stream, mut rx, early)
-                wires.push_linear(Wire { key, user: arrival.who.user, stream, rx, tx, part: Fragments {}, mark_ms: now_ms })
+                wires.push_linear(Wire { key, user, stream, rx, tx, part: Fragments {}, mark_ms: now_ms })
             } catch {
                 e => {
                     std.sys.Stdio.eprintln("broadcasting: cannot watch a connection: $e")
                     hub.drop_peer(key)
-                    Listeners.free(arrival.who.user)
+                    Listeners.free(user)
                     dismiss(move stream, 1011)
                 }
             }
         }
+        // Empty by now.
+        drop_arrivals(move new)
         events.clear()
         let waited = try {
             let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if busy { SOCKET_BUSY_NS } else { SOCKET_WAIT_NS }))?
@@ -8685,9 +8688,11 @@ shareable service Listeners {
     fn arrivals() -> Vec<Arrival>
 }
 
-layer Listeners.Shared: Listeners {
+layer Listeners.Shared: Listeners needs { std.sys.Net } {
     let places: std.sync.Mutex<StreamPlaces> = std.sync.Mutex.new(StreamPlaces {})
-    let waiting: std.sync.Mutex<Vec<Arrival>> = std.sync.Mutex.new(Vec.new<Arrival>())
+    let waiting: std.sync.Mutex<Vec<Arrival>> = std.sync.Mutex.new(Vec.new_linear<Arrival>())
+    // Those that arrived after the thread of the WebSockets stopped.
+    defer drop_waiting(move waiting)
 
     fn take(user: i64, most: u64, per_user: u64) -> bool { take_place(places, user, most, per_user) }
 
@@ -8703,10 +8708,22 @@ layer Listeners.Shared: Listeners {
 
     fn arrive(move arrival: Arrival) {
         let kept = arrival
-        waiting.with { mut held => held.push(move kept) }
+        waiting.with { mut held => held.push_linear(move kept) }
     }
 
-    fn arrivals() -> Vec<Arrival> { waiting.with { mut held => std.mem.replace(mut held, Vec.new<Arrival>()) } }
+    fn arrivals() -> Vec<Arrival> { waiting.with { mut held => std.mem.replace(mut held, Vec.new_linear<Arrival>()) } }
+}
+
+fn drop_waiting(move waiting: std.sync.Mutex<Vec<Arrival>>) needs { std.sys.Net } {
+    drop_arrivals(std.sync.Mutex.into_inner(move waiting))
+}
+
+/// Closes the connections no thread has taken.
+fn drop_arrivals(move arrivals: Vec<Arrival>) needs { std.sys.Net } {
+    Vec.drain_with(move arrivals) { move arrival =>
+        let Arrival { fd, .. } = move arrival
+        std.sys.Net.close_quiet(move fd)
+    }
 }
 
 /// One open stream.
@@ -9077,10 +9094,14 @@ layer Broadcasting(config: SessionConfig, most: u64, per_user: u64, options: Ser
         let found: Option<Shaken> = pending.with { mut held => held.remove(meta.conn_id.slot) }
         let .Some(shaken) = found else { return .Some(move detached) }
         if shaken.who.id != meta.conn_id { return .Some(move detached) }
-        let (_, fd, early) = http.DetachedConn.into_raw(move detached)
-        let arrival = Arrival { fd, early, who: shaken.who.clone(), token: shaken.token }
-        Listeners.arrive(move arrival)
-        .None
+        match http.DetachedConn.into_fd(move detached) {
+            .Ok((fd, early)) => {
+                Listeners.arrive(Arrival { fd, early, who: shaken.who.clone(), token: shaken.token })
+                .None
+            }
+            // A connection of a transport of one's own has no descriptor.
+            .Err(kept) => .Some(move kept)
+        }
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
@@ -12645,10 +12666,15 @@ fn shortened(typed: str) -> str {
 /// Asks for a line of text with suggestions: Tab completes what is typed from
 /// `options`, or lists those that match. Any other answer is taken too. Enter on
 /// nothing, Ctrl+C or Ctrl+D gives `default`.
-pub fn autocomplete(question: str, options: Vec<str>, default: str = "") -> str needs { std.sys.Stdio, std.sys.Tty } {
+pub fn autocomplete(question: str, options: Vec<str>, default: str = "") -> str needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs } {
     if !std.sys.Stdio.is_tty(0) { return default.clone() }
-    let fd = std.os.from_raw(0)
-    defer { let _ = std.os.into_raw(move fd) }
+    // The terminal, opened by name: taking standard input's own descriptor would
+    // ask every app that calls this for FFI.
+    let opened: Option<std.os.Fd> = try { .Some(std.sys.Fs.open("/dev/tty", .ReadWrite)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(fd) = opened else { return ask(question, default) }
+    defer std.sys.Fs.close_quiet(move fd)
     let before: Option<std.sys.TtyMode> = try { .Some(std.sys.Tty.raw_mode(fd)?) } catch {
         std.sys.IoError { .. } => .None
     }
@@ -48799,7 +48825,7 @@ pub fn no_accounts_bundle() -> Vec<File> {
 
 This app has no accounts: nobody signs up or in (`r.without_accounts()` in `routes/web.blood`). Add resources with `anyone`, so that every visitor may write to them.
 
-Needs Blood 0.0.28 (`blood toolchain install 0.0.28`). `workspace.blood` names it, so `blood` switches to it by itself; other versions may not build it.
+Needs Blood 0.0.30 (`blood toolchain install 0.0.30`). `workspace.blood` names it, so `blood` switches to it by itself; other versions may not build it.
 
 Run these in this folder:
 

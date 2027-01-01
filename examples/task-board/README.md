@@ -4,7 +4,7 @@ A demo app written with Marrow. Signed-in users keep boards with columns and car
 
 ## Run it
 
-Needs Blood 0.0.28, the `marrow` command (see [the root README](../../README.md#install)) and `wasm-ld` for the island.
+Needs Blood 0.0.30, the `marrow` command (see [the root README](../../README.md#install)) and `wasm-ld` for the island.
 
 ```bash
 cd examples/task-board

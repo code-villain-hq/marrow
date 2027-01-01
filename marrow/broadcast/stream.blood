@@ -142,9 +142,11 @@ shareable service Listeners {
     fn arrivals() -> Vec<Arrival>
 }
 
-layer Listeners.Shared: Listeners {
+layer Listeners.Shared: Listeners needs { std.sys.Net } {
     let places: std.sync.Mutex<StreamPlaces> = std.sync.Mutex.new(StreamPlaces {})
-    let waiting: std.sync.Mutex<Vec<Arrival>> = std.sync.Mutex.new(Vec.new<Arrival>())
+    let waiting: std.sync.Mutex<Vec<Arrival>> = std.sync.Mutex.new(Vec.new_linear<Arrival>())
+    // Those that arrived after the thread of the WebSockets stopped.
+    defer drop_waiting(move waiting)
 
     fn take(user: i64, most: u64, per_user: u64) -> bool { take_place(places, user, most, per_user) }
 
@@ -160,10 +162,22 @@ layer Listeners.Shared: Listeners {
 
     fn arrive(move arrival: Arrival) {
         let kept = arrival
-        waiting.with { mut held => held.push(move kept) }
+        waiting.with { mut held => held.push_linear(move kept) }
     }
 
-    fn arrivals() -> Vec<Arrival> { waiting.with { mut held => std.mem.replace(mut held, Vec.new<Arrival>()) } }
+    fn arrivals() -> Vec<Arrival> { waiting.with { mut held => std.mem.replace(mut held, Vec.new_linear<Arrival>()) } }
+}
+
+fn drop_waiting(move waiting: std.sync.Mutex<Vec<Arrival>>) needs { std.sys.Net } {
+    drop_arrivals(std.sync.Mutex.into_inner(move waiting))
+}
+
+/// Closes the connections no thread has taken.
+fn drop_arrivals(move arrivals: Vec<Arrival>) needs { std.sys.Net } {
+    Vec.drain_with(move arrivals) { move arrival =>
+        let Arrival { fd, .. } = move arrival
+        std.sys.Net.close_quiet(move fd)
+    }
 }
 
 /// One open stream.
@@ -534,10 +548,14 @@ layer Broadcasting(config: SessionConfig, most: u64, per_user: u64, options: Ser
         let found: Option<Shaken> = pending.with { mut held => held.remove(meta.conn_id.slot) }
         let .Some(shaken) = found else { return .Some(move detached) }
         if shaken.who.id != meta.conn_id { return .Some(move detached) }
-        let (_, fd, early) = http.DetachedConn.into_raw(move detached)
-        let arrival = Arrival { fd, early, who: shaken.who.clone(), token: shaken.token }
-        Listeners.arrive(move arrival)
-        .None
+        match http.DetachedConn.into_fd(move detached) {
+            .Ok((fd, early)) => {
+                Listeners.arrive(Arrival { fd, early, who: shaken.who.clone(), token: shaken.token })
+                .None
+            }
+            // A connection of a transport of one's own has no descriptor.
+            .Err(kept) => .Some(move kept)
+        }
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {

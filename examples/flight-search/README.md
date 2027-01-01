@@ -4,7 +4,7 @@ A demo app written with Marrow. Signed-in users search one-way flights by from, 
 
 ## Run it
 
-Needs Blood 0.0.28 and the `marrow` command (see [the root README](../../README.md#install)).
+Needs Blood 0.0.30 and the `marrow` command (see [the root README](../../README.md#install)).
 
 In one terminal, the API (http://127.0.0.1:4100):
 

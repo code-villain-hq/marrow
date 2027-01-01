@@ -4,7 +4,7 @@ A demo shop written with Marrow. Catalogue pages are public and cached; the cart
 
 ## Run it
 
-Needs Blood 0.0.28 and the `marrow` command (see [the root README](../../README.md#install)).
+Needs Blood 0.0.30 and the `marrow` command (see [the root README](../../README.md#install)).
 
 ```bash
 cd examples/shop

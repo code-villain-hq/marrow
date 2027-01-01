@@ -2,11 +2,11 @@
 
 An app keeps its own copy of the framework in `vendor/marrow/`, so nothing changes until you copy in a newer one. These steps take an app made by the first Marrow (resources on SQLite) to the current one. Accounts, records and signed-in sessions carry over, and so does whatever else a later app has stored: two-factor sign-in, recovery codes, API tokens, reset links and queued mail. **Keep the same `APP_KEY`.**
 
-**You need Blood 0.0.28**, for the app and for the `marrow` command:
+**You need Blood 0.0.30**, for the app and for the `marrow` command:
 
 ```bash
-blood toolchain install 0.0.28
-blood toolchain default 0.0.28
+blood toolchain install 0.0.30
+blood toolchain default 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
@@ -28,7 +28,7 @@ On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
 **Error messages read with labels:** a form's list of errors now says "Title can't be blank" and "Category can't be blank" where it said `title` and `category_id`, and a test that looks for the old text needs the new one. `FieldError.field` and `message`, and the JSON answers, are unchanged, except that text which is no number at all is now told "must be a whole number" without the range. Pages and handlers generated earlier are yours and keep their raw names.
 
-**An app made before Blood 0.0.28** also follows [Blood 0.0.28](#blood-0028) below, together with the steps here.
+**An app made before Blood 0.0.30** also follows [Blood 0.0.30](#blood-0030) below, and one made before Blood 0.0.28 follows [Blood 0.0.28](#blood-0028) first.
 
 **Your own users' table and columns** are opt-in (see the README): an app that says nothing keeps `users` and its columns, its migrations and its data, and needs no edit. Several public functions gained a last argument `users`, with that default, so only code that passes one of them around as a value needs a change. To use it in an app made before, add `configuration/users.blood` from `starter/`, pass `configuration.users()` where `starter/database/migrations.blood`, `app.blood`, `main.blood` and `console/commands.blood` do, and replace `INSERT INTO users` in tests with `marrow.add_user`. It names a table, it does not rename one: with data already under `users`, rename by a migration of your own first.
 
@@ -470,6 +470,23 @@ A development machine is one with `APP_ENV` `local`, `development` or `testing`.
 - `.env` lines are now read as Laravel reads them: `export NAME=value`, spaces around `=`, single quotes and a byte order mark work, `\"`, `\\`, `\$` and `\n` are escapes inside double quotes, and ` #` starts a comment after a value without quotes (quote a value that holds one). A quoted value may not run over several lines, and `$OTHER` is not expanded.
 - **An `APP_KEY` in `.env` that this reads differently** (single quotes, ` #`, or an escape in double quotes) keeps working with nothing to change: `marrow.setting("APP_PREVIOUS_KEYS", ..)` also lists the old reading, so what it sealed (sessions, two-factor secrets, queued mail, encrypted columns) still opens, and new values use the key as read now. This needs `previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", ""))` in the `SessionConfig` in `main.blood`, as `starter/main.blood` has; add it if yours lacks it. Only the line the key is read from now is looked at. If an `export APP_KEY=..` or `APP_KEY = ..` line stands above an `APP_KEY=..` line, the first versions ran with the lower one, which is not listed for you: put that key in `APP_PREVIOUS_KEYS` yourself, unless it is a placeholder or has leaked. Keep the line in `.env` as it is. If you move the key to the environment or rewrite the line, first put the old text, everything after `APP_KEY=`, in double quotes in `APP_PREVIOUS_KEYS` (with a `\` before each `"` and `\` inside).
 - A single-quoted key that is under 32 bytes without its quotes is still used with them. A key made under 32 bytes by a ` #` comment stops a server, which says to put double quotes around everything after `APP_KEY=`.
+
+## Blood 0.0.30
+
+Install it (`blood toolchain install 0.0.30`), rebuild the `marrow` command, copy the new `vendor/marrow/`, then:
+
+1. In `workspace.blood`, set `toolchain: "0.0.30"`.
+2. `blood pkg update`.
+3. `blood check`, then `marrow test`. A new or newly copied app needs no other edit.
+
+What can stop your own code:
+
+- `std.os.from_raw` now needs `std.os.Libc`, which asks for FFI. In tests use `std.os.Fd.virtual(id)`.
+- `marrow.autocomplete` now needs `std.sys.Fs` beside `std.sys.Stdio` and `std.sys.Tty`: add it to the `needs` of functions that call it, and provide a file system in their tests.
+- `pub` on an `impl` or its methods is a syntax error: remove it. A `priv impl` that names only public types is refused: drop `priv`.
+- Blood 0.0.29 removed or renamed several package functions (`log.OwnedRecord` is `std.log.Record`, among others). `blood rewrite --to 0.0.30 --from 0.0.28` lists and rewrites what your code uses.
+
+Building for arm64 now needs Clang 18 or newer, or Apple Clang 17 or newer (see [DEPLOY.md](DEPLOY.md)).
 
 ## Blood 0.0.28
 

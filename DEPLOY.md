@@ -4,9 +4,9 @@ Blood is pre-alpha and its cryptography is unaudited. Read [PARITY.md](PARITY.md
 
 ## Build
 
-Build with Blood 0.0.28, on the same operating system and CPU type as the server (cross-building has not been tried).
+Build with Blood 0.0.30, on the same operating system and CPU type as the server (cross-building has not been tried).
 
-Linux needs Clang 16 or newer and its linker, `lld`, on the build machine; the server needs neither. Check `clang --version`: on Debian 12 (bookworm) `apt install clang` gives version 14, which is too old. There, install `clang-19 lld-19` and put them first on the path:
+Linux needs Clang and its linker, `lld`, on the build machine, Clang 18 or newer on arm64 and 16 or newer on x86-64; the server needs neither. macOS on Apple silicon needs Apple Clang 17 or newer. Check `clang --version`: on Debian 12 (bookworm) `apt install clang` gives version 14, which is too old. There, install `clang-19 lld-19` and put them first on the path:
 
 ```bash
 apt install clang-19 lld-19

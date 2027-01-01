@@ -4,7 +4,7 @@ One 10 by 8 grid shared by everyone. Pick an emoji, click a cell, and every open
 
 ## Run it
 
-From the repository's root, with Blood 0.0.28 on `PATH`. The island is compiled to WebAssembly, which needs `wasm-ld`; rustup ships one, so point `BLOOD_WASM_LD` at it when it is not on `PATH`:
+From the repository's root, with Blood 0.0.30 on `PATH`. The island is compiled to WebAssembly, which needs `wasm-ld`; rustup ships one, so point `BLOOD_WASM_LD` at it when it is not on `PATH`:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

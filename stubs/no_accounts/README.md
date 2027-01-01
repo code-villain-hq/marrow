@@ -2,7 +2,7 @@
 
 This app has no accounts: nobody signs up or in (`r.without_accounts()` in `routes/web.blood`). Add resources with `anyone`, so that every visitor may write to them.
 
-Needs Blood 0.0.28 (`blood toolchain install 0.0.28`). `workspace.blood` names it, so `blood` switches to it by itself; other versions may not build it.
+Needs Blood 0.0.30 (`blood toolchain install 0.0.30`). `workspace.blood` names it, so `blood` switches to it by itself; other versions may not build it.
 
 Run these in this folder:
 
