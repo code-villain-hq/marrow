@@ -22,9 +22,26 @@ Then open http://localhost:3000. `marrow dev` runs the server and queue worker, 
 
 `marrow` is built once from the Marrow repository (see its `README.md`, which also documents the framework). The `blood` commands keep working too.
 
-To keep sessions across restarts, run `marrow key:generate` once: it writes `APP_KEY` to `.env`.
+`marrow new` wrote a random `APP_KEY` to `.env`, so sessions survive restarts. On another machine, `marrow key:generate` writes one.
 
 Until `MAIL_PORT` is set, mail is not sent but printed in the terminal: look there for the link that verifies an address or resets a password. `marrow dev` does not run the scheduler: scheduled tasks (such as pruning API tokens) need `marrow schedule:work` beside it, or `schedule:run` from cron once a minute. To put the app online, see `DEPLOY.md` in the Marrow repository.
+
+## The basics
+
+| To | Do |
+|---|---|
+| add a page for signed-in users | `marrow make:route notes.show '/notes/{id:integer}' --auth` |
+| make part of a page answer at once, and save | `marrow make:island counter --sync`, then change the files it wrote |
+| push events to open pages | `marrow install:broadcasting`, then `marrow.broadcast_private("users.7", "changed", "{}")?` (needs `sql.Db` and `std.sys.Clock`; turn `marrow.BroadcastRefused` into a `marrow.Abort`) |
+| read your own SQL | `@derive(sql.Row)` a struct, then `sql"SELECT .. WHERE id = $id".query_as<Row>()?` |
+| answer JSON | `http.Response.json(200, value)`: the value itself, not `std.json.encode(value)`, which would be encoded twice |
+| write markup | `html"<p>$name</p>"` on one line, or `html""" """` with the text starting on the next |
+
+To add a column to a generated resource: `marrow make:migration add_pages_to_books pages:integer:default=0`, then name it wherever the model (struct, `INSERT`, `UPDATE`, `dirty`, `patched`, `validate`, `from_form`, `fill`, `fake`), the handler (`FIELDS` and the two `views..form` calls), the views and the tests name the other columns.
+
+The framework's full documentation is the [Marrow README](https://github.com/code-villain-hq/marrow#readme).
+
+## Layout
 
 - `routes/web.blood`: named URL patterns and which handler answers each (`/up` is the health check); build paths with `routes.url(name, args)`
 - `routes/api.blood`: the JSON API under `/api/`; a route asks for a bearer token with the `token` middleware (see the `api` group in `routes/web.blood`), and `scope:<name>` to limit which tokens may; users manage theirs at `/tokens`, and apps get one from `POST /api/tokens`

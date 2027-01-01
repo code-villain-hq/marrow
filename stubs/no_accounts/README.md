@@ -24,7 +24,7 @@ Then open http://localhost:3000. `marrow dev` runs the server and queue worker, 
 
 `marrow` is built once from the Marrow repository (see its `README.md`, which also documents the framework). The `blood` commands keep working too.
 
-To keep sessions across restarts, run `marrow key:generate` once: it writes `APP_KEY` to `.env`.
+`marrow new` wrote a random `APP_KEY` to `.env`, so sessions survive restarts. On another machine, `marrow key:generate` writes one.
 
 To put the app online, see `DEPLOY.md` in the Marrow repository.
 

@@ -42,7 +42,7 @@ Open http://localhost:3000. `marrow new` also locks the app's packages, which do
 
 The app is standalone: a home page, sign-in, a health check at `/up`, sessions, CSRF protection, tests, and its own copy of the framework in `vendor/marrow/`. Later framework changes do not reach existing apps; [UPGRADE.md](UPGRADE.md) takes an app made by an earlier Marrow to this one.
 
-`marrow new` also writes `.env` with the line `APP_ENV=local`. An unset `APP_ENV` counts as `production`, as in Laravel, and git ignores `.env`, so add that line again after cloning the app elsewhere.
+`marrow new` also writes `.env` with `APP_ENV=local` and a random `APP_KEY` of the app's own. An unset `APP_ENV` counts as `production`, as in Laravel, and git ignores `.env`, so after cloning the app elsewhere add the line again and run `marrow key:generate`.
 
 Then, in the order most apps need them:
 
@@ -65,6 +65,7 @@ Run these in the app's folder. `marrow help` lists them all, grouped.
 | `marrow migrate:fresh --force` | delete every table and migrate again; `migrate:refresh --force` undoes each migration first |
 | `marrow db:seed [name]` | add the sample data (`--force` in production) |
 | `marrow make:resource comment author:string body:text` | add a model, pages, routes and tests; see [Generators](#generators) for the other `make:` commands |
+| `marrow install:broadcasting` | let the server push events to open pages ([Broadcasting](#broadcasting)) |
 | `marrow list` | every command of this app, yours included |
 | `marrow <name> [args]` | run one of them, such as those below |
 | `marrow help <name>` | what a command takes |
@@ -88,7 +89,7 @@ On a server there is no `marrow`: the binary takes the same names, as `./app mig
 
 `--opt 1` is there for password hashing: in an unoptimised build a sign-in takes seconds (1.5 to 4.4 s measured, by the machine's load), and with it about 0.25 s. The price is paid on the first build, which takes about half as much CPU time again (95 s against 60 s, and more wall-clock time on a busy or small machine); rebuilds after an edit take the same. The hashing cost itself is the same in every build. `marrow serve`, `marrow db:seed` and the other app commands go through `blood run`, which has no `--opt`, so hashing stays slow in those.
 
-Run `marrow key:generate` once to stay signed in across restarts, and restart `marrow dev` after changing `.env`. Files in `public/` are read as they are. `marrow dev` also compiles [islands](#islands): at start those with no module or one older than their sources, and after a change those of `islands/<name>/` or `ui/` that changed; an app without `islands/` pays nothing for it. They are built without the size optimisation, so `marrow build` (or `--assets`) still makes the ones you deploy. An island that does not build is reported and the server keeps the module it had. The scheduler still needs `marrow schedule:work`, and the browser a reload by hand.
+Restart `marrow dev` after changing `.env`; a clone, which has no `.env`, needs `marrow key:generate` to stay signed in across restarts. Files in `public/` are read as they are. `marrow dev` also compiles [islands](#islands): at start those with no module or one older than their sources, and after a change those of `islands/<name>/` or `ui/` that changed; an app without `islands/` pays nothing for it. They are built without the size optimisation, so `marrow build` (or `--assets`) still makes the ones you deploy. An island that does not build is reported and the server keeps the module it had. The scheduler still needs `marrow schedule:work`, and the browser a reload by hand.
 
 ## In an app
 
@@ -257,7 +258,10 @@ r.get("archive", "/archive/{year?}/{month?}", ARCHIVE)
 ```
 marrow make:route posts.archive '/posts/{year:integer}/{slug}'
 marrow make:route keys.drop '/keys/{id:uuid}' delete
+marrow make:route notes.show '/notes/{id:integer}' --auth
 ```
+
+With `--auth` the route gets `r.protect("notes.show", "auth")`, and the handler is given the session, `needs { sql.Db }` and the signed-in `user`. Without it a route that changes data is protected too, but its handler has no session; `--auth` is what a `get` of one user's data wants.
 
 It writes the id and the route in `routes/web.blood`, `http/handlers/posts_archive.blood`, and this line in the dispatch, which reads each part by name:
 
@@ -786,7 +790,15 @@ Code that dispatches lists `marrow.Events` in its `needs`, and so does everythin
 
 ## Broadcasting
 
-The server can push events to open pages on public, private and presence channels, over [server-sent events](https://developer.mozilla.org/docs/Web/API/EventSource) or WebSockets (presence needs WebSockets). It is off until three things are done.
+The server can push events to open pages on public, private and presence channels, over [server-sent events](https://developer.mozilla.org/docs/Web/API/EventSource) or WebSockets (presence needs WebSockets). It is off until it is installed:
+
+```bash
+marrow install:broadcasting
+```
+
+This adds the table to `database/migrations.blood`, writes `channels.blood` with `App.Channels` (each user's own channel, `private-users.<id>`, to start from) and makes `main.blood` serve with `marrow.serve_broadcasting_ticking`, so `bootstrap.ticks()` keep running. Running it again changes nothing. An app whose vendored Marrow has no `serve_broadcasting_ticking` is told to update it first.
+
+By hand, or to see what it did, there are three things:
 
 1. Add the table to `database/migrations.blood`, after the last `marrow.` line: `all.append_move(marrow.broadcast_migrations(36))`. A new app's list leaves 36 for this one. Marrow's numbers stay below 101, where your own start, and `migrate` runs this one even after yours have run.
 2. Say who may listen to private channels, and who may join presence channels. `channel` is the name without `private-` or `presence-`, and anything not allowed is refused:
@@ -800,9 +812,20 @@ pub layer App.Channels: marrow.Channels needs { sql.Db } {
 }
 ```
 
-3. In `serve_app` in `main.blood`, call `provide { App.Channels } { marrow.serve_broadcasting(options, config, .Some(signals))? }` instead of the `marrow.serve_ticking` line (`bootstrap.ticks()` then never runs). An app with public channels only provides `marrow.Channels.Refuse`.
+3. In `serve_app` in `main.blood`, replace the `marrow.serve_ticking` line with `provide { bootstrap.Ticking, App.Channels } { marrow.serve_broadcasting_ticking(options, config, bootstrap.ticks(), .Some(signals))? }`. Without ticks it is `marrow.serve_broadcasting(options, config, .Some(signals))`. An app with public channels only provides `marrow.Channels.Refuse`.
 
-Send with `marrow.broadcast("news", "posted", json)?` or `marrow.broadcast_private("orders.7", "shipped", json)?`, from a handler or a queued job. Inside a transaction it is sent only if the transaction commits. Listen in the page with `public/channels.js`, loaded before your own script:
+Send with `marrow.broadcast("news", "posted", json)?` or `marrow.broadcast_private("orders.7", "shipped", json)?`, from a handler or a queued job. Both `need { sql.Db, std.sys.Clock }`, and so does everything that calls them: add `std.sys.Clock` to the `needs` of a handler that has only `sql.Db`, a generated `store` or `update` included. Both also fail with `marrow.BroadcastRefused` (a channel or event name that is not plain, or data over 16 KiB), which `routes.dispatch` does not take, so turn it into an `Abort` where you send:
+
+```blood
+fn announce(channel: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, marrow.Abort } {
+    try { marrow.broadcast_private(channel, "changed", "{}")? } catch {
+        marrow.BroadcastRefused { .. } => { fail marrow.Abort { status: 500 } }
+        e => { fail e }
+    }
+}
+```
+
+Inside a transaction it is sent only if the transaction commits. Listen in the page with `public/channels.js`, loaded before your own script:
 
 ```html
 <script src="/channels.js" defer></script>
@@ -1061,7 +1084,7 @@ While developing, `marrow dev` compiles them, and again after you change one or 
 ./app build --fast     # quicker to compile, about twice the size
 ```
 
-`make:island` writes `ui/counter.blood` (the `@derive(std.Json)` props and the render function), `islands/counter/` (the event logic), `public/islands.js`, and adds `ui` and the island to `package.blood` and `workspace.blood`. `ui/` is compiled for both sides, so it cannot depend on Marrow or on the app.
+`make:island` writes `ui/counter.blood` (the `@derive(std.Json)` props and the render function), `islands/counter/` (the event logic), `public/islands.js`, adds `ui` and the island to `package.blood` and `workspace.blood`, and `/public/islands/`, which is build output, to `.gitignore`. `ui/` is compiled for both sides, so it cannot depend on Marrow or on the app.
 
 **Components in islands.** `make:island` moves the [components](#components) that do not need Marrow (`alert`, `button`, `card`, `dialog`, `table`, those that are there) into `resources/views/components/shared/`, a package of their own that the app and `ui/` both depend on. The namespace stays `components`, so no view changes. It also adds `components.labelled(label, control)` there: `field` and the inputs take `marrow.Errors`, so an island writes its own control. Put a component of your own in `shared/` to use it in an island; it cannot depend on Marrow.
 
@@ -1084,6 +1107,39 @@ An app's `public/islands.js` is written once. Older copies match elements by pos
 | `stream:open`, `stream:lost` | the broadcast stream connects, and is lost; it is opened again by itself |
 
 **What it can call**, declared as `extern service` functions: `dom_patch(island, html)` changes the island's elements (below); `dom_send(island, flags, method, path, body)` sends a request to this site, form encoded, with the CSRF token unless `flags` is 1 (a route `without_csrf`), and 2 lets it outlive the page; `dom_change(island, path, body)` and `dom_refresh(island)` make [optimistic changes](#optimistic-changes); `dom_now()` is the time in milliseconds. `std.sys.Clock` and `std.sys.Random` did not link for wasm in Blood 0.0.26 (not rechecked on 0.0.28).
+
+#### An island that saves
+
+```bash
+marrow make:island counter --sync
+```
+
+This is a whole working example to change into your own: `ui/counter.blood`, `islands/counter/`, `http/handlers/counter.blood`, the routes `GET /counter`, `GET /counter/state` and `POST /counter` (signed-in only, in an app with accounts), a migration for its table and a test. Open `/counter`: Add shows at once and is then saved; past 10 the server refuses, and the number goes back with the reason. In short, the island sends the change:
+
+```blood
+// islands/counter/island.blood
+@export("island_event") pub fn event(island: u32, handle: u64, msg: u32, value: [u8]) -> bool needs { Dom } {
+    if msg == 1u32 { Dom.change(island, std.bytes.of_str("/counter").view_of(), std.bytes.of_str("").view_of()) }
+    true
+}
+```
+
+and in `island_receive` answers three names: `change:/counter` (do to the state what the server will), `reply:200:/counter/state` (take the server's value) and any other `reply:` that is not 2xx (say why; the change is already undone). The server saves, refuses or answers with the saved part:
+
+```blood
+// http/handlers/counter.blood
+pub fn state() -> http.Response needs { sql.Db } fails { sql.Error } {
+    http.Response.json(200, ui.CounterSaved { total: total()? })
+}
+
+pub fn save() -> http.Response needs { sql.Db } fails { sql.Error, marrow.Abort } {
+    // .. make the change, then:
+    marrow.abort_unless(changed == 1, 409, "The total stops at $MOST.")?
+    marrow.no_content()
+}
+```
+
+**Give `http.Response.json` the value, never text.** It encodes what it is given, and a `str` is a value too: `http.Response.json(200, std.json.encode(x))` compiles and sends one JSON string with the JSON inside it, which the island cannot decode, so the page silently stays as it was.
 
 #### Optimistic changes
 
@@ -1907,6 +1963,29 @@ let _ = marrow.upsert("features", ["name"], [("name", sql.text("beta")), ("enabl
 - `order_by_raw(sql.frag("length(title)"))` sorts by an expression, and `in_random_order()` shuffles.
 - `marrow.upsert` needs a unique index or primary key on the columns it matches, and every required column in the row. `marrow.upsert_all(table, unique_by, rows, ["price"])` writes many rows in one statement; the columns listed last (for `upsert` too) are the only ones an existing row takes.
 
+**SQL of your own, into a struct.** Derive `sql.Row` and end the statement with `query_as` (every row), `query_opt` (`.None` when there is none) or `query_one`; `scalar<i64>()` reads a single value and `exec()` writes and counts. Fields take the column of their name (rename with `AS`), `Option` takes a `NULL`, and what you put in with `$name` is bound, never pasted into the SQL:
+
+```blood
+@derive(sql.Row)
+pub struct ShelfRow {
+    pub id: i64
+    pub title: str
+    pub owner: str
+    pub borrower: Option<str>
+}
+
+pub fn shelf(user_id: i64) -> Vec<ShelfRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT books.id, books.title, users.name AS owner, NULL AS borrower
+        FROM books JOIN users ON users.id = books.user_id
+        WHERE books.user_id = $user_id
+        ORDER BY books.title
+        """.query_as<ShelfRow>()?
+}
+```
+
+No global scope or soft delete applies to it.
+
 **Grouping.** Conditions all have to hold. `or_where` keeps the rows that the conditions so far keep and also those its own conditions keep, and `where_group` adds several as one:
 
 ```blood
@@ -2227,6 +2306,8 @@ html"""
     """
 ```
 
+A snippet of one line is `html"..."`, with its quotes escaped: `html"<p>$name</p>"`, `html"<button type=\"button\" data-msg=\"1\">Add</button>"`. The text of `html""" """` must start on the line after the opening quotes, so `html"""<p>..</p>"""` does not parse.
+
 `marrow make:component price_tag` adds one of your own:
 
 ```blood
@@ -2274,6 +2355,27 @@ marrow make:resource event title:string venue:references:nullable done:boolean d
 - Times are UTC, stored as `YYYY-MM-DD HH:MM:SS`; the form says so and does not convert from the visitor's time zone.
 - With `timestamps`, `update` moves `updated_at` and leaves `created_at` alone, whatever the struct holds. (This changed: new models have no `revise`, and older ones keep theirs.)
 - A boolean cannot be nullable or unique, and SQL keywords such as `order` or `on` cannot name columns, and neither can `html`, `marrow` or `components` in `make:resource`, whose views call those modules. A default may not contain quotes, backslashes, `$`, braces, `;`, `?` or `__`.
+
+### Adding a column to a resource
+
+The generated code is yours, so a new column is written in each place that names the others. For `pages:integer` on `book`:
+
+1. The table: `marrow make:migration add_pages_to_books pages:integer:default=0` (rows already there need `:default=` or `:nullable`).
+2. `models/book.blood`:
+   - the field in `pub struct Book`;
+   - `Book.added`: a `let pages_value = next.pages`, and the column in the `INSERT` list, `VALUES` and `RETURNING`;
+   - `Book.replaced`: the same `let`, and `pages = $pages_value` in the `UPDATE`;
+   - `Book.dirty` and `Book.patched`: one block each, or `change` never writes it;
+   - `Book.validate`: its rules; `Book.from_form`: reading it;
+   - `Book.fillable` and `Book.fill`, for partial changes;
+   - `Book.fake`, for factories;
+   - text to search by: the `instr(..)` conditions of `count`, `page` and, if private, `listed`.
+3. `http/handlers/books.blood`: the name in `FIELDS`, and an `old.text("pages", ..)` argument in both calls of `views.books.form` (`create` and `edit`).
+4. `resources/views/books.blood`: the heading in `index`, the cell in `rows`, the line in `show`, and a parameter and input in `form`.
+5. `tests/books_tests.blood`: `&pages=1` in the form bodies, when it is required.
+6. With `api`: the API's output and input structs in the handlers, and its test.
+
+`blood check` names what still lacks the field where the struct is built, but not a column missing from SQL, a view or a form, so work down the list.
 
 ### Decimal, float, enum and JSON columns
 
@@ -2817,7 +2919,8 @@ Run in the app's folder. None overwrites a file, and a name is lowercase letters
 | `marrow make:component price_tag` | `resources/views/components/price_tag.blood`: see [Components](#components) |
 | `marrow make:mail welcome` | `mail/welcome.blood`: `mail.welcome(address)` returns a `marrow.Mail` |
 | `marrow make:policy reports.view` | an ability in `policies/`, defined in `http/abilities.blood` |
-| `marrow make:route posts.archive '/posts/{year:integer}/{slug}'` | a route in `routes/web.blood` and `http/handlers/posts_archive.blood` |
+| `marrow make:route posts.archive '/posts/{year:integer}/{slug}'` | a route in `routes/web.blood` and `http/handlers/posts_archive.blood`; `--auth` for [signed-in only](#path-parameters-and-routes-by-hand), with the session |
+| `marrow make:island counter` | a WebAssembly island; `--sync` for [one that saves](#an-island-that-saves) |
 | `marrow make:middleware business_hours` | `http/middleware/business_hours.blood` and its branch in `app.blood` |
 | `marrow make:test comments` | `tests/comments_tests.blood` |
 | `marrow make:seeder demo_accounts` | `database/seeders/demo_accounts.blood`, listed for `db:seed` |
