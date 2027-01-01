@@ -1031,7 +1031,7 @@ The props are printed into the page: never put a secret there, nor anything abou
 
 **Options** of `island_with`: `load` (`.Load`, `.Idle` or `.Visible`), `subscribe` and `events` (broadcasting), `resync`, `tick_ms`. `resync` is a path the loader fetches each time the stream opens, the first time too, so that nothing sent while it was closed is missed. Its answer can arrive after newer events, so number your changes. [examples/emoji-grid](examples/emoji-grid) is a whole app built this way: a grid everyone shares and sees change live.
 
-An app's `public/islands.js` is written once. Older copies match elements by position, know no drag or keys, and may not fetch `resync` on the first open: delete the file and write it again with `make:island` (or copy the one in an example) if you have not changed it.
+An app's `public/islands.js` is written once. Older copies match elements by position, know no drag or keys, show no drop position, and may not fetch `resync` on the first open: delete the file and write it again with `make:island` (or copy the one in an example) if you have not changed it.
 
 **What the island exports.** `island_mount(island, props) -> handle`; `island_event(island, handle, msg, value)` for a click, typing, a change or a form submit on an element with `data-msg="n"` (`value` is the control's value, the form's fields, or `data-arg`), and for keys and drops (below); and, when wanted, `island_receive(island, handle, name, data)` for everything that arrives from outside:
 
@@ -1049,6 +1049,8 @@ An app's `public/islands.js` is written once. Older copies match elements by pos
 |---|---|
 | `data-shortcuts="Alt+ArrowUp Delete" data-onshortcut="4"` | message 4 with `{"key":"Alt+ArrowUp","arg":<data-arg>}`. Modifiers are written `Ctrl+`, `Meta+`, `Alt+`, `Shift+` in that order, the key as `KeyboardEvent.key` (`Space` for the space bar). Keys typed into a field or pressed on a button inside the element are left alone |
 | `draggable="true" data-drag="7"` dropped on `data-drop="3"` | message 3 with `{"item":"7","target":<data-arg of the drop>,"after":false}`; `after` is the far half, below the middle, or right of it with `data-axis="x"` |
+
+While an item is dragged it is dimmed, and a line shows where it will land: above or below the item under the pointer, by which half it is over, also from the gaps between items and just past the last one. A drop zone that is not dragged itself, such as a column, passes the drop to the items inside it, and is framed when it holds none. The classes are `marrow-dragging`, `marrow-drop-line` (an element placed over the page) and `marrow-drop-into`; any style of yours wins over the built-in one, and `--marrow-drop-color` sets the colour.
 
 Native drag and drop does not work by touch in every browser and cannot be done with the keyboard, so give a list shortcuts or buttons as well.
 

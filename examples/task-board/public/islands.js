@@ -228,7 +228,80 @@ function mount(module, places, id, signal) {
     send(target, JSON.stringify({ key, arg: target.dataset.arg || '' }), target.dataset.onshortcut);
   });
   // Drag and drop: `draggable="true" data-drag="x"` onto `data-drop="n"`.
-  let dragged = null;
+  let dragged = null, marked = null;
+  const line = document.createElement('div');
+  line.className = 'marrow-drop-line';
+  line.setAttribute('aria-hidden', 'true');
+  const unmark = () => {
+    line.remove();
+    marked?.classList.remove('marrow-drop-into');
+    marked = null;
+  };
+  const finish = () => {
+    dragged = null;
+    unmark();
+    for (const node of element.querySelectorAll('.marrow-dragging')) node.classList.remove('marrow-dragging');
+  };
+  // The drop zones right under `root`, not those inside another one.
+  const zonesIn = root => [...root.querySelectorAll('[data-drop]')].filter(zone => {
+    const outer = zone.parentElement.closest('[data-drop]');
+    return !outer || outer === root || !root.contains(outer);
+  });
+  const nearest = (zones, x, y) => {
+    let found = null, far = Infinity;
+    for (const zone of zones) {
+      const box = zone.getBoundingClientRect();
+      const away = Math.hypot(Math.max(box.left - x, 0, x - box.right), Math.max(box.top - y, 0, y - box.bottom));
+      if (away < far) [found, far] = [zone, away];
+    }
+    return [found, far];
+  };
+  // Where a drop at the pointer goes: the zone under it, or one close by, so
+  // that the gaps between items and just past the last one count too. A zone
+  // that is not dragged itself, such as a column, passes it on to those inside.
+  const aim = ({ target, clientX: x, clientY: y }) => {
+    let zone = near(target, '[data-drop]');
+    if (!zone) {
+      const [close, far] = nearest(zonesIn(element), x, y);
+      if (far > 32) return null;
+      zone = close;
+    }
+    while (!zone.dataset.drag) {
+      const inner = zonesIn(zone);
+      if (!inner.length) break;
+      zone = nearest(inner, x, y)[0];
+    }
+    const box = zone.getBoundingClientRect();
+    const across = zone.dataset.axis === 'x';
+    const after = across ? x > box.left + box.width / 2 : y > box.top + box.height / 2;
+    return { zone, box, across, after };
+  };
+  // A line where the item will land, or a frame round a zone that holds none.
+  const show = ({ zone, box, across, after }) => {
+    if (!zone.dataset.drag) {
+      if (marked !== zone) unmark();
+      marked = zone;
+      zone.classList.add('marrow-drop-into');
+      return;
+    }
+    if (zone.dataset.drag === dragged) return unmark();
+    marked?.classList.remove('marrow-drop-into');
+    marked = null;
+    const edge = across ? (after ? box.right : box.left) : (after ? box.bottom : box.top);
+    // In the middle of the gap to the next item, where there is one.
+    const next = after ? zone.nextElementSibling : zone.previousElementSibling;
+    let at = edge;
+    if (next?.matches('[data-drop]')) {
+      const other = next.getBoundingClientRect();
+      const side = across ? (after ? other.left : other.right) : (after ? other.top : other.bottom);
+      if (Math.abs(side - edge) <= 32) at = (edge + side) / 2;
+    }
+    const [left, top, width, height] = across ? [at - 2, box.top, 4, box.height] : [box.left, at - 2, box.width, 4];
+    Object.assign(line.style, { left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px` });
+    // A modal dialog covers what is outside it.
+    const home = zone.closest('dialog') || document.body;
+    if (line.parentNode !== home) home.append(line);
+  };
   element.addEventListener('dragstart', event => {
     const source = near(event.target, '[data-drag]');
     if (!source) return;
@@ -236,21 +309,34 @@ function mount(module, places, id, signal) {
     event.dataTransfer.effectAllowed = 'move';
     // Firefox drags nothing without data.
     event.dataTransfer.setData('text/plain', dragged);
+    // Dimmed after the browser has taken its picture of it. A redraw can take
+    // the item out of the page, so the end is heard on the item itself.
+    setTimeout(() => { if (dragged !== null) source.classList.add('marrow-dragging'); });
+    source.addEventListener('dragend', finish, { once: true });
   });
   element.addEventListener('dragover', event => {
-    if (dragged !== null && near(event.target, '[data-drop]')) event.preventDefault();
+    if (dragged === null) return;
+    const aimed = aim(event);
+    if (!aimed) return unmark();
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    // A redraw takes the class off.
+    element.querySelector(`[data-drag="${CSS.escape(dragged)}"]`)?.classList.add('marrow-dragging');
+    show(aimed);
+  });
+  element.addEventListener('dragleave', event => {
+    if (!element.contains(event.relatedTarget)) unmark();
   });
   element.addEventListener('drop', event => {
-    const zone = dragged !== null && near(event.target, '[data-drop]');
-    if (!zone) return;
+    const aimed = dragged !== null && aim(event);
+    if (!aimed) return;
     event.preventDefault();
-    const box = zone.getBoundingClientRect();
-    const after = zone.dataset.axis === 'x' ? event.clientX > box.left + box.width / 2 : event.clientY > box.top + box.height / 2;
+    const { zone, after } = aimed;
     const item = dragged;
-    dragged = null;
+    finish();
     send(zone, JSON.stringify({ item, target: zone.dataset.arg || '', after }), zone.dataset.drop);
   });
-  element.addEventListener('dragend', () => { dragged = null; });
+  signal.addEventListener('abort', finish);
   // Selecting text in a field must not drag the row around it.
   element.addEventListener('pointerdown', event => {
     const source = control(event.target) && near(event.target, '[data-drag]');
@@ -286,6 +372,30 @@ function mount(module, places, id, signal) {
   });
   element.dataset.live = '1';
 }
+
+// How a drag looks. A layer, so that any style of the app's wins; adopted, as
+// the page's security policy allows no <style> made by a script.
+const DRAG_STYLES = `@layer marrow-drag {
+  [data-drag][draggable="true"] { -webkit-user-select: none; user-select: none; cursor: grab; }
+  .marrow-dragging { opacity: .4; }
+  .marrow-drop-line { position: fixed; z-index: 2147483647; margin: 0; pointer-events: none; border-radius: 2px; background: var(--marrow-drop-color, var(--marrow-drop-default, #2563eb)); }
+  .marrow-drop-into { outline: 3px dashed var(--marrow-drop-color, var(--marrow-drop-default, #2563eb)); outline-offset: -3px; }
+  @media (prefers-color-scheme: dark) { .marrow-drop-line, .marrow-drop-into { --marrow-drop-default: #7ab0ff; } }
+  @media (prefers-reduced-motion: no-preference) {
+    .marrow-drop-line { transition: top .08s, left .08s, width .08s, height .08s; }
+    .marrow-dragging { transition: opacity .12s; }
+  }
+}`;
+const dragStyles = new CSSStyleSheet();
+dragStyles.replaceSync(DRAG_STYLES);
+document.adoptedStyleSheets = [...document.adoptedStyleSheets, dragStyles];
+
+// An island not started yet would take a drag and then ignore the drop.
+document.addEventListener('dragstart', event => {
+  const source = (event.target.closest ? event.target : event.target.parentElement)?.closest('[data-drag]');
+  const island = source?.closest('[data-island]');
+  if (island && !island.dataset.live) event.preventDefault();
+}, true);
 
 // When the island asks to be started: `data-load`.
 function ready(element) {
