@@ -121,14 +121,14 @@ async function csrf(fresh) {
 
 // A request to this site only. Flags: 1 leaves the CSRF token out, for a route
 // `without_csrf`; 2 lets the request outlive the page.
-async function request(flags, method, path, body) {
+async function request(flags, method, path, body, signal) {
   if (new URL(path, location.origin).origin !== location.origin) return [0, ''];
   const writes = method !== 'GET' && method !== 'HEAD';
   const once = async fresh => {
     const headers = { Accept: 'application/json' };
     if (body) headers['Content-Type'] = 'application/x-www-form-urlencoded';
     if (writes && !(flags & 1)) headers['X-CSRF-Token'] = await csrf(fresh);
-    return fetch(path, { method, headers, body: body || undefined, credentials: 'same-origin', keepalive: !!(flags & 2) });
+    return fetch(path, { method, headers, body: body || undefined, credentials: 'same-origin', keepalive: !!(flags & 2), signal });
   };
   try {
     let response = await once(false);
@@ -149,6 +149,82 @@ function compile(url) {
   return compiled.get(url);
 }
 
+// Places with a change the server has not answered. Leaving the page asks first.
+const unsaved = new Set();
+addEventListener('beforeunload', event => { if (unsaved.size) event.preventDefault(); });
+
+// Optimistic changes. The island shows one at once; it is then sent to the
+// server, whose state (`data-resync`) stays the truth. Each place has one
+// request out at a time: the server gets changes in the order they were made,
+// and the state is only taken while none waits, so that an older one never
+// covers a newer change.
+function lane(place, id, { receive, together }, signal) {
+  const path = place.element.dataset.resync;
+  const waiting = []; // changes not answered yet
+  let taken = [];     // taken by the server since `state` was read
+  let state = place.element.dataset.props;
+  let stale = false, busy = false, again;
+  const apply = ([to, body]) => receive(id, `change:${to}`, body);
+  // A request that never ends would hold up those behind it.
+  const limit = () => AbortSignal.timeout?.(20000);
+  const send = async () => {
+    const [to, body] = waiting[0];
+    const [status, answer] = await request(0, 'POST', to, body, limit());
+    stale = !!path;
+    if (status >= 200 && status < 300) {
+      taken.push(waiting.shift());
+      receive(id, `reply:${status}:${to}`, answer);
+    } else {
+      // Later changes were made on top of this one: all of them are undone.
+      // The last state, what was taken since, then why: drawn once.
+      waiting.length = 0;
+      together(id, () => {
+        if (path) receive(id, `reply:200:${path}`, state);
+        taken.forEach(apply);
+        receive(id, `reply:${status}:${to}`, answer);
+      });
+    }
+    if (!waiting.length) unsaved.delete(place);
+  };
+  const fetchState = async () => {
+    stale = false;
+    const [status, answer] = await request(1, 'GET', path, '', limit());
+    if (status === 200) [state, taken] = [answer, []];
+    // Changed meanwhile: what came is older than what is shown.
+    if (waiting.length) stale = true;
+    else {
+      receive(id, `reply:${status}:${path}`, answer);
+      if (status === 0) again = setTimeout(refresh, 3000);
+    }
+  };
+  const pump = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      // Changes are still sent after another page took this one's place.
+      while (waiting.length || (stale && !signal.aborted)) await (waiting.length ? send() : fetchState());
+    } finally {
+      busy = false;
+    }
+  };
+  const refresh = () => {
+    clearTimeout(again);
+    if (!path) return;
+    stale = true;
+    pump();
+  };
+  signal.addEventListener('abort', () => clearTimeout(again));
+  return {
+    refresh,
+    change(to, body) {
+      waiting.push([to, body]);
+      unsaved.add(place);
+      apply([to, body]);
+      pump();
+    },
+  };
+}
+
 async function load(url, places) {
   let wasm;
   const text = (at, length) => decoder.decode(new Uint8Array(wasm.memory.buffer, at >>> 0, length));
@@ -166,12 +242,32 @@ async function load(url, places) {
     const place = places[id];
     if (place.handle && wasm.island_receive) lend([name, data], (...at) => wasm.island_receive(id, place.handle, ...at));
   };
+  const draw = (id, html) => {
+    const next = document.createElement('template');
+    next.innerHTML = html;
+    patch(places[id].element, next.content);
+  };
+  // Several calls into the island, of which only what it draws last is shown.
+  let held;
+  const together = (id, run) => {
+    held = {};
+    try { run(); } finally {
+      const { html } = held;
+      held = undefined;
+      if (html !== undefined) draw(id, html);
+    }
+  };
   const env = {
     dom_patch: (id, at, length) => {
-      const next = document.createElement('template');
-      next.innerHTML = text(at, length);
-      patch(places[id].element, next.content);
+      if (held) held.html = text(at, length);
+      else draw(id, text(at, length));
     },
+    // Both run after the island's call has ended: they call into it again.
+    dom_change: (id, ...at) => {
+      const path = text(at[0], at[1]), body = text(at[2], at[3]);
+      queueMicrotask(() => places[id].lane.change(path, body));
+    },
+    dom_refresh: id => queueMicrotask(() => places[id].lane.refresh()),
     dom_send: (id, flags, ...at) => {
       // Read now: the memory is only lent for this call.
       const method = text(at[0], at[1]), path = text(at[2], at[3]), body = text(at[4], at[5]);
@@ -181,13 +277,14 @@ async function load(url, places) {
   };
   wasm = (await WebAssembly.instantiate(await compile(url), { env })).exports;
   wasm.__wasm_call_ctors?.();
-  return { wasm, lend, receive };
+  return { wasm, lend, receive, together };
 }
 
 function mount(module, places, id, signal) {
   const { wasm, lend, receive } = module;
   const place = places[id];
   const element = place.element;
+  place.lane = lane(place, id, module, signal);
   place.handle = lend([element.dataset.props], (...at) => wasm.island_mount(id, ...at));
   if (!place.handle) return;
   const send = (target, value, msg = target.dataset.msg) => {
@@ -353,7 +450,7 @@ function mount(module, places, id, signal) {
     addEventListener('pointercancel', back, { once: true });
   });
 
-  const { subscribe, events, resync, tick } = element.dataset;
+  const { subscribe, events, tick } = element.dataset;
   if (subscribe) {
     const url = '/broadcasting?channel=' + subscribe.split(',').map(encodeURIComponent).join(',');
     let stream, again;
@@ -365,7 +462,7 @@ function mount(module, places, id, signal) {
       // Also the first time: the server drew the page before the stream opened.
       stream.addEventListener('open', () => {
         receive(id, 'stream:open', '');
-        if (resync) request(1, 'GET', resync, '').then(([status, answer]) => receive(id, `reply:${status}:${resync}`, answer));
+        place.lane.refresh();
       });
       stream.addEventListener('error', () => {
         receive(id, 'stream:lost', '');

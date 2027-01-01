@@ -1069,20 +1069,43 @@ The props are printed into the page: never put a secret there, nor anything abou
 
 **`wasm-ld`.** Building an island needs it; an app without `islands/` does not. It comes with LLVM (`brew install lld`, `apt install lld`), and rustup ships one at `~/.rustup/toolchains/<host>/lib/rustlib/<target>/bin/gcc-ld/wasm-ld`. When it is not on `PATH` and `BLOOD_WASM_LD` is unset, `marrow dev` and `marrow build` use rustup's; `BLOOD_WASM_LD` names another. Marrow downloads nothing. A build that is refused says why on stderr, such as an island that did not compile.
 
-**Options** of `island_with`: `load` (`.Load`, `.Idle` or `.Visible`), `subscribe` and `events` (broadcasting), `resync`, `tick_ms`. `resync` is a path the loader fetches each time the stream opens, the first time too, so that nothing sent while it was closed is missed. Its answer can arrive after newer events, so number your changes. [examples/emoji-grid](examples/emoji-grid) is a whole app built this way: a grid everyone shares and sees change live.
+**Options** of `island_with`: `load` (`.Load`, `.Idle` or `.Visible`), `subscribe` and `events` (broadcasting), `resync`, `tick_ms`. `resync` is a path the loader fetches each time the stream opens, the first time too, so that nothing sent while it was closed is missed, and after [optimistic changes](#optimistic-changes). Its answer can arrive after newer events, so number your changes. [examples/emoji-grid](examples/emoji-grid) is a whole app built this way: a grid everyone shares and sees change live.
 
-An app's `public/islands.js` is written once. Older copies match elements by position, know no drag or keys, show no drop position, and may not fetch `resync` on the first open: delete the file and write it again with `make:island` (or copy the one in an example) if you have not changed it.
+An app's `public/islands.js` is written once. Older copies match elements by position, know no drag or keys, show no drop position, have no optimistic changes, and may not fetch `resync` on the first open: delete the file and write it again with `make:island` (or copy the one in an example) if you have not changed it.
 
 **What the island exports.** `island_mount(island, props) -> handle`; `island_event(island, handle, msg, value)` for a click, typing, a change or a form submit on an element with `data-msg="n"` (`value` is the control's value, the form's fields with the pressed button's, or `data-arg`), and for keys and drops (below); and, when wanted, `island_receive(island, handle, name, data)` for everything that arrives from outside:
 
 | `name` | When |
 |---|---|
 | `event:<name>` | a broadcast on a subscribed channel; `data` is what was sent |
-| `reply:<status>:<path>` | the answer to `send`; status 0 when it did not arrive |
+| `reply:<status>:<path>` | the answer to `send` or `change`, or the state from `resync`; status 0 when it did not arrive |
+| `change:<path>` | a change to show: `data` is the body given to `change` |
 | `page:visible`, `page:hidden`, `page:leave`, `page:tick` | the page and the clock |
 | `stream:open`, `stream:lost` | the broadcast stream connects, and is lost; it is opened again by itself |
 
-**What it can call**, declared as `extern service` functions: `dom_patch(island, html)` changes the island's elements (below); `dom_send(island, flags, method, path, body)` sends a request to this site, form encoded, with the CSRF token unless `flags` is 1 (a route `without_csrf`), and 2 lets it outlive the page; `dom_now()` is the time in milliseconds. `std.sys.Clock` and `std.sys.Random` did not link for wasm in Blood 0.0.26 (not rechecked on 0.0.28).
+**What it can call**, declared as `extern service` functions: `dom_patch(island, html)` changes the island's elements (below); `dom_send(island, flags, method, path, body)` sends a request to this site, form encoded, with the CSRF token unless `flags` is 1 (a route `without_csrf`), and 2 lets it outlive the page; `dom_change(island, path, body)` and `dom_refresh(island)` make [optimistic changes](#optimistic-changes); `dom_now()` is the time in milliseconds. `std.sys.Clock` and `std.sys.Random` did not link for wasm in Blood 0.0.26 (not rechecked on 0.0.28).
+
+#### Optimistic changes
+
+A write that shows at once, before the server has answered. Give the island a `resync` path whose answer is JSON holding the server's part of the state, under the same names as in the props:
+
+```blood
+extern service Dom {
+    fn patch(island: u32, html: [u8]) = "dom_patch"
+    fn change(island: u32, path: [u8], body: [u8]) = "dom_change"   // instead of `send`, for a POST
+    fn refresh(island: u32) = "dom_refresh"                          // when a broadcast says something changed
+}
+```
+
+Then in `island_receive`:
+
+- `change:<path>`: change the state as the server will, and draw. It is also how `change` shows at once, so this is the only place that does it.
+- `reply:200:<resync>`: replace the server's part of the state with `data`, and draw. Keep what is the visitor's own, such as drafts.
+- `reply:<status>:<path>` with a status outside 2xx: say why. The changes are already undone.
+
+The loader does the rest. Changes are sent one at a time, in the order made. The state is fetched when none waits, after each batch of changes and for `refresh`, so an older answer never covers a newer change. When one is refused or gets no answer (within 20 seconds), it and all made after it are undone, and the server's state is fetched again, every 3 seconds while it does not answer. Closing or reloading the page while a change waits asks first. The server stays the truth: check every change there as for any request. Do not use `send` to fetch the `resync` path yourself: that answer would cover changes still waiting.
+
+An island made before this needs `"dom_change", "dom_refresh"` added to `symbols` in its `package.blood`, and a newer `public/islands.js`.
 
 **Keys and drag and drop.** Both are attributes in the markup, and the value is JSON to decode with `std.json`:
 
