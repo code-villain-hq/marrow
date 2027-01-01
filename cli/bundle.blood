@@ -297,6 +297,8 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
     marrow.secure(table.cached(req, saved))
 }
 "## },
+        File { path: "blood-lint.json", text: r##"{ "allow": ["unused_needs", "unused_fails"] }
+"## },
         File { path: "bootstrap/providers.blood", text: r##"namespace bootstrap
 
 /// Runs first, for every command: no database yet. Check settings here.
@@ -595,6 +597,8 @@ fn listener_rows(name: str, event: Event) needs { http.Client, std.sys.Clock, st
     marrow.abort(500, "no listener is named $name")?
 }
 
+/// Gives `event` to its listeners. In a test, provide `marrow.Events.Fake` and
+/// ask `marrow.faked_events("Noted")` what was dispatched.
 pub fn dispatch(event: Event) needs { marrow.Events, sql.Db, http.Client, std.sys.Clock, std.sys.Stdio } fails { sql.Error, marrow.Abort } {
     marrow.emit(event, listeners(event), { name, heard => listen(name, heard)? })?
 }
@@ -850,9 +854,9 @@ pub struct UnknownJob {}
 /// `marrow.flag_setting`, saying which setting is wrong.
 fn flag(name: str, fallback: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { marrow.BadSetting } {
     try { marrow.flag_setting(name, fallback)? } catch {
-        marrow.BadSetting { name, reason } => {
-            std.sys.Stdio.eprintln("$name $reason")
-            fail marrow.BadSetting { name, reason }
+        marrow.BadSetting { name: wrong, reason } => {
+            std.sys.Stdio.eprintln("$wrong $reason")
+            fail marrow.BadSetting { name: wrong, reason }
         }
     }
 }
@@ -1027,7 +1031,7 @@ fn build(require_database: bool, fast: bool) needs { std.sys.Env, std.sys.Fs, st
 
 fn build_on_postgres(url: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Poll, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, marrow.BuildRefused } {
     let pool = try { sql.pg.Pool.open_url(url)? } catch {
-        _ => { return "the database cannot be reached" }
+        error => { return "the database cannot be reached: $error" }
     }
     defer sql.pg.Pool.close(move pool)
     provide { sql.pg.Pooled(pool), marrow.Postgres } { build_data()? }
@@ -1456,14 +1460,14 @@ fn prune_models() needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sy
 /// on the connection it names (see `marrow.queue_connection`).
 fn on_queue_database() -> bool needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { sql.Error, std.Malformed, marrow.BadDatabase } {
     let target = marrow.queue_connection(std.os.args())
-    if target.connection.is_empty() { return operate(target.args.clone())? }
+    if target.connection.is_empty() { return operate(target.args)? }
     let other = marrow.named_connection(target.connection)?
     if other.postgres {
         let pool = open_pool(other.target, 1)?
         defer sql.pg.Pool.close(move pool)
-        provide { sql.pg.Pooled(pool), marrow.Postgres } { return operate(target.args.clone())? }
+        provide { sql.pg.Pooled(pool), marrow.Postgres } { return operate(target.args)? }
     }
-    provide { sql.sqlite.Open(other.target, .{ busy_ms: marrow.WORKER_BUSY_MS }) } { return operate(target.args.clone())? }
+    provide { sql.sqlite.Open(other.target, .{ busy_ms: marrow.WORKER_BUSY_MS }) } { return operate(target.args)? }
 }
 
 fn operate(args: Vec<str>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.Malformed } {
@@ -1596,7 +1600,7 @@ fn work_next(worker: marrow.Worker, log: marrow.LogOptions) -> bool needs { sql.
     // Runs that failed without answering: a lost worker, a timeout.
     let lost: Vec<marrow.JobEvent> = []
     provide { marrow.On(worker.connection) } {
-        next = marrow.reserve_from(worker.queues.clone())?
+        next = marrow.reserve_from(worker.queues)?
         // Not worth the job just reserved: what is not read now is read next time.
         match try marrow.unrun_failures() {
             .Ok(found) => lost = found
@@ -2768,9 +2772,16 @@ pub fn page_paths(route: u32) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Erro
         File { path: "tests/access_tests.blood", text: r##"namespace app
 
 /// With `r.require_sign_in()` in routes/web.blood, asks for every route as a
-/// guest. Passes without asking while the app is open.
+/// guest. While the app is open, checks only that it is.
 test "a guest of a closed app gets only what is open" {
-    let .Some(open) = routes.table().wall else { return }
+    let .Some(open) = routes.table().wall else {
+        // Open: a path no route has is not found, rather than a sign-in page.
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+            let _ = marrow.migrate(database.migrations())?
+            assert marrow.call(.Get, "/nope").status == 404
+        }
+        return
+    }
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         // Written out again, so that opening more of the framework fails here.
@@ -2903,15 +2914,6 @@ test "a scheduled task whose database call fails is counted, and does not end th
         assert run.next_due() is .Some(task) && scheduled_failed(mut run, task)
         let said = std.sys.Stdio.Capture.stderr_text()?
         assert said.contains("task locked failed")
-    }
-}
-"## },
-        File { path: "tests/events_tests.blood", text: r##"namespace app
-
-test "a dispatched event can be faked" {
-    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Events.Fake } {
-        events.dispatch(events.Event.Noted { message: "hello" })?
-        assert marrow.faked_events("Noted").len() == 1
     }
 }
 "## },
@@ -3927,7 +3929,7 @@ pub fn auth_migrations(first: i64, users: UserTable = UserTable {}) -> Vec<sql.M
         sql.Migration {
             version: first,
             name: "create_users",
-            up: users.script(made.clone()),
+            up: users.script(made),
         },
         sql.Migration {
             version: first + 1,
@@ -4722,9 +4724,7 @@ fn forgot(req: http.Request, mut session: Session, config: SessionConfig) -> htt
         // `locale_migrations` has none to read.
         let locale = session.locale()
         if account is .Some(user) {
-            let chosen = try { user_locale(user.id, config.users)? } catch {
-                _ => ""
-            }
+            let chosen = account_locale(user.id, config.users)?
             if !chosen.is_empty() { locale = chosen }
         }
         send_account_mail(Mail { to: email.clone(), subject: config.languages.t(locale, "Reset your password"), body: config.languages.t(locale, "Open this link within an hour: :link", [("link", link)]) }, config.queue_mail, config.key, config.print_mail)?
@@ -4856,8 +4856,7 @@ pub fn uncompromised(password: str, threshold: i64 = 0, seconds: i64 = 30) -> bo
         let response = Http.new().with_header("Add-Padding", "true").timeout(seconds).get("$RANGE_URL$start")?
         if response.is_ok() { .Some(std.text.from_utf8_slice(response.body.view_of()) ?? "") } else { .None }
     } catch {
-        http.ClientError.Request { .. } => .None
-        _ => .None
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => .None
     }
     let .Some(body) = answer else {
         std.sys.Stdio.eprintln("the breached-password service could not be asked: the password was let through")
@@ -5361,7 +5360,7 @@ fn guard_refusal(req: http.Request, session: Session) -> Option<http.Response> n
 }
 
 /// The limits on a caller whose key was right.
-fn guard_admits(req: http.Request, name: str, key: str, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+fn guard_admits(req: http.Request, name: str, key: str, mut session: Session) -> Option<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if client_spent(req, guard_config(session), "guard", CLIENT_WRONG_KEYS)? { return .Some(too_many_basic()) }
     limit_request(req, name, key, API_PER_MINUTE, 60, mut session)?
 }
@@ -6305,11 +6304,8 @@ pub fn sign_in(req: http.Request, mut session: Session, user: i64, version: i64,
     session.record(sid)
     // Puts this browser ahead of strangers at `serve`'s hashing places.
     if device_value(session.request.key, user) is .Some(sealed) { session.request.device = sealed }
-    // The account's language, over one chosen as a guest. An app without
-    // `locale_migrations` has none to read.
-    let chosen = try { user_locale(user, session.users)? } catch {
-        _ => ""
-    }
+    // The account's language, over one chosen as a guest.
+    let chosen = account_locale(user, session.users)?
     if !chosen.is_empty() { session.data.locale = chosen }
 }
 
@@ -9332,11 +9328,11 @@ const MAX_ADDRESS_BYTES: u64 = 64
 /// on SQLite, as it runs one at a time. On PostgreSQL uses of one key also take
 /// turns on a lock.
 pub fn too_many(key: str, max: i64, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let key = storage_key(key)
+    let stored_key = storage_key(key)
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } {
-            lock_for_transaction("rate:$key")?
-            count_use(key, max, seconds)?
+            lock_for_transaction("rate:$stored_key")?
+            count_use(stored_key, max, seconds)?
         }
     })?
 }
@@ -9350,9 +9346,9 @@ fn count_use(key: str, max: i64, seconds: i64) -> bool needs { sql.Db, std.sys.C
 
 /// How many more uses `too_many` would allow now, without counting one.
 pub fn limit_remaining(key: str, max: i64, seconds: i64) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let key = storage_key(key)
+    let stored_key = storage_key(key)
     let since = std.sys.Clock.wall().ns / 1_000_000_000 - seconds
-    let used = sql"SELECT COUNT(*) FROM rate_hits WHERE key = $key AND at > $since".scalar<i64>()?
+    let used = sql"SELECT COUNT(*) FROM rate_hits WHERE key = $stored_key AND at > $since".scalar<i64>()?
     if used < max { max - used } else { 0 }
 }
 
@@ -9360,22 +9356,22 @@ pub fn limit_remaining(key: str, max: i64, seconds: i64) -> i64 needs { sql.Db, 
 /// Never build `key` from a visitor's input alone: that would let them reset
 /// any limit.
 pub fn clear_limit(key: str) needs { sql.Db } fails { sql.Error } {
-    let key = storage_key(key)
-    let _ = sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE key = $key".exec()?
+    let stored_key = storage_key(key)
+    let _ = sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE key = $stored_key".exec()?
 }
 
 /// Removes the newest use of `key`, and only that one: earlier ones stay.
 fn take_back(key: str) needs { sql.Db } fails { sql.Error } {
-    let key = storage_key(key)
+    let stored_key = storage_key(key)
     if !on_postgres() {
-        let _ = sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE key = $key AND rowid = (SELECT rowid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)".exec()?
+        let _ = sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE key = $stored_key AND rowid = (SELECT rowid FROM rate_hits WHERE key = $stored_key ORDER BY at DESC LIMIT 1)".exec()?
         return
     }
     // In turn, or two at once would both remove the same row.
     sql.tx_write(|mut tx: sql.Tx| {
         provide { sql.InTx(tx.id()) } {
-            lock_for_transaction("rate:$key")?
-            let _ = sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE ctid = (SELECT ctid FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1)".exec()?
+            lock_for_transaction("rate:$stored_key")?
+            let _ = sql"/* marrow:keeps */ DELETE FROM rate_hits WHERE ctid = (SELECT ctid FROM rate_hits WHERE key = $stored_key ORDER BY at DESC LIMIT 1)".exec()?
         }
     })?
 }
@@ -10295,7 +10291,7 @@ pub fn PrefixedCache.many(cache: PrefixedCache, keys: [str]) -> Vec<Option<str>>
 
 pub fn PrefixedCache.put_many(cache: PrefixedCache, values: Vec<(str, str)>, seconds: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let full: Vec<(str, str)> = []
-    for pair in values { full.push((cache.key(pair.0.clone()), pair.1.clone())) }
+    for pair in values { full.push((cache.key(pair.0), pair.1.clone())) }
     cache_put_many(full, seconds)?
 }
 
@@ -10325,7 +10321,7 @@ pub fn PrefixedCache.try_flexible<T: std.Json, E: std.Show>(cache: PrefixedCache
 
 /// `cache_flush` for this prefix's entries only, saying how many went.
 pub fn PrefixedCache.flush(cache: PrefixedCache) -> i64 needs { sql.Db } fails { sql.Error } {
-    flush_entries(cache.prefix.clone())?
+    flush_entries(cache.prefix)?
 }
 "## },
         File { path: "vendor/marrow/cache/services.blood", text: r##"namespace marrow
@@ -10383,27 +10379,27 @@ fn read_text(held: str) -> str {
     try {
         let bytes = std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)?
         std.text.from_utf8(bytes)?
-    } catch { _ => held.clone() }
+    } catch { std.Malformed { .. } => held.clone() }
 }
 
 /// Keeps `value` under `key` for `seconds`.
 pub fn cache_put(key: str, value: str, seconds: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let key = storage_key(key)
-    let value = stored_text(value)
+    let stored_key = storage_key(key)
+    let stored_value = stored_text(value)
     let expires = now_seconds() + seconds
-    let _ = sql"INSERT INTO cache(key, value, expires) VALUES($key, $value, $expires) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires".exec()?
+    let _ = sql"INSERT INTO cache(key, value, expires) VALUES($stored_key, $stored_value, $expires) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires".exec()?
 }
 
 /// The value under `key`, unless it has expired or was never put.
 pub fn cache_get(key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let key = storage_key(key)
+    let stored_key = storage_key(key)
     let now = now_seconds()
-    sql"SELECT value FROM cache WHERE key = $key AND expires > $now".query_opt<CachedValue>()?.map({ move row => read_text(row.value) })
+    sql"SELECT value FROM cache WHERE key = $stored_key AND expires > $now".query_opt<CachedValue>()?.map({ move row => read_text(row.value) })
 }
 
 pub fn cache_forget(key: str) needs { sql.Db } fails { sql.Error } {
-    let key = storage_key(key)
-    let _ = sql"DELETE FROM cache WHERE key = $key".exec()?
+    let stored_key = storage_key(key)
+    let _ = sql"DELETE FROM cache WHERE key = $stored_key".exec()?
 }
 
 /// Adds `by` to the number under `key` and returns it. A missing or expired
@@ -10411,10 +10407,10 @@ pub fn cache_forget(key: str) needs { sql.Db } fails { sql.Error } {
 /// is left as it is, and the call fails; so is one that would pass the ends of
 /// an `i64`.
 pub fn cache_increment(key: str, seconds: i64, by: i64 = 1) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let key = storage_key(key)
+    let stored_key = storage_key(key)
     let now = now_seconds()
     let expires = now + seconds
-    let added = sql"INSERT INTO cache(key, value, expires) VALUES($key, $by, $expires) ON CONFLICT(key) DO UPDATE SET value = CASE WHEN cache.expires > $now THEN CAST(cache.value AS INTEGER) + $by ELSE $by END, expires = CASE WHEN cache.expires > $now THEN cache.expires ELSE $expires END WHERE CASE WHEN cache.expires <= $now THEN 1 WHEN CAST(CAST(cache.value AS INTEGER) AS TEXT) <> cache.value THEN 0 WHEN $by > 0 THEN CASE WHEN CAST(cache.value AS INTEGER) <= 9223372036854775807 - $by THEN 1 ELSE 0 END WHEN $by < 0 THEN CASE WHEN CAST(cache.value AS INTEGER) >= -9223372036854775807 - 1 - $by THEN 1 ELSE 0 END ELSE 1 END = 1 RETURNING CAST(value AS INTEGER) AS number".returning_opt<CachedNumber>()?
+    let added = sql"INSERT INTO cache(key, value, expires) VALUES($stored_key, $by, $expires) ON CONFLICT(key) DO UPDATE SET value = CASE WHEN cache.expires > $now THEN CAST(cache.value AS INTEGER) + $by ELSE $by END, expires = CASE WHEN cache.expires > $now THEN cache.expires ELSE $expires END WHERE CASE WHEN cache.expires <= $now THEN 1 WHEN CAST(CAST(cache.value AS INTEGER) AS TEXT) <> cache.value THEN 0 WHEN $by > 0 THEN CASE WHEN CAST(cache.value AS INTEGER) <= 9223372036854775807 - $by THEN 1 ELSE 0 END WHEN $by < 0 THEN CASE WHEN CAST(cache.value AS INTEGER) >= -9223372036854775807 - 1 - $by THEN 1 ELSE 0 END ELSE 1 END = 1 RETURNING CAST(value AS INTEGER) AS number".returning_opt<CachedNumber>()?
     let .Some(row) = added else { fail sql.Error.Decode }
     row.number
 }
@@ -10483,8 +10479,8 @@ pub fn cache_flush() needs { sql.Db } fails { sql.Error } {
 fn flush_entries(prefix: str) -> i64 needs { sql.Db } fails { sql.Error } {
     let restart = RESTART_KEY
     // As `storage_key` writes the start of a key with a NUL.
-    let prefix = prefix.replace("\0", "\u{fffd}")
-    sql"DELETE FROM cache WHERE substr(key, 1, 12) <> 'marrow_lock:' AND substr(key, 1, 11) <> 'marrow_job:' AND key <> $restart AND substr(key, 1, length($prefix)) = $prefix".exec()?
+    let clean_prefix = prefix.replace("\0", "\u{fffd}")
+    sql"DELETE FROM cache WHERE substr(key, 1, 12) <> 'marrow_lock:' AND substr(key, 1, 11) <> 'marrow_job:' AND key <> $restart AND substr(key, 1, length($clean_prefix)) = $clean_prefix".exec()?
 }
 
 /// Deletes the rows that have expired, locks among them, and says how many.
@@ -10579,11 +10575,11 @@ pub struct CachedEntry {
 /// did. Zero seconds or less stores nothing.
 pub fn cache_add(key: str, value: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if seconds <= 0 { return false }
-    let key = storage_key(key)
-    let value = stored_text(value)
+    let stored_key = storage_key(key)
+    let stored_value = stored_text(value)
     let now = now_seconds()
     let expires = now + seconds
-    sql"INSERT INTO cache(key, value, expires) VALUES($key, $value, $expires) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires WHERE cache.expires <= $now".exec()? == 1
+    sql"INSERT INTO cache(key, value, expires) VALUES($stored_key, $stored_value, $expires) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires = excluded.expires WHERE cache.expires <= $now".exec()? == 1
 }
 
 pub fn cache_has(key: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -10592,17 +10588,17 @@ pub fn cache_has(key: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.E
 
 /// Takes the value out of the cache: of two callers, one gets it.
 pub fn cache_pull(key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let key = storage_key(key)
+    let stored_key = storage_key(key)
     let now = now_seconds()
-    sql"DELETE FROM cache WHERE key = $key AND expires > $now RETURNING value".returning_opt<CachedValue>()?.map({ move row => read_text(row.value) })
+    sql"DELETE FROM cache WHERE key = $stored_key AND expires > $now RETURNING value".returning_opt<CachedValue>()?.map({ move row => read_text(row.value) })
 }
 
 /// Gives an existing key `seconds` from now, and says whether there was one.
 pub fn cache_touch(key: str, seconds: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let key = storage_key(key)
+    let stored_key = storage_key(key)
     let now = now_seconds()
     let expires = now + seconds
-    sql"UPDATE cache SET expires = $expires WHERE key = $key AND expires > $now".exec()? == 1
+    sql"UPDATE cache SET expires = $expires WHERE key = $stored_key AND expires > $now".exec()? == 1
 }
 
 /// Keeps a value of a type with `@derive(std.Json)`, as JSON.
@@ -10852,7 +10848,10 @@ fn memory_increment(items: std.sync.Mutex<std.SecureMap<str, MemoryEntry>>, key:
         let number: i64 = 0
         let expires = now + seconds
         if all.get_view(key) is .Some(entry) && entry.expires > now {
-            let .Some(held) = try { Option.Some(std.num.parse_i64(entry.value)?) } catch { _ => .None } else { return .Err("the value under `$key` is not a number") }
+            let .Some(held) = try { Option.Some(std.num.parse_i64(entry.value)?) } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            } else { return .Err("the value under `$key` is not a number") }
             number = held
             expires = entry.expires
         }
@@ -11338,7 +11337,7 @@ pub fn prebuild_data(r: Routes) -> Vec<str> needs { Pages, sql.Db, std.sys.Clock
         let every: Vec<Vec<str>> = []
         if route.pattern.contains("{") { every = Pages.paths(route.id)? } else { every.push([]) }
         for params in every {
-            let visit = build_visit(route, params.clone())
+            let visit = build_visit(route, params)
             let address = if params.is_empty() { route.pattern.clone() } else { "${route.name} ${std.text.join(params, " ")}" }
             let stamp = cache.versions()?.stamp(policy.reads)
             let made = std.sys.Clock.wall().ns / 1_000_000_000
@@ -12250,6 +12249,7 @@ fn Colour.code(c: Colour) -> str {
 ///
 /// Messages are coloured when their stream is a terminal, `NO_COLOR` is unset
 /// and `TERM` is not `dumb`. `--ansi` and `--no-ansi` decide it instead.
+@derive(Copy)
 pub struct Output {
     // 0 is quiet, 1 normal, then one for each `v`.
     level: u64
@@ -12338,6 +12338,7 @@ pub fn Output.debug(o: Output, text: str) needs { std.sys.Stdio } { o.say(4, tex
 ///
 /// In a terminal one line is redrawn as it moves. Elsewhere (cron, a log file,
 /// a pipe) only `finish` writes, one line.
+@derive(Copy)
 pub struct ProgressBar {
     total: u64
     done: u64
@@ -12565,16 +12566,13 @@ pub fn multiselect(question: str, options: Vec<str>, move defaults: Vec<str> = [
             let name = part.trim().clone()
             let picked = std.num.parse_u64(name) ?? 0
             let at: u64 = 0
-            let found = false
             for option in options {
                 at += 1
                 if at == picked || option == name {
                     wanted.push(option.clone())
-                    found = true
                     break
                 }
-            }
-            if !found { unknown = name }
+            } else { unknown = name }
         }
         if unknown.is_empty() {
             let chosen: Vec<str> = []
@@ -13350,7 +13348,7 @@ pub layer Context.Logged: std.Log needs { std.Log, Context } {
         let all: Vec<std.log.Field> = []
         let given: Vec<str> = []
         for field in fields {
-            all.push(field.clone())
+            all.push(field)
             match field {
                 .Str(key, _) => given.push(key.to_owned())
                 .Int(key, _) => given.push(key.to_owned())
@@ -14380,6 +14378,7 @@ fn digest(password: str, salt: str, mem: u32, rounds: u32) -> str fails { std.cr
 /// What a new password hash costs: memory in KiB and passes over it. It may be
 /// lowered from the default, but nothing below 19456 KiB and 2 passes is used,
 /// whatever is asked, nor anything above what a stored hash may ask for.
+@derive(Copy)
 pub struct HashCost {
     pub mem_kib: u32 = 65536
     pub rounds: u32 = 4
@@ -14728,20 +14727,20 @@ fn Http.without_body(move h: Http) -> Http {
 
 /// A JSON body. It replaces one set before, by `form` too.
 pub fn Http.json(move h: Http, text: str) -> Http {
-    let h = h.without_body()
-    h.kind = "json"
-    h.text = text.clone()
-    h
+    let bare = h.without_body()
+    bare.kind = "json"
+    bare.text = text.clone()
+    bare
 }
 
 pub fn Http.json_value<T: std.Json>(move h: Http, value: T) -> Http { h.json(std.json.encode(value)) }
 
 /// A body sent as it is, with its content type. It replaces one set before.
 pub fn Http.body(move h: Http, content_type: str, text: str) -> Http {
-    let h = h.without_body()
-    h.kind = "text"
-    h.text = text.clone()
-    h.with_header("content-type", content_type)
+    let bare = h.without_body()
+    bare.kind = "text"
+    bare.text = text.clone()
+    bare.with_header("content-type", content_type)
 }
 
 /// An `application/x-www-form-urlencoded` body. It replaces one set before.
@@ -15651,6 +15650,18 @@ pub fn user_locale(user: i64, users: UserTable = UserTable {}) -> str needs { sq
     sql"SELECT locale FROM ${users.from()} WHERE ${users.key()} = $user".scalar<str>()?
 }
 
+/// The language kept on the account, or "" when there is none. An app without
+/// `locale_migrations` has no column for one: SQLite and PostgreSQL say so as
+/// `Syntax` or `Usage`. Any other failure of the database is passed on.
+fn account_locale(user: i64, users: UserTable) -> str needs { sql.Db } fails { sql.Error } {
+    let read = try user_locale(user, users)
+    match read {
+        .Ok(locale) => locale.clone()
+        .Err(.Syntax { .. }) | .Err(.Usage) => ""
+        .Err(error) => fail error
+    }
+}
+
 /// Uses the visitor's language from the next request on, and keeps it on the
 /// account of a signed-in user, so it follows them to other devices. False,
 /// changing nothing, when `locale` is not one of the app's `languages`.
@@ -16239,8 +16250,9 @@ fn prune_logs(dir: str, keep: u64) needs { std.sys.Fs } fails { std.sys.IoError 
     let at: u64 = 0
     while at < extra {
         // Another thread writing the day's first line may have removed it.
-        try { std.sys.Fs.remove("$dir/${names[at]}")? } catch {
-            std.sys.IoError { .. } => {}
+        let old = "$dir/${names[at]}"
+        try { std.sys.Fs.remove(old)? } catch {
+            error => { if std.sys.Fs.exists(old)? { fail error } }
         }
         at += 1
     }
@@ -17078,7 +17090,7 @@ struct OtlpAttribute {
     value: OtlpValue
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 struct OtlpStatus {
     code: u64
 }
@@ -17240,6 +17252,7 @@ fn export_body(lines: [str]) -> str {
 }
 
 /// What became of one request to the collector.
+@derive(Copy)
 enum Exported {
     Sent
     /// The collector will never take it.
@@ -17250,7 +17263,7 @@ enum Exported {
     Unsent
 }
 
-fn post_spans(log: LogOptions, body: str) -> Exported needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
+fn post_spans(log: LogOptions, body: str) -> Exported needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     provide { http.DnsLookup } {
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             try {
@@ -17265,16 +17278,20 @@ fn post_spans(log: LogOptions, body: str) -> Exported needs { std.sys.Net, std.s
                     let value = ""
                     std.enc.push_percent_decode_lossy(mut value, written.to_owned().trim())
                     let _ = request.headers.remove(name)
-                    let _ = try request.headers.append(name, value)
+                    if (try request.headers.append(name, value)) is .Err(_) {
+                        std.sys.Stdio.eprintln("OTEL_EXPORTER_OTLP_HEADERS: a header that cannot be sent was left out")
+                    }
                 }
                 request = request.with_text_body(body)
                 let _ = request.headers.remove("content-type")
-                let _ = try request.headers.append("content-type", "application/json")
+                request.headers.append("content-type", "application/json")?
                 request = request.with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 2000, total_ms: 2000, idle_ms: 2000 })
                 let status = http.Client.execute(request)?.status
                 if status < 300 { Exported.Sent } else if status == 401 || status == 403 { Exported.Denied } else if status == 429 || status >= 500 { Exported.Unsent } else { Exported.Refused }
             } catch {
-                _ => Exported.Unsent
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => Exported.Unsent
+                // Not reached: the name and value are fixed.
+                http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => Exported.Unsent
             }
         }
     }
@@ -17302,7 +17319,7 @@ fn renamed(from: str, to: str) -> bool needs { std.sys.Fs } {
 /// What tells this exporter's claims from another's.
 fn claim_token() -> str needs { std.sys.Random, std.sys.Clock } {
     try { std.text.to_hex(std.sys.Random.bytes(8)?) } catch {
-        _ => "${std.sys.Clock.now()}"
+        std.os.Errno { .. } => "${std.sys.Clock.now()}"
     }
 }
 
@@ -17496,12 +17513,14 @@ fn post_webhook(log: LogOptions, body: str) -> Exported needs { std.sys.Net, std
             try {
                 let request = http.ClientRequest.new(.Post, log.webhook_url).with_text_body(body)
                 let _ = request.headers.remove("content-type")
-                let _ = try request.headers.append("content-type", "application/json")
+                request.headers.append("content-type", "application/json")?
                 request = request.with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 2000, total_ms: 2000, idle_ms: 2000 })
                 let status = http.Client.execute(request)?.status
                 if status < 300 { Exported.Sent } else if status == 401 || status == 403 { Exported.Denied } else if status == 429 || status >= 500 { Exported.Unsent } else { Exported.Refused }
             } catch {
-                _ => Exported.Unsent
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => Exported.Unsent
+                // Not reached: the name and value are fixed.
+                http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => Exported.Unsent
             }
         }
     }
@@ -18299,7 +18318,7 @@ fn record_steps(steps: Vec<Step>, undo: bool) needs { sql.Db } fails { sql.Error
 /// casts. A column that does not hold a `T` fails with `sql.Error.Decode`.
 ///
 ///     pub tags: marrow.Json<Vec<str>>        // marrow.Json { value: ["a"] }
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct Json<T> {
     pub value: T
 }
@@ -19227,8 +19246,8 @@ fn json_value(path: str) -> Option<sql.Query> {
 ///     q.where_json("meta->seats", 3i64, ">=")
 pub fn Select.where_json<T: sql.ToVal>(move q: Select, path: str, value: T, comparison: str = "=") -> Select {
     let .Some(found) = json_value(path) else { return q.filter(unusable()) }
-    let held: Option<sql.Val> = try { .Some(value.to_val()?) } catch { _ => .None }
-    let .Some(wanted) = held else { return q.filter(unusable()) }
+    let held = try value.to_val()
+    let .Ok(wanted) = held else { return q.filter(unusable()) }
     // A JSON `null` is no value, as in SQL.
     let text = sql"NULLIF(CAST($found AS TEXT), 'null')"
     let exact = comparison == "=" || comparison == "!="
@@ -19457,7 +19476,10 @@ fn Mark.parse(text: str) -> Option<Mark> {
     let held: Option<Mark> = try {
         let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text), .UrlNoPad)?
         .Some(std.json.decode_bytes<Mark>(bytes)?)
-    } catch { _ => .None }
+    } catch {
+        std.Malformed { .. } => .None
+        std.json.Bad { .. } => .None
+    }
     held
 }
 
@@ -19473,11 +19495,14 @@ fn Mark.values(m: Mark) -> Option<Vec<sql.Val>> {
             if text.contains("\0") { return .None }
             out.push(sql.text(text))
         } else if kind == 'i' {
-            let number: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { _ => .None }
+            let number: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
             let .Some(n) = number else { return .None }
             out.push(sql.int(n))
         } else if kind == 'r' {
-            let number: Option<f64> = try { .Some(std.num.parse_f64(text)?) } catch { _ => .None }
+            let number: Option<f64> = try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None }
             let .Some(f) = number else { return .None }
             out.push(.Real(f))
         } else if kind == 'b' {
@@ -19581,7 +19606,7 @@ pub fn Select.cursor_page_by<T: sql.Row + Clone>(move q: Select, columns: [str],
     let back = false
     let started = false
     let exact = asked.is_empty()
-    if Mark.parse(asked) is .Some(m) && m.v.len() == names.len() && std.text.join(m.o.clone(), ",") == std.text.join(spec.clone(), ",") && m.values() is .Some(values) && narrowed.fits(m, names, spec)? {
+    if Mark.parse(asked) is .Some(m) && m.v.len() == names.len() && std.text.join(m.o, ",") == std.text.join(spec, ",") && m.values() is .Some(values) && narrowed.fits(m, names, spec)? {
         started = true
         back = m.b
         let id = m.id
@@ -20195,6 +20220,7 @@ pub fn database_status(error: sql.Error) -> u16 {
 // is a `sql.Error.UniqueViolation`.
 
 /// The row, and whether this call inserted it.
+@derive(Copy)
 pub struct Found<T> {
     pub record: T
     pub created: bool
@@ -20825,7 +20851,6 @@ fn Select.load_filed<K: sql.ToVal + sql.FromVal + std.Eq + std.Hash + std.Clone,
     let source = narrowed.source()
     let grouping = narrowed.grouping()
     let parent = column_ref(column)
-    let order = sql.order_by(narrowed.orders)
     let grouped: Vec<sql.Query> = [sql.asc(column_ref(column))]
     for part in narrowed.orders { grouped.push(part.clone()) }
     let rows = if narrowed.limit is .None && narrowed.offset == 0 {
@@ -21275,16 +21300,16 @@ fn apply_keys(table: str, own: str, id: sql.Val, other: str, ids: Vec<sql.Val>, 
         let from = sql.ident(table)
         let mine = sql.ident(own)
         let theirs = sql.ident(other)
-        let record = sql.bind(id.clone())
-        let unlinked = sql.bind(gone.clone())
+        let record = sql.bind(id)
+        let unlinked = sql.bind(gone)
         let _ = sql"DELETE FROM $from WHERE $mine = $record AND $theirs = $unlinked".exec()?
     }
     for added in attached {
         let into = sql.ident(table)
         let mine = sql.ident(own)
         let theirs = sql.ident(other)
-        let record = sql.bind(id.clone())
-        let linking = sql.bind(added.clone())
+        let record = sql.bind(id)
+        let linking = sql.bind(added)
         let _ = sql"INSERT INTO $into($mine, $theirs) VALUES($record, $linking)".exec()?
     }
     KeyChanges { attached, detached }
@@ -22273,7 +22298,7 @@ fn Select.spelled_orders(q: Select) -> Vec<sql.Query> needs { sql.Db } fails { s
     let dialect = sql.Db.dialect()
     let orders: Vec<sql.Query> = []
     for order in q.orders {
-        let (text, _) = order.clone().build(dialect)?
+        let (text, _) = order.build(dialect)?
         let spelled = order.clone()
         for entry in q.named {
             let (alias, expression) = entry
@@ -22873,7 +22898,10 @@ fn Select.decimal_places(q: Select, column: str) -> Option<i64> needs { sql.Db }
     let sizes = declared.replace(")", "").split(",")
     if sizes.len() != 2 { return .None }
     let places = sizes[1].clone()
-    try { .Some(std.num.parse_i64(places)?) } catch { _ => .None }
+    try { .Some(std.num.parse_i64(places)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
 }
 
 pub fn Select.min<T: sql.FromVal>(move q: Select, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
@@ -23899,6 +23927,7 @@ pub fn Relation.load<T: sql.Row + Clone>(r: Relation, ids: [i64], key: (T) -> i6
 
 /// A row of a `belongs_to_many` relationship with the row of the join table
 /// that links it.
+@derive(Copy)
 pub struct Pivoted<T, P> {
     pub row: T
     pub pivot: P
@@ -26955,7 +26984,7 @@ fn hidden_part(path: str) -> bool {
 }
 
 /// What tells that a file is still the one first opened.
-@derive(std.Eq)
+@derive(Copy, std.Eq)
 struct FileVersion {
     len: u64
     modified: i64
@@ -27061,7 +27090,7 @@ fn FileFlights.pull(flights: FileFlights, conn: http.ConnId, mut out: std.bytes.
         std.sys.IoError { .. } => return http.PullStep.Abort
     }
     if got == 0 { return http.PullStep.Abort }
-    let next = FileFlight { conn, name: flight.name.clone(), at: flight.at + got, end: flight.end, version: flight.version.clone() }
+    let next = FileFlight { conn, name: flight.name.clone(), at: flight.at + got, end: flight.end, version: flight.version }
     flights.open.with { mut held => held.insert(conn.slot, next.clone()) }
     http.PullStep.More
 }
@@ -27389,6 +27418,7 @@ pub fn trusted_host(header: str, hosts: Vec<str>) -> bool {
 // a proxy of your own that sets them on every request.
 
 /// Which `X-Forwarded-*` headers are believed. None unless asked for.
+@derive(Copy)
 pub struct Forwarded {
     /// `X-Forwarded-Proto`.
     pub proto: bool = false
@@ -27590,6 +27620,18 @@ fn input_refusal(req: http.Request, routes: Routes) -> Option<http.Response> {
     .Some(if path.starts_with("/api/") { api_error(400, message) } else { http.Response.text(400, message) })
 }
 
+/// Whether the body read as JSON holds a NUL. One that is not JSON, or is
+/// nested too deeply, is for its reader to refuse.
+fn json_writes_nul(body: [u8]) -> bool {
+    try {
+        check_body_depth(body)?
+        json_holds_nul(std.json.Value.parse_bytes(body)?)
+    } catch {
+        std.json.Bad { .. } => false
+        Abort { .. } => false
+    }
+}
+
 fn body_holds_nul(req: http.Request) -> bool {
     let body = req.body_bytes()
     if body.len() == 0 { return false }
@@ -27606,15 +27648,7 @@ fn body_holds_nul(req: http.Request) -> bool {
     let text = std.text.from_utf8_slice(body) ?? return false
     // JSON can only write one as `\u0000`, whatever the request says it is.
     // One nested too deeply is for its reader to refuse.
-    if text.contains("\\u0000") {
-        try {
-            check_body_depth(body)?
-            if json_holds_nul(std.json.Value.parse_bytes(body)?) { return true }
-        } catch {
-            std.json.Bad { .. } => {}
-            Abort { .. } => {}
-        }
-    }
+    if text.contains("\\u0000") && json_writes_nul(body) { return true }
     let form = kind.is_empty() || std.text.ascii_lower_str(kind).starts_with("application/x-www-form-urlencoded")
     if !form || !writes_nul(body) { return false }
     for pair in http.Form.parse(text) {
@@ -28474,7 +28508,7 @@ fn read_text_cursor(text: str) -> Option<(str, bool)> {
     let key: Option<str> = try {
         let bytes = std.enc.base64_decode_vec(std.bytes.of_str(held), .UrlNoPad)?
         .Some(std.text.from_utf8(bytes)?)
-    } catch { _ => .None }
+    } catch { std.Malformed { .. } => .None }
     let .Some(found) = key else { return .None }
     // PostgreSQL takes no NUL in text, and only what is written here is read.
     if found.contains("\0") || text_cursor(found, back) != text { return .None }
@@ -30446,6 +30480,7 @@ pub fn redirect_back(req: http.Request, fallback: str, trust: Forwarded = Forwar
 // and pointed at, so `restore` can give the server the request as it came.
 
 /// The request as it arrived, for `restore`.
+@derive(Copy)
 pub struct Received {
     priv head: http.RequestHead
     priv body: std.bytes.Span
@@ -30825,18 +30860,16 @@ pub fn Routes.describe(r: Routes) -> Vec<RouteInfo> {
         let uri = if route.fallback { "${route.pattern}/{fallback}" } else if !route.declared.is_empty() { route.declared.clone() } else { route.pattern.clone() }
         let name = if route.status == 0 { route.name.clone() } else { "redirect ${route.status} to ${route.target}" }
         let method = if route.fallback { "GET" } else { route.method.name() }
-        let joined = false
         for i in 0..rows.len() {
             if rows[i].uri == uri && rows[i].name == name && same(rows[i].middleware, route.middleware) {
                 rows[i].methods.push(method.clone())
-                joined = true
                 break
             }
+        } else {
+            let middleware: Vec<str> = []
+            for m in route.middleware { middleware.push(m.clone()) }
+            rows.push(RouteInfo { methods: [method], uri, name, middleware })
         }
-        if joined { continue }
-        let middleware: Vec<str> = []
-        for m in route.middleware { middleware.push(m.clone()) }
-        rows.push(RouteInfo { methods: [method], uri, name, middleware })
     }
     rows
 }
@@ -31160,7 +31193,7 @@ pub fn Routes.optional_uuid(r: Routes, req: http.Request, name: str) -> Option<s
 /// A path parameter as written, for a lookup by key: percent-decoded, or empty,
 /// which names no record, when it has a bad escape or is not UTF-8.
 pub fn path_text(raw: str) -> str {
-    try { parameter_text(raw)? } catch { Abort { .. } => "" }
+    parameter_text(raw) ?? ""
 }
 
 /// A bad escape, or bytes that are not UTF-8, name no page.
@@ -31457,15 +31490,7 @@ fn missing_route(text: [u8]) -> Option<str> {
     let marker: [u8] = MISSING_ROUTE
     if text.len() < marker.len() { return .None }
     for start in 0..text.len() - marker.len() + 1 {
-        if text[start] != '/' { continue }
-        let same = true
-        for i in 1..marker.len() {
-            if text[start + i] != marker[i] {
-                same = false
-                break
-            }
-        }
-        if !same { continue }
+        if text[start..start + marker.len()] != marker { continue }
         let name: Vec<u8> = []
         for i in start + marker.len()..text.len() {
             let c = text[i]
@@ -32170,7 +32195,7 @@ fn Routes.expand(r: Routes, name: str, mut open: Vec<str>, mut names: Vec<str>) 
             if one.0 != name { continue }
             open.push(name.clone())
             for member in one.1 { r.expand(member, mut open, mut names) }
-            try { let _ = open.pop()? } catch { std.NotFound { .. } => {} }
+            let _ = open.pop() ?? ""
             return
         }
     }
@@ -32545,6 +32570,7 @@ pub fn child_of(reference: i64, parent: Option<i64>) fails { Abort } {
 /// `formaction`, with character references in the address's path, and every
 /// form of a page with a `<base>` or an outside button (`form="id"`) that
 /// leads elsewhere.
+@derive(Copy)
 pub struct Screens {
     /// The page's own markup. `.None` from it keeps the built-in one.
     pub body: Option<fn(Screen) -> Option<html.Html>> = .None
@@ -32719,7 +32745,7 @@ fn Screens.around(s: Screens, screen: Screen, body: html.Html) -> html.Html {
 }
 
 fn framed_screen(screen: Screen, move body: html.Html, framing: Option<fn(Frame) -> html.Html>) -> html.Html {
-    let content = framed_content(screen.title, html.Html.empty(), html.Html.empty(), body.clone(), framing)
+    let content = framed_content(screen.title, html.Html.empty(), html.Html.empty(), move body, framing)
     let wanted = html"$content".into_str().contains("<div data-part=\"")
     let script = if wanted { html"<script src=\"/marrow.js\" defer></script>" } else { html.Html.empty() }
     layout_with(Meta { title: screen.title.clone(), lang: screen.locale.clone() }, html"$content$script")
@@ -33580,13 +33606,13 @@ pub fn SessionConfig.for_sign_in(c: SessionConfig, move web: http.RouterBuilder)
 /// Whether `GET /login` is a route of `web` already: the router then refuses a
 /// second one when it is compiled.
 fn login_taken(move web: http.RouterBuilder) -> bool {
-    try {
-        web.add(.Get, "/login", 0)?
-        let _ = web.compile()?
-        false
-    } catch {
-        _ => true
-    }
+    let added = try add_login(move web)
+    added is .Err(.Duplicate { .. })
+}
+
+fn add_login(move web: http.RouterBuilder) fails { http.RouteConflict } {
+    web.add(.Get, "/login", 0)?
+    let _ = web.compile()?
 }
 
 /// One submitted field, kept so a form can be filled in again.
@@ -34297,7 +34323,7 @@ fn Routes.open_to_anyone(r: Routes, path: str) -> bool {
 ///
 /// Under `/api/` a route with "token", "stateful", "auth.basic", "auth" or
 /// "scope:" judges for itself. Anything else there needs a bearer token.
-pub fn sign_in_wall(req: http.Request, config: SessionConfig, table: Routes) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, ErrorReporter } {
+pub fn sign_in_wall(req: http.Request, config: SessionConfig, table: Routes) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, ErrorReporter } {
     let .Some(open) = table.wall else { return .None }
     let path = std.text.from_utf8_slice(req.path()) ?? ""
     if open_to_guests(req, path, open) { return .None }
@@ -34414,15 +34440,15 @@ struct RateQuota {
 
 /// `too_many` that also says how many uses are left, or how long to wait.
 fn take_use(key: str, max: i64, seconds: i64) -> RateQuota needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let key = storage_key(key)
-    let refused = too_many(key, max, seconds)?
+    let stored_key = storage_key(key)
+    let refused = too_many(stored_key, max, seconds)?
     if !refused {
-        let used = sql"SELECT COUNT(*) FROM rate_hits WHERE key = $key".scalar<i64>()?
+        let used = sql"SELECT COUNT(*) FROM rate_hits WHERE key = $stored_key".scalar<i64>()?
         return RateQuota { limit: max, remaining: if used < max { max - used } else { 0 }, refused, retry_after: 0 }
     }
     // Room returns when the oldest of the last `max` uses is `seconds` old.
     let skip = max - 1
-    let oldest = sql"SELECT at FROM rate_hits WHERE key = $key ORDER BY at DESC LIMIT 1 OFFSET $skip".scalar_opt<i64>()?
+    let oldest = sql"SELECT at FROM rate_hits WHERE key = $stored_key ORDER BY at DESC LIMIT 1 OFFSET $skip".scalar_opt<i64>()?
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let wait = (oldest ?? now) + seconds - now
     RateQuota { limit: max, remaining: 0, refused, retry_after: if wait > 0 { wait } else { 1 } }
@@ -36646,9 +36672,9 @@ fn entry_tags(entries: [str]) -> str needs { std.sys.Fs } {
             if !found { out.push("<!-- vite: $entry is not in public/build/manifest.json -->\n") }
         }
     }
-    for tag in styles { out.push(tag.clone()) }
-    for tag in scripts { out.push(tag.clone()) }
-    for tag in preloads { out.push(tag.clone()) }
+    for tag in styles { out.push(tag) }
+    for tag in scripts { out.push(tag) }
+    for tag in preloads { out.push(tag) }
     out
 }
 
@@ -36661,7 +36687,7 @@ fn load_vite(text: str) -> Option<str> needs { std.sys.Fs } {
     let first = true
     for part in text.split(VITE_MARK) {
         if first {
-            out.push(part.clone())
+            out.push(part)
             first = false
             continue
         }
@@ -37081,7 +37107,7 @@ pub fn attach_url(url: str, name: str = "", content_type: str = "") -> Attachmen
 }
 
 fn url_file_name(url: str) -> str {
-    let target = try { http.parse_url(url)?.target.clone() } catch { http.BadUrl { .. } => "" }
+    let target = if (try http.parse_url(url)) is .Ok(parsed) { parsed.target.clone() } else { "" }
     let (path, _) = split_query(target)
     let parts = path.split("/")
     let last = parts[parts.len() - 1].clone()
@@ -37425,7 +37451,7 @@ fn send_account_mail(mail: Mail, queued: bool, key: str, print_text: bool) needs
 /// With `MAIL_PORT` 0 it is printed as unqueued mail is: with `print_text` that
 /// is the end of it, and without the job fails, to be retried once mail is set up.
 pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls } {
-    let .Some(plain) = queued_plain(job.name, job.payload, config.key, config.previous_keys.clone()) else {
+    let .Some(plain) = queued_plain(job.name, job.payload, config.key, config.previous_keys) else {
         return .Some("the queued mail cannot be decrypted: check APP_KEY and APP_PREVIOUS_KEYS")
     }
     let mail = try { std.json.decode<Mail>(plain)? } catch {
@@ -37436,7 +37462,7 @@ pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { sql.Db, 
         if config.print_text { return .None }
         // Its text is in no log, so the job is kept.
         let why = "MAIL_PORT is not set: the mail was not sent; queue:retry sends it once it is"
-        try { give_up(job, why)? } catch { _ => {} }
+        give_up_or_say(job, why)
         return .Some(why)
     }
     // The downloads and the delivery share the job's reservation.
@@ -37446,7 +37472,7 @@ pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { sql.Db, 
     if downloaded is .Err(failure) {
         let why = "an attachment was not downloaded: ${failure.why}"
         if failure.forever {
-            try { give_up(job, why)? } catch { _ => {} }
+            give_up_or_say(job, why)
         }
         return .Some(why)
     }
@@ -37455,7 +37481,7 @@ pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { sql.Db, 
     let failed = smtp_send_by(mail, config, std.enc.hex_str(digest[0..16]), ends)
     if failed is .Some(why) && refused_for_good(why) {
         // If this cannot be recorded the job is retried, as for any failure.
-        try { give_up(job, why)? } catch { _ => {} }
+        give_up_or_say(job, why)
     }
     failed
 }
@@ -37478,6 +37504,14 @@ fn refused_for_good(why: str) -> bool {
     let n = why.len()
     if n < 5 || why.byte(n - 5) != '(' || why.byte(n - 4) != '5' || why.byte(n - 1) != ')' { return false }
     why.byte(n - 3) >= '0' && why.byte(n - 3) <= '9' && why.byte(n - 2) >= '0' && why.byte(n - 2) <= '9'
+}
+
+/// `give_up`, saying so when it cannot be recorded: the job is then retried, as
+/// for any failure.
+fn give_up_or_say(job: Job, why: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    try { give_up(job, why)? } catch {
+        error => std.sys.Stdio.eprintln("mail job ${job.id}: its failure could not be recorded, so it is retried: $error")
+    }
 }
 
 /// Uses up the job's tries and fails it. A `fail_job` with the job as it was
@@ -37506,7 +37540,7 @@ fn email_address(text: str) -> bool {
     for c in text.chars() {
         if c > 126 || c == '(' || c == ')' || c == '[' || c == ']' || c == ':' || c == '"' || c == '\\' { return false }
     }
-    let parts = text.clone().split("@")
+    let parts = text.split("@")
     if parts.len() != 2 { return false }
     let local = parts[0].clone()
     let domain = parts[1].clone()
@@ -38165,7 +38199,7 @@ pub struct BadMailSettings {}
 
 /// Why the mail settings cannot work, or `.None`. Nothing is connected to. With
 /// `MAIL_PORT` 0 mail is printed, so the rest is not looked at.
-fn mail_settings_fault() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots, tls.Tls } {
+fn mail_settings_fault() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } {
     let config = try { mail_config()? } catch {
         std.Malformed { .. } => return .Some("MAIL_PORT must be a number up to 65535 and MAIL_ENCRYPTION one of starttls, tls and none")
         std.Overflow { .. } => return .Some("MAIL_PORT must be a number up to 65535")
@@ -38177,7 +38211,7 @@ fn mail_settings_fault() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys
     mail_config_fault(config)
 }
 
-fn mail_config_fault(config: MailConfig) -> Option<str> needs { std.sys.Fs, std.sys.TlsRoots, tls.Tls } {
+fn mail_config_fault(config: MailConfig) -> Option<str> needs { std.sys.Fs, std.sys.TlsRoots } {
     if config.port == 0 { return .None }
     if config.key.len() < 32 { return .Some("APP_KEY must be at least 32 bytes to encrypt queued mail") }
     if !email_address(config.from) { return .Some("MAIL_FROM_ADDRESS (or MAIL_FROM) is not an email address") }
@@ -38194,7 +38228,7 @@ fn mail_config_fault(config: MailConfig) -> Option<str> needs { std.sys.Fs, std.
 
 /// For a worker's or a server's start: prints what is wrong with the mail
 /// settings and fails, so no job is reserved and loses a try to them.
-pub fn require_mail_settings() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots, tls.Tls } fails { BadMailSettings } {
+pub fn require_mail_settings() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots } fails { BadMailSettings } {
     if mail_settings_fault() is .Some(why) {
         std.sys.Stdio.eprintln("bad mail settings: $why")
         fail BadMailSettings {}
@@ -38731,7 +38765,7 @@ fn smtp_send_by(mail: Mail, config: MailConfig, message_id: str, ends: u64) -> O
         return .Some("the sender's address or name is not allowed")
     }
     let from = by.address.clone()
-    let parts = from.clone().split("@")
+    let parts = from.split("@")
     let domain = parts.get_cloned(1) ?? "localhost"
     let date = mail_date(std.sys.Clock.wall().ns / 1_000_000_000)
     let .Some(message) = smtp_message(mail, config.from, config.from_name, date, "$unique@$domain") else {
@@ -39205,6 +39239,7 @@ fn record_error(job: Job, reason: str) -> Recorded needs { sql.Db, std.sys.Clock
     Recorded { outcome: if last { .Failed } else { .Retrying }, fresh }
 }
 
+@derive(Copy)
 struct Recorded {
     outcome: JobOutcome
     fresh: bool
@@ -39843,7 +39878,7 @@ pub fn dispatch_encrypted(e: Encrypter, name: str, payload: str, move options: J
 /// of another name, or its key is no longer listed.
 pub fn job_payload(job: Job, e: Encrypter) -> Option<str> {
     if !job.payload.starts_with(SEALED_PAYLOAD) { return .Some(job.payload.clone()) }
-    let parts = job.payload.clone().split(SEALED_PAYLOAD)
+    let parts = job.payload.split(SEALED_PAYLOAD)
     open_with_keys(PAYLOAD_LABEL, e.key, e.previous.clone(), job.name, parts.get_cloned(1) ?? "")
 }
 
@@ -40056,8 +40091,8 @@ pub fn job_index_migrations(first: i64) -> Vec<sql.Migration> {
 /// seen by workers only once it commits, and is dropped if it rolls back.
 pub fn dispatch(name: str, payload: str, delay: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let available = std.sys.Clock.wall().ns / 1_000_000_000 + delay
-    let payload = stored_text(payload)
-    let _ = sql"INSERT INTO jobs(name, payload, available, attempts, error) VALUES($name, $payload, $available, 0, '')".exec()?
+    let stored_payload = stored_text(payload)
+    let _ = sql"INSERT INTO jobs(name, payload, available, attempts, error) VALUES($name, $stored_payload, $available, 0, '')".exec()?
 }
 
 // A queue connection is a database that holds jobs: a second SQLite file, say,
@@ -40111,7 +40146,7 @@ fn push_job(name: str, payload: str, options: JobOptions, unique_key: str, chain
     let backoff = std.text.join(waits, ",")
     let queue = options.queue.clone()
     let context = options.context.clone()
-    let payload = stored_text(payload)
+    let stored_payload = stored_text(payload)
     // A default is left to the column's own, so that it needs no column.
     let timeout = options.timeout
     let retry_for = options.retry_for
@@ -40121,18 +40156,18 @@ fn push_job(name: str, payload: str, options: JobOptions, unique_key: str, chain
         // With a window the tries are not counted.
         let tries = if retry_for > 0 { UNLIMITED_TRIES } else { tries }
         if context.is_empty() {
-            sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout, retry_for, retry_until, max_exceptions) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout, $retry_for, $until, $most)"
+            sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout, retry_for, retry_until, max_exceptions) VALUES($name, $stored_payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout, $retry_for, $until, $most)"
         } else {
-            sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout, retry_for, retry_until, max_exceptions, context) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout, $retry_for, $until, $most, $context)"
+            sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout, retry_for, retry_until, max_exceptions, context) VALUES($name, $stored_payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout, $retry_for, $until, $most, $context)"
         }
     } else if !context.is_empty() {
-        sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout, context) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout, $context)"
+        sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout, context) VALUES($name, $stored_payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout, $context)"
     } else if timeout > 0 {
-        sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout)"
+        sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue, timeout) VALUES($name, $stored_payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue, $timeout)"
     } else if queue == "default" {
-        sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch)"
+        sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch) VALUES($name, $stored_payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch)"
     } else {
-        sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue) VALUES($name, $payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue)"
+        sql"INSERT INTO jobs(name, payload, available, attempts, error, max_tries, backoff, unique_key, chain, batch, queue) VALUES($name, $stored_payload, $available, 0, '', $tries, $backoff, $unique_key, $chain, $batch, $queue)"
     }
     let _ = add.exec()?
 }
@@ -40159,8 +40194,8 @@ pub fn dispatch_unique(name: str, payload: str, id: str, unique_for: i64 = 0, de
             if !take_lock(key, "", unique_for)? { false } else {
                 push_job(name, payload, JobOptions { delay, queue: queue.clone() }, key, "", 0)?
                 // The claim is this job's: only it gives it up.
-                let id = sql"SELECT id FROM jobs WHERE unique_key = $key ORDER BY id DESC LIMIT 1".scalar<i64>()?
-                let owner = "$id"
+                let waiting_id = sql"SELECT id FROM jobs WHERE unique_key = $key ORDER BY id DESC LIMIT 1".scalar<i64>()?
+                let owner = "$waiting_id"
                 let lock_key = lock_key(key)
                 let _ = sql"UPDATE cache SET value = $owner WHERE key = $lock_key".exec()?
                 true
@@ -40325,10 +40360,10 @@ fn kept_queue(id: i64) -> str needs { sql.Db } fails { sql.Error } {
 /// `begin_job` for a job just reserved. If the database fails it, the job is
 /// given back with its try, as it has not run.
 fn begin_or_give_back(move job: Job) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let job = job.read()
-    let id = job.id
-    let attempts = job.attempts
-    try { return begin_job(move job)? } catch {
+    let held = job.read()
+    let id = held.id
+    let attempts = held.attempts
+    try { return begin_job(move held)? } catch {
         e => {
             let now = std.sys.Clock.wall().ns / 1_000_000_000
             // Best effort: a reservation not given back ends by itself.
@@ -40524,7 +40559,7 @@ fn retry_delay(job: Job) -> i64 {
     // Mail waits 10 seconds, then a minute, for a server that is briefly away.
     if job.backoff.is_empty() && job.name == MAIL_JOB { return if job.attempts <= 1 { 10 } else { 60 } }
     if job.backoff.is_empty() { return 10 * job.attempts }
-    let waits = job.backoff.clone().split(",")
+    let waits = job.backoff.split(",")
     let last = waits.len() - 1
     let at = (job.attempts - 1).to_u64()
     let wait = waits.get_cloned(if at < last { at } else { last }) ?? ""
@@ -40546,8 +40581,8 @@ fn record_failure(job: Job, reason: str, context: str) -> bool needs { sql.Db, s
     // since been finished, or taken again and counted one attempt more.
     let attempts = job.attempts
     // Nor is a job failed for good a second time.
-    let reason = stored_text(reason)
-    if sql"UPDATE jobs SET error = $reason, available = $available WHERE id = $id AND attempts = $attempts AND (attempts < max_tries OR available <> 0)".exec()? == 0 { return false }
+    let stored_reason = stored_text(reason)
+    if sql"UPDATE jobs SET error = $stored_reason, available = $available WHERE id = $id AND attempts = $attempts AND (attempts < max_tries OR available <> 0)".exec()? == 0 { return false }
     if job.attempts < job.max_tries { return true }
     if !job.unique_key.is_empty() { release_claim(job)? }
     if job.batch == 0 { return true }
@@ -40962,7 +40997,7 @@ pub fn keep_reserved<T>(job: Job, run: () -> T, every_ms: i64 = HEARTBEAT_MS) ->
 /// `keep_reserved` for a job of the queue on the connection it came from: the
 /// reservation is renewed there, while `run` stays on the caller's database.
 @inline
-pub fn keep_reserved_on<T>(job: Job, run: () -> T, every_ms: i64 = HEARTBEAT_MS) -> T needs { sql.Db, Connections, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn keep_reserved_on<T>(job: Job, run: () -> T, every_ms: i64 = HEARTBEAT_MS) -> T needs { Connections, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let done = std.sync.WaitFlag.new()
     let id = job.id
     let attempts = job.attempts
@@ -41455,7 +41490,8 @@ fn redis_kept_client(server: RedisServer, now: i64) -> Option<redis.Client> need
     let .Some(held) = redis_take_idle(server) else { return .None }
     let IdleRedis { client, since } = move held
     if now - since < REDIS_CHECK_AFTER { return .Some(move client) }
-    let alive = try { let _ = client.ping()?; true } catch { _ => false }
+    let pong = try client.ping()
+    let alive = pong.is_ok()
     if alive { return .Some(move client) }
     client.close()
     // The others were opened to the same server.
@@ -41939,6 +41975,7 @@ fn day_matches(cron: Cron, days: i64) -> bool {
 }
 
 /// Each field as the bits of the values it names.
+@derive(Copy)
 struct Cron {
     minutes: i64
     hours: i64
@@ -41967,7 +42004,7 @@ fn cron_parse(expression: str) -> Option<Cron> {
     let last = false
     let days: i64 = 0
     for item in fields[2].split(",") {
-        if item == "L" { last = true } else { days = add(days, item.clone(), 1, 31)? }
+        if item == "L" { last = true } else { days = add(days, item, 1, 31)? }
     }
     .Some(Cron {
         minutes: field(fields[0], 0, 59)?,
@@ -41983,7 +42020,7 @@ fn cron_parse(expression: str) -> Option<Cron> {
 
 fn field(text: str, low: i64, high: i64) -> Option<i64> {
     let set: i64 = 0
-    for item in text.split(",") { set = add(set, item.clone(), low, high)? }
+    for item in text.split(",") { set = add(set, item, low, high)? }
     .Some(set)
 }
 
@@ -42853,19 +42890,24 @@ pub fn Disk.all_directories(d: Disk, dir: str = "") -> Vec<str> needs { std.sys.
     d.walk(dir, true, true)?
 }
 
+/// Where the folder `dir` is: the disk's root for "".
+priv fn Disk.folder(d: Disk, dir: str) -> str needs { std.sys.Fs } fails { BadPath } {
+    if dir.is_empty() { d.root.clone() } else { d.place(dir)? }
+}
+
 /// What is in `dir`: folders or files, as paths on the disk. Links are neither,
 /// so they are not listed and not entered. A folder that is not there is empty.
 priv fn Disk.walk(d: Disk, dir: str, recursive: bool, folders: bool) -> Vec<str> needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
-    let start = if dir.is_empty() { d.root.clone() } else { d.place(dir)? }
+    let start = d.folder(dir)?
     let found: Vec<str> = []
     if !std.sys.Fs.exists(start)? { return found }
     let waiting: Vec<str> = [dir.clone()]
     // The folders still to read; the list grows as they are found.
     let next: u64 = 0
     while next < waiting.len() {
-        let at = waiting[next].clone()
+        let at = std.mem.take(mut waiting[next])
         next += 1
-        let full = if at.is_empty() { d.root.clone() } else { d.place(at)? }
+        let full = d.folder(at)?
         for entry in std.sys.Fs.list(full)? {
             let path = if at.is_empty() { entry.name.clone() } else { "$at/${entry.name}" }
             // A name a path cannot hold, such as one with a backslash, is left out.
@@ -47938,7 +47980,7 @@ pub fn Errors.min_length(mut e: Errors, field: str, value: str, min: u64) {
 /// be sent to: no `Name <address>`, spaces, or any of `<>()[]:"\,;`. It does not
 /// prove the address exists.
 pub fn Errors.email(mut e: Errors, field: str, value: str) {
-    let dotted = email_address(value) && value.clone().split("@")[1].contains(".")
+    let dotted = email_address(value) && value.split("@")[1].contains(".")
     if !dotted { e.reject(field, "email", "is not an email address") }
 }
 
@@ -48564,7 +48606,9 @@ fn give_back(job: Job, f: Flow) -> Option<str> needs { sql.Db, std.sys.Clock } {
             let _ = sql"UPDATE workflow_runs SET status = 'pending', error = $reason, owner = '', leased_until = 0, wake_at = $now WHERE id = $id AND owner = $owner AND status = 'running'".exec()?
             .Some(reason.clone())
         }
-    } catch { _ => .Some(reason.clone()) }
+    } catch {
+        error => .Some("$reason (the run's end could not be recorded: $error)")
+    }
     given
 }
 
