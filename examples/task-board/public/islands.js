@@ -6,8 +6,9 @@ let token;
 
 // Makes `old`'s children look like `next`'s, keeping every node it can. An
 // element with `data-key` or `id` is followed to its new place; the others are
-// matched in order.
-function morph(old, next) {
+// matched in order. `moved` holds every `data-key` element of the island, so
+// that one that goes to another list is followed too.
+function morph(old, next, moved) {
   const key = node => node.nodeType === 1 ? node.getAttribute('data-key') || node.id : '';
   const keyed = new Map(), rest = [];
   for (const node of old.childNodes) {
@@ -19,13 +20,16 @@ function morph(old, next) {
   wanted.forEach((to, i) => {
     let from;
     if (key(to)) {
-      from = keyed.get(`${to.nodeName} ${key(to)}`);
-      keyed.delete(`${to.nodeName} ${key(to)}`);
+      const name = `${to.nodeName} ${key(to)}`;
+      from = keyed.get(name);
+      keyed.delete(name);
+      if (!from && moved?.get(name) && !moved.get(name).contains(old)) from = moved.get(name);
+      moved?.delete(name);
     } else {
       const at = rest.findIndex(node => node.nodeName === to.nodeName);
       if (at >= 0) from = rest.splice(at, 1)[0];
     }
-    if (from) update(from, to);
+    if (from) update(from, to, moved);
     else {
       from = to;
       remember(to);
@@ -49,7 +53,7 @@ function remember(root) {
 // A control keeps what the visitor made of it until a render says something
 // else than the render before. One without `data-msg`, which the island never
 // hears of, also keeps it while the visitor is in it.
-function update(from, to) {
+function update(from, to, moved) {
   if (from.nodeType !== 1) {
     if (from.nodeValue !== to.nodeValue) from.nodeValue = to.nodeValue;
     return;
@@ -85,7 +89,7 @@ function update(from, to) {
     from.toggleAttribute('open', wanted === from.marrowOpen ? open : wanted);
     from.marrowOpen = wanted;
   }
-  morph(from, to);
+  morph(from, to, moved);
   if (control) {
     const mine = from === document.activeElement && !from.dataset.msg && live !== before;
     set(from, after === before || mine ? live : after);
@@ -98,7 +102,9 @@ function patch(element, next) {
   const inside = held && element !== held && element.contains(held);
   let caret;
   try { if (inside && held.selectionStart !== null) caret = [held.selectionStart, held.selectionEnd, held.selectionDirection]; } catch {}
-  morph(element, next);
+  const moved = new Map();
+  for (const node of element.querySelectorAll('[data-key]')) moved.set(`${node.nodeName} ${node.getAttribute('data-key')}`, node);
+  morph(element, next, moved);
   if (inside && held.isConnected && document.activeElement !== held) {
     held.focus({ preventScroll: true });
     try { if (caret) held.setSelectionRange(...caret); } catch {}
@@ -206,7 +212,7 @@ function mount(module, places, id, signal) {
   element.addEventListener('submit', event => {
     if (!event.target.dataset.msg) return;
     event.preventDefault();
-    send(event.target, new URLSearchParams(new FormData(event.target)).toString());
+    send(event.target, new URLSearchParams(new FormData(event.target, event.submitter)).toString());
   });
 
   // The nearest element inside the island matching `selector`. A drag can start
@@ -349,15 +355,26 @@ function mount(module, places, id, signal) {
 
   const { subscribe, events, resync, tick } = element.dataset;
   if (subscribe) {
-    const stream = new EventSource('/broadcasting?channel=' + subscribe.split(',').map(encodeURIComponent).join(','));
-    signal.addEventListener('abort', () => stream.close());
-    for (const name of (events || '').split(',').filter(Boolean)) {
-      stream.addEventListener(name, event => receive(id, `event:${name}`, JSON.parse(event.data).data));
-    }
-    // Also the first time: the server drew the page before the stream opened.
-    stream.addEventListener('open', () => {
-      if (resync) request(1, 'GET', resync, '').then(([status, answer]) => receive(id, `reply:${status}:${resync}`, answer));
-    });
+    const url = '/broadcasting?channel=' + subscribe.split(',').map(encodeURIComponent).join(',');
+    let stream, again;
+    const listen = () => {
+      stream = new EventSource(url);
+      for (const name of (events || '').split(',').filter(Boolean)) {
+        stream.addEventListener(name, event => receive(id, `event:${name}`, JSON.parse(event.data).data));
+      }
+      // Also the first time: the server drew the page before the stream opened.
+      stream.addEventListener('open', () => {
+        receive(id, 'stream:open', '');
+        if (resync) request(1, 'GET', resync, '').then(([status, answer]) => receive(id, `reply:${status}:${resync}`, answer));
+      });
+      stream.addEventListener('error', () => {
+        receive(id, 'stream:lost', '');
+        // A refusal closes the stream for good: ask again later.
+        if (stream.readyState === EventSource.CLOSED) again = setTimeout(listen, 3000);
+      });
+    };
+    listen();
+    signal.addEventListener('abort', () => { clearTimeout(again); stream.close(); });
   }
   if (Number(tick)) {
     const timer = setInterval(() => receive(id, 'page:tick', ''), Math.max(Number(tick), 1000));

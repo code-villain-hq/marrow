@@ -1033,13 +1033,14 @@ The props are printed into the page: never put a secret there, nor anything abou
 
 An app's `public/islands.js` is written once. Older copies match elements by position, know no drag or keys, show no drop position, and may not fetch `resync` on the first open: delete the file and write it again with `make:island` (or copy the one in an example) if you have not changed it.
 
-**What the island exports.** `island_mount(island, props) -> handle`; `island_event(island, handle, msg, value)` for a click, typing, a change or a form submit on an element with `data-msg="n"` (`value` is the control's value, the form's fields, or `data-arg`), and for keys and drops (below); and, when wanted, `island_receive(island, handle, name, data)` for everything that arrives from outside:
+**What the island exports.** `island_mount(island, props) -> handle`; `island_event(island, handle, msg, value)` for a click, typing, a change or a form submit on an element with `data-msg="n"` (`value` is the control's value, the form's fields with the pressed button's, or `data-arg`), and for keys and drops (below); and, when wanted, `island_receive(island, handle, name, data)` for everything that arrives from outside:
 
 | `name` | When |
 |---|---|
 | `event:<name>` | a broadcast on a subscribed channel; `data` is what was sent |
 | `reply:<status>:<path>` | the answer to `send`; status 0 when it did not arrive |
 | `page:visible`, `page:hidden`, `page:leave`, `page:tick` | the page and the clock |
+| `stream:open`, `stream:lost` | the broadcast stream connects, and is lost; it is opened again by itself |
 
 **What it can call**, declared as `extern service` functions: `dom_patch(island, html)` changes the island's elements (below); `dom_send(island, flags, method, path, body)` sends a request to this site, form encoded, with the CSRF token unless `flags` is 1 (a route `without_csrf`), and 2 lets it outlive the page; `dom_now()` is the time in milliseconds. `std.sys.Clock` and `std.sys.Random` did not link for wasm in Blood 0.0.26 (not rechecked on 0.0.28).
 
@@ -1054,7 +1055,7 @@ While an item is dragged it is dimmed, and a line shows where it will land: abov
 
 Native drag and drop does not work by touch in every browser and cannot be done with the keyboard, so give a list shortcuts or buttons as well.
 
-**What a redraw keeps.** Give the items of a list `data-key` (or `id`): their elements move with them, with focus, caret and what was typed; the rest are matched in order. A control keeps what the visitor made of it until the render says something else than the render before, so to empty a field, hold its text in the state (`data-msg`) and render `""`, or give it a new `data-key`. A control without `data-msg`, which the island never hears of, also keeps it while it has focus. A `<details>` or `<dialog>` stays as the visitor left it until the render changes its `open`.
+**What a redraw keeps.** Give the items of a list `data-key` (or `id`): their elements move with them, with focus, caret and what was typed, and one with a `data-key` no other has in the island is followed into another list too; the rest are matched in order. A control keeps what the visitor made of it until the render says something else than the render before, so to empty a field, hold its text in the state (`data-msg`) and render `""`, or give it a new `data-key`. A control without `data-msg`, which the island never hears of, also keeps it while it has focus. A `<details>` or `<dialog>` stays as the visitor left it until the render changes its `open`.
 
 A page that is shared holds no CSRF token, so the loader asks `/_token` before its first write: it answers only this site's scripts, and gives a guest a session. Live updates need `serve_broadcasting` (see [Broadcasting](#broadcasting)).
 
