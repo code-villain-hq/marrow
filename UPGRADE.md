@@ -12,6 +12,21 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 On PostgreSQL, read [PostgreSQL](#postgresql) below before you start.
 
+**Calls that changed shape.** Where a function took a run of texts or flags, it now takes a named struct or an enum. Newer `vendor/marrow/` stops `blood check` at each old call:
+
+| Before | Now |
+|---|---|
+| `errors.upload_field(req, "photo", true, true)` | `errors.upload_field(req, "photo", marrow.UploadField { required: true, image: true })` |
+| `marrow.select_box(name, items, true, wrong, attrs)` | `marrow.select_box(name, items, marrow.SelectState { required: true, invalid: wrong }, attrs)` (in `resources/views/components/field.blood` too) |
+| `old.text_field(name, label, "", "email")` | `old.text_field(name, label, "", .Email)` |
+| `marrow.prune_uploads(3600, true)` | `marrow.prune_uploads(marrow.PruneOptions { age: 3600, pretend: true })` |
+| `marrow.smtp_message(mail, from, name, date, id)` | `marrow.smtp_message(mail, marrow.SmtpHeader { from, from_name: name, date, message_id: id })` |
+| `marrow.request_line(json, time, id, method, path, status, ms)` | `marrow.request_line(json, marrow.FinishedRequest { time, id, method, path, status, ms })` |
+| `marrow.span_line(service, ..)` | `marrow.span_line(service, marrow.FinishedSpan { .. })` |
+| `marrow.parse_log_options(level, channels, format, path, days)` | `marrow.parse_log_options(marrow.LogSettings { level, channels })` |
+| `marrow.input_str(p, errors, key, min, max, email, url)` | `marrow.input_str(p, errors, key, marrow.TextRules { min, max, email, url })` |
+| `marrow.model_query(table, key, gone)`, `model_find`, `model_all`, `model_update`, `model_delete` | they take one `marrow.ModelTable { name, key, gone }`; `@derive(marrow.Model)` needs no change |
+
 **Redis and Valkey** (optional, see the README): Marrow now depends on Blood's `redis` package, so after copying in a newer `vendor/marrow/` run `blood pkg lock` in the app, or `blood check` stops with "`redis` exceeds its package.blood edge". Nothing else changes: the cache and queue stay on the database.
 
 **Your own frame, flash on your own pages, shared files** (all optional): for `frame()`, copy it from `starter/app.blood` with the `session.use_frame(frame())` line, pass `frame()` as the last argument of `marrow.public_response`, and pass `app.frame()` to `marrow.prebuild` in `main.blood`. Without these an app looks as before. In handlers, `session.page(..)` in place of `marrow.page(..)` shows the flash message and sign-out without JavaScript; newly generated forms use it. In a generated `file` handler, add `marrow.serve_upload`'s third argument (`!models.X.sees_none(.None) && record.can_view(.None).allowed()`) to let shared caches keep files anyone may see; unchanged code stays `private, no-store`. A 409 or 422 a handler answered as text is now the `message` of the JSON a script gets.

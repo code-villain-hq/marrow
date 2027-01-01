@@ -76,6 +76,16 @@ test "Redis addresses and job options that cannot be used are refused" {
     }
 }
 
+/// Whether the cache's `key` goes, waiting up to five seconds for it. The Redis
+/// server counts its time by its own clock.
+fn expires(key: str) -> bool needs { CacheStore, std.sys.Clock } fails { CacheFailed } {
+    for _ in 0..250 {
+        if CacheStore.get(key)? is .None { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
 test "Redis: the cache store puts, adds, counts, forgets and flushes its own keys" {
     provide { tls.Unaudited, crypto.Unaudited, std.sys.Host } {
         let .Some(server) = scratch_redis()? else {
@@ -105,8 +115,7 @@ test "Redis: the cache store puts, adds, counts, forgets and flushes its own key
             CacheStore.forget("a")?
             assert CacheStore.get("a")? is .None
             CacheStore.put("brief", "x", 1)?
-            std.sys.Clock.sleep(std.time.millis(1200))
-            assert CacheStore.get("brief")? is .None
+            assert expires("brief")?
             for i in 0..1200 { CacheStore.put("many:$i", "x", 60)? }
             CacheStore.flush()?
             assert CacheStore.get("n")? is .None
@@ -256,10 +265,21 @@ test "Redis over TLS: the certificate is checked and commands work" {
     }
 }
 
-fn count_up(server: RedisServer, key: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+fn count_up(server: RedisServer, key: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
     for _ in 0..50 {
-        try { let _ = redis_increment(server, key, 60, 1)? } catch { _ => return }
+        let _ = redis_increment(server, key, 60, 1)?
     }
+}
+
+/// Whether the reservation of the job `id` in `reserved` comes to reach past
+/// `time`, waiting up to five seconds for it.
+fn renewed_past(server: RedisServer, reserved: str, id: i64, time: i64) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RedisFailed } {
+    for _ in 0..500 {
+        let score = redis_command(server, ["ZSCORE", reserved.clone(), "$id"])?
+        if score is .Double(until) && until.to_i64() > time { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
 }
 
 test "Redis: threads share the connections, and a running job stays reserved" {
@@ -270,13 +290,14 @@ test "Redis: threads share the connections, and a running job stays reserved" {
         }
         defer close_redis(move server)
         scope {
-            let a = fork { count_up(server, "shared") }
-            let b = fork { count_up(server, "shared") }
-            let c = fork { count_up(server, "shared") }
-            count_up(server, "shared")
-            std.tasks.Task.join_ok(move a)
-            std.tasks.Task.join_ok(move b)
-            std.tasks.Task.join_ok(move c)
+            let a = fork { count_up(server, "shared")? }
+            let b = fork { count_up(server, "shared")? }
+            let c = fork { count_up(server, "shared")? }
+            let mine = try count_up(server, "shared")
+            let first = std.tasks.Task.join(move a)
+            let second = std.tasks.Task.join(move b)
+            let third = std.tasks.Task.join(move c)
+            assert mine.is_ok() && first.is_ok() && second.is_ok() && third.is_ok()
         }
         assert redis_get(server, "shared")? is .Some(v) && v == "200"
         redis_flush(server)?
@@ -290,13 +311,11 @@ test "Redis: threads share the connections, and a running job stays reserved" {
         defer done.close()
         scope {
             let beat = fork { redis_renew_until(server, job, done, 20_000_000) }
-            std.sys.Clock.sleep(std.time.millis(200))
+            let renewed = try renewed_past(server, reserved, job.id, now_seconds() + 200)
             done.notify_all()
             std.tasks.Task.join_ok(move beat)
+            assert renewed is .Ok(found) && found
         }
-        let score = redis_command(server, ["ZSCORE", reserved.clone(), "${job.id}"])?
-        let .Double(until) = score else { assert false; return }
-        assert until.to_i64() > now_seconds() + 200
         redis_clear_queue(server)?
         let _ = redis_command(server, ["DEL", "${server.queue_prefix}{default}:ids"])?
     } }

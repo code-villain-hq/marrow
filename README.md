@@ -429,7 +429,7 @@ let options: Vec<html.Html> = []
 options.push(html"<option value=\"$id\">$name</option>")
 let cities: Vec<html.Html> = []
 cities.push(marrow.option_group("Sweden", options))
-let drop = marrow.select_box("city", cities, true)   // true: `required`
+let drop = marrow.select_box("city", cities, marrow.SelectState { required: true })
 return marrow.page(200, "Where", html"<label>City$drop</label>")
 ```
 
@@ -460,7 +460,7 @@ return routes.table().redirect_to("posts.create", [])
     .response()
 ```
 
-`marrow.redirect_to(path)` and `redirect_to(name, args)` only lead to this site: anything else becomes `/`. They also take `with_query`, `with_value` and `with_errors`. `with_input` keeps what was submitted except passwords and fields starting with `_`; it does not know a form request's `dont_flash`, so pass `FormRequest.dont_flash<T>()` as its last argument. On the form, `let old = session.old("/posts/create")` then `old.text_field("title", "Title")`, `old.text_area`, `old.check_field` and `old.select_field` fill in the old value and show the field's error; `marrow.field_error(errors, "title")` is the error alone and `marrow.method_field("PUT")` the `_method` field.
+`marrow.redirect_to(path)` and `redirect_to(name, args)` only lead to this site: anything else becomes `/`. They also take `with_query`, `with_value` and `with_errors`. `with_input` keeps what was submitted except passwords and fields starting with `_`; it does not know a form request's `dont_flash`, so pass `FormRequest.dont_flash<T>()` as its last argument. On the form, `let old = session.old("/posts/create")` then `old.text_field("title", "Title")`, `old.text_area`, `old.check_field` and `old.select_field` fill in the old value and show the field's error (`kind: .Email`, `.Number`, `.Date`, `.Url`, `.Tel` or `.Password` for another kind of box); `marrow.field_error(errors, "title")` is the error alone and `marrow.method_field("PUT")` the `_method` field.
 
 ## Cookies
 
@@ -2370,8 +2370,8 @@ The generated code is yours, so a new column is written in each place that names
    - `Book.fillable` and `Book.fill`, for partial changes;
    - `Book.fake`, for factories;
    - text to search by: the `instr(..)` conditions of `count`, `page` and, if private, `listed`.
-3. `http/handlers/books.blood`: the name in `FIELDS`, and an `old.text("pages", ..)` argument in both calls of `views.books.form` (`create` and `edit`).
-4. `resources/views/books.blood`: the heading in `index`, the cell in `rows`, the line in `show`, and a parameter and input in `form`.
+3. `http/handlers/books.blood`: the name in `FIELDS`, and a `pages: old.text("pages", ..)` field in the `views.books.Values { .. }` of both calls of `views.books.form` (`create` and `edit`).
+4. `resources/views/books.blood`: the heading in `index`, the cell in `rows`, the line in `show`, a field in `pub struct Values`, and an input in `form`.
 5. `tests/books_tests.blood`: `&pages=1` in the form bodies, when it is required.
 6. With `api`: the API's output and input structs in the handlers, and its test.
 

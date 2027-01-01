@@ -522,10 +522,12 @@ test "PostgreSQL: releases, job limits, middleware and batch pruning" {
 }
 
 /// What `retry_workflow` does to a run, held for a moment before it commits.
-fn revive_slowly() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn revive_slowly(held: std.sync.WaitFlag) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         provide { sql.InTx(tx.id()) } {
             let _ = sql"UPDATE workflow_runs SET status = 'pending', finished_at = 0 WHERE id = 1".exec()?
+            // The row is locked from here until this commits.
+            held.notify_all()
             std.sys.Clock.sleep(std.time.millis(500))
         }
     })?
@@ -543,18 +545,13 @@ test "PostgreSQL: pruning leaves a run that a retry revives meanwhile" {
             let _ = migrate(run_tables())?
             let _ = sql"INSERT INTO workflow_runs(id, name, input, status, queue, tries, ticket, lease, created_at) VALUES(1, 'order', '', 'failed', 'default', 1, 1, 60, 0)".exec()?
             let _ = sql"INSERT INTO workflow_signals(run_id, name, payload) VALUES(1, 'approval', '')".exec()?
+            let held = std.sync.WaitFlag.new()
+            defer held.close()
             scope {
-                let retry = fork { try revive_slowly() }
+                let retry = fork { try revive_slowly(held) }
                 // Wait until the retry holds the row.
-                let held = false
-                for _ in 0..200 {
-                    if (try sql"SELECT id FROM workflow_runs WHERE id = 1 FOR UPDATE NOWAIT".scalar<i64>()).is_err() {
-                        held = true
-                        break
-                    }
-                    std.sys.Clock.sleep(std.time.millis(5))
-                }
-                assert held
+                assert held.wait_timeout(5_000_000_000)
+                assert (try sql"SELECT id FROM workflow_runs WHERE id = 1 FOR UPDATE NOWAIT".scalar<i64>()).is_err()
                 let pruned = try prune_workflows(0)
                 assert std.tasks.Task.join_ok(move retry).is_ok()
                 assert pruned.ok() == .Some(0i64)
