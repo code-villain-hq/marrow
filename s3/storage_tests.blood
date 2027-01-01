@@ -1,0 +1,177 @@
+namespace marrow_s3
+
+// The disk against a stubbed client: what is sent, and what answers mean. Every
+// key here is made up.
+
+fn test_config() -> S3Config {
+    S3Config { bucket: "files", key: "TESTKEY", secret: std.Redacted.new("test-secret"), endpoint: "https://s3.test", path_style: true }
+}
+
+fn header_of(request: http.ClientRequest, name: str) -> str { request.headers.get(name) ?? "" }
+
+fn link_config() -> marrow.SessionConfig { marrow.SessionConfig { key: "k", url: "https://app.test" } }
+
+fn headers_of(name: str, value: str) -> http.ClientHeaders {
+    let headers = http.ClientHeaders.new()
+    try { headers.append(name, value)? } catch { _ => assert false }
+    headers
+}
+
+test "a put is signed, typed and sent to the bucket" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/files/" }, 200, "")
+        bucket(test_config()).put("a b/c+d.txt", std.bytes.of_str("hi"))?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].url == "https://s3.test/files/a%20b/c%2Bd.txt"
+        assert header_of(sent[0], "content-type").starts_with("text/plain")
+        assert header_of(sent[0], "x-amz-content-sha256") == "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4"
+        assert header_of(sent[0], "authorization").starts_with("AWS4-HMAC-SHA256 Credential=TESTKEY/")
+        assert header_of(sent[0], "authorization").contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date,")
+        assert !header_of(sent[0], "authorization").contains("test-secret")
+    }
+}
+
+test "without path style the host names the bucket, and a token is sent" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Delete, .Prefix { prefix: "/" }, 204, "")
+        let config = S3Config { bucket: "files", key: "TESTKEY", secret: std.Redacted.new("test-secret"), token: .Some(std.Redacted.new("test-token")), region_name: "eu-west-1", prefix: "/app/" }
+        bucket(config).delete("x")?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "https://files.s3.eu-west-1.amazonaws.com/app/x"
+        assert header_of(sent[0], "x-amz-security-token") == "test-token"
+    }
+}
+
+test "paths that leave the disk or cannot be signed are refused before any request" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let files = bucket(test_config())
+        for path in ["../x", "/x", "a/../../x", "a//b", "a\\b", "", ".", "a?b", "a#b", "a\nb", ".a.private"] {
+            let refused = try { files.put(path, std.bytes.of_str("x"))?; false } catch {
+                marrow.BadPath {} => true
+                StorageFailed { .. } => false
+            }
+            assert refused
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a missing file, a missing bucket and a refusal are told apart" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Exact { path: "/files/none" }, 404, "<Error><Code>NoSuchKey</Code></Error>")
+        http.ClientStubCtrl.on(.Get, .Exact { path: "/files/gone" }, 404, "<Error><Code>NoSuchBucket</Code></Error>")
+        http.ClientStubCtrl.on(.Head, .Exact { path: "/files/none" }, 404, "")
+        http.ClientStubCtrl.on(.Head, .Exact { path: "/files/secret" }, 403, "")
+        let files = bucket(test_config())
+        assert files.get("none")? is .None
+        assert !files.exists("none")?
+        let message = try { let _ = files.get("gone")?; "" } catch {
+            StorageFailed { message, .. } => message.clone()
+            marrow.BadPath {} => "bad path"
+        }
+        assert message == "S3 refused to read a file: 404 NoSuchBucket"
+        let status = try { let _ = files.exists("secret")?; 0u16 } catch {
+            StorageFailed { status, .. } => status
+            marrow.BadPath {} => 0u16
+        }
+        assert status == 403
+    }
+}
+
+test "a listing gives paths of the disk and leaves out what no path can name" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Exact { path: "/files" }, 200, "<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>docs/</Key><Size>0</Size></Contents><Contents><Key>docs/b &amp; c.txt</Key><Size>3</Size></Contents><Contents><Key>docs/../evil</Key></Contents><Contents><Key>docs/a.txt</Key></Contents><Contents><Key>other/z</Key></Contents></ListBucketResult>")
+        let found = bucket(test_config()).list("docs")?
+        assert found.len() == 2 && found[0] == "docs/a.txt" && found[1] == "docs/b & c.txt"
+        assert http.ClientStubCtrl.requests()[0].url.starts_with("https://s3.test/files?list-type=2&max-keys=1000&prefix=docs%2F")
+    }
+}
+
+test "an answer that is no listing is not an empty bucket" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Exact { path: "/files" }, 200, "<html><body>maintenance</body></html>")
+        let failed = try { let _ = bucket(test_config()).list()?; false } catch {
+            StorageFailed { .. } => true
+            marrow.BadPath {} => false
+        }
+        assert failed
+    }
+}
+
+test "a copy that fails after its 200 is a failure" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Put, .Exact { path: "/files/b" }, 200, "<Error><Code>InternalError</Code></Error>")
+        let failed = try { bucket(test_config()).copy_to("a", "b")?; false } catch {
+            StorageFailed { .. } => true
+            marrow.BadPath {} => false
+        }
+        assert failed
+        assert header_of(http.ClientStubCtrl.requests()[0], "x-amz-copy-source") == "/files/a"
+    }
+}
+
+test "links are for one file and say when they end" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, std.sys.MemFs } {
+        let files = bucket(test_config())
+        let read = files.temporary_url(link_config(), "/files", "a b.txt", 60)?
+        assert read.starts_with("https://s3.test/files/a%20b.txt?X-Amz-Algorithm=") && read.contains("X-Amz-Expires=60&") && !read.contains("test-secret")
+        let write = files.temporary_upload_url(link_config(), "/upload", "p.png", 60, 5, "image/png")?
+        assert write.contains("X-Amz-SignedHeaders=content-type%3Bhost")
+        assert files.url("a b.txt")? == "https://s3.test/files/a%20b.txt"
+        let cdn = S3Config { bucket: "files", key: "TESTKEY", secret: std.Redacted.new("test-secret"), url: "https://cdn.test/", prefix: "p" }
+        assert bucket(cdn).url("a.png")? == "https://cdn.test/p/a.png"
+        let long = try { let _ = files.temporary_url(link_config(), "/files", "a", 700_000)?; false } catch {
+            StorageFailed { .. } => true
+            marrow.BadPath {} => false
+        }
+        assert long
+    }
+}
+
+test "a response sends the browser to a short link that saves what is not safe to show" {
+    provide { std.sys.Stdio.Null, crypto.Unaudited, std.sys.Clock.Live, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Head, .Exact { path: "/files/page.html" }, 200, "")
+        http.ClientStubCtrl.on(.Head, .Exact { path: "/files/none" }, 404, "")
+        let shown = redirected(test_config(), "page.html", "", false)
+        assert shown.status == 302
+        let link = shown.header("location") ?? ""
+        assert link.contains("response-content-type=application%2Foctet-stream") && link.contains("response-content-disposition=attachment") && link.contains("X-Amz-Expires=60&")
+        assert redirected(test_config(), "none", "", false).status == 404
+        assert redirected(test_config(), "..%2Fetc", "", false).status == 404
+    }
+}
+
+test "the configuration chooses the disk" {
+    let settings: Vec<(str, str)> = [("FILESYSTEM_DISK", "s3"), ("AWS_BUCKET", "files"), ("AWS_ACCESS_KEY_ID", "TESTKEY"), ("AWS_SECRET_ACCESS_KEY", "test-secret"), ("AWS_ENDPOINT", "https://s3.test"), ("AWS_USE_PATH_STYLE_ENDPOINT", "true")]
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(settings)?), std.sys.MemFs, crypto.Unaudited } {
+        assert storage()?.url("a")? == "https://s3.test/files/a"
+        assert storage("public")?.url("a")? == "/storage/a"
+        let own = marrow.filesystems()
+        own.add_disk("s3", "storage/app/mine", "/mine")
+        assert storage_from(own, "s3")?.url("a")? == "/mine/a"
+    }
+}
+
+test "a missing setting is named" {
+    let settings: Vec<(str, str)> = [("AWS_BUCKET", "files")]
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(settings)?), std.sys.MemFs } {
+        let message = try { let _ = s3_config()?; "" } catch { StorageFailed { message, .. } => message.clone() }
+        assert message == "AWS_ACCESS_KEY_ID is not set"
+    }
+}
+
+test "the same calls work on a local disk" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let files = local(marrow.disk("storage/app"))
+        files.put("a/one.txt", std.bytes.of_str("one"))?
+        files.append("a/one.txt", std.bytes.of_str("two"))?
+        assert files.size("a/one.txt")? == 7 && files.exists("a/one.txt")?
+        files.copy_to("a/one.txt", "b.txt")?
+        files.move_to("b.txt", "c.txt")?
+        assert files.all_files()?.len() == 2
+        files.delete_directory("a")?
+        assert files.get("a/one.txt")? is .None
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

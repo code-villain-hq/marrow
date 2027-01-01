@@ -1,0 +1,261 @@
+namespace marrow_s3
+
+// Signed requests to one bucket, and reading what it answers.
+
+/// Seconds one request may take, sending and receiving included.
+const REQUEST_SECONDS: u64 = 300
+
+/// The most bytes of an answer that is not a file.
+const XML_LIMIT: u64 = 8_388_608
+
+/// Where a bucket is: the origin that is connected to, the host that is signed,
+/// and the path of the bucket's root, empty when the host names the bucket.
+struct Address {
+    base: str
+    host: str
+    root: str
+}
+
+fn trimmed(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '/' { end -= 1 }
+    let kept: view str = text[0..end]
+    kept.to_owned()
+}
+
+/// The bucket's address. A bucket name or endpoint that could change where a
+/// request goes is refused.
+fn S3Config.address(c: S3Config) -> Address fails { StorageFailed } {
+    if c.bucket.is_empty() { fail failed("AWS_BUCKET is not set") }
+    for i in 0..c.bucket.len() {
+        let b = c.bucket.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_') { fail failed("AWS_BUCKET is not a bucket name") }
+    }
+    if c.bucket == "." || c.bucket == ".." { fail failed("AWS_BUCKET is not a bucket name") }
+    for i in 0..c.region_name.len() {
+        let b = c.region_name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { fail failed("AWS_DEFAULT_REGION is not a region") }
+    }
+    let endpoint = if c.endpoint.is_empty() { "https://s3.${c.region_name}.amazonaws.com" } else { trimmed(c.endpoint) }
+    let scheme = if endpoint.starts_with("https://") {
+        "https://"
+    } else if endpoint.starts_with("http://") {
+        "http://"
+    } else {
+        fail failed("AWS_ENDPOINT starts with https:// or http://")
+    }
+    let rest: view str = endpoint[scheme.len()..]
+    let authority = std.text.ascii_lower_str(rest.to_owned())
+    for i in 0..authority.len() {
+        let b = authority.byte(i)
+        if b <= ' ' || b >= 127 || b == '/' || b == '\\' || b == '@' || b == '?' || b == '#' {
+            fail failed("AWS_ENDPOINT is a scheme, a host and a port only")
+        }
+    }
+    if authority.is_empty() { fail failed("AWS_ENDPOINT names no host") }
+    // A client leaves the scheme's own port out of `Host`, so it is not signed.
+    let port = if scheme == "https://" { ":443" } else { ":80" }
+    if authority.ends_with(port) {
+        let kept: view str = authority[0..authority.len() - port.len()]
+        authority = kept.to_owned()
+    }
+    let host = if c.path_style { authority } else { "${c.bucket}.$authority" }
+    let root = if c.path_style { "/${c.bucket}" } else { "" }
+    Address { base: "$scheme$host", host, root }
+}
+
+/// `text` with each part between `/` percent-encoded, as it is signed.
+fn encode_key(text: str) -> str {
+    let out = ""
+    let first = true
+    for part in text.split("/") {
+        if !first { out.push("/") }
+        first = false
+        std.enc.push_percent(mut out, part, .Component)
+    }
+    out
+}
+
+fn query_string(query: [(str, str)]) -> str {
+    let out = ""
+    for pair in query {
+        out.push(if out.is_empty() { "?" } else { "&" })
+        std.enc.push_percent(mut out, pair.0, .Component)
+        out.push("=")
+        std.enc.push_percent(mut out, pair.1, .Component)
+    }
+    out
+}
+
+fn S3Config.credentials(c: S3Config) -> s3.sigv4.Credentials {
+    s3.sigv4.Credentials {
+        access_key_id: c.key.clone(),
+        secret_access_key: std.Redacted.new(c.secret.expose().to_owned()),
+        session_token: match c.token {
+            .Some(token) => .Some(std.Redacted.new(token.expose().to_owned()))
+            .None => .None
+        },
+    }
+}
+
+/// What one request asks for. `key` is the object's whole key, the prefix
+/// included, and empty for the bucket itself.
+struct Call {
+    method: http.Method
+    key: str = ""
+    query: Vec<(str, str)> = []
+    headers: Vec<(str, str)> = []
+    body: Vec<u8> = []
+    limit: u64 = XML_LIMIT
+}
+
+fn verb(method: http.Method) -> str {
+    match method {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Put => "PUT"
+        .Post => "POST"
+        .Delete => "DELETE"
+        _ => "OPTIONS"
+    }
+}
+
+/// The signed request. Nothing of the keys but the signature is in it, and that
+/// only in its headers.
+fn S3Config.signed(c: S3Config, move call: Call, now: std.time.Timestamp) -> http.ClientRequest needs { crypto.Crypto } fails { StorageFailed } {
+    let address = c.address()?
+    let Call { method, key, query, headers, body, limit } = move call
+    let path = if key.is_empty() {
+        if address.root.is_empty() { "/" } else { address.root.clone() }
+    } else {
+        "${address.root}/$key"
+    }
+    let signing: Vec<(str, str)> = [("host", address.host.clone())]
+    for pair in headers { signing.push((pair.0.clone(), pair.1.clone())) }
+    let asked: Vec<(str, str)> = []
+    for pair in query { asked.push((pair.0.clone(), pair.1.clone())) }
+    let input = s3.sigv4.SignInput {
+        method: verb(method).clone(),
+        path: path.clone(),
+        query: asked,
+        headers: signing,
+        payload: s3.sigv4.hash_payload(body.view_of()),
+        timestamp: now,
+    }
+    let signed = try { s3.sigv4.sign(c.credentials(), s3.sigv4.Scope { region_name: c.region_name.clone() }, input)? } catch {
+        s3.sigv4.Error { message, .. } => fail failed("the request could not be signed: $message")
+    }
+    let url = "${address.base}${encode_key(path)}${query_string(query.view_of())}"
+    let request = http.ClientRequest.new(method, url)
+    try {
+        for pair in headers { request.headers.append(pair.0, pair.1)? }
+        request.headers.append("authorization", signed.authorization)?
+        request.headers.append("x-amz-date", signed.amz_date)?
+        request.headers.append("x-amz-content-sha256", signed.content_sha256)?
+        if signed.security_token is .Some(token) { request.headers.append("x-amz-security-token", token.expose().to_owned())? }
+    } catch {
+        _ => fail failed("a setting holds a character no header may")
+    }
+    if method is .Put || method is .Post { request = request.with_bytes_body(body) }
+    let ms = REQUEST_SECONDS * 1000
+    request = request.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: ms, total_ms: ms, idle_ms: 60_000 })
+    request.with_max_response_bytes(limit)
+}
+
+/// Sends one request. What may be repeated is tried three times in all when the
+/// service does not answer or says to try again. An answer of any status is
+/// returned. No redirect is followed.
+fn S3Config.send(c: S3Config, move call: Call) -> http.ClientResponse needs { http.Client, std.sys.Clock, crypto.Crypto } fails { StorageFailed } {
+    let post = call.method is .Post
+    let request = c.signed(move call, std.sys.Clock.wall())?
+    try {
+        if post {
+            http.Client.execute(request)?
+        } else {
+            http.execute_with_retry(request, http.RetryConfig.backoff(http.BackoffOptions { attempts: 3, base_ms: 200 }))?
+        }
+    } catch {
+        err => fail failed("S3 did not answer: ${http.ClientError.describe(err)}")
+    }
+}
+
+/// The error code of an answer, such as `NoSuchKey`, or empty.
+fn error_code(response: http.ClientResponse) -> str {
+    if response.body.is_empty() { return "" }
+    let code = ""
+    // A body that is no XML has no code to tell.
+    let found: Option<Option<str>> = try first_text(response.body.view_of(), "Code")
+    // Only a plain word is repeated in a message or a log.
+    if found is .Some(.Some(text)) && text.len() <= 64 {
+        let plain = for i in 0..text.len() {
+            if !std.text.is_ascii_alnum(text.byte(i)) { break false }
+        } else {
+            true
+        }
+        if plain { code = text.clone() }
+    }
+    code
+}
+
+fn refused(what: str, response: http.ClientResponse) -> StorageFailed {
+    let code = error_code(response)
+    let detail = if code.is_empty() { "${response.status}" } else { "${response.status} $code" }
+    StorageFailed { message: "S3 refused to $what: $detail", status: response.status }
+}
+
+/// The text of every element, as `(name of the element above it, its name,
+/// text)`, for the shallow documents S3 answers with.
+fn xml_fields(body: [u8]) -> Vec<(str, str, str)> fails { StorageFailed } {
+    let scanner = xml.Scanner.new()
+    scanner.push(body)
+    scanner.finish()
+    let path: Vec<str> = []
+    let found: Vec<(str, str, str)> = []
+    let text = ""
+    try {
+        loop {
+            match scanner.next()? {
+                .Token { token } => {
+                    let buffer = scanner.buffer()
+                    match token.kind {
+                        .StartTag => {
+                            path.push(std.text.from_utf8_slice(token.local(buffer))?)
+                            text = ""
+                        }
+                        .EmptyTag => {
+                            let parent = if path.is_empty() { "" } else { path[path.len() - 1].clone() }
+                            found.push((parent, std.text.from_utf8_slice(token.local(buffer))?, ""))
+                        }
+                        .Text => { text.push(xml.decode(token.content(buffer))) }
+                        .Cdata => { text.push(std.text.from_utf8_slice(token.content(buffer))?) }
+                        .EndTag => {
+                            let name = path.pop() ?? ""
+                            let parent = if path.is_empty() { "" } else { path[path.len() - 1].clone() }
+                            found.push((parent, name, text.clone()))
+                            text = ""
+                        }
+                        _ => {}
+                    }
+                }
+                .NeedMore => { break }
+                .Eof => { break }
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } => fail failed("S3 sent XML that cannot be read")
+        xml.Error.Truncated { .. } => fail failed("S3 sent XML that cannot be read")
+        xml.Error.TooLarge { .. } => fail failed("S3 sent XML that cannot be read")
+        xml.Error.TooManyAttributes { .. } => fail failed("S3 sent XML that cannot be read")
+        xml.Error.WrongState { .. } => fail failed("S3 sent XML that cannot be read")
+        std.Malformed { .. } => fail failed("S3 sent XML that cannot be read")
+    }
+    if !path.is_empty() { fail failed("S3 sent XML that cannot be read") }
+    found
+}
+
+fn first_text(body: [u8], name: str) -> Option<str> fails { StorageFailed } {
+    for field in xml_fields(body)? {
+        if field.1 == name { return .Some(field.2.clone()) }
+    }
+    .None
+}

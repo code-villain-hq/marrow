@@ -503,7 +503,7 @@ A file, or a range of one, over 16 MiB is streamed 64 KiB at a time by `marrow.s
 
 ## File storage
 
-`marrow.disk("storage/app")` is a folder of the app's own files. Paths are relative; `..`, `.`, empty segments, absolute paths, backslashes and symbolic links are refused with `BadPath`, for a source and a destination alike. There is no cloud driver.
+`marrow.disk("storage/app")` is a folder of the app's own files. Paths are relative; `..`, `.`, empty segments, absolute paths, backslashes and symbolic links are refused with `BadPath`, for a source and a destination alike. For a bucket, see [S3](#s3).
 
 | | |
 |---|---|
@@ -588,6 +588,46 @@ pub fn handle() -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Env, std
 ```
 
 Apps made earlier give handlers the environment by copying these from `starter/`: in `app.blood`, the `let env` and `let bare` lines of `App.Web` with their two functions, `std.sys.Env.Fixed(env.clone())` in its `provide`, `through_global` taking `bare`, and `std.sys.Env` in the `needs` of `through_global` and `answer`; `std.sys.Env` in the `needs` of `dispatch` and `answer` in `routes/web.blood`; and `environment: std.sys.Env.vars()` in the `marrow.SessionConfig` of `main.blood`. Older rows may also lack `Fs`, `Random` and `Stdio`, with the `IoError` and `Errno` arms in `app.blood`.
+
+### S3
+
+The package `marrow_s3` gives the same file calls over the local disk or an S3 bucket (AWS, or a service that speaks its protocol), chosen by configuration. It is not part of `vendor/marrow/`, so an app that does not add it carries none of it. To add it, copy `s3/` from this repository to `vendor/marrow_s3/`, add `"vendor/marrow_s3"` to `members` in `workspace.blood`, add the line below to `deps` in `package.blood`, and run `blood pkg lock`:
+
+```
+Dep { name: "marrow_s3", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+```
+
+```
+let files = marrow_s3.storage()?              // the disk `FILESYSTEM_DISK` names
+files.put("invoices/1.pdf", bytes)?
+let link = files.temporary_url(config, "/files", "invoices/1.pdf", 300)?
+```
+
+| Variable | Meaning |
+|---|---|
+| `FILESYSTEM_DISK` | `s3` for the bucket; `local` (default), `public` or one of your own for a local disk |
+| `AWS_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | required for `s3` |
+| `AWS_SESSION_TOKEN` | for temporary keys |
+| `AWS_DEFAULT_REGION` | `us-east-1` by default |
+| `AWS_ENDPOINT` | another service, such as `https://minio.example.com:9000` |
+| `AWS_USE_PATH_STYLE_ENDPOINT` | `true` to put the bucket in the path; MinIO usually needs it |
+| `AWS_URL` | where `url` points, such as a CDN |
+| `AWS_PREFIX` | a folder of the bucket the disk stays inside |
+
+`marrow_s3.storage("s3")` asks for the bucket by name, `storage_from(filesystems(), name)` knows your own disks, and `marrow_s3.bucket(marrow_s3.S3Config { .. })` is another bucket. Only keys from the settings are used: there is no instance role or credentials file.
+
+**Wiring.** What calls a `Storage` needs `std.sys.Fs`, `http.Client`, `std.sys.Clock` and `crypto.Crypto` (`response` and `download` also `std.sys.Stdio`, `store` also `std.sys.Random`). A new app's web code has all but `crypto.Crypto`: add it to the `needs` of `App.Web` and of the functions up to your handler. `main.blood` already provides it. The client reaches public `https` addresses only; for a service on your own network, such as MinIO on localhost, list its origin in `HTTP_ALLOW`.
+
+**What differs from a local disk.** Paths follow the same rules, and for a bucket may not hold `?` or `#`. Failures are `marrow_s3.StorageFailed` or `marrow.BadPath`.
+
+- No ACL is sent: the bucket's policy says who may read. `put_private`, `set_visibility` and `file_visibility` fail on a bucket, and `url` gives an address whether or not anyone may use it.
+- `response` and `download` redirect the browser to a link that works for a minute, rather than sending the bytes through the app. Types and download names are those of a local disk.
+- A `temporary_upload_url` of a bucket cannot limit the size of what is sent (`max_bytes` is for local disks).
+- `move_to` is a copy and a delete, and `delete_directory` deletes one object at a time. A copy is limited to 5 GB by S3.
+- `write_stream` uploads in 8 MiB parts; set a lifecycle rule that removes unfinished multipart uploads. `get` takes at most 256 MiB (`S3Config.max_download`).
+- Uploads of generated `file` and `image` columns stay in `storage/uploads` on the local disk.
+
+**Security.** Requests are signed (SigV4) and server certificates and host names are checked. The signing (`s3.sigv4`) and, with `crypto.Unaudited` and `tls.Unaudited` as a new app has them, the HMAC and TLS are Blood's own and **not audited**; `crypto.awslc` and `tls.awslc` use AWS-LC instead. The driver has been tested against a fake server and AWS's published signing examples, not against AWS itself.
 
 ## Sending mail
 

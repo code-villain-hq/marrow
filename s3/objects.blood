@@ -1,0 +1,208 @@
+namespace marrow_s3
+
+// The operations of a bucket, on whole keys.
+
+/// The bytes of one part of a streamed upload.
+const PART: u64 = 8_388_608
+
+/// One object of a listing.
+struct Object {
+    key: str
+    size: u64
+    modified: str
+}
+
+/// One page of a listing: objects, the folders directly below the prefix when
+/// it was grouped, and where the next page starts.
+struct Page {
+    objects: Vec<Object>
+    folders: Vec<str>
+    next: Option<str>
+}
+
+fn byte_count(text: str) -> u64 fails { StorageFailed } {
+    try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => fail failed("S3 sent a size that cannot be read")
+        std.Overflow { .. } => fail failed("S3 sent a size that cannot be read")
+    }
+}
+
+fn content_type(key: str) -> str { std.mime.from_path(key) ?? "application/octet-stream" }
+
+fn S3Config.list_page(c: S3Config, prefix: str, grouped: bool, max: u64, token: Option<str>) -> Page needs { http.Client, std.sys.Clock, crypto.Crypto } fails { StorageFailed } {
+    let query: Vec<(str, str)> = [("list-type", "2"), ("max-keys", "$max"), ("prefix", prefix.clone())]
+    if grouped { query.push(("delimiter", "/")) }
+    if token is .Some(value) { query.push(("continuation-token", value.clone())) }
+    let response = c.send(Call { method: .Get, query })?
+    if response.status != 200 { fail refused("list files", response) }
+    let page = Page { objects: Vec.new(), folders: Vec.new(), next: .None }
+    let key = ""
+    let size: u64 = 0
+    let modified = ""
+    let more = false
+    let next = ""
+    let root = false
+    for field in xml_fields(response.body.view_of())? {
+        if field.0 == "Contents" {
+            if field.1 == "Key" { key = field.2.clone() }
+            if field.1 == "Size" { size = byte_count(field.2)? }
+            if field.1 == "LastModified" { modified = field.2.clone() }
+        } else if field.1 == "Contents" {
+            // What is outside what was asked for is not believed.
+            if key.starts_with(prefix) { page.objects.push(Object { key: key.clone(), size, modified: modified.clone() }) }
+            key = ""
+            size = 0
+            modified = ""
+        } else if field.0 == "CommonPrefixes" && field.1 == "Prefix" {
+            if field.2.starts_with(prefix) { page.folders.push(field.2.clone()) }
+        } else if field.0 == "ListBucketResult" && field.1 == "IsTruncated" {
+            more = field.2 == "true"
+        } else if field.0 == "ListBucketResult" && field.1 == "NextContinuationToken" {
+            next = field.2.clone()
+        } else if field.1 == "ListBucketResult" {
+            root = true
+        }
+    }
+    // Any other document at 200 must not read as an empty bucket.
+    if !root { fail failed("S3 did not answer with a listing") }
+    if more {
+        if next.is_empty() || (token is .Some(last) && last == next) { fail failed("S3 did not say where its list goes on") }
+        page.next = .Some(next)
+    }
+    page
+}
+
+/// Every object and folder below `prefix`, directly below it when `grouped`.
+fn S3Config.list_all(c: S3Config, prefix: str, grouped: bool) -> Page needs { http.Client, std.sys.Clock, crypto.Crypto } fails { StorageFailed } {
+    let all = Page { objects: Vec.new(), folders: Vec.new(), next: .None }
+    let token: Option<str> = .None
+    loop {
+        let page = c.list_page(prefix, grouped, 1000, token)?
+        for object in page.objects { all.objects.push(Object { key: object.key.clone(), size: object.size, modified: object.modified.clone() }) }
+        for folder in page.folders { all.folders.push(folder.clone()) }
+        let .Some(next) = page.next else { break }
+        token = .Some(next.clone())
+    }
+    all
+}
+
+/// Whether there is an object under `key`.
+fn S3Config.head(c: S3Config, key: str) -> bool needs { http.Client, std.sys.Clock, crypto.Crypto } fails { StorageFailed } {
+    let response = c.send(Call { method: .Head, key: key.clone() })?
+    if response.status == 404 { return false }
+    if response.status != 200 { fail refused("look at a file", response) }
+    true
+}
+
+fn S3Config.fetch(c: S3Config, key: str) -> Option<Vec<u8>> needs { http.Client, std.sys.Clock, crypto.Crypto } fails { StorageFailed } {
+    let response = c.send(Call { method: .Get, key: key.clone(), limit: c.max_download })?
+    if response.status == 404 && error_code(response) != "NoSuchBucket" { return .None }
+    if response.status != 200 { fail refused("read a file", response) }
+    .Some(response.body.view_of().to_vec())
+}
+
+/// `length` bytes from `at`, fewer at the end, or `.None` when there is no such
+/// object. An empty answer is the end.
+fn S3Config.fetch_range(c: S3Config, key: str, at: u64, length: u64, etag: str) -> Option<(Vec<u8>, str)> needs { http.Client, std.sys.Clock, crypto.Crypto } fails { StorageFailed } {
+    let headers: Vec<(str, str)> = [("range", "bytes=$at-${at + length - 1}")]
+    // The pieces must be of one version of the object.
+    if !etag.is_empty() { headers.push(("if-match", etag.clone())) }
+    let response = c.send(Call { method: .Get, key: key.clone(), headers, limit: c.max_download })?
+    if response.status == 404 && error_code(response) != "NoSuchBucket" { return .None }
+    let found = response.headers.get("etag") ?? ""
+    // Nothing is left to read: a range past the end, as of an empty object.
+    if response.status == 416 {
+        let nothing: Vec<u8> = []
+        return .Some((nothing, found))
+    }
+    if response.status == 200 && at == 0 { return .Some((response.body.view_of().to_vec(), "")) }
+    let expected = "bytes $at-"
+    if response.status != 206 || !(response.headers.get("content-range") ?? "").starts_with(expected) { fail refused("read a file", response) }
+    // Without a version the next piece could be another file's.
+    if found.is_empty() { fail failed("S3 sent a piece of a file without an ETag") }
+    .Some((response.body.view_of().to_vec(), found))
+}
+
+fn S3Config.store_object(c: S3Config, key: str, bytes: [u8]) needs { http.Client, std.sys.Clock, crypto.Crypto } fails { StorageFailed } {
+    let headers: Vec<(str, str)> = [("content-type", content_type(key))]
+    let response = c.send(Call { method: .Put, key: key.clone(), headers, body: bytes.to_vec() })?
+    if response.status != 200 { fail refused("write a file", response) }
+}
+
+/// Removes an object. One that is not there is not a failure.
+fn S3Config.remove_object(c: S3Config, key: str) needs { http.Client, std.sys.Clock, crypto.Crypto } fails { StorageFailed } {
+    let response = c.send(Call { method: .Delete, key: key.clone() })?
+    if response.status == 404 && error_code(response) != "NoSuchBucket" { return }
+    if response.status != 200 && response.status != 204 { fail refused("delete a file", response) }
+}
+
+/// A copy made by the service, within the bucket.
+fn S3Config.copy_object(c: S3Config, from: str, to: str) needs { http.Client, std.sys.Clock, crypto.Crypto } fails { StorageFailed } {
+    let headers: Vec<(str, str)> = [("x-amz-copy-source", "/${c.bucket}/${encode_key(from)}")]
+    let response = c.send(Call { method: .Put, key: to.clone(), headers })?
+    // A copy can fail after its 200 began: the body says which it was.
+    if response.status != 200 || first_text(response.body.view_of(), "ETag")? is .None { fail refused("copy a file", response) }
+}
+
+fn S3Config.start_upload(c: S3Config, key: str) -> str needs { http.Client, std.sys.Clock, crypto.Crypto } fails { StorageFailed } {
+    let headers: Vec<(str, str)> = [("content-type", content_type(key))]
+    let response = c.send(Call { method: .Post, key: key.clone(), query: [("uploads", "")], headers })?
+    if response.status != 200 { fail refused("start an upload", response) }
+    let .Some(id) = first_text(response.body.view_of(), "UploadId")? else { fail refused("start an upload", response) }
+    id.clone()
+}
+
+/// Sends a part and gives its ETag.
+fn S3Config.upload_part(c: S3Config, key: str, id: str, number: u64, bytes: [u8]) -> str needs { http.Client, std.sys.Clock, crypto.Crypto } fails { StorageFailed } {
+    let query: Vec<(str, str)> = [("partNumber", "$number"), ("uploadId", id.clone())]
+    let response = c.send(Call { method: .Put, key: key.clone(), query, body: bytes.to_vec() })?
+    let etag = response.headers.get("etag") ?? ""
+    if response.status != 200 || etag.is_empty() { fail refused("write a file", response) }
+    etag
+}
+
+fn S3Config.finish_upload(c: S3Config, key: str, id: str, etags: [str]) needs { http.Client, std.sys.Clock, crypto.Crypto } fails { StorageFailed } {
+    let body = std.bytes.Bytes.new()
+    body.push_str("<CompleteMultipartUpload>")
+    for i in 0..etags.len() {
+        body.push_str("<Part><PartNumber>${i + 1}</PartNumber><ETag>")
+        xml.escape_text(mut body, etags[i])
+        body.push_str("</ETag></Part>")
+    }
+    body.push_str("</CompleteMultipartUpload>")
+    let response = c.send(Call { method: .Post, key: key.clone(), query: [("uploadId", id.clone())], body: std.bytes.Bytes.into_vec(move body) })?
+    // As for a copy, a 200 can hold an error.
+    if response.status != 200 || first_text(response.body.view_of(), "ETag")? is .None { fail refused("finish an upload", response) }
+}
+
+/// So that the bucket does not keep the parts of a file that will not be.
+/// `false` when that did not work: the upload has already failed, which is what
+/// the caller is told, and a bucket's lifecycle rule removes what is left.
+fn S3Config.abort_upload(c: S3Config, key: str, id: str) -> bool needs { http.Client, std.sys.Clock, crypto.Crypto } {
+    try { c.send(Call { method: .Delete, key: key.clone(), query: [("uploadId", id.clone())] })?.status == 204 } catch {
+        StorageFailed { .. } => false
+    }
+}
+
+/// A URL that does `method` on `key` until `seconds` from `now`, with nothing
+/// else needed. `headers` must be sent with it as they are.
+fn S3Config.presigned(c: S3Config, method: str, key: str, seconds: i64, query: [(str, str)], headers: [(str, str)], now: std.time.Timestamp) -> str needs { crypto.Crypto } fails { StorageFailed } {
+    let address = c.address()?
+    let signing: Vec<(str, str)> = [("host", address.host.clone())]
+    for pair in headers { signing.push((pair.0.clone(), pair.1.clone())) }
+    let asked: Vec<(str, str)> = []
+    for pair in query { asked.push((pair.0.clone(), pair.1.clone())) }
+    let input = s3.sigv4.SignInput {
+        method: method.clone(),
+        path: "${address.root}/$key",
+        query: asked,
+        headers: signing,
+        payload: .Unsigned,
+        timestamp: now,
+    }
+    try {
+        s3.sigv4.presign_url(c.credentials(), s3.sigv4.Scope { region_name: c.region_name.clone() }, address.base, input, std.time.seconds(seconds))?
+    } catch {
+        s3.sigv4.Error { message, .. } => fail failed("the link could not be signed: $message")
+    }
+}

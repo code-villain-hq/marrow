@@ -1,0 +1,634 @@
+namespace marrow_s3
+
+// One set of file operations over a local disk or a bucket, chosen by
+// configuration:
+//
+//     let files = marrow_s3.storage()?          // the disk `FILESYSTEM_DISK` names
+//     files.put("invoices/1.txt", std.bytes.of_str("Paid"))?
+//
+// `FILESYSTEM_DISK=s3` picks the bucket of the `AWS_*` settings; any other name
+// is one of `marrow.Filesystems`. Paths follow the local disk's rules. The app
+// provides the client and the signer at its root:
+// `provide { crypto.Unaudited, tls.Unaudited, http.DnsLookup, http.Client.Live }`.
+// Blood's pure crypto and TLS are not audited.
+
+/// The longest key S3 takes, in bytes, the prefix included.
+const MAX_KEY: u64 = 1024
+
+/// The parts one upload may have.
+const MAX_PARTS: u64 = 10_000
+
+/// The longest a link from `response` works, in seconds.
+const SHOWN_SECONDS: i64 = 60
+
+priv enum Driver {
+    Local(marrow.Disk)
+    Bucket(S3Config)
+}
+
+pub struct Storage {
+    priv driver: Driver
+}
+
+/// The storage over a local disk.
+pub fn local(move disk: marrow.Disk) -> Storage { Storage { driver: .Local(disk) } }
+
+/// The storage over a bucket you configure, such as a second one.
+pub fn bucket(move config: S3Config) -> Storage { Storage { driver: .Bucket(config) } }
+
+/// The disk called `name`, or the one `FILESYSTEM_DISK` names when it is empty.
+/// `s3` is the bucket of the `AWS_*` settings.
+pub fn storage(name: str = "") -> Storage needs { std.sys.Env, std.sys.Fs } fails { marrow.UnknownDisk, StorageFailed } {
+    storage_from(marrow.filesystems(), name)?
+}
+
+/// `storage` with your own disks. One of yours called `s3` is used instead of
+/// the bucket.
+pub fn storage_from(files: marrow.Filesystems, name: str = "") -> Storage needs { std.sys.Env, std.sys.Fs } fails { marrow.UnknownDisk, StorageFailed } {
+    let wanted = if name.is_empty() { files.default.clone() } else { name.clone() }
+    let own = for config in files.disks {
+        if config.name == wanted { break true }
+    } else {
+        false
+    }
+    if wanted == "s3" && !own { return bucket(s3_config()?) }
+    local(files.disk(wanted)?)
+}
+
+/// The object's key for a path of the disk.
+fn object_key(c: S3Config, path: str) -> str fails { marrow.BadPath } {
+    if !marrow.usable_path(path) || path.contains("?") || path.contains("#") { fail marrow.BadPath {} }
+    let key = "${prefix_of(c)?}$path"
+    if key.len() > MAX_KEY { fail marrow.BadPath {} }
+    key
+}
+
+/// The prefix as keys start with it: empty, or ending in `/`.
+fn prefix_of(c: S3Config) -> str fails { marrow.BadPath } {
+    let inner: view str = c.prefix[(if c.prefix.starts_with("/") { 1u64 } else { 0u64 })..]
+    let kept = trimmed(inner.to_owned())
+    if kept.is_empty() { return "" }
+    if !marrow.usable_path(kept) || kept.contains("?") || kept.contains("#") { fail marrow.BadPath {} }
+    "$kept/"
+}
+
+/// The key that the keys of a folder start with.
+fn folder_key(c: S3Config, dir: str) -> str fails { marrow.BadPath } {
+    if dir.is_empty() { return prefix_of(c)? }
+    "${object_key(c, dir)?}/"
+}
+
+/// `key` without the disk's prefix and a final `/`, when it names a usable path.
+fn path_of(prefix: str, key: str) -> Option<str> {
+    if !key.starts_with(prefix) { return .None }
+    let rest: view str = key[prefix.len()..]
+    let path = trimmed(rest.to_owned())
+    if marrow.usable_path(path) && !path.contains("?") && !path.contains("#") { .Some(path) } else { .None }
+}
+
+fn disk_failed(kind: std.sys.IoKind, path: str) -> StorageFailed { StorageFailed { message: "the disk failed: $kind at $path" } }
+
+fn no_acl() -> StorageFailed { failed("an S3 disk sends no ACL: the bucket's policy says who may read its files") }
+
+pub fn Storage.put(s: Storage, path: str, bytes: [u8]) needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.put(path, bytes)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(c) => { c.store_object(object_key(c, path)?, bytes)? }
+    }
+}
+
+/// `put` for a file that stays private on a public local disk. An S3 disk sends
+/// no ACL and refuses.
+pub fn Storage.put_private(s: Storage, path: str, bytes: [u8]) needs { std.sys.Fs } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.put_private(path, bytes)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(_) => fail no_acl()
+    }
+}
+
+pub fn Storage.set_visibility(s: Storage, path: str, public: bool) needs { std.sys.Fs } fails { marrow.BadPath, marrow.NoPublicUrl, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.set_visibility(path, public)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(_) => fail no_acl()
+    }
+}
+
+pub fn Storage.file_visibility(s: Storage, path: str) -> str needs { std.sys.Fs } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.file_visibility(path)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(_) => fail no_acl()
+    }
+}
+
+/// A file's bytes, or `.None` when there is no such file.
+pub fn Storage.get(s: Storage, path: str) -> Option<Vec<u8>> needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.get(path)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(c) => c.fetch(object_key(c, path)?)?
+    }
+}
+
+/// Whether `path` is a file. A service that does not answer is a failure, not
+/// `false`.
+pub fn Storage.exists(s: Storage, path: str) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => d.exists(path)?
+        .Bucket(c) => c.head(object_key(c, path)?)?
+    }
+}
+
+/// Removes a file. One that is not there is not a failure.
+pub fn Storage.delete(s: Storage, path: str) needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.delete(path)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(c) => { c.remove_object(object_key(c, path)?)? }
+    }
+}
+
+/// The paths of the files directly in `dir` (the root when empty), sorted.
+pub fn Storage.list(s: Storage, dir: str = "") -> Vec<str> needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.list(dir)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(c) => files_below(c, dir, false)?
+    }
+}
+
+/// `list`, with the files of every folder below `dir`.
+pub fn Storage.all_files(s: Storage, dir: str = "") -> Vec<str> needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.all_files(dir)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(c) => files_below(c, dir, true)?
+    }
+}
+
+/// The paths of the folders directly in `dir` (the root when empty), sorted.
+pub fn Storage.directories(s: Storage, dir: str = "") -> Vec<str> needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.directories(dir)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(c) => folders_below(c, dir, false)?
+    }
+}
+
+/// `directories`, with every folder below `dir`.
+pub fn Storage.all_directories(s: Storage, dir: str = "") -> Vec<str> needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.all_directories(dir)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(c) => folders_below(c, dir, true)?
+    }
+}
+
+/// A key ending in `/` marks a folder and is not a file. A key that no path can
+/// name is left out.
+fn files_below(c: S3Config, dir: str, recursive: bool) -> Vec<str> needs { http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    let prefix = prefix_of(c)?
+    let found: Vec<str> = []
+    for object in c.list_all(folder_key(c, dir)?, !recursive)?.objects {
+        if object.key.ends_with("/") { continue }
+        if path_of(prefix, object.key) is .Some(path) { found.push(path.clone()) }
+    }
+    found.sort()
+    found
+}
+
+/// A bucket has no folders, only keys that share a beginning.
+fn folders_below(c: S3Config, dir: str, recursive: bool) -> Vec<str> needs { http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    let prefix = prefix_of(c)?
+    let start = folder_key(c, dir)?
+    let found: std.Set<str> = std.Set.new()
+    let out: Vec<str> = []
+    if recursive {
+        for object in c.list_all(start, false)?.objects {
+            for i in start.len()..object.key.len() {
+                if object.key.byte(i) != '/' { continue }
+                let folder: view str = object.key[0..i]
+                if path_of(prefix, folder.to_owned()) is .Some(path) && found.insert(path.clone()) { out.push(path.clone()) }
+            }
+        }
+    } else {
+        for folder in c.list_all(start, true)?.folders {
+            if path_of(prefix, folder) is .Some(path) { out.push(path.clone()) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Makes a folder; in a bucket, an empty object whose key ends in `/`.
+pub fn Storage.make_directory(s: Storage, path: str) needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.make_directory(path)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(c) => { c.store_object("${object_key(c, path)?}/", "")? }
+    }
+}
+
+pub fn Storage.directory_exists(s: Storage, path: str) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => d.directory_exists(path)?
+        .Bucket(c) => !c.list_page("${object_key(c, path)?}/", false, 1, .None)?.objects.is_empty()
+    }
+}
+
+/// Removes a folder and everything in it. The disk's root cannot be removed. In
+/// a bucket the objects go one at a time, and one that cannot be removed safely
+/// fails after the others.
+pub fn Storage.delete_directory(s: Storage, path: str) needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.delete_directory(path)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(c) => {
+            let prefix = prefix_of(c)?
+            let folder = "${object_key(c, path)?}/"
+            let left: u64 = 0
+            for object in c.list_all(folder, false)?.objects {
+                // A key with `..` in it may be read as another object's.
+                if object.key != folder && path_of(prefix, object.key) is .None {
+                    left += 1
+                    continue
+                }
+                c.remove_object(object.key)?
+            }
+            if left > 0 { fail failed("$left objects of the folder have keys this disk does not touch") }
+        }
+    }
+}
+
+/// What the bucket's list says of one object.
+fn described(c: S3Config, path: str) -> Object needs { http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    let key = object_key(c, path)?
+    // Keys come in order, so one that only starts alike comes after it.
+    for object in c.list_page(key, false, 1, .None)?.objects {
+        if object.key == key { return Object { key: object.key.clone(), size: object.size, modified: object.modified.clone() } }
+    }
+    fail StorageFailed { message: "there is no such file", status: 404 }
+}
+
+/// A file's size in bytes.
+pub fn Storage.size(s: Storage, path: str) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.size(path)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(c) => described(c, path)?.size
+    }
+}
+
+/// When a file was last written.
+pub fn Storage.last_modified(s: Storage, path: str) -> std.time.Timestamp needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.last_modified(path)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(c) => {
+            let object = described(c, path)?
+            try { std.time.parse_rfc3339(object.modified)? } catch {
+                std.Malformed { .. } => fail failed("S3 sent a time that cannot be read")
+            }
+        }
+    }
+}
+
+/// The content type of a file, read from its first bytes.
+pub fn Storage.mime_type(s: Storage, path: str) -> str needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.mime_type(path)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(c) => {
+            let .Some(start) = c.fetch_range(object_key(c, path)?, 0, 4096, "")? else { fail StorageFailed { message: "there is no such file", status: 404 } }
+            marrow.sniff_mime(start.0.view_of())
+        }
+    }
+}
+
+/// Writes `bytes` after what a file holds. As on a local disk, two writers at
+/// once can lose a line.
+pub fn Storage.append(s: Storage, path: str, bytes: [u8], separator: str = "\n") needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    s.join(path, bytes, separator, false)?
+}
+
+/// `append` before what the file holds.
+pub fn Storage.prepend(s: Storage, path: str, bytes: [u8], separator: str = "\n") needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    s.join(path, bytes, separator, true)?
+}
+
+fn Storage.join(s: Storage, path: str, bytes: [u8], separator: str, first: bool) needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.get(path)? {
+        .None => { s.put(path, bytes)? }
+        .Some(old) => {
+            let between: [u8] = separator
+            let head: [u8] = if first { bytes } else { old.view_of() }
+            let tail: [u8] = if first { old.view_of() } else { bytes }
+            let all: Vec<u8> = Vec.with_capacity(head.len() + between.len() + tail.len())
+            for part in [head, between, tail] {
+                for i in 0..part.len() { all.push(part[i]) }
+            }
+            s.put(path, all.view_of())?
+        }
+    }
+}
+
+/// Copies a file, replacing what is at `to`. In a bucket the service copies it.
+pub fn Storage.copy_to(s: Storage, from: str, to: str) needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.copy_to(from, to)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(c) => {
+            let source = object_key(c, from)?
+            let target = object_key(c, to)?
+            if source == target { fail marrow.BadPath {} }
+            c.copy_object(source, target)?
+        }
+    }
+}
+
+/// Moves a file. A bucket has no rename: it is copied, then removed.
+pub fn Storage.move_to(s: Storage, from: str, to: str) needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.move_to(from, to)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(_) => {
+            s.copy_to(from, to)?
+            s.delete(from)?
+        }
+    }
+}
+
+/// `copy_to` onto another storage, such as from the local disk to a bucket.
+pub fn Storage.copy_to_disk(s: Storage, other: Storage, from: str, to: str) needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    if s.driver is .Local(d) && other.driver is .Local(target) {
+        try { d.copy_to_disk(target, from, to)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        return
+    }
+    let .Some(bytes) = s.get(from)? else { fail StorageFailed { message: "there is no such file", status: 404 } }
+    other.put(to, bytes.view_of())?
+}
+
+/// `copy_to_disk`, then removes the source. Do not give it one storage twice
+/// under one path.
+pub fn Storage.move_to_disk(s: Storage, other: Storage, from: str, to: str) needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    if s.driver is .Bucket(c) && other.driver is .Bucket(target) {
+        // The same object under both names would be removed with its copy.
+        if c.address()?.base == target.address()?.base && c.address()?.root == target.address()?.root && object_key(c, from)? == object_key(target, to)? {
+            fail marrow.BadPath {}
+        }
+    }
+    if s.driver is .Local(d) && other.driver is .Local(target) {
+        try { d.move_to_disk(target, from, to)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        return
+    }
+    s.copy_to_disk(other, from, to)?
+    s.delete(from)?
+}
+
+/// Saves an upload in `dir` under a random name and gives its path, as
+/// `marrow.Disk.store`.
+pub fn Storage.store(s: Storage, dir: str, file: marrow.Upload, rules: marrow.UploadRules) -> str needs { std.sys.Fs, std.sys.Random, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed, std.os.Errno } {
+    let kind = marrow.stored_kind(file, rules.types)
+    if kind.is_empty() || file.bytes.len() > rules.max_bytes { fail marrow.BadPath {} }
+    let name = "${marrow.random_hex(16)?}$kind"
+    let path = if dir.is_empty() { name } else { "$dir/$name" }
+    s.put(path, file.bytes.view_of())?
+    path
+}
+
+/// `store` under a name you choose, as `marrow.Disk.store_as`.
+pub fn Storage.store_as(s: Storage, dir: str, name: str, file: marrow.Upload, rules: marrow.UploadRules) -> str needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    if name.starts_with(".") || name.contains("/") || file.bytes.len() > rules.max_bytes || marrow.stored_kind(file, rules.types).is_empty() { fail marrow.BadPath {} }
+    if name.contains(".") {
+        let kind = marrow.allowed_extension(name, rules.types)
+        if kind.is_empty() || !marrow.content_matches(kind, file.bytes.view_of()) { fail marrow.BadPath {} }
+    }
+    let path = if dir.is_empty() { name.clone() } else { "$dir/$name" }
+    s.put(path, file.bytes.view_of())?
+    path
+}
+
+/// Where a file is read from by anyone: `AWS_URL`, or the bucket. Whether anyone
+/// may is the bucket's policy; an app with a private bucket uses
+/// `temporary_url`. A private local disk has no address.
+pub fn Storage.url(s: Storage, path: str) -> str needs { std.sys.Fs } fails { marrow.BadPath, marrow.NoPublicUrl, StorageFailed } {
+    match s.driver {
+        .Local(d) => d.url(path)?
+        .Bucket(c) => {
+            let key = object_key(c, path)?
+            let address = c.address()?
+            let base = if c.url.is_empty() { "${address.base}${address.root}" } else { trimmed(c.url) }
+            "$base/${encode_key(key)}"
+        }
+    }
+}
+
+/// A link to read a file that works for `seconds` (at most 7 days). A bucket
+/// signs it itself. A local disk signs `route` followed by the path, as
+/// `marrow.temporary_download_url`, whose handler you write.
+pub fn Storage.temporary_url(s: Storage, config: marrow.SessionConfig, route: str, path: str, seconds: i64) -> str needs { std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(_) => {
+            if !marrow.usable_path(path) { fail marrow.BadPath {} }
+            try { marrow.temporary_download_url(config, route, path, std.sys.Clock.wall().ns / 1_000_000_000 + seconds)? } catch {
+                marrow.UnsignableUrl {} => fail failed("links need APP_KEY and APP_URL")
+            }
+        }
+        .Bucket(c) => c.presigned("GET", object_key(c, path)?, seconds, [], [], std.sys.Clock.wall())?
+    }
+}
+
+/// A link a client may `PUT` a file to for `seconds`. With a `content_type` the
+/// request must send that `Content-Type`. A local disk signs `route` as
+/// `marrow.temporary_upload_url` and takes at most `max_bytes`. A link of a
+/// bucket cannot limit the size: check it before the file is used.
+pub fn Storage.temporary_upload_url(s: Storage, config: marrow.SessionConfig, route: str, path: str, seconds: i64, max_bytes: u64 = 5_000_000, content_type: str = "") -> str needs { std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(_) => {
+            if !marrow.usable_path(path) { fail marrow.BadPath {} }
+            try { marrow.temporary_upload_url(config, route, path, std.sys.Clock.wall().ns / 1_000_000_000 + seconds, max_bytes, content_type)? } catch {
+                marrow.UnsignableUrl {} => fail failed("links need APP_KEY and APP_URL")
+            }
+        }
+        .Bucket(c) => {
+            let headers: Vec<(str, str)> = []
+            if !content_type.is_empty() { headers.push(("content-type", content_type.clone())) }
+            c.presigned("PUT", object_key(c, path)?, seconds, [], headers.view_of(), std.sys.Clock.wall())?
+        }
+    }
+}
+
+/// A file for the browser, or a 404. `path` is percent-encoded, as a route gives
+/// it. A local disk answers as `marrow.Disk.response`. For a bucket the answer
+/// sends the browser to a link that works for a minute, with the type and
+/// download name a local disk would give, so the file is never on the app's
+/// origin. Check first that this visitor may have the file.
+pub fn Storage.response(s: Storage, req: http.Request, path: str) -> http.Response needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio, crypto.Crypto } {
+    match s.driver {
+        .Local(d) => d.response(req, path)
+        .Bucket(c) => redirected(c, path, "", false)
+    }
+}
+
+/// A file as a download named `name` (its own name when empty), or a 404.
+pub fn Storage.download(s: Storage, req: http.Request, path: str, name: str = "") -> http.Response needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio, crypto.Crypto } {
+    match s.driver {
+        .Local(d) => d.download(req, path, name)
+        .Bucket(c) => redirected(c, path, name, true)
+    }
+}
+
+fn redirected(c: S3Config, path: str, name: str, save: bool) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Stdio, crypto.Crypto } {
+    let .Some(found) = marrow.decode_path(path) else { return marrow.not_found() }
+    // Dot files are not for visitors.
+    if found.starts_with(".") || found.contains("/.") { return marrow.not_found() }
+    try {
+        let key = object_key(c, found)?
+        if !c.head(key)? { return marrow.not_found() }
+        let last = ""
+        for part in found.split("/") { last = part.clone() }
+        let lower = std.text.lower(found)
+        let kind = ""
+        for inline in marrow.INLINE_TYPES {
+            if lower.ends_with(inline.0) { kind = inline.1.clone() }
+        }
+        let shown = !save && !kind.is_empty()
+        let disposition = if shown { "inline" } else { marrow.content_disposition(if name.is_empty() { last } else { name.clone() }) }
+        let query: Vec<(str, str)> = [
+            ("response-content-type", if kind.is_empty() || save { "application/octet-stream" } else { kind }),
+            ("response-content-disposition", disposition),
+            ("response-cache-control", "private, no-store"),
+        ]
+        let link = c.presigned("GET", key, SHOWN_SECONDS, query.view_of(), [], std.sys.Clock.wall())?
+        http.Response.empty(302).with_header("Location", link).with_header("Cache-Control", "private, no-store").with_header("Referrer-Policy", "no-referrer")
+    } catch {
+        marrow.BadPath {} => marrow.not_found()
+        StorageFailed { message, .. } => {
+            std.sys.Stdio.eprintln("storage: $message")
+            http.Response.empty(502)
+        }
+    }
+}
+
+/// Gives the file to `on_chunk` in order, in pieces of at most 64 KiB, until it
+/// ends or `on_chunk` answers `false`. `false` when there is no such file. A
+/// bucket is read 1 MiB at a time, of one version of the object.
+pub fn Storage.read_stream(s: Storage, path: str, on_chunk: [u8] -> bool) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.read_stream(path, on_chunk)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(c) => {
+            let key = object_key(c, path)?
+            let at: u64 = 0
+            let etag = ""
+            let window: u64 = 1_048_576
+            let going = true
+            while going {
+                let .Some(piece) = c.fetch_range(key, at, window, etag)? else {
+                    if at == 0 { return false }
+                    fail failed("the file was removed while it was read")
+                }
+                let bytes: [u8] = piece.0.view_of()
+                let from: u64 = 0
+                while going && from < bytes.len() {
+                    let end = if bytes.len() - from > 65536 { from + 65536 } else { bytes.len() }
+                    going = on_chunk(bytes[from..end])
+                    from = end
+                }
+                at += bytes.len()
+                // A short piece is the last, and one without a version was the whole file.
+                if bytes.len() != window || piece.1.is_empty() { break }
+                etag = piece.1.clone()
+            }
+            true
+        }
+    }
+}
+
+/// Writes a file from the pieces `next` gives and returns its size; leaving the
+/// buffer empty ends the file. Nothing changes when more than `max_bytes`
+/// arrive, which is `marrow.StreamTooLarge`. A bucket takes 8 MiB parts.
+pub fn Storage.write_stream(s: Storage, path: str, max_bytes: u64, next: (mut std.bytes.Bytes) -> ()) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock, crypto.Crypto } fails { marrow.BadPath, marrow.StreamTooLarge, StorageFailed } {
+    match s.driver {
+        .Local(d) => try { d.write_stream(path, max_bytes, next)? } catch {
+            std.sys.IoError { kind, path: at } => fail disk_failed(kind, at)
+            _ => ?
+        }
+        .Bucket(c) => {
+            let key = object_key(c, path)?
+            let buffer = std.bytes.Bytes.new()
+            let held = std.bytes.Bytes.new()
+            let etags: Vec<str> = []
+            let id = ""
+            let size: u64 = 0
+            errdefer { if !id.is_empty() { let _ = c.abort_upload(key, id) } }
+            loop {
+                next(mut buffer)
+                let got = buffer.len()
+                if got == 0 { break }
+                if got > max_bytes - size { fail marrow.StreamTooLarge {} }
+                size += got
+                held.push_bytes(buffer.view_of())
+                buffer.consume(got)
+                while held.len() >= PART {
+                    if id.is_empty() { id = c.start_upload(key)? }
+                    if etags.len() >= MAX_PARTS - 1 { fail failed("the file has too many parts") }
+                    etags.push(c.upload_part(key, id, etags.len() + 1, held.view_of()[0..PART])?)
+                    held.consume(PART)
+                }
+            }
+            if id.is_empty() {
+                c.store_object(key, held.view_of())?
+            } else {
+                if !held.is_empty() { etags.push(c.upload_part(key, id, etags.len() + 1, held.view_of())?) }
+                c.finish_upload(key, id, etags.view_of())?
+            }
+            size
+        }
+    }
+}
