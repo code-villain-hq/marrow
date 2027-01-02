@@ -6,6 +6,8 @@ Blood is pre-alpha and its cryptography is unaudited. Read [PARITY.md](PARITY.md
 
 Build with Blood 0.0.30, on the same operating system and CPU type as the server (cross-building has not been tried).
 
+**Which CPU the binary needs.** As Blood 0.0.30 documents it (`blood guide perf`), a build for your own system targets `x86-64-v3` on x86-64 and `apple-m1` on Apple silicon Macs, whatever the build machine has. So an x86-64 server needs AVX2 and the rest of that level, which older processors and some virtual machines lack. On Linux, this lists `avx2` if the server has it: `grep -o -m1 avx2 /proc/cpuinfo`. For a server without it, build with `BLOOD_CPU=generic marrow build`, which sets no CPU target. Blood also advises `generic` for older arm64 CPUs on Linux. None of this has been tried: no x86-64 build, no `generic` build, and no run on an older processor.
+
 Linux needs Clang and its linker, `lld`, on the build machine, Clang 18 or newer on arm64 and 16 or newer on x86-64; the server needs neither. macOS on Apple silicon needs Apple Clang 17 or newer. Check `clang --version`: on Debian 12 (bookworm) `apt install clang` gives version 14, which is too old. There, install `clang-19 lld-19` and put them first on the path:
 
 ```bash
