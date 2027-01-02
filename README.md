@@ -1492,7 +1492,7 @@ Servers started together on a new SQLite file can lock each other out while it i
 | `WEB_THREADS` | 5 per CPU, from 16 to 64 | threads serving requests, up to 128 |
 | `PASSWORD_HASHES` | the CPUs, at most 512 MiB of hashing (8 at 64 MiB) | requests carrying a password handled at once, so also the most Argon2id hashes running (64 MiB each); a few more wait and the rest get a 503 |
 | `DB_READERS` | one per CPU | read-only connections shared by the threads; writes queue on one more |
-| `DB_WAL_AUTOCHECKPOINT` | 10000 | pages of write-ahead log before SQLite checkpoints; lower loses less in a power cut but writes more slowly (see [Keep safe](DEPLOY.md#keep-safe)) |
+| `DB_WAL_AUTOCHECKPOINT` | unset (SQLite's 1000) | pages of write-ahead log before SQLite checkpoints; more, such as 10000, writes faster, but a power cut or system crash can lose more recent commits and reads are slower while writes go on (see [Keep safe](DEPLOY.md#keep-safe)) |
 | `WEB_MAX_CONNECTIONS` | 10000 | shared out between the threads; more wait to be accepted |
 | `WEB_REQUEST_SECONDS` | 30 | time for a request to arrive, and for an idle connection to live |
 | `WEB_STALL_SECONDS` | 10 | longest silence while a request arrives |

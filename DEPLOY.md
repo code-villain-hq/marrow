@@ -44,7 +44,7 @@ Set these in the environment or in `.env` (never commit it):
 | `APP_URL` | the address visitors use, for mailed links |
 | `APP_PORT` | the local port, 3000 unless set |
 | `DB_PATH` | where the SQLite file lives, `app.db` in the working folder unless set |
-| `DB_WAL_AUTOCHECKPOINT` | pages SQLite lets its write-ahead log reach before copying it into the database file, 10000 unless set (SQLite's own default is 1000). See [Keep safe](#keep-safe) |
+| `DB_WAL_AUTOCHECKPOINT` | off unless set: SQLite then copies its write-ahead log into the database file every 1000 pages. A larger number, such as `10000`, makes writes faster at a cost: see [Keep safe](#keep-safe) |
 | `DB_CONNECTION`, `DB_URL` | `pgsql` and `postgres://user:password@host:5432/database` to use [PostgreSQL](README.md#postgresql) instead. The URL holds the password: keep it out of the repository |
 | `MAIL_HOST`, `MAIL_PORT`, `MAIL_ENCRYPTION`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_FROM_ADDRESS`, `MAIL_FROM_NAME`, `MAIL_CA_FILE` | the mail server and sender, see [Sending mail](README.md#sending-mail). With mail on, `APP_KEY` is required by `serve` and `queue:work`; when replacing it, list the old one in `APP_PREVIOUS_KEYS` until queued mail has gone. Keep the password out of the repository. Outgoing TLS is 1.3 only |
 | `LOG_REQUESTS` | `false` if the proxy already logs requests |
@@ -171,9 +171,14 @@ A prebuilt page with an island also needs `script-src 'self' 'wasm-unsafe-eval'`
 
 ## Keep safe
 
-**Power cuts.** SQLite runs with `synchronous=NORMAL`: a commit survives the app crashing, but is only flushed to disk by SQLite at the next checkpoint, so a power cut or a crash of the server's system can lose the latest ones. Marrow checkpoints every 10000 pages rather than 1000, which makes writes much faster on macOS and leaves up to ten times as much waiting for that flush. `DB_WAL_AUTOCHECKPOINT=1000` goes back to SQLite's default.
+**Power cuts.** SQLite runs with `synchronous=NORMAL`: a commit survives the app crashing, but is only flushed to disk by SQLite at the next checkpoint, so a power cut or a crash of the server's system can lose the latest ones. SQLite checkpoints every 1000 pages of its write-ahead log.
 
-The `-wal` file is about 40 MB while the app writes (about 4 MB at 1000), and stays that size if the app is killed, until it is opened again. Allow the disk space; a server stopped with SIGTERM leaves nothing behind.
+**Fewer checkpoints** are off unless you ask. `DB_WAL_AUTOCHECKPOINT=10000` checkpoints a tenth as often:
+
+- Writes are faster: measured on macOS, about 1.5 to 3 times as many per second. Linux has not been measured.
+- A power cut or a crash of the system can lose more of the latest commits, up to about ten times as many.
+- Reads are slower while writes go on: about 7% at 2000 writes a second.
+- The `-wal` file is about 40 MB instead of 4, and stays that size if the app is killed, until it is opened again. A server stopped with SIGTERM leaves nothing behind.
 
 Back up the database and `storage/` together. The database holds password hashes and encrypted two-factor secrets, so protect the backups.
 
