@@ -844,7 +844,11 @@ Marrow.private("orders.7").listen("shipped", (order) => {});
 Marrow.leave("board");
 ```
 
-`data` that is JSON arrives parsed. Messages sent while a page is not connected are not sent again, so `reload` runs each time the stream opens (and once if it is refused): fetch the current state there. A refused or lost stream is retried with growing pauses, and leaving the page under [instant navigation](#instant-navigation) leaves its channels. Without the helper it is an `EventSource` on `/broadcasting?channel=board,private-orders.7`, whose events are `{channel, data}`.
+`data` that is JSON arrives parsed. Messages sent while a page is not connected are not sent again, so `reload` runs each time a channel starts to be heard, after every gap, and once if it is refused: fetch the current state there. A refused or lost stream is retried with growing pauses, and leaving the page under [instant navigation](#instant-navigation) leaves its channels.
+
+**Many tabs.** A browser opens only six HTTP/1.1 connections to one host, so the tabs of one signed-in user share a stream: one of them holds a [Web Lock](https://developer.mozilla.org/docs/Web/API/Web_Locks_API), listens for all, and passes on what it hears over a [BroadcastChannel](https://developer.mozilla.org/docs/Web/API/BroadcastChannel). When it is closed, crashes or stops answering (a phone suspends background tabs), another takes over and every tab's `reload` runs. Tabs may listen to different channels. A private channel is still checked for each channel by the session cookie, one refused does not stop the others, and a page made for one user hears nothing private once the browser is signed in as another. Both APIs need HTTPS or `localhost`; without them, as on `http://192.168.1.5:3000`, each tab holds a stream of its own, and the seventh page will not load while six are open. [Islands](#islands) with `data-subscribe` listen through `channels.js` too.
+
+Without the helper it is an `EventSource` on `/broadcasting?channel=board,private-orders.7`, whose events are `{channel, data}`.
 
 The request's log line shows what was sent: 200 for a stream that opened, or the refusal's status. Apps that only call `marrow.serve` answer 501.
 
@@ -1087,7 +1091,7 @@ While developing, `marrow dev` compiles them, and again after you change one or 
 ./app build --fast     # quicker to compile, about twice the size
 ```
 
-`make:island` writes `ui/counter.blood` (the `@derive(std.Json)` props and the render function), `islands/counter/` (the event logic), `public/islands.js`, adds `ui` and the island to `package.blood` and `workspace.blood`, and `/public/islands/`, which is build output, to `.gitignore`. `ui/` is compiled for both sides, so it cannot depend on Marrow or on the app.
+`make:island` writes `ui/counter.blood` (the `@derive(std.Json)` props and the render function), `islands/counter/` (the event logic), `public/islands.js` (and `public/channels.js`, through which it hears broadcasts, if it is missing), adds `ui` and the island to `package.blood` and `workspace.blood`, and `/public/islands/`, which is build output, to `.gitignore`. `ui/` is compiled for both sides, so it cannot depend on Marrow or on the app.
 
 **Components in islands.** `make:island` moves the [components](#components) that do not need Marrow (`alert`, `button`, `card`, `dialog`, `table`, those that are there) into `resources/views/components/shared/`, a package of their own that the app and `ui/` both depend on. The namespace stays `components`, so no view changes. It also adds `components.labelled(label, control)` there: `field` and the inputs take `marrow.Errors`, so an island writes its own control. Put a component of your own in `shared/` to use it in an island; it cannot depend on Marrow.
 
@@ -1097,7 +1101,7 @@ The props are printed into the page: never put a secret there, nor anything abou
 
 **Options** of `island_with`: `load` (`.Load`, `.Idle` or `.Visible`), `subscribe` and `events` (broadcasting), `resync`, `tick_ms`. `resync` is a path the loader fetches each time the stream opens, the first time too, so that nothing sent while it was closed is missed, and after [optimistic changes](#optimistic-changes). Its answer can arrive after newer events, so number your changes. [examples/emoji-grid](examples/emoji-grid) is a whole app built this way: a grid everyone shares and sees change live.
 
-An app's `public/islands.js` is written once. Older copies match elements by position, know no drag or keys, show no drop position, have no optimistic changes, and may not fetch `resync` on the first open: delete the file and write it again with `make:island` (or copy the one in an example) if you have not changed it.
+An app's `public/islands.js` is written once. Older copies hold a connection in every tab for an island with `data-subscribe`, may match elements by position, know no drag or keys, show no drop position, have no optimistic changes, and may not fetch `resync` on the first open: delete the file and write it again with `make:island` (or copy the one in an example) if you have not changed it.
 
 **What the island exports.** `island_mount(island, props) -> handle`; `island_event(island, handle, msg, value)` for a click, typing, a change or a form submit on an element with `data-msg="n"` (`value` is the control's value, the form's fields with the pressed button's, or `data-arg`), and for keys and drops (below); and, when wanted, `island_receive(island, handle, name, data)` for everything that arrives from outside:
 

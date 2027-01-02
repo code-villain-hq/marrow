@@ -8,6 +8,13 @@ namespace marrow
 // database on its tick and writes them to its own streams. A stream cannot be
 // closed from the tick, so one that must end is sent more than its queue holds,
 // which makes the server drop it.
+//
+// channels.js opens one stream for all tabs of a browser. It adds `shared=1` and
+// `as=<user>`, the user its pages were shown to, which `?who=1` told it. Such a
+// stream leaves out the private channels that are refused, instead of being
+// refused as a whole, and says which in its first event, `@marrow` (no channel
+// or event name has an `@`). `as` only takes away: a channel is granted by the
+// session cookie alone, and none to a session of anyone but `as`.
 
 /// Where streams are opened.
 const BROADCAST_PATH: str = "/broadcasting"
@@ -17,6 +24,8 @@ const STREAM_HEARTBEAT_MS: u64 = 15_000
 const STREAM_WRITE_MS: u64 = 10_000
 /// A stream ends after this long; the browser then opens and is checked again.
 const STREAM_SECONDS: i64 = 3600
+/// The most channels of a shared stream, which carries those of several tabs.
+const MAX_SHARED_CHANNELS: u64 = 32
 /// How often a thread with streams looks for broadcasts.
 const BROADCAST_POLL_MS: u64 = 250
 /// How often each private stream's sign-in and permission are checked anew.
@@ -198,6 +207,8 @@ struct Listening {
     checked_ms: u64 = 0
     /// Told to close: nothing more is sent.
     closed: bool = false
+    /// What a shared stream has still to say first.
+    hello: Option<str> = .None
 }
 
 fn Listening.private(l: Listening) -> bool {
@@ -261,19 +272,47 @@ fn other_origin(req: http.Request, config: SessionConfig) -> bool {
     origin != "$scheme://$host"
 }
 
+/// The first event of a shared stream.
+@derive(std.Json)
+struct SharedHello {
+    refused: Vec<str>
+}
+
+/// `GET /broadcasting?who=1`: the id of the signed-in user, 0 for a guest.
+fn who_answer(id: http.ConnId, req: http.Request, config: SessionConfig) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if other_origin(req, config) { return refused_stream(403) }
+    let asking = listener_of(id, req, config)?
+    secure(http.Response.text(200, "${asking.user}")).with_header("Cache-Control", "no-store")
+}
+
 fn stream_request(id: http.ConnId, req: http.Request, config: SessionConfig) -> StreamRequest needs { sql.Db, Channels, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if other_origin(req, config) { return .Refused(403) }
+    let shared = query_value(req, "shared") == "1"
+    let most = if shared { MAX_SHARED_CHANNELS } else { MAX_STREAM_CHANNELS }
     let asked = query_value(req, "channel")
     let channels: Vec<str> = []
     for name in asked.split(",") {
         let bare = if name.starts_with(PRIVATE_PREFIX) { name[PRIVATE_PREFIX.len()..name.len()] } else { name }
-        if !channel_name(bare) || channels.len() >= MAX_STREAM_CHANNELS { return .Refused(400) }
+        if !channel_name(bare) || channels.len() >= most { return .Refused(400) }
         if !channels.contains(name.clone()) { channels.push(name.clone()) }
     }
     let stream = listener_of(id, req, config)?
     stream.channels = channels
     stream.after = last_broadcast()?
-    if stream.private() {
+    if shared {
+        let theirs = query_value(req, "as") == "${stream.user}" && stream.user != 0 && !stream.sid.is_empty()
+        let kept: Vec<str> = []
+        let refused: Vec<str> = []
+        for channel in stream.channels {
+            if !guarded(channel) || (theirs && stream.grant(channel) is .Some(_)) {
+                kept.push(channel.clone())
+            } else {
+                refused.push(channel.clone())
+            }
+        }
+        stream.channels = kept
+        stream.hello = .Some(std.json.encode(SharedHello { refused }))
+    } else if stream.private() {
         // A sign-in with no record could not be ended by signing out.
         if stream.user == 0 || stream.sid.is_empty() || !stream.allowed() { return .Refused(403) }
     }
@@ -355,6 +394,10 @@ fn broadcast_due(mut cursor: BroadcastCursor, mut open: Vec<Listening>, now_ms: 
             sends.push(StreamSend { id: open[i].id, event: "", number: "", data: "", close: true })
         }
         if due { open[i].checked_ms = now_ms }
+        if !open[i].closed && open[i].hello is .Some(hello) {
+            sends.push(StreamSend { id: open[i].id, event: "@marrow", number: "", data: hello.clone() })
+            open[i].hello = .None
+        }
     }
     if now_ms - cursor.polled_ms < BROADCAST_POLL_MS { return sends }
     cursor.polled_ms = now_ms
@@ -516,6 +559,16 @@ layer Broadcasting(config: SessionConfig, most: u64, per_user: u64, options: Ser
                 http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return http.Outcome.Reply(refused_stream(500))
             }
             return http.Outcome.Upgrade { head }
+        }
+        if streamed && query_value(req, "who") == "1" {
+            let told = try { who_answer(meta.conn_id, req, config)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("broadcasting: cannot tell who listens: $e")
+                    refused_stream(500)
+                }
+            }
+            if options.log_requests { log_request(options.log, id, method, path, told.status, started, "") }
+            return http.Outcome.Reply(told.with_header(REQUEST_ID, id))
         }
         // The status that refuses the stream, or `.None` once it is added.
         let refused: Option<u16> = if !streamed { .Some(501) } else {

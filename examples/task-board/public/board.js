@@ -329,19 +329,18 @@
   // --- Other windows --------------------------------------------------------
 
   const shown = board();
-  if (shown && window.EventSource) {
+  if (shown) {
     const me = Number(shown.dataset.user);
-    const stream = new EventSource('/broadcasting?channel=private-board.' + shown.dataset.board);
-    // On every opening, the first included: what was sent while closed is lost.
-    stream.addEventListener('open', refresh);
-    stream.addEventListener('changed', event => {
-      let by = 0;
-      try { by = JSON.parse(JSON.parse(event.data).data).by; } catch { /* still refresh */ }
-      refresh();
-      if (by !== me) toast('Someone else changed the board.');
-    });
-    // A stream that was refused or dropped: the board may no longer be shared
-    // with this account, which the fetch finds out.
-    stream.addEventListener('error', () => setTimeout(refresh, 1000));
+    // channels.js shares one connection between all tabs of the browser.
+    Marrow.private('board.' + shown.dataset.board)
+      .listen('changed', data => {
+        refresh();
+        if (Number(data?.by) !== me) toast('Someone else changed the board.');
+      })
+      // On every opening, the first included: what was sent while closed is lost.
+      .reload(refresh)
+      // Refused: the board may no longer be shared with this account, which the
+      // fetch finds out.
+      .error(() => setTimeout(refresh, 1000));
   }
 })();

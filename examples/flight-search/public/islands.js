@@ -454,26 +454,22 @@ function mount(module, places, id, signal) {
 
   const { subscribe, events, tick } = element.dataset;
   if (subscribe) {
-    const url = '/broadcasting?channel=' + subscribe.split(',').map(encodeURIComponent).join(',');
-    let stream, again;
-    const listen = () => {
-      stream = new EventSource(url);
-      for (const name of (events || '').split(',').filter(Boolean)) {
-        stream.addEventListener(name, event => receive(id, `event:${name}`, JSON.parse(event.data).data));
-      }
-      // Also the first time: the server drew the page before the stream opened.
-      stream.addEventListener('open', () => {
-        receive(id, 'stream:open', '');
-        place.lane.refresh();
+    // channels.js shares one connection between all tabs of the browser.
+    import('/channels.js').then(() => {
+      if (signal.aborted) return;
+      const lost = () => receive(id, 'stream:lost', '');
+      const stream = window.Marrow.stream(subscribe.split(','), (events || '').split(',').filter(Boolean), {
+        event: (name, channel, data) => receive(id, `event:${name}`, data),
+        // Also the first time: the server drew the page before the stream opened.
+        open: () => {
+          receive(id, 'stream:open', '');
+          place.lane.refresh();
+        },
+        lost,
+        refused: lost,
       });
-      stream.addEventListener('error', () => {
-        receive(id, 'stream:lost', '');
-        // A refusal closes the stream for good: ask again later.
-        if (stream.readyState === EventSource.CLOSED) again = setTimeout(listen, 3000);
-      });
-    };
-    listen();
-    signal.addEventListener('abort', () => { clearTimeout(again); stream.close(); });
+      signal.addEventListener('abort', () => stream.close());
+    }).catch(error => console.error(error));
   }
   if (Number(tick)) {
     const timer = setInterval(() => receive(id, 'page:tick', ''), Math.max(Number(tick), 1000));
