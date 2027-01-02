@@ -111,6 +111,8 @@ So `make:resource contact name:string` is each user's own contacts, and `make:re
 
 With `anyone`, every visitor reads, creates, changes and deletes, signed in or not: no `user_id`, a policy that allows all of it, and `r.guest_writes("notes")` after the resource's line, which takes `auth` off its routes. Writes still need their CSRF token. (`public ownerless` is different: everyone reads, admins write.)
 
+Neither `public` nor `anyone` gets a guest past `r.require_sign_in`: in such an app they mean every signed-in user, until you list the resource's paths as open, as `r.require_sign_in(["/notes", "/notes/*"])`. `make:resource` says so, and its tests ask the route table which of the two holds.
+
 ### Apps without accounts
 
 `marrow new board --no-accounts` makes an app with no sign-up or sign-in. Its routes say `r.without_accounts()`, `web` registers `marrow.broadcast_routes` in place of `marrow.auth_routes`, and pages show no account menu. Add its resources with `anyone`; `make:resource` refuses the rest, and a route that asks for a sign-in refuses the table. To add accounts later, undo those two lines; the users' table is migrated already.
