@@ -628,3 +628,19 @@ A `marrow.listener` now waits for the transaction around the dispatch to commit,
 
 - **`.gitignore` left part of Marrow out of the repository.** Its line `storage/` also matched `vendor/marrow/storage/`, so a fresh clone did not build. Change it to `/storage/`, then `git add vendor/marrow/storage` and commit.
 - **A closed app's public pages were written for the proxy.** With `require_sign_in`, `marrow build` put fixed pages in `dist/static/` although guests may not open them, and a proxy serving that folder handed them to anyone. Copy in the newer `vendor/marrow/` and build again, which removes those files.
+
+## Sending mail without the queue, and from the background queue
+
+`marrow.send_mail(mail, false)` only printed the message. It now sends it through the configured mailer before it returns, and fails with `marrow.MailNotSent` when it could not; it still prints when `MAIL_PORT` is unset, or with `MAIL_MAILER=log`. A development machine with a real server in `.env` therefore now sends that mail.
+
+An app that never calls `marrow.send_mail` compiles unchanged. One that does, with either value of `queued`, needs:
+
+- `marrow.Mailer` in the `needs`, and `marrow.MailNotSent` in the `fails`, of each function that calls it and of those calling them. Code that only queues can call `marrow.queue_mail(mail, marrow.JobOptions {})` instead and changes nothing.
+- A provider in `main.blood`, as `starter/main.blood` has: `marrow.Mailer.Configured(marrow.mail_settings())` beside `App.Web(config)` in `serve_app`, in the `provide` of `run_job` and of `record_background`, and around `run_own` in `console` for commands of your own.
+- For handlers: `marrow.Mailer` in the `needs` of `App.Web`, `through_global` and `answer` in `app.blood`, with the `marrow.MailNotSent` arm beside the other arms around `routes.dispatch`; and in `dispatch` and `answer` in `routes/web.blood`, with `marrow.MailNotSent` in their `fails`.
+- For jobs: the same in `handle` and `run_named` in `jobs/handle.blood`, with the `marrow.MailNotSent` arm of `starter/jobs/handle.blood`.
+- In tests: `marrow.Mailer.Log` in the `provide` that has `App.Web` (the `make:` commands add it) or that calls `send_mail` or `jobs.handle`.
+
+For `serve` to send the mail and notifications on `marrow.BACKGROUND_QUEUE`, which it used to fail, copy `work_with`, `work_background` and `record_background` from `starter/main.blood`: they call `marrow.deliver_background_job` before `marrow.refuse_background`, and need the network services. Mail on any other queue still needs `queue:work`.
+
+For `MAIL_MAILER=log` to print account mail in full, set `print_mail: marrow.mail_config()?.print_text` in the `marrow.SessionConfig` of `main.blood`.

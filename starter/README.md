@@ -48,7 +48,7 @@ The framework's full documentation is the [Marrow README](https://github.com/cod
 - `http/middleware/app.blood`: checks that run before a route
 - `http/errors.blood`: error pages
 - `http/abilities.blood`: named abilities for `can:` middleware
-- `http/handlers/`: one module per resource. To send mail from a handler, queue a job: see "Using more in a handler" in Marrow's README
+- `http/handlers/`: one module per resource. To send mail from a handler, call `marrow.send_mail`: see "Using more in a handler" in Marrow's README
 - `models/`: table structs, queries, validation
 - `database/migrations.blood`: the list of migrations
 - `database/seeders.blood`: what `db:seed` runs

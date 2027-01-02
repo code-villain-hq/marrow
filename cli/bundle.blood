@@ -66,7 +66,7 @@ The framework's full documentation is the [Marrow README](https://github.com/cod
 - `http/middleware/app.blood`: checks that run before a route
 - `http/errors.blood`: error pages
 - `http/abilities.blood`: named abilities for `can:` middleware
-- `http/handlers/`: one module per resource. To send mail from a handler, queue a job: see "Using more in a handler" in Marrow's README
+- `http/handlers/`: one module per resource. To send mail from a handler, call `marrow.send_mail`: see "Using more in a handler" in Marrow's README
 - `models/`: table structs, queries, validation
 - `database/migrations.blood`: the list of migrations
 - `database/seeders.blood`: what `db:seed` runs
@@ -106,7 +106,7 @@ layer App.Pages: marrow.Pages needs { sql.Db } {
 
 /// The application: sessions, CSRF protection and security headers around
 /// sign-in and the web routes.
-pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+pub layer App.Web(config: marrow.SessionConfig): http.App needs { sql.Db, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, marrow.Mailer } {
     // With the pages `./app build` rendered, those still current.
     let pages: marrow.PageCache = marrow.PageCache.for_server(config)
     defer { marrow.PageCache.close(move pages) }
@@ -172,7 +172,7 @@ fn without_environment(config: marrow.SessionConfig) -> marrow.SessionConfig {
 }
 
 /// `answer` inside the global middleware of http/middleware.
-fn through_global(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache, table: marrow.Routes) -> http.Response needs { sql.Db, http.Client, marrow.Context, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } {
+fn through_global(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache, table: marrow.Routes) -> http.Response needs { sql.Db, http.Client, marrow.Context, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, marrow.Mailer } {
     let names = middleware.global()
     let passed: u64 = 0
     let refused: Option<http.Response> = .None
@@ -197,7 +197,7 @@ fn through_global(mut req: http.Request, config: marrow.SessionConfig, pages: ma
     marrow.after_global(public, response)
 }
 
-fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache, table: marrow.Routes) -> http.Response needs { sql.Db, http.Client, marrow.Context, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } {
+fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.PageCache, table: marrow.Routes) -> http.Response needs { sql.Db, http.Client, marrow.Context, marrow.ErrorReporter, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, marrow.Mailer } {
     // The API has no session or cookie: it signs in by token alone.
     let requested = std.text.from_utf8_slice(req.path()) ?? "/"
     if requested.starts_with("/api/") {
@@ -308,6 +308,10 @@ fn answer(mut req: http.Request, config: marrow.SessionConfig, pages: marrow.Pag
                 let why = "request to ${marrow.without_query(url)} failed: status $status"
                 marrow.report_error(config, why)
                 marrow.failed(req, config, why)
+            }
+            marrow.MailNotSent { why } => {
+                marrow.report_error(config, "mail not sent: $why")
+                marrow.failed(req, config, "mail not sent: $why")
             }
             e => {
                 marrow.report_error(config, "$e")
@@ -807,7 +811,7 @@ pub fn after_global(name: str, req: http.Request, move response: http.Response) 
 
 /// Runs one queued job. `.None` means it worked; `.Some` says why it did not.
 /// A job may read the database, send mail, call other services and use files.
-pub fn handle(job: marrow.Job) -> Option<str> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn handle(job: marrow.Job) -> Option<str> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, marrow.Mailer } {
     // A request a job did not catch is recorded without the query of its
     // address, where keys tend to be. Any other failure is recorded as it is.
     try {
@@ -817,12 +821,13 @@ pub fn handle(job: marrow.Job) -> Option<str> needs { sql.Db, http.Client, std.s
             _ => ?
         }
     } catch {
+        marrow.MailNotSent { why } => .Some("mail not sent: $why")
         e => .Some("$e")
     }
 }
 
 /// The jobs by name.
-fn run_named(job: marrow.Job) -> Option<str> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error, http.ClientError } {
+fn run_named(job: marrow.Job) -> Option<str> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, marrow.Mailer } fails { sql.Error, http.ClientError, marrow.MailNotSent } {
     if job.name == marrow.LISTENER_JOB { return events.run_queued(job) }
     if job.name == "log" {
         std.sys.Stdio.eprintln(job.payload)
@@ -971,7 +976,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.os.Err
         }
         if command == "serve" {
             marrow.require_mail_settings()?
-            let config = marrow.SessionConfig { key: marrow.serving_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, production: marrow.in_production(), url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, print_mail: marrow.developing(), trust_proxy: flag("APP_TRUST_PROXY", false)?, forwarded: marrow.trusted_forwarded(), log_requests: flag("LOG_REQUESTS", true)?, token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost(), build: marrow.serving_identity(), page_cache: cache_limits(), environment: std.sys.Env.vars() }
+            let config = marrow.SessionConfig { key: marrow.serving_key()?, previous_keys: marrow.parse_keys(marrow.setting("APP_PREVIOUS_KEYS", "")), debug: marrow.debug_setting(), secure, production: marrow.in_production(), url: marrow.setting("APP_URL", "http://localhost:$port"), asset_url: marrow.setting("ASSET_URL", ""), queue_mail: marrow.mail_config()?.port != 0, print_mail: marrow.mail_config()?.print_text, trust_proxy: flag("APP_TRUST_PROXY", false)?, forwarded: marrow.trusted_forwarded(), log_requests: flag("LOG_REQUESTS", true)?, token_scopes: routes.token_scopes(), log: marrow.log_options()?, hashing: marrow.hash_cost(), build: marrow.serving_identity(), page_cache: cache_limits(), environment: std.sys.Env.vars() }
             for file in config.languages.broken() { std.sys.Stdio.eprintln("$file cannot be read as texts: nothing is read from it") }
             let options = marrow.server_options(port.to_u16())?
             // `DB_CONNECTION=pgsql` and `DB_URL` pick PostgreSQL. Its pool holds
@@ -1098,7 +1103,8 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
     // SIGTERM from then on lets the server drain.
     let signals = marrow.stop_signals()?
     let log = config.log.clone()
-    provide { marrow.AllowHosts(allowed), App.Web(config) } {
+    // `marrow.Mailer` sends what `marrow.send_mail` does not queue.
+    provide { marrow.AllowHosts(allowed), marrow.Mailer.Configured(marrow.mail_settings()), App.Web(config) } {
         // Which other sites' scripts may call `/api/`: see README, "CORS".
         provide { marrow.CrossOrigin(marrow.Cors {}) } {
             // Build the public pages now, so nobody waits for it.
@@ -1128,17 +1134,17 @@ fn serve_app(config: marrow.SessionConfig, options: marrow.ServerOptions) needs 
 }
 
 /// The background worker, reading a thread's own copy of the settings.
-fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+fn work_with(vars: Vec<(str, str)>, stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.tasks.Tasks, tls.Tls } {
     match try std.sys.EnvMap.from(vars) {
         .Ok(settings) => provide { std.sys.Env.Fixed(settings) } { work_background(stop, log) }
         .Err(_) => std.sys.Stdio.eprintln("the settings could not be copied: background jobs stay queued")
     }
 }
 
-/// A job run here reads the settings as they were when the server started. Mail,
-/// notification and encrypted jobs are refused here, and a job's `timeout` is
-/// not enforced.
-fn work_background(stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+/// A job run here reads the settings as they were when the server started. It
+/// sends mail and notifications; encrypted jobs are refused, and a job's
+/// `timeout` is not enforced. Requests do not wait for it.
+fn work_background(stop: std.sync.Atomic<bool>, log: marrow.LogOptions) needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.tasks.Tasks, tls.Tls } {
     // The thread's own reading of `.env`, taken as it starts.
     provide { marrow.DotEnv } {
         while marrow.next_background_job(stop) is .Some(job) {
@@ -1164,15 +1170,18 @@ fn report_lost(log: marrow.LogOptions) needs { sql.Db, std.sys.Env, std.sys.Fs, 
     }
 }
 
-fn record_background(job: marrow.Job, log: marrow.LogOptions) needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { sql.Error } {
+fn record_background(job: marrow.Job, log: marrow.LogOptions) needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.tasks.Tasks, tls.Tls } fails { sql.Error } {
     // What the job logs, and what stops it, names it.
     let carried = marrow.job_context(job.id)
     let run = marrow.begin_job_run(job)
-    provide { marrow.Logger(log, run.context.clone()), marrow.Context.Logged, marrow.Context.Live(carried), marrow.QueryLog(log, run.context.clone()), errors.Reporter } {
+    provide { marrow.Mailer.Configured(marrow.mail_settings()), marrow.Logger(log, run.context.clone()), marrow.Context.Logged, marrow.Context.Live(carried), marrow.QueryLog(log, run.context.clone()), errors.Reporter } {
         jobs.processing(job)
-        let done = match marrow.refuse_background(job)? {
-            .Some(failed) => failed
-            .None => marrow.settle_job(job, marrow.keep_reserved(job, { => jobs.handle(job) }))?
+        let done = match marrow.deliver_background_job(job, configuration.users())? {
+            .Some(sent) => sent
+            .None => match marrow.refuse_background(job)? {
+                .Some(failed) => failed
+                .None => marrow.settle_job(job, marrow.keep_reserved(job, { => jobs.handle(job) }))?
+            }
         }
         marrow.end_job_run(log, report_keys(), run, done)
         jobs.processed(done)
@@ -1397,7 +1406,10 @@ fn console(command: str) needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, s
         // Refused before migrating: a mistyped `migrate:status` changes nothing.
         if !listed(command) { unknown(command)? }
         let _ = marrow.migrate_from_schema(database.migrations())?
-        if !run_own(command)? { unknown(command)? }
+        // For a command that sends mail at once.
+        provide { marrow.Mailer.Configured(marrow.mail_settings()) } {
+            if !run_own(command)? { unknown(command)? }
+        }
     }
 }
 
@@ -1751,7 +1763,7 @@ fn run_job(job: marrow.Job) needs { sql.Db, http.Client, marrow.Connections, std
     let carried = ""
     provide { marrow.On(job.connection) } { carried = marrow.job_context(job.id) }
     let run = marrow.begin_job_run(job)
-    provide { marrow.Logger(log, run.context.clone()), marrow.Context.Logged, marrow.Context.Live(carried), marrow.QueryLog(log, run.context.clone()), errors.Reporter } {
+    provide { marrow.Mailer.Configured(marrow.mail_settings()), marrow.Logger(log, run.context.clone()), marrow.Context.Logged, marrow.Context.Live(carried), marrow.QueryLog(log, run.context.clone()), errors.Reporter } {
         jobs.processing(job)
         // Kept reserved while it runs, however long that is, on the queue's
         // database. The closures are written outside, so they keep the app's.
@@ -3111,7 +3123,7 @@ pub fn web(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 /// through. They also see an error status from a refusal or an `abort`, but not
 /// a failed database query. What a middleware changes (`marrow.set_input`,
 /// `marrow.set_header`) is what the rest of the request reads.
-pub fn dispatch(mut req: http.Request, mut session: marrow.Session, built: marrow.Routes) -> http.Response needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort, std.sys.IoError, std.os.Errno, http.ClientError } {
+pub fn dispatch(mut req: http.Request, mut session: marrow.Session, built: marrow.Routes) -> http.Response needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, marrow.Context, marrow.ErrorReporter, marrow.Mailer } fails { sql.Error, marrow.Abort, std.sys.IoError, std.os.Errno, http.ClientError, marrow.MailNotSent } {
     // What middleware changes is taken back once the response is made.
     let received = marrow.received(req)
     defer marrow.restore(mut req, received)
@@ -3140,7 +3152,7 @@ pub fn dispatch(mut req: http.Request, mut session: marrow.Session, built: marro
 
 /// The handler of the request's route. A handler may use what `needs` and
 /// `fails` name here, such as `marrow.upload` with `marrow.store_upload`.
-fn answer(req: http.Request, mut session: marrow.Session, built: marrow.Routes) -> http.Response needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, marrow.Context, marrow.ErrorReporter } fails { sql.Error, marrow.Abort, std.sys.IoError, std.os.Errno, http.ClientError } {
+fn answer(req: http.Request, mut session: marrow.Session, built: marrow.Routes) -> http.Response needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, marrow.Context, marrow.ErrorReporter, marrow.Mailer } fails { sql.Error, marrow.Abort, std.sys.IoError, std.os.Errno, http.ClientError, marrow.MailNotSent } {
     if built.redirected(req) is .Some(moved) { return moved }
     if req.route_id() == HEALTH { return home.up()? }
     // marrow:dispatch
@@ -3194,13 +3206,13 @@ pub fn page_paths(route: u32) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Erro
 test "a guest of a closed app gets only what is open" {
     let .Some(open) = routes.table().wall else {
         // Open: a path no route has is not found, rather than a sign-in page.
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Mailer.Log, App.Web(marrow.testing_config()) } {
             let _ = marrow.migrate(database.migrations())?
             assert marrow.call(.Get, "/nope").status == 404
         }
         return
     }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Mailer.Log, App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         // Written out again, so that opening more of the framework fails here.
         let meant: Vec<str> = ["/login", "/register", "/forgot", "/reset", "/two-factor/challenge"]
@@ -3248,7 +3260,7 @@ test "the route table is served" {
         File { path: "tests/assets_tests.blood", text: r##"namespace app
 
 test "assets are fingerprinted, kept for a year by that address, and revalidated otherwise" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Mailer.Log, App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         std.sys.Fs.make_dir_all("public")?
         std.sys.write_text("public/app.css", "body { color: black }")?
@@ -3280,7 +3292,7 @@ test "assets are fingerprinted, kept for a year by that address, and revalidated
         File { path: "tests/client_tests.blood", text: r##"namespace app
 
 test "a visitor registers, and follows the redirect home signed in" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Mailer.Log, App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         let home = marrow.client()
             .field("name", "Ada")
@@ -3343,7 +3355,7 @@ test "a scheduled task whose database call fails is counted, and does not end th
 fn closed() -> bool { routes.table().wall is .Some(_) }
 
 test "the home page answers" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Mailer.Log, App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         marrow.add_user(1, "Ada", "ada@example.com", "user", configuration.users())?
         let visitor = if closed() { marrow.acting_as(1) } else { "" }
@@ -3354,7 +3366,7 @@ test "the home page answers" {
 }
 
 test "a visitor can register, sign out and sign in again" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Mailer.Log, App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
 
         let form = "_token=t&name=Ada&email=ada%40example.com&password=correct+horse&password_confirmation=correct+horse"
@@ -3372,7 +3384,7 @@ test "a visitor can register, sign out and sign in again" {
 }
 
 test "repeated wrong passwords are throttled" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Mailer.Log, App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         let form = "_token=t&email=ada%40example.com&password=nope"
         for i in 0..5u64 {
@@ -3383,7 +3395,7 @@ test "repeated wrong passwords are throttled" {
 }
 
 test "API clients get errors as JSON" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Mailer.Log, App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         marrow.add_user(1, "Bob", "bob@example.com", "user", configuration.users())?
         let visitor = if closed() { marrow.acting_as(1) } else { "" }
@@ -3408,7 +3420,7 @@ test "error pages follow the visitor's language" {
         config.languages = marrow.languages(["en", "pl"])
         let _ = marrow.migrate(database.migrations())?
         marrow.add_user(1, "Ada", "ada@example.com", "user", configuration.users())?
-        provide { App.Web(config) } {
+        provide { marrow.Mailer.Log, App.Web(config) } {
             let visitor = marrow.client().header("accept-language", "pl")
             if closed() { visitor = visitor.acting_as(1) }
             let missing = visitor.get("/nope")
@@ -3427,7 +3439,7 @@ test "error pages follow the visitor's language" {
 test "reading pages sets no cookie; only public ones may be kept" {
     // Nothing is public with `r.require_sign_in()`: see tests/access_tests.blood.
     if routes.table().wall is .Some(_) { return }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Mailer.Log, App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         let home = marrow.call(.Get, "/")
         assert home.header("Set-Cookie") is .None
@@ -3470,7 +3482,7 @@ test "reading pages sets no cookie; only public ones may be kept" {
 }
 
 test "the home page is served from memory, with each visitor's own menu and message" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Mailer.Log, App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         marrow.add_user(1, "Ada", "ada@example.com", "user", configuration.users())?
         marrow.add_user(2, "Bob", "bob@example.com", "user", configuration.users())?
@@ -38099,15 +38111,56 @@ fn queued_plain(name: str, payload: str, key: str, previous: Vec<str>) -> Option
     open_with_keys(QUEUED_LABEL, key, previous, name, payload)
 }
 
-/// Sends mail as the web application sees it: queued for `queue:work` when
-/// `queued`, its payload encrypted with `APP_KEY`, otherwise printed to stderr
-/// so a developer can follow its links; on a server only the recipient and
-/// subject are. Mail that `mail_fault` faults is
-/// neither, and the fault is printed. A queued message is delivered no sooner
-/// than `delay` seconds from now; printed mail is printed at once.
-pub fn send_mail(mail: Mail, queued: bool, delay: i64 = 0) needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
-    let key = if queued { setting("APP_KEY", "") } else { "" }
-    send_mail_with(mail, Delivery { queued, key: key.clone(), print_text: developing(), delay })?
+/// Mail that was to be sent at once and was not: `why` says what the mail
+/// server answered or what is wrong with the message.
+@derive(Show)
+pub struct MailNotSent { pub why: str }
+
+/// What sends the mail that is not queued, as Laravel's default mailer does.
+pub service Mailer {
+    /// Sends `mail` now. `.None` means it was accepted; `.Some` says why not.
+    fn send(mail: Mail) -> Option<str>
+}
+
+/// `mail_config`, or `.None` when a `MAIL_` setting cannot be read.
+pub fn mail_settings() -> Option<MailConfig> needs { std.sys.Env, std.sys.Fs } {
+    let read: Option<MailConfig> = try mail_config()
+    read
+}
+
+/// The mailer the `MAIL_` settings name: the mail server, or the log when
+/// `MAIL_MAILER=log` or no server is set. Give it `mail_settings()`, which is
+/// read where the mailer is provided: the server's threads share the mailer,
+/// and cannot share `std.sys.Env`.
+///
+///     provide { marrow.Mailer.Configured(marrow.mail_settings()), App.Web(config) } { .. }
+pub layer Mailer.Configured(move settings: Option<MailConfig>): Mailer needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls } {
+    fn send(mail: Mail) -> Option<str> {
+        if settings is .Some(config) { deliver_now(mail, config) } else { .Some("the MAIL_ settings cannot be read") }
+    }
+}
+
+/// Prints every message and sends none, for tests: see `assert_mail_sent`.
+pub layer Mailer.Log: Mailer needs { std.sys.Stdio } {
+    fn send(mail: Mail) -> Option<str> {
+        if mail_fault(mail) is .Some(why) { return .Some(why.clone()) }
+        print_message(mail, true)
+        .None
+    }
+}
+
+/// Sends mail as the web application sees it. When `queued` it is queued for a
+/// worker, its payload encrypted with `APP_KEY`, and delivered no sooner than
+/// `delay` seconds from now; mail that `mail_fault` faults is not queued, and
+/// the fault is printed. Otherwise the `Mailer` sends it before this returns,
+/// ignoring `delay`, and `MailNotSent` says why when it could not. Code that
+/// only queues may use `queue_mail`, which needs no `Mailer`.
+pub fn send_mail(mail: Mail, queued: bool, delay: i64 = 0) needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, Mailer } fails { sql.Error, MailNotSent } {
+    if queued {
+        send_mail_with(mail, Delivery { queued, key: setting("APP_KEY", ""), print_text: false, delay })?
+    } else if Mailer.send(mail) is .Some(why) {
+        fail MailNotSent { why: why.clone() }
+    }
 }
 
 /// Queues `mail` with job settings of its own: a named queue, a delay, tries,
@@ -38192,7 +38245,7 @@ fn send_account_mail(mail: Mail, how: Delivery) needs { sql.Db, std.sys.Clock, s
 
 /// Delivers a queued message. `.None` means it was accepted. A permanent
 /// refusal, a 5xx reply, also fails the job for good, whatever tries it had left.
-/// With `MAIL_PORT` 0 it is printed as unqueued mail is: with `print_text` that
+/// With `MAIL_PORT` 0 it is printed, as the log mailer does: with `print_text` that
 /// is the end of it, and without the job fails, to be retried once mail is set up.
 pub fn deliver_job(job: Job, config: MailConfig) -> Option<str> needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls } {
     let .Some(plain) = queued_plain(job.name, job.payload, config.key, config.previous_keys) else {
@@ -38890,8 +38943,9 @@ pub struct MailConfig {
     /// `APP_KEY` and `APP_PREVIOUS_KEYS`, which open queued mail.
     pub key: str = ""
     pub previous_keys: Vec<str> = []
-    /// Whether queued mail printed with `port` 0 shows its text, as on a
-    /// developer's machine; otherwise only its recipient and subject.
+    /// Whether mail printed with `port` 0 shows its text, as on a developer's
+    /// machine or with `MAIL_MAILER=log`; otherwise only its recipient and
+    /// subject, and a queued message is not done.
     pub print_text: bool = false
 }
 
@@ -38904,7 +38958,8 @@ pub fn this_machine(host: str) -> bool {
     std.sys.Ipv4Addr.octets(ip)[0] == 127
 }
 
-/// The mail settings. `MAIL_PORT` 0, the default, prints mail instead.
+/// The mail settings. `MAIL_PORT` 0, the default, prints mail instead, and so
+/// does `MAIL_MAILER=log`. `MAIL_MAILER=smtp` without a port means 587.
 /// `MAIL_ENCRYPTION` is `starttls`, `tls` or `none`; left empty it is `tls`
 /// for port 465, `none` for a server on this machine and `starttls` otherwise.
 pub fn mail_config() -> MailConfig needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, std.Overflow } {
@@ -38912,7 +38967,11 @@ pub fn mail_config() -> MailConfig needs { std.sys.Env, std.sys.Fs } fails { std
 }
 
 fn read_mail_config() -> MailConfig needs { std.sys.Env, std.sys.Fs } fails { std.Malformed, std.Overflow } {
-    let port = std.num.parse_u64(setting("MAIL_PORT", "0"))?
+    let mailer = setting("MAIL_MAILER", "")
+    // A misspelling must not quietly send nothing.
+    if !mailer.is_empty() && mailer != "smtp" && mailer != "log" { fail std.Malformed { at: 0 } }
+    let given = std.num.parse_u64(setting("MAIL_PORT", "0"))?
+    let port = if mailer == "log" { 0 } else if given == 0 && mailer == "smtp" { 587 } else { given }
     if port > 65535 { fail std.Malformed { at: 0 } }
     let host = setting("MAIL_HOST", "127.0.0.1")
     let chosen = setting("MAIL_ENCRYPTION", "")
@@ -38943,7 +39002,7 @@ fn read_mail_config() -> MailConfig needs { std.sys.Env, std.sys.Fs } fails { st
         ca_file: setting("MAIL_CA_FILE", ""),
         key: setting("APP_KEY", ""),
         previous_keys: parse_keys(setting("APP_PREVIOUS_KEYS", "")),
-        print_text: developing(),
+        print_text: mailer == "log" || developing(),
     }
 }
 
@@ -38955,11 +39014,11 @@ pub struct BadMailSettings {}
 /// `MAIL_PORT` 0 mail is printed, so the rest is not looked at.
 fn mail_settings_fault() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } {
     let config = try { mail_config()? } catch {
-        std.Malformed { .. } => return .Some("MAIL_PORT must be a number up to 65535 and MAIL_ENCRYPTION one of starttls, tls and none")
+        std.Malformed { .. } => return .Some("MAIL_PORT must be a number up to 65535 and MAIL_ENCRYPTION one of starttls, tls and none, and MAIL_MAILER smtp or log")
         std.Overflow { .. } => return .Some("MAIL_PORT must be a number up to 65535")
     }
     // Half set up, a server would send nothing and say nothing.
-    if config.port == 0 && !developing() && (!setting("MAIL_HOST", "").is_empty() || !config.username.is_empty() || !config.password.is_empty()) {
+    if config.port == 0 && !config.print_text && (!setting("MAIL_HOST", "").is_empty() || !config.username.is_empty() || !config.password.is_empty()) {
         return .Some("MAIL_PORT is not set, so no mail would be sent: set it, or remove MAIL_HOST, MAIL_USERNAME and MAIL_PASSWORD")
     }
     mail_config_fault(config)
@@ -39617,6 +39676,26 @@ pub fn next_background_job(stop: std.sync.Atomic<bool>, queue: str = BACKGROUND_
         std.sys.Clock.sleep(std.time.Duration { ns: BACKGROUND_IDLE_NS.to_i64() })
     }
     .None
+}
+
+/// Runs a queued message or notification on the background thread and records
+/// how it ended, with the job's tries and backoff. `.None`, with nothing done,
+/// for any other job:
+///
+///     let done = match marrow.deliver_background_job(job)? {
+///         .Some(sent) => sent
+///         .None => ..
+///     }
+pub fn deliver_background_job(job: Job, users: UserTable = UserTable {}) -> Option<JobEvent> needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } fails { sql.Error } {
+    let outcome: Option<str> = if job.name == MAIL_JOB {
+        let read: Option<MailConfig> = try mail_config()
+        if read is .Some(config) { keep_reserved(job, { => deliver_job(job, config) }) } else { .Some("the MAIL_ settings cannot be read") }
+    } else if job.name == NOTIFICATION_JOB {
+        keep_reserved(job, { => try deliver_notification(job, users) })?
+    } else {
+        return .None
+    }
+    .Some(settle_job(job, outcome)?)
 }
 "## },
         File { path: "vendor/marrow/queue/connection.blood", text: r##"namespace marrow
@@ -40636,9 +40715,10 @@ pub fn job_payload(job: Job, e: Encrypter) -> Option<str> {
     open_with_keys(PAYLOAD_LABEL, e.key, e.previous.clone(), job.name, parts.get_cloned(1) ?? "")
 }
 
-/// Fails `job` for good when the server's own worker cannot run it: mail,
-/// notifications and encrypted payloads need settings, which its thread does not
-/// have. `.None`, with nothing done, for any other job. `run` it otherwise:
+/// Fails `job` for good when the server's own worker cannot run it: encrypted
+/// payloads, and mail and notifications in a worker that did not first try
+/// `deliver_background_job`. `.None`, with nothing done, for any other job.
+/// `run` it otherwise:
 ///
 ///     let done = match marrow.refuse_background(job)? {
 ///         .Some(failed) => failed
@@ -40654,7 +40734,7 @@ pub fn refuse_background(job: Job) -> Option<JobEvent> needs { sql.Db, std.sys.C
     } else {
         return .None
     }
-    fail_job_now(job, "$what cannot run on the background queue: its thread does not send them or open sealed payloads. Dispatch to a queue that `queue:work` takes, then `queue:retry ${job.id}`.")?
+    fail_job_now(job, "$what cannot run on this background queue: its thread does not run them. Dispatch to a queue that `queue:work` takes, then `queue:retry ${job.id}`.")?
     .Some(settle_job(job, .None)?)
 }
 "## },
@@ -49698,7 +49778,7 @@ test "the route table is served" {
 }
 
 test "nobody is asked to sign in, and there is nowhere to" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Mailer.Log, App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         for path in ["/login", "/register", "/account"] {
             assert marrow.call(.Get, path).status == 404
@@ -49711,7 +49791,7 @@ test "nobody is asked to sign in, and there is nowhere to" {
         File { path: "tests/assets_tests.blood", text: r##"namespace app
 
 test "assets are fingerprinted, kept for a year by that address, and revalidated otherwise" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Mailer.Log, App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         std.sys.Fs.make_dir_all("public")?
         std.sys.write_text("public/app.css", "body { color: black }")?
@@ -49747,7 +49827,7 @@ test "a command writes what it found" {
         File { path: "tests/home_tests.blood", text: r##"namespace app
 
 test "the home page answers" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Mailer.Log, App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         assert marrow.call(.Get, "/").status == 200
         assert marrow.call(.Get, "/up").status == 200
@@ -49756,7 +49836,7 @@ test "the home page answers" {
 }
 
 test "API clients get errors as JSON" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Mailer.Log, App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         let missing = marrow.call(.Get, "/nope", "accept: application/json\r\n")
         assert missing.status == 404
@@ -49772,7 +49852,7 @@ test "error pages follow the visitor's language" {
         let config = marrow.testing_config()
         config.languages = marrow.languages(["en", "pl"])
         let _ = marrow.migrate(database.migrations())?
-        provide { App.Web(config) } {
+        provide { marrow.Mailer.Log, App.Web(config) } {
             let missing = marrow.client().header("accept-language", "pl").get("/nope")
             let _ = missing.assert_not_found().assert_see("lang=\"pl\"").assert_see("Nie znaleziono")
             let _ = marrow.client().get("/nope").assert_see("There is nothing at this address.")
@@ -49783,7 +49863,7 @@ test "error pages follow the visitor's language" {
         File { path: "tests/pages_tests.blood", text: r##"namespace app
 
 test "public pages set no cookie and are the same for everyone" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), App.Web(marrow.testing_config()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), marrow.Mailer.Log, App.Web(marrow.testing_config()) } {
         let _ = marrow.migrate(database.migrations())?
         // The home and about pages, and the list of each resource.
         assert marrow.warm(routes.table()) >= 2

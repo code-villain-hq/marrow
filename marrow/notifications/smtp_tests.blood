@@ -363,3 +363,106 @@ test "a message's own sender is the one the server is told" {
         assert heard.contains("@shop.test>\r\n") && !heard.contains("app@example.com")
     }
 }
+
+/// The settings of an app whose mail server is `port` on this machine.
+fn server_settings(port: u16) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("MAIL_HOST", "localhost"), ("MAIL_PORT", "$port"), ("APP_KEY", "0123456789abcdef0123456789abcdef")])?
+}
+
+test "mail that is not queued goes to the mail server, and says when it did not" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let certs = test_certs()?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        // The mailer reads the settings where it is provided, so they come first.
+        provide { std.sys.Env.Fixed(server_settings(port)?) } { provide { Mailer.Configured(mail_settings()) } {
+            scope {
+                let server = fork { fake_server(listener, certs, Script {}) }
+                let went = try {
+                    send_mail(hello(), false)?
+                    true
+                } catch {
+                    _ => {
+                        std.test.fail_msg("the delivery failed")
+                        false
+                    }
+                }
+                assert std.tasks.Task.join_ok(move server).contains("RCPT TO:<")
+                assert went
+            }
+        } }
+        provide { std.sys.Env.Fixed(server_settings(closed_port()?)?) } { provide { Mailer.Configured(mail_settings()) } {
+            let why = try {
+                send_mail(hello(), false)?
+                ""
+            } catch {
+                MailNotSent { why } => why.clone()
+                _ => ?
+            }
+            assert why.contains("no mail server")
+        } }
+    }
+}
+
+/// A port of this machine that nothing listens on.
+fn closed_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+test "the background worker sends a queued message, and tries again when it cannot" {
+    provide { tls.Unaudited, crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let all = service_migrations(1)
+        all.append_move(queue_migrations(3))
+        all.append_move(queue_name_migrations(20))
+        all.append_move(job_timeout_migrations(21))
+        let _ = sql.migrate(all)?
+        let certs = test_certs()?
+        let port = closed_port()?
+        provide { std.sys.Env.Fixed(server_settings(port)?) } {
+            queue_mail(hello(), JobOptions { queue: BACKGROUND_QUEUE, tries: 3 })?
+            let .Some(first) = reserve_from([BACKGROUND_QUEUE])? else { assert false; return }
+            let .Some(refused) = deliver_background_job(first)? else { assert false; return }
+            assert refused.outcome == .Retrying
+        }
+        let again = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move again)
+        let open = std.sys.Net.local_port(again)?
+        provide { std.sys.Env.Fixed(server_settings(open)?) } {
+            let _ = sql"UPDATE jobs SET available = 1".exec()?
+            let .Some(second) = reserve_from([BACKGROUND_QUEUE])? else { assert false; return }
+            scope {
+                let server = fork { fake_server(again, certs, Script {}) }
+                let done = try { deliver_background_job(second)?.map({ move event => event.outcome == .Succeeded }) ?? false } catch {
+                    _ => {
+                        std.test.fail_msg("the delivery failed")
+                        false
+                    }
+                }
+                assert std.tasks.Task.join_ok(move server).contains("RCPT TO:<")
+                assert done
+            }
+            assert queued_jobs()?.is_empty()
+            // Any other job is left to the app.
+            dispatch("report", "1", 0)?
+            let .Some(other) = reserve_job()? else { assert false; return }
+            assert deliver_background_job(other)? is .None
+        }
+    }
+}
+
+test "MAIL_MAILER chooses the log or the server" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("MAIL_MAILER", "log"), ("MAIL_HOST", "mail.test"), ("MAIL_PORT", "25")])?) } {
+        let logged = mail_config()?
+        assert logged.port == 0 && logged.print_text
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("MAIL_MAILER", "smtp")])?) } {
+        assert mail_config()?.port == 587
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("MAIL_MAILER", "lgo")])?) } {
+        let read: Option<MailConfig> = try mail_config()
+        assert read is .None
+    }
+}

@@ -565,11 +565,11 @@ return session.receive_upload(req, marrow.public_disk())
 
 ### Using more in a handler
 
-What a handler may do is what `needs` and `fails` say on it and on each function that calls it: a new app's web routes allow the database, the clock, files, randomness (`store_upload`), printing and the environment (`marrow.send_mail`, `marrow.setting`). The compiler reports one missing name at a time, going up the callers. API handlers (`routes/api.blood`) get only the database, the clock and printing.
+What a handler may do is what `needs` and `fails` say on it and on each function that calls it: a new app's web routes allow the database, the clock, files, randomness (`store_upload`), printing, the environment (`marrow.setting`) and the mailer (`marrow.send_mail`). The compiler reports one missing name at a time, going up the callers. API handlers (`routes/api.blood`) get only the database, the clock and printing.
 
 The environment a handler reads is a copy taken when the server starts, which `main.blood` puts in `config.environment` (the server's threads cannot share `std.sys.Env`). In a test it is empty unless the test sets `config.environment` before `provide { App.Web(config) }`; `std.sys.Env.Test` does not reach a handler. `.env` is read as before. A handler can therefore read every variable of the server, `APP_KEY` and passwords among them.
 
-**Send mail from a job** and nothing else changes: a job from `make:job` may already read the database, the settings and files. With `marrow make:job welcome_email` and `marrow make:mail welcome`:
+**Send mail from a job** and nothing else changes: a job from `make:job` may already read the database, the settings and files, and send. `send_mail(mail, false)` sends before it returns; when the mail is not accepted it fails with `marrow.MailNotSent`, so the job is tried again. With `marrow make:job welcome_email` and `marrow make:mail welcome`:
 
 ```blood
 // jobs/welcome_email.blood, inside the generated function
@@ -588,11 +588,13 @@ A handler that now fails is called with `?` in `routes/web.blood`: `return repor
 **To send from the handler itself**, give the handler what `marrow.send_mail` needs, and call it with `?` in `routes/web.blood`:
 
 ```blood
-pub fn handle() -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
-    let _ = marrow.send_mail(mail.welcome("ada@example.com"), true)?
+pub fn handle() -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, marrow.Mailer } fails { sql.Error, marrow.MailNotSent } {
+    marrow.send_mail(mail.welcome("ada@example.com"), false)?
     http.Response.text(200, "Sent")
 }
 ```
+
+The request waits for the mail server, and a `MailNotSent` that is not caught is reported and answered with a 500. With `true` the mail is queued instead and the request does not wait; code that only queues can call `marrow.queue_mail(mail, marrow.JobOptions {})?`, which needs no `marrow.Mailer`.
 
 Apps made earlier give handlers the environment by copying these from `starter/`: in `app.blood`, the `let env` and `let bare` lines of `App.Web` with their two functions, `std.sys.Env.Fixed(env.clone())` in its `provide`, `through_global` taking `bare`, and `std.sys.Env` in the `needs` of `through_global` and `answer`; `std.sys.Env` in the `needs` of `dispatch` and `answer` in `routes/web.blood`; and `environment: std.sys.Env.vars()` in the `marrow.SessionConfig` of `main.blood`. Older rows may also lack `Fs`, `Random` and `Stdio`, with the `IoError` and `Errno` arms in `app.blood`.
 
@@ -638,10 +640,13 @@ let link = files.temporary_url(config, "/files", "invoices/1.pdf", 300)?
 
 ## Sending mail
 
+Mail that is not queued (`marrow.send_mail(mail, false)`) is sent by `marrow.Mailer`: `Mailer.Configured`, which `main.blood` provides, sends it to the server the settings name, or prints it when they name none or `MAIL_MAILER=log`. Queued mail is delivered the same way by `queue:work`, or by `serve` itself when it is on the background queue: `marrow.queue_mail(mail, marrow.JobOptions { queue: marrow.BACKGROUND_QUEUE })?`. Mail queued otherwise, `send_mail(mail, true)` and the account mail included, waits for `queue:work`.
+
 | Setting | Meaning |
 |---|---|
+| `MAIL_MAILER` | `smtp` or `log`. Unset: `smtp` when `MAIL_PORT` is set, else the log. `log` prints every message in full and sends none, wherever the app runs, so links in them reach the log; `smtp` without `MAIL_PORT` means port 587 |
 | `MAIL_HOST` | the server, `127.0.0.1` unless set |
-| `MAIL_PORT` | 0 (the default) prints mail: in full where `APP_ENV` is `local`, `development` or `testing`, otherwise only the recipient and subject, and `serve` refuses a `MAIL_HOST`, `MAIL_USERNAME` or `MAIL_PASSWORD` without a port. Queued mail is printed by `queue:work` (which `marrow dev` runs); elsewhere than a development machine its job then fails, to be sent by `queue:retry` once a port is set |
+| `MAIL_PORT` | 0 (the default, unless `MAIL_MAILER=smtp`) prints mail: in full where `APP_ENV` is `local`, `development` or `testing`, otherwise only the recipient and subject, and `serve` refuses a `MAIL_HOST`, `MAIL_USERNAME` or `MAIL_PASSWORD` without a port. Queued mail is printed by `queue:work` (which `marrow dev` runs); elsewhere than a development machine its job then fails, to be sent by `queue:retry` once a port is set |
 | `MAIL_ENCRYPTION` | `starttls`, `tls` or `none`. Unset: `tls` for port 465, `none` for this machine, else `starttls` |
 | `MAIL_USERNAME`, `MAIL_PASSWORD` | sign in with `AUTH PLAIN` or `AUTH LOGIN` |
 | `MAIL_FROM_ADDRESS` | the sender's address; `MAIL_FROM` is read when it is unset |
@@ -652,13 +657,13 @@ Certificates are always checked. `starttls` fails when the server does not offer
 
 With a mail server set, `serve` and `queue:work` need `APP_KEY` and refuse to start on a `MAIL_` setting that cannot work, before any job loses a try. Queued mail and notifications are encrypted with `APP_KEY` in the `jobs` table; keys in `APP_PREVIOUS_KEYS` still open them, and jobs queued before an upgrade are delivered as they are. Without a key they are stored in the clear with a warning.
 
-A message is from `MAIL_FROM_ADDRESS` unless it sets its own `from` (`from: "Billing <billing@example.com>"`), which the server is then told too, so it must be an address your server lets you send as. Never take it from a visitor; put theirs in `reply_to`. `marrow.send_mail(mail, true, 3600)` queues a message to be delivered no sooner than an hour from now. Printed mail is not delayed. `marrow.queue_mail(mail, marrow.JobOptions { queue: "mail", tries: 5 })` queues one with a named queue, tries, backoff or a timeout of its own.
+A message is from `MAIL_FROM_ADDRESS` unless it sets its own `from` (`from: "Billing <billing@example.com>"`), which the server is then told too, so it must be an address your server lets you send as. Never take it from a visitor; put theirs in `reply_to`. `marrow.send_mail(mail, true, 3600)` queues a message to be delivered no sooner than an hour from now. Mail that is not queued ignores the delay. `marrow.queue_mail(mail, marrow.JobOptions { queue: "mail", tries: 5 })` queues one with a named queue, tries, backoff or a timeout of its own.
 
 A 5xx reply fails the job at once (`queue:retry` gives its tries back). A 4xx reply or a network error is tried again after 10 seconds, then 60. Every message has `Date` and a `Message-ID` that is the same on each try.
 
-An address needs an `@`, at most 64 bytes before it and 254 in all, a domain of letters, digits and hyphens, and only ASCII; a subject has no control characters. `send_mail` and `queue_notification` queue nothing that fails this and print why; `marrow.mail_fault(mail)` tells you first.
+An address needs an `@`, at most 64 bytes before it and 254 in all, a domain of letters, digits and hyphens, and only ASCII; a subject has no control characters. `send_mail` and `queue_notification` queue nothing that fails this and print why (unqueued, `send_mail` fails with `MailNotSent`); `marrow.mail_fault(mail)` tells you first.
 
-Apps made before this need `marrow.require_mail_settings()?` at the start of `serve` and `queue:work` in `main.blood` (with `marrow.BadMailSettings` in the `fails` lists) for the startup check. `send_mail`, `queue_notification` and `deliver_notification` now need `std.sys.Env` and `std.sys.Fs`; add them where `blood check` asks.
+Apps made before this need `marrow.require_mail_settings()?` at the start of `serve` and `queue:work` in `main.blood` (with `marrow.BadMailSettings` in the `fails` lists) for the startup check. `send_mail`, `queue_notification` and `deliver_notification` now need `std.sys.Env` and `std.sys.Fs`; add them where `blood check` asks. For `send_mail` and for background mail see [UPGRADE.md](UPGRADE.md#sending-mail-without-the-queue-and-from-the-background-queue).
 
 ## Mail extras
 
@@ -2175,9 +2180,9 @@ See [DEPLOY.md](DEPLOY.md) to put an app online.
 - **Debounced.** `marrow.dispatch_debounced("index", id, id, marrow.JobOptions { delay: 30 }, 300)` replaces a waiting job of the same name and id, so only the last of a burst runs; the last argument bounds how long a burst can put it off. Needs `queue_migrations`.
 - **At once.** `marrow.dispatch_sync("report", "7", { job => jobs.handle(job) })` runs the handler in the caller and records nothing.
 - **Batches.** `marrow.add_to_batch(id, jobs)` adds to a batch that has not ended or been cancelled; `batch.progress()`, `processed()`, `is_finished()`, `is_cancelled()`.
-- **Background (after the response).** Dispatch with `marrow.JobOptions { queue: marrow.BACKGROUND_QUEUE }` and `serve` works that queue on a thread of its own (new apps have this). Earlier apps copy `work_with`, `work_background`, `record_background` and the thread around `marrow.serve` in `serve_app` from `starter/main.blood`.
+- **Background (after the response).** Dispatch with `marrow.JobOptions { queue: marrow.BACKGROUND_QUEUE }` and `serve` works that queue on a thread of its own (new apps have this), mail and notifications included. Earlier apps copy `work_with`, `work_background`, `record_background` and the thread around `marrow.serve` in `serve_app` from `starter/main.blood`.
 
-The jobs stay in the table until they run. A thread cannot share `std.sys.Env`, so a handler run here reads a copy of the settings taken when the server started; a job's `timeout` is not enforced. A job whose worker died is looked for every 5 seconds here, not at each of the four looks a second (`queue:work` still looks before every job), so it is failed or taken again up to a few seconds after its reservation ends. `marrow.refuse_background` fails a mail, notification or encrypted job on that queue at once, saying why, instead of letting it use up its tries.
+The jobs stay in the table until they run. A thread cannot share `std.sys.Env`, so a handler run here reads a copy of the settings taken when the server started; a job's `timeout` is not enforced. A job whose worker died is looked for every 5 seconds here, not at each of the four looks a second (`queue:work` still looks before every job), so it is failed or taken again up to a few seconds after its reservation ends. `marrow.deliver_background_job` sends a mail or notification job there, with the job's tries and backoff; a slow mail server holds up the jobs behind it, not requests. `marrow.refuse_background` fails an encrypted job on that queue at once, saying why, instead of letting it use up its tries.
 
 **Sync.** `marrow.dispatch_or_run("report", "7", { job => jobs.handle(job) })?` queues the job, or, with `QUEUE_CONNECTION=sync`, runs it at once: no delay, one try, `marrow.SyncJobFailed` if it fails or calls `fail_job_now`, and nothing recorded. As in Laravel Rust, a job released, deleted or stopped by middleware is a successful dispatch and is not run again. Each sync run has its own negative `job.id` (0 without the `cache` table). Inside a transaction a sync one fails instead of running for writes not yet committed; call it from the `run` of `marrow.transaction` (`work.after_commit`). A plain `dispatch`, mail and notifications are still queued: Blood cannot keep the handler in a value for them to call.
 
@@ -2739,7 +2744,7 @@ let _ = marrow.tested(marrow.call(.Get, "/api/posts"))
 - Validation, from the session or a JSON 422: `assert_invalid`, `assert_invalid_message`, `assert_valid`. A 422 HTML page has no list to read: use `assert_see`.
 - JSON: `assert_json_path`, `assert_json_missing_path`, `assert_json_count`, `assert_json`, `assert_exact_json`, `assert_json_fragment`, `assert_json_missing`, `assert_json_structure`, `assert_exact_json_structure`, `assert_similar_json` (list items in any order), `assert_json_path_where`. Documents are JSON text; a number given to `assert_json_path` needs its type (`1i64`).
 
-Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed: provide `std.sys.Stdio.Capture` and use `assert_mail_sent(to, subject, containing)`, `assert_mail_sent_times(times, to, subject)` or `assert_mail_not_sent(to, subject)`, which see the printed text (not the HTML); `marrow.sent_mail()` lists it. Account mail is printed only with `print_mail: true` in the session configuration. For queued mail set `queue_mail: true`, and give each `assert_mail_*` the key the mail was queued with as its last argument (arguments are positional, so pass `""` for a filter you skip).
+Jobs and mail stay in the test's database until something works them, so no switch is needed to fake them: `assert_pushed`, `assert_pushed_times`, `assert_pushed_with`, `assert_pushed_where`, `assert_pushed_on`, `assert_not_pushed`, `assert_nothing_pushed`, `assert_chained`, `assert_batched`, `assert_mail_queued`, `assert_mail_queued_times`, `assert_mail_queued_where`, `assert_mail_not_queued` (each needs `?`). Mail sent without the queue is printed by the log mailer: provide `marrow.Mailer.Log` and `std.sys.Stdio.Capture`, and use `assert_mail_sent(to, subject, containing)`, `assert_mail_sent_times(times, to, subject)` or `assert_mail_not_sent(to, subject)`, which see the printed text (not the HTML); `marrow.sent_mail()` lists it. Account mail is printed only with `print_mail: true` in the session configuration. For queued mail set `queue_mail: true`, and give each `assert_mail_*` the key the mail was queued with as its last argument (arguments are positional, so pass `""` for a filter you skip).
 
 ### Building requests
 
