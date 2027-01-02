@@ -69,6 +69,7 @@ Run these in the app's folder. `marrow help` lists them all, grouped.
 | `marrow list` | every command of this app, yours included |
 | `marrow <name> [args]` | run one of them, such as those below |
 | `marrow help <name>` | what a command takes |
+| `marrow --version` (`-V`) | Marrow's version and the Blood it needs (run it anywhere) |
 
 Some of the app's commands:
 
